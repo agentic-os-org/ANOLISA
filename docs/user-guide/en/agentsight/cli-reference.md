@@ -2,7 +2,7 @@
 
 [中文版](../../zh/agentsight/cli-reference.md)
 
-All flags on this page are taken from `agentsight 0.13.0 --help` on Linux. The sample output keeps
+The sample output keeps
 the real layout, but every identifier is a placeholder and every count is a round number — none of
 it is a real capture.
 
@@ -12,10 +12,10 @@ it is a real capture.
 |---|---|
 | Privileges | `trace` needs root (or `CAP_BPF` + `CAP_PERFMON`). Query commands need read access to `/var/log/sysak/.agentsight`, which the packaged service owns — use `sudo`. |
 | Config file | Commands that read rules accept `--config`, default `/etc/agentsight/config.json`. `discover` reads the same file `trace` does, so it reflects your custom rules. |
-| Data location | Fixed at `/var/log/sysak/.agentsight`. `serve`, `dashboard`, `skill-metrics`, `audit`, `metrics`, `summary`, `interruption`, and `token` accept `--db` to point at a different database file. |
-| Machine output | `--json` is available on `discover`, `token`, `metrics`, `audit`, `summary`, `interruption *`, and `skill-metrics *`. |
-| Output language | `summary`, `metrics`, and `interruption` print English; `discover` and `token` print Chinese regardless of locale. Use `--json` for stable, language-neutral text. |
-| Platform | On macOS only `trace` (trajectory collector) and `serve` exist. |
+| Data location | Fixed at `/var/log/sysak/.agentsight`. `serve`, `dashboard`, `skill-metrics`, `audit`, `metrics`, `summary`, `interruption`, `token`, and `cache` accept `--db` to point at a different database file. |
+| Machine output | `--json` is available on `discover`, `token`, `cache`, `metrics`, `audit`, `summary`, `interruption *`, and `skill-metrics *`. |
+| Output language | `summary`, `metrics`, `cache`, and `interruption` print English; `discover` and `token` print Chinese regardless of locale. Use `--json` for stable, language-neutral text. |
+| Platform | macOS supports `trace` (trajectory collector), `serve` and `check-writes`. |
 | Sample IDs | Session, conversation, trace, and interruption IDs in the examples are placeholders — substitute the ones from your own output. |
 
 ```
@@ -25,6 +25,7 @@ AI Agent observability tool - trace processes, SSL traffic, and LLM API calls vi
 
 SUBCOMMANDS:
     audit            Query audit events
+    aw-audit         Query the private projection of AW public execution audit
     dashboard        Display dashboard URL and ECS console access guide
     discover         Discover running AI agents on the system
     interruption     Query and manage session interruption events detected during agent conversations
@@ -80,7 +81,7 @@ FLAGS:
     -v, --verbose             Enable verbose/debug output
 
 OPTIONS:
-    -c, --config <config>        Path to JSON configuration file (Linux only) [default: /etc/agentsight/config.json]
+    -c, --config <config>        Path to JSON configuration file (Linux default: /etc/agentsight/config.json)
         --pid-file <pid-file>    PID file path for daemon mode (Linux only) [default: /tmp/agentsight.pid]
 ```
 
@@ -136,10 +137,12 @@ Serves the HTTP API and the embedded Dashboard from the same databases the trace
 
 ```
 OPTIONS:
-        --config <config>    Path to JSON configuration file (Linux only) [default: /etc/agentsight/config.json]
-        --db <db>            Custom database path (Linux only)
-        --host <host>        Host to bind to [default: 127.0.0.1]
-        --port <port>        Port to bind to [default: 7396]
+        --aw-audit-state-dir <aw-audit-state-dir>    Existing private AW service state directory to import (Linux only)
+        --aw-binary <aw-binary>                      Absolute path to the trusted AW executable that owns audit export (Linux only)
+        --config <config>                            Path to JSON configuration file (Linux default: /etc/agentsight/config.json)
+        --db <db>                                    Custom database path (Linux only)
+        --host <host>                                Host to bind to [default: 127.0.0.1]
+        --port <port>                                Port to bind to [default: 7396]
 ```
 
 ```bash
@@ -154,6 +157,15 @@ agentsight serve --db /backup/genai_events.db
 ```
 
 Run `serve` as the same user as `trace`, otherwise the two resolve different data directories.
+
+With `--aw-audit-state-dir <ABS_DIR>` and `--aw-binary <ABS_FILE>`, Linux `serve`
+imports public AW audit under the effective user of the server.
+
+## agentsight aw-audit
+
+Query the imported execution objects by source and RFC 3339 time range.
+Use `--instance-id` to narrow the results. See the
+[AW execution audit example](integrations.md#aw-execution-audit).
 
 ## agentsight dashboard
 
@@ -282,6 +294,123 @@ $ sudo agentsight token --json
 sudo agentsight token --period week --compare
 ```
 
+## agentsight cache
+
+Prompt-cache hit rate per Agent, provider, and model, the causes of low hits, and what they cost.
+Use it when a bill or latency rises and you need to know which part of the requests stopped
+reusing the cache, and to check a fix by comparing the window before it with the window after.
+
+```
+FLAGS:
+        --compare    Compare with the preceding window of the same length
+        --json       Output as JSON
+
+OPTIONS:
+        --agent <agent>                            Only calls of this agent (case-insensitive)
+        --baseline-until <baseline-until>          Compare with the window of the same length ending at this RFC 3339 time
+        --db <db>                                  Override the database path
+        --last <last>                              Window length in hours [default: 24]
+        --low-hit-rate <low-hit-rate>              Conservative hit rate below which a well-sampled group needs review [default: 0.5]
+        --price-cache-read <price-cache-read>      Price per million tokens read from the cache
+        --price-cache-write <price-cache-write>    Price per million tokens written to the cache
+        --price-input <price-input>                Price per million uncached input tokens (all four prices go together)
+        --price-output <price-output>              Price per million output tokens
+        --session <session>                        Only calls of this session
+        --ttl-secs <ttl-secs>                      Gap in seconds after which a cache entry is assumed expired [default: 300]
+        --until <until>                            End of the window as RFC 3339 (default: now)
+```
+
+```bash
+$ sudo agentsight cache --agent profiling --compare
+Prompt cache, 2026-01-01 08:00 → 2026-01-02 08:00
+
+Profiling · openai · qwen3.8-max — needs review
+  Hit rate: 20.0% conservative, 20.0% with complete fields (baseline 90.0%, -70.0 pp, regressed)
+  Calls: 40 (40 with usage, 40 with cache-read counter, 4 explicit zero, 0 duplicates, 0 failed)
+  Tokens: input 2,000,000 · read 400,000 · write 100,000 · uncached 1,500,000 · output 5,000
+  Latency p50, TTFT / end-to-end: hit 1000 ms / 5000 ms (4 calls, median input 20,000) · miss 2000 ms / 10000 ms (36 calls, median input 60,000)
+  [suspected] fixed_prefix_plateau: calls 30, missed 1,000,000 of 1,200,000 unread tokens, latency p50 2000 ms / 10000 ms
+      Cache reads stay at one fixed size while the input grows, so only a static prefix is cached. Move the cache breakpoint forward with the history, for example onto the latest tool result.
+      e.g. trace 00000000-0000-0000-0000-000000000001 (session 00000000-0000-0000-0000-000000000002): input 100,000, read 10,000, previous input 90,000
+  [expected] cold_start: calls 4, missed 0 of 40,000 unread tokens, latency p50 2000 ms / 10000 ms
+      The first call of a session writes the cache. Longer sessions or a shared static prefix amortize it.
+      e.g. trace 00000000-0000-0000-0000-000000000003 (session 00000000-0000-0000-0000-000000000002): input 10,000, read 0, previous input -
+```
+
+How to read it:
+
+- **Hit rate** is token-weighted: cache reads over input, never an average of per-call ratios.
+  The conservative rate counts a call without a cache-read counter as zero; the complete-fields rate
+  leaves such calls out. A missing counter is not a confirmed miss, so a group where no call
+  reports one is shown as `cannot judge` instead of 0%.
+- **Status** only says `needs review` when the group has at least 20 calls with usage and 200,000
+  input Tokens, and either the conservative rate is below `--low-hit-rate`, suspected causes
+  missed 20% or more of the input, or the rate dropped by 15 percentage points or more against the
+  baseline. Smaller groups are `too few samples to judge`.
+- **Latency p50** gives time to first token and end-to-end duration for calls that read at least
+  `--low-hit-rate` of their input from the cache (hit) and for the rest (miss). `n/a` means the
+  calls carried no such timing. Input size also drives latency, so compare the median input next
+  to each figure.
+- **Findings** compare each call with the previous call of the same session. `missed` counts
+  previous-call input that was not read from the cache; `unread` counts all input that was not
+  read, cache writes included. Findings are ordered suspected first, then by missed Tokens.
+
+| Cause | Kind | Meaning |
+|---|---|---|
+| `fixed_prefix_plateau` | suspected | Reads stay at one size while the history grows: only a static prefix is cached |
+| `prefix_not_reused` | suspected | Unchanged previous input was not read and nothing else explains it |
+| `system_prompt_changed` | suspected | The system prompt differs from the previous call |
+| `tools_changed` | suspected | The tool definitions differ from the previous call |
+| `model_switched` | suspected | The model changed within the session; caches are per model and route |
+| `history_rewritten` | expected | The request has fewer messages than before (compaction or truncation) |
+| `cache_expired` | expected | The previous call ended longer ago than `--ttl-secs` |
+| `cold_start` | expected | First call of a session |
+| `new_input_dominant` | expected | The previous input was reused; new content lowers the ratio |
+| `cache_fields_missing` | undeterminable | The response had no cache-read counter |
+| `failed_calls` | undeterminable | HTTP error or recorded interruption |
+| `no_session_context` | undeterminable | No session or conversation ID to compare with |
+
+Prices are per million Tokens and depend on provider, model, region, and contract, so the command
+never assumes them. Pass all four to add a cost line: input cost is
+`(uncached × input + read × cache read + write × cache write) / 1,000,000`, where
+`uncached = input − read − write`, so a cache write is not also charged as normal input. Calls whose
+read plus write exceeds input use incompatible counters and are left out of the cost. `missed`
+estimates the further saving had the missed Tokens been read from the cache.
+
+```bash
+# the day before and the day after a fix deployed at 2026-01-02 12:00
+sudo agentsight cache --last 24 --until 2026-01-03T12:00:00+08:00 \
+  --baseline-until 2026-01-02T12:00:00+08:00 \
+  --price-input 12 --price-cache-read 1 --price-cache-write 15 --price-output 36 --json
+```
+
+Limits:
+
+- Causes are inferred from Token counters and fingerprints of the system prompt, tool definitions,
+  and message count. AgentSight does not record where explicit cache markers such as
+  `cache_control` sit, so a marker on the wrong message shows up as `fixed_prefix_plateau` or
+  `prefix_not_reused`; confirm it in the outgoing request.
+- One window reads at most the newest 20,000 completed calls; the output says so when the window
+  held more.
+- With prices, the JSON output carries `input_cost_per_mtok` for both windows so windows of
+  different load can be compared, but a different workload still changes the hit rate. Compare
+  windows that ran the same work.
+
+The same diagnosis is served as `GET /api/metrics/cache` and shown on the Dashboard's Agent
+Dashboard page.
+
+## agentsight check-writes
+
+Use `agentsight check-writes <file> [--seconds 15]` on Linux or macOS to check a suspected log
+after a [write alert](data-and-storage.md#resource-anomalies). Supply an existing regular file.
+The command needs permission to stat the path. It reads no contents and requires no running tracer.
+It rejects a final symlink and stops with an error if the file disappears or its device or inode changes.
+
+The command polls metadata approximately every 5 ms for 1–60 seconds (default 15) and prints JSON.
+`observed_refills` counts drops from a positive size to zero followed by recovery to at least 90%
+of the prior size. Three cycles set `repeated_refills` to true. Compare `initial_bytes` and
+`final_bytes` for net growth. Sampling can miss brief truncations and cannot identify the writer.
+
 ## agentsight audit
 
 Queries the audit trail: LLM calls and process actions.
@@ -364,7 +493,7 @@ $ sudo agentsight discover
 总计: 1 个 Agent
 
 $ sudo agentsight discover --list-known | head -12
-已知 AI Agent（共 35 条规则）:
+已知 AI Agent（共 36 条规则）:
 ============================================================
 
   Hermes (custom)
@@ -663,11 +792,16 @@ unchanged.
 
 ## Export batch ATIF locally
 
-From `src/agentsight` in a source checkout:
+From `src/agentsight` in a source checkout, try the synthetic example before using
+your own session. The recorded `lookup_tile` call is sample data, not a tool you need to install:
 
 ```bash
-python3 scripts/batch-analyze.py --file session.jsonl --export-atif ./atif-export --min-steps 1
+python3 scripts/batch-analyze.py --file examples/batch-export/session.jsonl --export-atif ./atif-export --min-steps 1
 ```
+
+Open the `_atif_file` path printed on stdout. In its `steps`, the tool call and
+its `blue` result belong together, followed by the final assistant reply. Replace
+the example path with your own JSONL file to inspect another conversation.
 
 `--export-atif DIRECTORY` writes the converted document without launching an analyzer
 or making model requests. It is mutually exclusive with `--dim`, and rejects `--binary`.
@@ -684,6 +818,12 @@ same path again atomically replaces its previous artifact. Moving the source cha
 its artifact name. Existing unrelated destination files and source files are preserved.
 The directory is created on demand. Stdout emits one JSON record per exported file with
 `_atif_file`, `_source_file`, `_session_id`, and `_steps`.
+
+For Claude transcripts, export and cost analysis group usage by message ID and
+request ID. Each counter keeps its latest measured value within that pair, so
+an output-only update retains earlier input and cache counts. Two requests
+that reuse a message ID contribute separately. If an older export combined
+their usage, rerun the export against the original JSONL before analyzing cost.
 
 Exports use UTF-8 and the existing converter's filtering and truncation rules; they are
 not a lossless backup of raw logs. They contain conversation content, so keep them in a
@@ -734,5 +874,7 @@ alongside CPU and RSS. See the
 for configuration, A/B comparisons and validity checks.
 
 Running `scripts/benchmark/campaign/aggregate_report.py --campaign <campaign.json> --results <results>` also exports UTF-8 `run-inventory.csv`. It contains every discovered formal `runs/**/run-result.json` across smoke, capacity, matrix, soak, recovery and fault scenarios, sorted by relative artifact path. Columns retain run settings, harness exit code, verdict, JSON arrays of missing/failed gates, and `result_path`; absent optional values stay empty. Archived incomplete runs are outside this inventory. Existing summary reports and source artifacts are preserved.
+
+For an A/A calibration, a lower CPU average measures variation between runs. It does not establish an optimization. If an older manifest omits `frozen.comparison_mode`, the report uses the campaign mode (A/B by default). A frozen A/A mode takes precedence over an A/B template. An invalid frozen mode or a frozen A/B mode that contradicts an A/A campaign leaves the measurements in place and sets `verdict` to `INCONCLUSIVE` and `optimization_claim_allowed` to `false` in `final-summary.json`.
 
 Resource reports accept either plain CSV or gzip CSV via `render_report.py --metrics <file.csv.gz>`. Campaign recovery evidence uses `measurement/metrics.csv`, falling back to `measurement/metrics.csv.gz` only when the plain file is absent. Compression preserves the same columns and calculations; corrupt compressed input remains an error.

@@ -38,8 +38,11 @@ cd src/agentsight && make build-all
 ```
 
 通过 RPM 安装时，`agentsight` 会选择 `agentsight-core`，包含 tracer、Dashboard、enforcer 和服务。
-仅在需要接入 DSH 时添加 `agentsight-plugins`；它要求 Node.js 22 或更高版本，
-并需为实际用户的 DSH profile 注册。
+它还通过弱依赖推荐同版本的 `agentsight-plugins`，因此默认的 `yum install agentsight` 或
+`anolisa install agentsight` 也会装上 DSH 接入；它要求 Node.js 22 或更高版本，并需为实际用户的
+DSH profile 注册。只需要运行时时，直接安装 `agentsight-core`，或加上
+`--setopt=install_weak_deps=False`。关闭弱依赖或仓库中没有同版本构建时，插件包会被静默跳过，
+此时请用 `sudo yum install agentsight-plugins` 显式安装。
 
 ### 3. 启动服务
 
@@ -191,14 +194,14 @@ AgentSight 仪表盘状态
 
 | 条件 | 要求 |
 |---|---|
-| 操作系统 | Linux（x86_64）；macOS 只有精简的轨迹采集模式 |
+| 操作系统 | Linux（x86_64）或 macOS（支持本地轨迹和文件检查） |
 | 内核 | >= 5.8，且开启 BTF |
 | 权限 | `agentsight trace` 需要 root（或 `CAP_BPF` + `CAP_PERFMON`） |
 | 安装模式 | system 模式——eBPF 需要 root |
 | 磁盘 | `/var/log/sysak/.agentsight` 下几百 MB，有容量上限，见[数据与存储](data-and-storage.md) |
 
-> **macOS**：只提供 `agentsight trace`（扫描本地 Agent JSONL 会话文件，无 eBPF）和
-> `agentsight serve`（Dashboard）。其余命令都依赖 Linux 上的 eBPF 流水线。
+> **macOS** 支持 `agentsight trace`（本地轨迹采集，无 eBPF）、`agentsight serve`（Dashboard）
+> 和 `agentsight check-writes`（文件元数据检查）。macOS 可按配置采集进程资源数据。
 
 ## 工作方式
 

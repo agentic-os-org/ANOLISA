@@ -27,6 +27,8 @@ cosh-cli svc list --state failed
 
 `status` 和 `list` 会在系统能够提供时返回 active/enabled 状态、PID、运行时长、内存、描述和最近日志等字段。响应封装见[输出格式](../output-format.md)。
 
+服务列表会去掉 systemd 的装饰性圆点，保留失败或 masked 服务的真实名称、状态和描述。
+
 ## 修改服务
 
 先预览状态变更：
@@ -39,5 +41,9 @@ cosh-cli svc enable nginx --dry-run
 `start`、`stop`、`restart`、`enable` 和 `disable` 都支持 `--dry-run`；去掉该参数才会执行操作。
 
 ## 状态和错误
+
+`systemctl` 查询失败时，`cosh-cli svc list` 返回 `ok: false`，退出码为 `1`。
+错误包含后端诊断；没有诊断时则包含退出状态，不会将部分输出作为成功列表返回。
+查询成功但没有匹配服务时，仍返回 `ok: true` 和空列表，退出码为 `0`。
 
 `state` 字段可以是 `Running`、`Stopped`、`Failed`、`Activating`、`Deactivating`，也可能是 systemd 提供的 `Unknown` 值。常见错误包括 `SvcNotFound`、`SvcStartFailed`、`SvcStopFailed`、`UnsupportedDistro` 和 `PermissionDenied`；恢复建议见响应中的 `error.hint`。

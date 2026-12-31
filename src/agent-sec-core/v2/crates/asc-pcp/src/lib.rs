@@ -27,7 +27,7 @@ mod test_store;
 use model::{AttemptOutcome, ExecutionSlot, PreparedAttempt};
 pub use model::{AttemptSchedule, Disposition, ExpectedBinding};
 pub use ports::*;
-pub use reconciler::BindingReconciler;
+pub use reconciler::{BindingReconciler, RoutePlan, route_translation};
 
 // Re-export the shared contract for existing core consumers; definitions live
 // below both the runtime and concrete Clients, never in this implementation.

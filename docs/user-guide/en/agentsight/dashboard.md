@@ -84,6 +84,7 @@ components on every page load and reports the result through `GET /api/auth/stat
 | Page | Appears when |
 |---|---|
 | Agent Dashboard, Agent Observability, Sessions, Reuse Labels, Optimization, Skill Metrics, Trajectory Viewer, Settings | Always |
+| Resource alerts | Linux and macOS servers advertise `resource_anomalies` |
 | Token Savings | `tokenless` is installed, its statistics database exists, or a Tokenless API is configured |
 | Security Observability, System Audit | `agent-sec-core` is installed (daemon or CLI) |
 | Risk Enforcement | `agentsight-enforcer` is installed or its socket exists |
@@ -105,6 +106,12 @@ press **Query**; the observability pages load the last 24 hours immediately.
 Live Agent health plus the interruption inbox: every unresolved event with its type, severity,
 session, and conversation. **Resolve** closes an event, **Details** opens the captured evidence.
 The latency panel switches between the last 24 hours, 7 days, and 30 days.
+
+The **Prompt cache** panel below the Agent cards uses the same range. Each row is one Agent,
+provider, and model with its token-weighted hit rate, the rate of the preceding window of the same
+length, and a status; rows that need review open by default and list the causes of low hits with a
+link to an example session. The figures and causes match
+[`agentsight cache`](cli-reference.md#agentsight-cache).
 
 ![Agent Dashboard with the interruption inbox](../../../images/agentsight/en/dashboard-agent-health.png)
 
@@ -137,6 +144,9 @@ A session browser rather than a metrics page: filter by capture source (`eBPF ca
 `Log collection`), filter by Agent, or search sessions by meaning — the search uses the configured
 optimization LLM to rank candidates by intent, e.g. "fix build error".
 
+If the eBPF session query fails, successfully collected log sessions remain visible alongside
+the error message. If log collection is unavailable, captured eBPF sessions remain visible.
+
 ![Sessions page with source filters and semantic search](../../../images/agentsight/en/dashboard-sessions.png)
 
 **Analyze** sends the session to the Optimization page.
@@ -146,11 +156,66 @@ and includes its collected subagent trajectories in the ATIF viewer. A captured 
 can resolve children under one matching collected rollout parent; ambiguous rollout parents
 are not combined. If collected children are unavailable, the captured session remains readable.
 
+### Workspace snapshots in execution Steps
+
+When a recorded ws-ckpt operation identifies a registered workspace, the ATIF viewer shows its
+path beside **Interaction trajectory** and attaches workspace snapshots to Agent Steps by
+timestamp. This includes snapshots created by other sessions or CLI users; a Step association
+does not identify the snapshot's creator. Within each Step, snapshots appear oldest first;
+equal creation times are ordered by snapshot ID. The server provides the association, and the viewer
+checks that it describes the displayed trajectory. Local JSON imports and embedded child
+trajectories do not inherit the root's snapshot buttons. Unresolved workspaces or unavailable
+snapshot queries leave the existing trajectory view unchanged.
+If a registered workspace is available and the snapshot API requires a token, the viewer
+opens the Dashboard login form and returns to the same trajectory after sign-in.
+
+If the server rejects a continuation cursor with HTTP 409, the viewer restarts the snapshot
+list once from its first page.
+
+Select **View snapshot / Roll back** to open the file change list, comparing the target snapshot
+with the current workspace. Lists longer than 20 files show the total and page controls
+in the dialog footer, alongside the rollback confirmation. M/A/D/R mark modified,
+added, deleted and renamed files; rollback
+reverses these changes. No line-by-line file contents are shown. **Confirm rollback** is enabled
+only when the server allows restoration and you confirm that no other process will write
+to the workspace during rollback. Restore resets the entire managed workspace to the target
+snapshot, overwriting changes from other sessions. If the file list changes before confirmation,
+refresh it and confirm again. When a rollback is rejected before execution, **View failed rollback**
+reopens the original snapshot. **Cancel rollback** clears the failure. To retry that snapshot,
+confirm that there are no other writes and select **Confirm rollback**. The server rechecks the
+preview before executing.
+If the result is uncertain, the dialog automatically checks the submitted operation.
+**View pending rollback** in the page banner reopens the original snapshot and resumes checking.
+**Close** retains it
+on the page. **Cancel rollback** and **Confirm rollback** are unavailable while the
+submitted operation's outcome is unknown. You can still view other snapshots and their
+file changes. Reloading or leaving the viewer clears the pending operation
+from the page. Setup and platform requirements: [ws-ckpt integration](integrations.md#ws-ckpt-workspace-snapshots-linux).
+
+## Resource alerts
+
+Open **Resource alerts** (`#/resources`) on Linux or macOS. Enable
+[resource sampling and SQLite storage](data-and-storage.md#resource-anomalies) on the collector
+to record new events. This page shows the latest 200 observations within the selected hour,
+24 hours (default) or seven days. Search these results by Agent name or PID. Select a recently sampled process and open **Trend over the last four minutes** to see write rate and CPU before its first alert. Normal periods use minute averages.
+
+Select a process, then choose an event from its history. The list shows the latest transition.
+Details open at the most recent trigger when available. Switch between **Write rate** and **CPU**
+to inspect the two minutes before and after the event. Gaps indicate missing samples. Older
+records may have no trend. Use **Refresh** to load new samples.
+
+Open the Dashboard (sign in on Linux) and choose **Diagnose hot files for 15 seconds** for a process with recent samples. Keep the process writing during capture. The result appears as a separate event. Manual and automatic captures share a 60-second cooldown per process generation. macOS shows writable file candidates and modification-time changes. Linux lists up to ten hot files by written bytes. Pending results
+refresh every five seconds for up to a minute. Compare the path suffix, device and inode, then
+check how often writes started on an empty file. The chart uses process storage accounting,
+while the table counts successful logical writes during the probe. These values can differ.
+
+![Example of a sustained write alert, the process write-rate trend and the files rewritten during capture](../../../images/agentsight/en/dashboard-resource-alerts.png)
+
 ## Reuse Labels
 
 Reviews collected trajectories for later Agent reuse. Run deterministic triage first, then confirm or override `good`, `bad`, `useless`, or `unknown` labels individually or in batch. The rules never assign `bad`; that verdict requires a human decision or an LLM judgement with a cited trajectory step.
 
-The optional model judge is available only after enabling `features.reuse_llm_judge` and configuring an optimization LLM. It runs billed requests and reports batch progress while it works. The page is advertised through the always-present `reuse_labels` capability; if `reuse.db` is unavailable, it remains visible and explains that labels cannot be read.
+The optional model judge is available only after enabling `features.reuse_llm_judge` and configuring an optimization LLM. It runs billed requests and reports batch progress while it works. Choose **Stop after current** to finish the submitted request and skip the remaining rows. The current request may still be billed. The page is advertised through the always-present `reuse_labels` capability; if `reuse.db` is unavailable, it remains visible and explains that labels cannot be read.
 
 ## Token Savings
 
@@ -230,15 +295,21 @@ Tokenless comparison, and the full interaction timeline — system preamble, eac
 and results. **Download JSON** exports the trajectory; **Import JSON** replays one captured
 elsewhere.
 
+If the captured export returns a server error, the viewer opens the same session from the
+collected logs when a valid copy is available. Otherwise it displays the original export error.
+
 ![Trajectory Viewer for one session](../../../images/agentsight/en/dashboard-session-trajectory.png)
 
 This is the page to open when you need to know exactly what the Agent sent and received.
 
 **Filter round content** searches the currently selected trajectory locally. It matches a
 case-insensitive literal substring in messages, reasoning, tool names, arguments, and result content,
-and shows the matching/total round count. **Clear filter** restores the full list. The selected round
-detail stays visible while filtering; selecting another trajectory or importing/loading a new
-document clears the filter. Searching sends no model request and leaves **Download JSON** unchanged.
+and shows the matching and total round counts. Use **Previous match** or **Next match** to cycle
+through matching rounds. With focus in the filter field, press **Shift+Enter** or **Enter**
+respectively. The count shows your position when a match is selected. Editing or clearing the
+filter keeps the current round detail open. **Clear filter** restores the full list, and switching
+trajectories or importing or loading a new document clears the filter. Searching sends no model
+request and leaves **Download JSON** unchanged.
 
 ## Settings
 

@@ -1,7 +1,8 @@
 //! Process-wide registry and maintenance ownership for SQLite databases.
 
-use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 #[cfg(target_os = "linux")]
@@ -10,6 +11,9 @@ use std::time::Instant;
 use agentsight_sqlite_lifecycle::{
     LifecycleError, MaintenanceJob, MaintenanceWorker, MaintenanceWorkerState,
 };
+
+#[cfg(target_os = "linux")]
+mod checkpoint_schedule;
 
 /// Stable identity of an SQLite database known to AgentSight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -26,6 +30,8 @@ pub enum DatabaseId {
     Optimization,
     /// Security audit events and risk cases.
     SecurityAudit,
+    /// Private derived AW execution audit.
+    AwAudit,
     /// Enforcement control state and history.
     Enforcement,
     /// Trajectory reuse labels and decisions.
@@ -38,13 +44,14 @@ pub enum DatabaseId {
 
 impl DatabaseId {
     /// Complete inventory of SQLite databases visible to AgentSight.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Primary,
         Self::GenAi,
         Self::Interruptions,
         Self::Trajectories,
         Self::Optimization,
         Self::SecurityAudit,
+        Self::AwAudit,
         Self::Enforcement,
         Self::Reuse,
         Self::Causal,
@@ -60,6 +67,7 @@ impl DatabaseId {
             Self::Trajectories => "trajectories",
             Self::Optimization => "optimization",
             Self::SecurityAudit => "security_audit",
+            Self::AwAudit => "aw_audit",
             Self::Enforcement => "enforcement",
             Self::Reuse => "reuse",
             Self::Causal => "causal",
@@ -427,29 +435,30 @@ impl DatabaseManager {
         budget: Option<std::sync::Arc<crate::utils::cpu_budget::CpuBudget>>,
         mut action: impl FnMut(bool) -> Result<bool, LifecycleError> + Send + 'static,
     ) -> Result<Box<dyn MaintenanceJob>, DatabaseManagerError> {
-        let mut last_cleanup: Option<Instant> = None;
-        let mut last_checkpoint: Option<Instant> = None;
-        let mut continuation = false;
+        let mut schedule =
+            checkpoint_schedule::CheckpointSchedule::new(budget.is_some(), cleanup_interval);
+        let mut wal_path = self
+            .entries
+            .get(&id)
+            .ok_or(DatabaseManagerError::NotRegistered(id.as_str()))?
+            .path
+            .as_os_str()
+            .to_os_string();
+        wal_path.push("-wal");
         let tick = if budget.is_some() {
             Duration::from_millis(20)
         } else {
             Duration::from_secs(1)
         };
-        // Smaller WAL copy intervals limit the cost of a non-preemptible checkpoint.
-        let checkpoint_interval = if budget.is_some() {
-            Duration::from_millis(200)
-        } else {
-            Duration::from_secs(1)
-        };
         self.maintenance_job(id, cleanup_interval.min(tick), move || {
-            let cleanup =
-                continuation || last_cleanup.is_none_or(|last| last.elapsed() >= cleanup_interval);
-            if budget.is_some()
-                && !cleanup
-                && last_checkpoint.is_some_and(|last| last.elapsed() < checkpoint_interval)
-            {
+            let wal_bytes = if budget.is_some() {
+                std::fs::metadata(&wal_path).map_or(0, |metadata| metadata.len())
+            } else {
+                0
+            };
+            let Some(cleanup) = schedule.next(Instant::now(), wal_bytes) else {
                 return Ok(());
-            }
+            };
             let _permit = if let Some(budget) = &budget {
                 let Some(permit) = budget
                     .try_acquire(crate::utils::cpu_budget::WorkClass::Maintenance)
@@ -462,11 +471,7 @@ impl DatabaseManager {
                 None
             };
             let complete = action(cleanup)?;
-            continuation = cleanup && !complete;
-            last_checkpoint = Some(Instant::now());
-            if cleanup && complete {
-                last_cleanup = Some(Instant::now());
-            }
+            schedule.completed(cleanup, complete, Instant::now(), wal_bytes);
             Ok(())
         })
     }
@@ -560,16 +565,85 @@ fn absolute_path(path: &Path) -> Result<PathBuf, std::io::Error> {
     std::path::absolute(path)
 }
 
+const MAX_SYMLINK_HOPS: usize = 40;
+
+enum PendingComponent {
+    Prefix(OsString),
+    RootDir,
+    ParentDir,
+    Normal(OsString),
+}
+
+fn push_path_components_front(queue: &mut VecDeque<PendingComponent>, path: &Path) {
+    let components: Vec<_> = path
+        .components()
+        .filter_map(|component| match component {
+            Component::Prefix(prefix) => {
+                Some(PendingComponent::Prefix(prefix.as_os_str().to_os_string()))
+            }
+            Component::RootDir => Some(PendingComponent::RootDir),
+            Component::CurDir => None,
+            Component::ParentDir => Some(PendingComponent::ParentDir),
+            Component::Normal(name) => Some(PendingComponent::Normal(name.to_os_string())),
+        })
+        .collect();
+    for component in components.into_iter().rev() {
+        queue.push_front(component);
+    }
+}
+
 fn physical_identity_path(path: &Path) -> Result<PathBuf, std::io::Error> {
-    if path.exists() {
-        return std::fs::canonicalize(path);
+    let input = absolute_path(path)?;
+    if input.exists() {
+        return std::fs::canonicalize(&input);
     }
-    match (path.parent(), path.file_name()) {
-        (Some(parent), Some(file_name)) if parent.exists() => {
-            Ok(std::fs::canonicalize(parent)?.join(file_name))
+
+    let mut resolved = PathBuf::new();
+    let mut pending = VecDeque::new();
+    push_path_components_front(&mut pending, &input);
+    let mut hops = 0usize;
+
+    while let Some(component) = pending.pop_front() {
+        match component {
+            PendingComponent::Prefix(prefix) => resolved.push(prefix),
+            PendingComponent::RootDir => resolved.push(Component::RootDir.as_os_str()),
+            PendingComponent::ParentDir => {
+                resolved.pop();
+            }
+            PendingComponent::Normal(name) => {
+                resolved.push(&name);
+                match std::fs::symlink_metadata(&resolved) {
+                    Ok(metadata) if metadata.file_type().is_symlink() => {
+                        hops += 1;
+                        if hops > MAX_SYMLINK_HOPS {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                format!(
+                                    "too many levels of symbolic links while resolving {}",
+                                    path.display()
+                                ),
+                            ));
+                        }
+                        let target = std::fs::read_link(&resolved)?;
+                        if target.is_absolute() {
+                            resolved.clear();
+                        } else {
+                            resolved.pop();
+                        }
+                        push_path_components_front(&mut pending, &target);
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
+                }
+            }
         }
-        _ => Ok(path.to_path_buf()),
     }
+
+    if resolved.exists() {
+        return std::fs::canonicalize(&resolved);
+    }
+    Ok(resolved)
 }
 
 #[cfg(test)]
@@ -723,6 +797,219 @@ mod tests {
         ));
         std::fs::remove_file(second).unwrap();
         std::fs::remove_file(first).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_relative_symlink_database_paths_are_rejected_in_either_order() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let genai = dir.path().join("genai_events.db");
+        let interruptions = dir.path().join("interruption_events.db");
+        symlink("genai_events.db", &interruptions).unwrap();
+
+        let forward = DatabaseManager::new(
+            DatabaseRole::Server,
+            [
+                DatabaseSpec::new(
+                    DatabaseId::GenAi,
+                    genai.clone(),
+                    DatabaseAccess::ReadWrite,
+                    DatabaseCoverage::Full,
+                ),
+                DatabaseSpec::new(
+                    DatabaseId::Interruptions,
+                    interruptions.clone(),
+                    DatabaseAccess::ReadWrite,
+                    DatabaseCoverage::Full,
+                ),
+            ],
+        );
+        assert!(matches!(
+            forward,
+            Err(DatabaseManagerError::DuplicatePath {
+                first: "genai",
+                second: "interruptions",
+            })
+        ));
+
+        let reverse = DatabaseManager::new(
+            DatabaseRole::Server,
+            [
+                DatabaseSpec::new(
+                    DatabaseId::Interruptions,
+                    interruptions,
+                    DatabaseAccess::ReadWrite,
+                    DatabaseCoverage::Full,
+                ),
+                DatabaseSpec::new(
+                    DatabaseId::GenAi,
+                    genai.clone(),
+                    DatabaseAccess::ReadWrite,
+                    DatabaseCoverage::Full,
+                ),
+            ],
+        );
+        assert!(matches!(
+            reverse,
+            Err(DatabaseManagerError::DuplicatePath {
+                first: "interruptions",
+                second: "genai",
+            })
+        ));
+        assert!(!genai.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_multihop_and_shared_target_symlinks_are_rejected() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+
+        let genai = dir.path().join("genai_events.db");
+        let hop = nested.join("hop.db");
+        let interruptions = dir.path().join("interruption_events.db");
+        symlink("../genai_events.db", &hop).unwrap();
+        symlink("nested/hop.db", &interruptions).unwrap();
+
+        let multihop = DatabaseManager::new(
+            DatabaseRole::Server,
+            [
+                DatabaseSpec::new(
+                    DatabaseId::GenAi,
+                    genai,
+                    DatabaseAccess::ReadWrite,
+                    DatabaseCoverage::Full,
+                ),
+                DatabaseSpec::new(
+                    DatabaseId::Interruptions,
+                    interruptions,
+                    DatabaseAccess::ReadWrite,
+                    DatabaseCoverage::Full,
+                ),
+            ],
+        );
+        assert!(matches!(
+            multihop,
+            Err(DatabaseManagerError::DuplicatePath { .. })
+        ));
+
+        let alias_a = dir.path().join("alias_a.db");
+        let alias_b = dir.path().join("alias_b.db");
+        symlink("shared_missing.db", &alias_a).unwrap();
+        symlink("./shared_missing.db", &alias_b).unwrap();
+
+        let shared_target = DatabaseManager::new(
+            DatabaseRole::Server,
+            [
+                DatabaseSpec::new(
+                    DatabaseId::GenAi,
+                    alias_a,
+                    DatabaseAccess::ReadWrite,
+                    DatabaseCoverage::Full,
+                ),
+                DatabaseSpec::new(
+                    DatabaseId::Interruptions,
+                    alias_b,
+                    DatabaseAccess::ReadWrite,
+                    DatabaseCoverage::Full,
+                ),
+            ],
+        );
+        assert!(matches!(
+            shared_target,
+            Err(DatabaseManagerError::DuplicatePath { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_absolute_symlink_and_symlink_cycles_are_rejected() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let genai = dir.path().join("genai_events.db");
+        let interruptions = dir.path().join("interruption_events.db");
+        symlink(&genai, &interruptions).unwrap();
+
+        let absolute_alias = DatabaseManager::new(
+            DatabaseRole::Server,
+            [
+                DatabaseSpec::new(
+                    DatabaseId::GenAi,
+                    genai,
+                    DatabaseAccess::ReadWrite,
+                    DatabaseCoverage::Full,
+                ),
+                DatabaseSpec::new(
+                    DatabaseId::Interruptions,
+                    interruptions,
+                    DatabaseAccess::ReadWrite,
+                    DatabaseCoverage::Full,
+                ),
+            ],
+        );
+        assert!(matches!(
+            absolute_alias,
+            Err(DatabaseManagerError::DuplicatePath { .. })
+        ));
+
+        let loop_a = dir.path().join("loop_a.db");
+        let loop_b = dir.path().join("loop_b.db");
+        symlink("loop_b.db", &loop_a).unwrap();
+        symlink("loop_a.db", &loop_b).unwrap();
+
+        let cycle = DatabaseManager::new(
+            DatabaseRole::Server,
+            [DatabaseSpec::new(
+                DatabaseId::GenAi,
+                loop_a,
+                DatabaseAccess::ReadWrite,
+                DatabaseCoverage::Full,
+            )],
+        );
+        assert!(matches!(
+            cycle,
+            Err(DatabaseManagerError::CurrentDirectory(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn distinct_dangling_symlink_target_is_still_accepted() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let genai = dir.path().join("genai_events.db");
+        let interruptions = dir.path().join("interruption_events.db");
+        symlink("separate_interruptions.db", &interruptions).unwrap();
+
+        let manager = DatabaseManager::new(
+            DatabaseRole::Server,
+            [
+                DatabaseSpec::new(
+                    DatabaseId::GenAi,
+                    genai,
+                    DatabaseAccess::ReadWrite,
+                    DatabaseCoverage::Full,
+                ),
+                DatabaseSpec::new(
+                    DatabaseId::Interruptions,
+                    interruptions.clone(),
+                    DatabaseAccess::ReadWrite,
+                    DatabaseCoverage::Full,
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            manager.spec(DatabaseId::Interruptions).unwrap().path,
+            absolute_path(&interruptions).unwrap()
+        );
     }
 
     #[cfg(unix)]

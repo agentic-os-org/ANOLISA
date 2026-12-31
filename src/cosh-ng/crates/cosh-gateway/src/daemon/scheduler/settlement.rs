@@ -35,13 +35,33 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
         self.finish_terminal(now_ms)
     }
 
+    fn finish_failed_forced(
+        &mut self,
+        error: ContractError,
+        now_ms: u64,
+    ) -> Result<SchedulerTick, GatewayDaemonError> {
+        self.active.as_mut().ok_or_else(no_active_run)?.terminal =
+            Some(TerminalOutcome::Failed(error));
+        self.finish_terminal_inner(now_ms, false)
+    }
+
     fn finish_cancelled(&mut self, now_ms: u64) -> Result<SchedulerTick, GatewayDaemonError> {
         self.active.as_mut().ok_or_else(no_active_run)?.terminal = Some(TerminalOutcome::Cancelled);
         self.finish_terminal(now_ms)
     }
 
     fn finish_terminal(&mut self, now_ms: u64) -> Result<SchedulerTick, GatewayDaemonError> {
-        self.require_active_lease_time(now_ms)?;
+        self.finish_terminal_inner(now_ms, true)
+    }
+
+    fn finish_terminal_inner(
+        &mut self,
+        now_ms: u64,
+        require_active_lease: bool,
+    ) -> Result<SchedulerTick, GatewayDaemonError> {
+        if require_active_lease {
+            self.require_active_lease_time(now_ms)?;
+        }
         let (actor_id, run_id, lease, binding, terminal, binding_closed, task_settled) = {
             let active = self.active.as_ref().ok_or_else(no_active_run)?;
             (
@@ -58,8 +78,17 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
             .store
             .cancel_pending_approvals_for_run(&run_id, now_ms)?;
         if !binding_closed {
-            self.coordinator
-                .close_runtime_binding(&actor_id, &lease, &binding, now_ms)?;
+            if let Err(err) = self
+                .coordinator
+                .close_runtime_binding(&actor_id, &lease, &binding, now_ms)
+            {
+                if require_active_lease || !self.is_same_expired_lease(&lease, now_ms) {
+                    return Err(err);
+                }
+                self.coordinator
+                    .store
+                    .mark_runtime_bindings_lost_for_run(&run_id, now_ms)?;
+            }
             self.active
                 .as_mut()
                 .ok_or_else(no_active_run)?
@@ -77,7 +106,12 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
             let view = match terminal {
                 TerminalOutcome::Succeeded => self.coordinator.settle_succeeded(&lease, now_ms)?,
                 TerminalOutcome::Failed(error) => {
-                    self.coordinator.settle_failed(&lease, error, now_ms)?
+                    self.coordinator.settle_failed_with_lease_time_check(
+                        &lease,
+                        error,
+                        now_ms,
+                        require_active_lease,
+                    )?
                 }
                 TerminalOutcome::Cancelled => self.coordinator.settle_cancelled(&lease, now_ms)?,
             };
@@ -90,8 +124,19 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
                 "injected failure before terminal Run lease release".to_owned(),
             ));
         }
-        self.coordinator.release_lease(&lease, now_ms)?;
+        if let Err(err) = self.coordinator.release_lease(&lease, now_ms) {
+            if require_active_lease || !self.is_same_expired_lease(&lease, now_ms) {
+                return Err(err);
+            }
+        }
         self.active.take();
         Ok(SchedulerTick::Settled(view))
+    }
+
+    fn is_same_expired_lease(&self, lease: &LeaseClaim, now_ms: u64) -> bool {
+        matches!(
+            self.coordinator.require_current_lease_identity(lease),
+            Ok(current) if current.expires_at_ms <= now_ms
+        )
     }
 }

@@ -8,6 +8,7 @@ keys, floats, excessive depth and unsafe integers is tested by Rust.
 import hashlib
 import json
 import subprocess
+from decimal import Decimal
 from pathlib import Path
 
 vectors = Path(__file__).resolve().parents[1] / "crates/aw-contracts/tests/fixtures/canonical-vectors.json"
@@ -22,6 +23,23 @@ for vector in loaded:
         raise ValueError("Python canonical encoding differs from the vector")
     if hashlib.sha256(encoded).hexdigest() != vector["digest"]:
         raise ValueError("Python canonical digest differs from the vector")
+
+# Service/audit can identify the exact snapshot independently of the host reply.
+contracts = vectors.with_name("contracts.json")
+approval = json.loads(contracts.read_text(encoding="utf-8"))
+request = json.dumps(
+    approval["approval-request-v1alpha1"], sort_keys=True, ensure_ascii=False, separators=(",", ":")
+).encode("utf-8")
+digest_file = vectors.with_name("approval-request.sha256")
+if hashlib.sha256(request).hexdigest() != digest_file.read_text().strip():
+    raise ValueError("Python approval request digest differs from the audit vector")
+
+# A presenter can render the snapshot directly or retain each number losslessly.
+presentation = vectors.with_name("approval-presentation.json")
+example = json.loads(presentation.read_text(encoding="utf-8"))
+displayed = json.loads(example["rawInputJson"], parse_float=Decimal)
+if {key: str(value) for key, value in displayed.items()} != example["numberText"]:
+    raise ValueError("Python approval presentation changed a numeric value")
 
 subprocess.run(
     [
@@ -47,10 +65,23 @@ for (const vector of JSON.parse(readFileSync(process.argv[1], 'utf8'))) {
   assert.equal(encoded, vector.canonical);
   assert.equal(createHash('sha256').update(encoded, 'utf8').digest('hex'), vector.digest);
 }
+const example = JSON.parse(readFileSync(process.argv[4], 'utf8'));
+const displayed = JSON.parse(example.rawInputJson, (key, value, context) =>
+  typeof value === 'number' ? context.source : value
+);
+assert.deepEqual(displayed, example.numberText);
+const approval = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+assert.equal(
+  createHash('sha256').update(encode(approval['approval-request-v1alpha1']), 'utf8').digest('hex'),
+  readFileSync(process.argv[3], 'utf8').trim()
+);
 """,
         str(vectors),
+        str(contracts),
+        str(digest_file),
+        str(presentation),
     ],
     check=True,
     timeout=15,
 )
-print("AW JSON vectors agree in Python and JavaScript")
+print("AW JSON vectors agree in Python and JavaScript; approval display preserves exact numbers")

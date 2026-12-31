@@ -19,7 +19,19 @@ pub const SUPPORTED_L2_MODELS: [&str; 2] = [MODEL_QWEN3_GUARD, MODEL_WARDEN_GEN]
 /// Returns whether `model_name` selects a supported L2 classifier.
 #[must_use]
 pub fn is_supported_l2_model(model_name: &str) -> bool {
-    is_qwen3_guard_model(model_name) || is_warden_gen_model(model_name)
+    canonical_l2_model(model_name).is_some()
+}
+
+/// Returns the canonical static identifier for a supported L2 classifier.
+#[must_use]
+pub fn canonical_l2_model(model_name: &str) -> Option<&'static str> {
+    if is_qwen3_guard_model(model_name) {
+        Some(MODEL_QWEN3_GUARD)
+    } else if is_warden_gen_model(model_name) {
+        Some(MODEL_WARDEN_GEN)
+    } else {
+        None
+    }
 }
 
 /// Unified result returned by any L2 classifier wrapper.

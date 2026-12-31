@@ -58,7 +58,7 @@ fn inline_segments(line: &str) -> Vec<InlineSegment> {
             continue;
         }
 
-        if (ch == '*' || ch == '_') && chars.peek() == Some(&ch) {
+        if !style.code && (ch == '*' || ch == '_') && chars.peek() == Some(&ch) {
             chars.next();
             push_inline_segment(&mut segments, &mut current, style);
             style.bold = !style.bold;

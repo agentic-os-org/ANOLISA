@@ -31,7 +31,12 @@ sudo systemctl enable --now agentsight.service
 | Unit | 职责 |
 |---|---|
 | `agentsight.service` | 运行 `/usr/bin/agentsight-start`，由它守护 `agentsight trace` 和 `agentsight serve --host 0.0.0.0` |
-| `agentsight-enforcer.service` | 可选的 ActPlane 拦截守护进程；由主 unit 顺带拉起，风险拦截页面依赖它 |
+| `agentsight-enforcer.service` | 可选的 ActPlane 拦截守护进程；主 unit 会请求启动它，风险拦截页面依赖它 |
+
+Linux 7.0.x 的内核校验器可能拒绝加载 enforcer 的 eBPF 程序，因此随包安装的启动脚本会跳过 enforcer，
+`trace` 和 `serve` 仍正常启动。此模式不提供依赖 enforcer 的安全审计或拦截。直接用 systemd 启动 enforcer
+也会被跳过，并在日志中说明原因；启动命令成功不代表 enforcer 正在运行。其他内核版本的默认功能和启动顺序不变。
+enforcer 真正启动失败时，5 分钟内最多尝试启动 3 次；此限制不适用于观测服务。
 
 安装包 unit 自带的保障：
 
@@ -55,14 +60,30 @@ TCP 7396。
 
 ### 启用系统层文件防误删
 
+本节不适用于 Linux 7.0.x，这些内核上的随包启动脚本不会启动 enforcer。
+
 安装包的 enforcer unit 默认设置 `ACTPLANE_PINNED_PROFILE=credential-exfiltration`，
 保留凭证到网络的阻断能力，但不预留文件防误删所需的 write-rule hook。
 因此即使 BPF-LSM 已开启，`ready=true` 也不等于 `capabilities.file_delete_guard=true`。
 防误删不可用时，enforcer 启动日志会明确提示当前请求的 profile 与启用条件；
 SecCore 仍会以 `AGENTSIGHT_FILE_DELETE_GUARD_UNAVAILABLE` 拒绝 Apply，不会静默放行。
 
-启用前确认 `/sys/kernel/security/lsm` 包含 `bpf`，且 enforcer 运行在宿主初始 PID 命名空间。
-`agent-file-guard` 提供文件防护 hook，但切换后不再提供 `credential-exfiltration` 的凭证到网络阻断。
+仅在独立的 cgroup 文件防护实例中，可用 `ACTPLANE_PINNED_PROFILE=cgroup-only`
+跳过 PID 引擎及其 BPF Map，并提供私有的 `AGENTSIGHT_CGROUP_CONFIG`。
+用 `--no-default-features --features cgroup-file-guard` 构建 `agentsight-enforcer`
+可以从二进制中移除 PID 对象，此构建只支持 cgroup-only 模式。
+按 `actplane,cgroup-file-guard` 构建也可启用该模式。此模式保留 holder 和 worker。
+如需 PID 策略或凭证到网络的阻断，请保留独立服务。
+
+如需缩小 `agentsight-enforcer` 二进制体积，可在 Cargo 构建命令中将
+`--release` 换成 `--profile enforcer-compact`，保留原有的 feature 选择。
+默认产物路径为 `target/enforcer-compact/agentsight-enforcer`。
+链接时优化可能增加构建耗时。
+
+启用前确认 `/sys/kernel/security/lsm` 包含 `bpf`。enforcer 与目标进程可以共享宿主初始
+PID namespace，也可以共享容器默认 PID namespace；同一容器内的目标无需设置 `hostPID: true` /
+`--pid=host`。`agent-file-guard` 提供文件防护 hook，但切换后不再提供
+`credential-exfiltration` 的凭证到网络阻断。
 不能把这两种 profile 当作可同时启用的开关。请先安排维护窗口并保留原绑定配置：
 切换 profile 会重建不兼容的 pinned 引擎，重启也会清理运行时绑定，期间保护有空窗。
 
@@ -91,10 +112,22 @@ curl --fail --silent --show-error \
 [Dashboard 认证](data-and-storage.md)凭据。
 
 确认 `ready=true` 且 `capabilities.file_delete_guard=true` 后，再由 SecCore 重新 Apply 防误删绑定。
-若仍为 false，检查 BPF-LSM、PID 命名空间和引擎加载日志，不要绕过能力门控。
+若仍为 false，检查 BPF-LSM、所选 profile 和引擎加载日志，不要绕过能力门控。
 `/run/agentsight/enforcer.sock` 使用内部版本化协议，不是供 `curl --unix-socket` 调用的 HTTP socket。
 回滚时把同一 drop-in 的 profile 改回 `credential-exfiltration`，重启 enforcer，并重新 Apply 原有绑定。
 仅重启 enforcer 无需停止 AgentSight 的采集或 Dashboard 服务。
+
+### 恢复 5.15 之前内核的崩溃 tracepoint holder
+
+在 5.15 之前的内核上，安装引擎的 enforcer 会保持 tracepoint 挂载，并在 ActPlane pin root
+（默认为 `/sys/fs/bpf/actplane/v1`）下固定 `tp_holder_<kernel-pid>_<start>` marker。
+崩溃后，从嵌套或容器默认 PID namespace 重启时，可能无法确认该 holder 是否仍存活。
+此时启动会失败并给出恢复指引，同时保持 pin root 不变；不可见的 holder 绝不会被自动视为 stale。
+
+请从宿主机或旧 enforcer 原先所在的 PID namespace 停止该进程，并确认旧 holder 已退出。
+只有确认不存在任何存活 holder 后，才能手动清理失效的 ActPlane pin root（或
+`ACTPLANE_BPF_PIN_ROOT` 配置的路径），然后重启 enforcer，并重新检查健康状态和启动日志。
+绝不能仅因当前容器看不到 marker 中的进程，就清理共享的 pin root。
 
 ## 前台运行（排查用）
 
@@ -222,12 +255,13 @@ serve 两个 worker（`agentsight-start`），因此该形态下 Risk Enforcemen
 
 ## macOS
 
-macOS 构建不含 eBPF，只有两个命令：
+macOS 构建不含 eBPF，支持以下命令。
 
 | 命令 | 在 macOS 上的行为 |
 |---|---|
-| `agentsight trace` | 仅轨迹采集：扫描本地 Agent JSONL 会话文件，转换为 ATIF v1.7 存入 `trajectories.db` |
+| `agentsight trace` | 按配置采集进程资源，并扫描本地 Agent JSONL 会话文件，转换为 ATIF v1.7 存入 `trajectories.db` |
 | `agentsight serve` | 基于该数据库提供 Dashboard 与轨迹查看 |
+| `agentsight check-writes` | 检查本地文件是否重复清零并回填 |
 
 ```bash
 cd src/agentsight && make build-mac
@@ -235,7 +269,7 @@ cd src/agentsight && make build-mac
 ./target/release/agentsight serve     # 终端 2
 ```
 
-`--db` 与 `--config` 仅 Linux 可用，Token/审计/中断类命令在 macOS 上不存在。
+trace 和 serve 使用同一份 `--config` 即可启用资源监测，Token/审计/中断类命令在 macOS 上不存在。
 
 ## 升级
 

@@ -1,14 +1,17 @@
-//! A private, locked service endpoint removes only the socket inode it created.
+//! A locked service endpoint publishes private sockets and checks ownership on cleanup.
 
+pub(crate) mod recovery;
+
+use aw_exec::PackageLock;
 use std::{
     ffi::CString,
-    fs::{self, DirBuilder, File, Metadata, OpenOptions},
+    fs::{self, DirBuilder, Metadata},
     io,
     os::{
         fd::AsRawFd,
         unix::{
             ffi::OsStrExt,
-            fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+            fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
             net::{UnixListener, UnixStream},
         },
     },
@@ -19,49 +22,48 @@ pub(crate) struct Endpoint {
     listener: UnixListener,
     socket: PathBuf,
     identity: (u64, u64),
-    // Retained until socket cleanup finishes, preventing a second service owner.
-    _lock: File,
+    // Endpoint::drop removes the socket before PackageLock releases the flock.
+    _lock: Option<PackageLock>,
 }
 
 impl Endpoint {
     pub(crate) fn bind(state_dir: &Path) -> io::Result<Self> {
         private_directory(state_dir)?;
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-            .open(state_dir.join("service.lock"))?;
-        let metadata = lock.metadata()?;
-        if !metadata.is_file()
-            || metadata.uid() != current_uid()
-            || metadata.mode() & 0o7777 != 0o600
-            || metadata.nlink() != 1
-        {
-            return Err(permission(
-                "service lock must be a private, singly linked regular file",
-            ));
-        }
-        // flock operates on the live descriptor retained by Endpoint.
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let socket = state_dir.join("aw.sock");
+        let lock = recovery::acquire_and_recover(state_dir)?;
+        Self::publish(state_dir, "aw.sock", ".aw.tmp", Some(lock))
+    }
+
+    pub(crate) fn semantic(&self) -> io::Result<Self> {
+        let directory = self
+            .socket
+            .parent()
+            .ok_or_else(|| permission("missing state directory"))?;
+        Self::publish(
+            directory,
+            aw_config::service_paths::SEMANTIC_SOCKET,
+            ".io.tmp",
+            None,
+        )
+    }
+
+    fn publish(
+        state_dir: &Path,
+        filename: &str,
+        staging: &str,
+        lock: Option<PackageLock>,
+    ) -> io::Result<Self> {
+        let socket = state_dir.join(filename);
         // The socket must be private from the instant it is observable at its
         // final path: launch_service rejects broader modes without retrying,
         // so a chmod after binding aw.sock races every readiness poll. Bind a
         // staging name inside this locked state directory, apply the permanent
         // mode, then rename: the final path appears atomically at 0600.
-        // Existing sockets, including stale ones, require explicit operator
-        // cleanup, and the no-replace rename keeps an unexpected aw.sock
-        // intact instead of silently replacing it. The reserved staging
+        // The no-replace rename preserves unexpected entries. The reserved staging
         // basename is exactly as long as aw.sock, so the public socket-path
         // limit resolve enforces on the final path (one byte below
         // sockaddr_un's sun_path capacity) also covers the staged bind: every
         // accepted state directory can hold both names at once.
-        let staged = state_dir.join(".aw.tmp");
+        let staged = state_dir.join(staging);
         // The service lock serializes binders of this state directory; leftover
         // staging files are debris from a crashed binder.
         let _ = fs::remove_file(&staged);
@@ -251,8 +253,11 @@ fn private_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn same_user(stream: &UnixStream) -> io::Result<()> {
-    peer_credentials(stream).map(|_| ())
+/// Connect by the deadline and authenticate the peer's effective UID before any IO.
+pub fn connect_same_user(path: &Path, deadline: std::time::Instant) -> io::Result<UnixStream> {
+    let stream = crate::ipc::connect(path, deadline)?;
+    peer_credentials(&stream)?;
+    Ok(stream)
 }
 
 pub(crate) fn peer_credentials(stream: &UnixStream) -> io::Result<libc::ucred> {
@@ -281,28 +286,26 @@ pub(crate) fn peer_credentials(stream: &UnixStream) -> io::Result<libc::ucred> {
 mod tests {
     use super::*;
     use crate::ipc;
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
     use std::{
-        os::unix::fs::symlink,
-        sync::atomic::{AtomicU64, Ordering},
+        os::{
+            fd::{FromRawFd, OwnedFd},
+            unix::fs::symlink,
+        },
         time::{Duration, Instant},
     };
-
-    static NEXT: AtomicU64 = AtomicU64::new(1);
 
     struct Fixture(PathBuf);
 
     impl Fixture {
         fn new() -> Self {
-            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/endpoint-tests");
-            fs::create_dir_all(&root).unwrap();
-            let root = fs::canonicalize(root).unwrap();
-            let path = root.join(format!(
-                "{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            DirBuilder::new().mode(0o700).create(&path).unwrap();
-            Self(path)
+            let directory = tempfile::Builder::new()
+                .prefix("aw-endpoint-")
+                .tempdir_in("/tmp")
+                .unwrap();
+            fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            Self(directory.keep())
         }
 
         fn state(&self) -> PathBuf {
@@ -437,12 +440,75 @@ mod tests {
         assert_eq!(fs::metadata(&socket).unwrap().mode() & 0o777, 0o600);
         let client = ipc::connect(&socket, Instant::now() + Duration::from_secs(1)).unwrap();
         let (server, _) = endpoint.listener().accept().unwrap();
-        same_user(&server).unwrap();
-        same_user(&client).unwrap();
+        peer_credentials(&server).unwrap();
+        peer_credentials(&client).unwrap();
         drop(endpoint);
         assert!(!socket.exists());
         assert!(state.join("service.lock").exists());
         assert!(Endpoint::bind(&state).is_ok());
+    }
+
+    struct ForkChild(libc::pid_t);
+
+    impl ForkChild {
+        fn wait(&mut self) -> io::Result<libc::c_int> {
+            let mut status = 0;
+            loop {
+                // SAFETY: the guard owns this child and status is writable.
+                if unsafe { libc::waitpid(self.0, &mut status, 0) } == self.0 {
+                    self.0 = 0;
+                    return Ok(status);
+                }
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    impl Drop for ForkChild {
+        fn drop(&mut self) {
+            if self.0 > 0 {
+                // SAFETY: this PID belongs to the guard's unreaped child.
+                unsafe { libc::kill(self.0, libc::SIGKILL) };
+                let _ = self.wait();
+            }
+        }
+    }
+
+    #[test]
+    fn dropping_endpoint_unlocks_even_with_inherited_descriptor() {
+        let fixture = Fixture::new();
+        let state = fixture.state();
+        let endpoint = Endpoint::bind(&state).unwrap();
+        let mut pipe = [-1; 2];
+        // SAFETY: pipe has room for both descriptors, owned here on success.
+        assert_eq!(
+            unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) },
+            0
+        );
+        let [read, write] = pipe.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+        let [read_fd, write_fd] = pipe;
+        // SAFETY: the child uses only async-signal-safe calls and exits directly.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            let mut byte = 0_u8;
+            unsafe {
+                libc::close(write_fd);
+                let received = libc::read(read_fd, (&mut byte as *mut u8).cast(), 1);
+                libc::_exit(if received == 0 { 0 } else { 1 });
+            }
+        }
+        assert!(pid > 0, "{}", io::Error::last_os_error());
+        let mut child = ForkChild(pid);
+        drop(read);
+        drop(endpoint);
+        drop(Endpoint::bind(&state).expect("rebind while child still holds the lock descriptor"));
+        drop(write);
+        let status = child.wait().unwrap();
+        assert!(libc::WIFEXITED(status));
+        assert_eq!(libc::WEXITSTATUS(status), 0);
     }
 
     #[test]
@@ -453,9 +519,51 @@ mod tests {
         assert!(Endpoint::bind(&state).is_err());
         drop(endpoint);
         let stale = UnixListener::bind(state.join("aw.sock")).unwrap();
+        fs::set_permissions(state.join("aw.sock"), fs::Permissions::from_mode(0o600)).unwrap();
         assert!(Endpoint::bind(&state).is_err());
         assert!(state.join("aw.sock").exists());
         drop(stale);
+    }
+
+    #[test]
+    fn unmarked_socket_remains_unclaimed_across_start_attempts() {
+        let fixture = Fixture::new();
+        let state = fixture.state();
+        private_directory(&state).unwrap();
+        let path = state.join("io.sock");
+        drop(UnixListener::bind(&path).unwrap());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let inode = fs::symlink_metadata(&path).unwrap().ino();
+        for _ in 0..2 {
+            assert!(Endpoint::bind(&state).is_err());
+            assert_eq!(fs::symlink_metadata(&path).unwrap().ino(), inode);
+            assert!(!state.join("service.lock").exists());
+        }
+    }
+
+    #[test]
+    fn unsafe_endpoint_preserves_both_paths() {
+        for entry in ["file", "symlink", "permissive"] {
+            let fixture = Fixture::new();
+            let state = fixture.state();
+            drop(Endpoint::bind(&state).unwrap());
+            let control = state.join("aw.sock");
+            drop(UnixListener::bind(&control).unwrap());
+            fs::set_permissions(&control, fs::Permissions::from_mode(0o600)).unwrap();
+            let path = state.join("io.sock");
+            match entry {
+                "file" => fs::write(&path, []).unwrap(),
+                "symlink" => symlink(&control, &path).unwrap(),
+                _ => {
+                    drop(UnixListener::bind(&path).unwrap());
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o660)).unwrap();
+                }
+            }
+            let inode = fs::symlink_metadata(&path).unwrap().ino();
+            assert!(Endpoint::bind(&state).is_err());
+            assert!(control.exists());
+            assert_eq!(fs::symlink_metadata(&path).unwrap().ino(), inode);
+        }
     }
 
     #[test]

@@ -3,6 +3,7 @@
 from argparse import Namespace
 from collections import Counter
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 import json
 import math
 import os
@@ -77,12 +78,13 @@ def check_submission(launch: dict[str, Any], session: str, text: Any) -> str | N
                     return "AW input check failed; submission blocked"
     finally:
         # Close joins scanner cancellation before the native turn can be dispatched.
-        reply = invoke(hooks[0], close=True)
-        if reply.returncode != 0:
-            raise RuntimeError("AW input event cleanup failed")
+        if not launch.get("reloadable"):
+            reply = invoke(hooks[0], close=True)
+            if reply.returncode != 0:
+                raise RuntimeError("AW input event cleanup failed")
     return None
 
-def main() -> None:
+def main() -> Any:
     launch_path = os.environ["AW_HERMES_LAUNCH"]
     # The private launch directory keeps imports off unverified profile caches.
     sys.pycache_prefix = str(Path(launch_path).parent / "pycache")
@@ -100,7 +102,7 @@ def main() -> None:
     skills = None
     skill_restore = None
     dispatch_restore = None
-    if any(hook.get("skill_check") for hook in launch["hooks"]):
+    if launch.get("reloadable") or any(hook.get("skill_check") for hook in launch["hooks"]):
         import aw_skill as skills
     original_directives = plugins._get_pre_tool_call_directive_details
     original_execution = middleware.run_tool_execution_middleware
@@ -109,6 +111,21 @@ def main() -> None:
     manager = get_plugin_manager()
     original_discovery = manager.discover_and_load
     executing = 0
+    reload_restore = None
+    reload_runtime = None
+    gateway_restore = None
+    primed_sessions: set[str] = set()
+
+    def record_session(session_id: str) -> None:
+        primed_sessions.add(session_id)
+        path = Path(launch_path).with_name("hermes-sessions.json")
+        temporary = path.with_suffix(".tmp")
+        with temporary.open("w") as record:
+            os.chmod(temporary, 0o600)
+            json.dump(sorted(primed_sessions), record)
+            record.flush()
+            os.fsync(record.fileno())
+        os.replace(temporary, path)
 
     def discovery(force: bool = False) -> None:
         if not force:
@@ -120,8 +137,6 @@ def main() -> None:
                 raise RuntimeError("Hermes plugin reload during AW tool execution is unsupported")
             original_discovery(force=force)
     rewrite_error = "Hermes tool argument modification is unsupported with AW before callbacks"
-
-    before = any(hook["event"] == "tool.before" for hook in launch["hooks"])
 
     @contextmanager
     def guarded_hooks() -> Any:
@@ -135,12 +150,18 @@ def main() -> None:
             with manager._discovery_lock:
                 executing -= 1
 
-    def directives(*values: Any, **options: Any) -> plugins._PreToolCallDirective:
+    def directives(tool_name: str, *values: Any, **options: Any) -> plugins._PreToolCallDirective:
         with guarded_hooks():
-            details = original_directives(*values, **options)
-            # Native callbacks inspect the original arguments; their rewrites are
-            # merged only afterward. Reject rewrites rather than execute unchecked input.
-            if before and details.modified_args is not None:
+            cell = {}
+            token = session.rewritten_input.set(cell)
+            try:
+                details = original_directives(tool_name, *values, **options)
+                checked = cell.get("input")
+            finally:
+                session.rewritten_input.reset(token)
+            # Only an AW response checked by every before policy may change input.
+            if (details.modified_args is not None and session.guards_before(tool_name) and
+                    (checked is None or json.dumps(details.modified_args, sort_keys=True) != checked)):
                 return plugins._PreToolCallDirective(
                     action="block", message=details.message if details.action == "block" else
                     rewrite_error,
@@ -150,14 +171,15 @@ def main() -> None:
 
     def execution(tool_name: str, arguments: dict[str, Any],
                   next_call: Callable[[dict[str, Any]], Any], **context: Any) -> Any:
-        with guarded_hooks(), (skills.invocation(tool_name, arguments) if skills else nullcontext()):
+        with guarded_hooks(), (skills.invocation(tool_name, arguments, dynamic=launch.get("reloadable", False)) if skills else nullcontext()):
             # Freeze JSON values before middleware, including nested mutations and
             # type changes that Python equality would treat as unchanged.
-            inspected = json.dumps(arguments, sort_keys=True) if before else None
+            guarded = session.guards_before(tool_name)
+            inspected = json.dumps(arguments, sort_keys=True) if guarded else None
 
             def dispatch(effective: dict[str, Any]) -> Any:
                 require_hooks()
-                if before:
+                if guarded:
                     from tools.registry import tool_error
                     if not _json_native(effective):
                         return tool_error("Hermes tool arguments contain unsupported JSON values")
@@ -167,25 +189,64 @@ def main() -> None:
 
             return original_execution(tool_name, arguments, dispatch, **context)
 
+    cli_hooks = [hook for hook in launch["hooks"] if hook["event"] != "compact.before"]
+
     def prepare(args: Namespace) -> None:
-        nonlocal post_restore, skill_restore, dispatch_restore, input_restore
+        nonlocal post_restore, skill_restore, dispatch_restore, input_restore, reload_restore, reload_runtime, gateway_restore
+        admit_reload = None
         if env_var_enabled("HERMES_SAFE_MODE"):
             raise SystemExit("HERMES_SAFE_MODE disables the AW native plugin")
         original(args)
         # Join native background discovery without changing registration order.
         discover_plugins()
         expected = {"version": 1, "adapter": "hermes", "token": launch["token"],
-                    "pid": os.getpid(), "hooks": len(launch["hooks"])}
+                    "pid": os.getpid(), "hooks": len(cli_hooks)}
         try:
             receipt = json.loads(Path(launch["ready_path"]).read_text())
         except (OSError, ValueError):
             raise SystemExit(
                 "Hermes AW callbacks were not registered before chat; "
-                "check plugin selections and rerun aw install"
+                "check plugin selections and rerun aw connect"
             ) from None
         if receipt != expected or env_var_enabled("HERMES_SAFE_MODE"):
             raise SystemExit("Hermes AW registration does not match this launch")
         require_hooks()
+        if launch["hooks"] and gateway_restore is None:
+            try:
+                from hermes_cli.gateway_agent import GatewayAgent
+            except ImportError:
+                if len(cli_hooks) != len(launch["hooks"]):
+                    raise SystemExit("Hermes compact.before requires GatewayAgent") from None
+            else:
+                original_run = GatewayAgent.run_conversation
+
+                def bound_run(agent: Any, *args: Any, **kwargs: Any) -> Any:
+                    require_hooks()
+                    # A lost prime receipt still leaves a registration to reconcile.
+                    record_session(agent.session_id)
+                    receipt = agent.connection.call(
+                        "plugin.aw-native-hooks.prime", session_id=agent.session_id,
+                        launch_path=launch_path, token=launch["token"])
+                    if (not isinstance(receipt, dict) or receipt.get("adapter") != "hermes"
+                            or receipt.get("token") != launch["token"]
+                            or receipt.get("hooks") != len(launch["hooks"])
+                            or not isinstance(receipt.get("gateway_pid"), int)):
+                        raise RuntimeError("Hermes Gateway did not register the AW callbacks")
+                    print("AW hermes Gateway callbacks active", file=sys.stderr)
+                    return original_run(agent, *args, **kwargs)
+
+                gateway_restore = (GatewayAgent, original_run)
+                GatewayAgent.run_conversation = bound_run
+        if launch.get("reloadable") and reload_restore is None:
+            import cli
+            from aw_reload import Runtime
+            reload_runtime = Runtime(launch, lambda: executing)
+            session.reload_runtime = reload_runtime
+            admit_reload = reload_runtime
+            original_chat = cli.HermesCLI.chat
+            reload_restore = (cli.HermesCLI, original_chat)
+            cli.HermesCLI.chat = lambda client, *args, **kwargs: reload_runtime.chat(
+                original_chat, client, *args, **kwargs)
         if launch.get("submissions") and input_restore is None:
             import cli
             original_main = cli.main
@@ -203,8 +264,12 @@ def main() -> None:
                 require_hooks()
                 if images or image_urls:
                     raise SystemExit("AW input.submit does not support image input")
+                if reload_runtime is not None:
+                    reload_runtime.admit_input()
                 denied = check_submission(launch, client.session_id, effective)
                 if denied is not None:
+                    if reload_runtime is not None:
+                        reload_runtime.cancel_input()
                     print(denied, file=sys.stderr)
                     raise SystemExit(2)
                 return original_images(client, query, effective, images, image_urls)
@@ -222,7 +287,7 @@ def main() -> None:
                 original_dispatch = model_tools.handle_function_call
 
                 def skill_dispatch(function_name, function_args, *values, **options):
-                    with skills.invocation(function_name, function_args):
+                    with skills.invocation(function_name, function_args, dynamic=launch.get("reloadable", False)):
                         return original_dispatch(function_name, function_args, *values, **options)
 
                 model_tools.handle_function_call = skill_dispatch
@@ -234,6 +299,8 @@ def main() -> None:
 
             post_restore = (model_tools, original_post)
             model_tools._emit_post_tool_call_hook = post
+        if admit_reload is not None:
+            admit_reload.ready()
 
     def require_hooks() -> None:
         # Join in-flight native discovery before examining its ownership ledger.
@@ -245,11 +312,11 @@ def main() -> None:
         if len(loaded) != 1 or not loaded[0][1].enabled or loaded[0][1].error:
             raise SystemExit(
                 "Hermes AW plugin is not loaded and enabled; "
-                "check plugin selections and rerun aw install"
+                "check plugin selections and rerun aw connect"
             )
         key, plugin = loaded[0]
-        events = {"tool.before": "pre_tool_call", "tool.after": "post_tool_call"}
-        expected_hooks = Counter("transform_tool_result" if hook.get("replace_result") else events[hook["event"]] for hook in launch["hooks"])
+        expected_hooks = Counter(plugin.module.callback_event(hook, launch.get("final_result", False))
+                                 for hook in cli_hooks)
         active_hooks = Counter(registration.key
                                for registration in manager._ownership_ledger.get(key, [])
                                if registration.kind == "hook" and registration.active)
@@ -260,6 +327,7 @@ def main() -> None:
     # Hermes reloads both plugin modules and dotenv during chat. Keep the binding
     # in this launcher's namespace, outside native plugin teardown and environment.
     session = ModuleType("_aw_hermes_session")
+    session.rewritten_input = ContextVar("aw_hermes_rewritten_input", default=None)
     session.launch_path = launch_path
     session.skills = skills
     sys.modules[session.__name__] = session
@@ -269,7 +337,7 @@ def main() -> None:
         middleware.run_tool_execution_middleware = execution
         manager.discover_and_load = discovery
     try:
-        native.main()
+        return native.main()
     finally:
         plugins._get_pre_tool_call_directive_details = original_directives
         middleware.run_tool_execution_middleware = original_execution
@@ -281,6 +349,10 @@ def main() -> None:
         if skill_restore is not None:
             skill_restore()
         manager.discover_and_load = original_discovery
+        if reload_restore is not None:
+            reload_restore[0].chat = reload_restore[1]
+        if gateway_restore is not None:
+            gateway_restore[0].run_conversation = gateway_restore[1]
         if input_restore is not None:
             cli, original_main, original_images = input_restore
             cli.main = original_main

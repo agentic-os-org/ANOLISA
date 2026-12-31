@@ -35,6 +35,10 @@ pub(super) struct CoreAuthState {
     pub(super) ecs_trial: Option<CoreEcsTrialState>,
     pub(super) templates: Vec<AuthProviderInfo>,
     pub(super) existing_providers: Vec<ExistingProvider>,
+    /// The core advertises the ownership-checked configuration writer.
+    pub(super) guarded_writes: bool,
+    pub(super) oauth_source: String,
+    pub(super) oauth_login_task_v1: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -53,6 +57,18 @@ struct RegistryAuthState {
     ecs_trial: Option<CoreEcsTrialState>,
     #[serde(default)]
     saved_providers: Vec<CoreSavedProvider>,
+    #[serde(default)]
+    config_write_guard: Option<String>,
+    #[serde(default)]
+    oauth: RegistryOAuthState,
+    #[serde(default)]
+    oauth_login_task_v1: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RegistryOAuthState {
+    #[serde(default)]
+    source: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -191,6 +207,13 @@ pub(super) fn load_core_auth_state(cosh_core: &CoshCoreAdapter) -> Result<CoreAu
         ecs_trial: state.ecs_trial,
         templates: state.templates,
         existing_providers,
+        guarded_writes: state.config_write_guard.as_deref() == Some("v1"),
+        oauth_login_task_v1: state.oauth_login_task_v1,
+        oauth_source: if state.oauth.source.is_empty() {
+            "not_selected".to_string()
+        } else {
+            state.oauth.source
+        },
     })
 }
 
@@ -203,6 +226,7 @@ pub(super) fn core_auth_activate(
             message: "auth registry requires cosh-core backend".into(),
             code: None,
             provider_updated: false,
+            unconfirmed: false,
         });
     };
     cosh_core
@@ -211,13 +235,22 @@ pub(super) fn core_auth_activate(
         .map_err(auth_configure_failure)
 }
 
-pub(super) fn core_auth_delete(adapter: &AdapterInstance, provider_id: &str) -> Result<(), String> {
+pub(super) fn core_auth_delete(
+    adapter: &AdapterInstance,
+    provider_id: &str,
+) -> Result<(), AuthConfigureFailure> {
     let AdapterInstance::CoshCore(cosh_core) = adapter else {
-        return Err("auth registry requires cosh-core backend".to_string());
+        return Err(AuthConfigureFailure {
+            message: "auth registry requires cosh-core backend".into(),
+            code: None,
+            provider_updated: false,
+            unconfirmed: false,
+        });
     };
     cosh_core
-        .registry_query("auth", "delete", json!({ "provider_id": provider_id }))
+        .registry_query_classified("auth", "delete", json!({"provider_id":provider_id}))
         .map(|_| ())
+        .map_err(auth_configure_failure)
 }
 
 pub(super) fn core_auth_configure(
@@ -229,6 +262,7 @@ pub(super) fn core_auth_configure(
             message: "auth registry requires cosh-core backend".to_string(),
             code: None,
             provider_updated: false,
+            unconfirmed: false,
         });
     };
     cosh_core
@@ -253,12 +287,22 @@ pub(super) fn auth_configure_failure(
             message,
             code: None,
             provider_updated: false,
+            unconfirmed: true,
         },
         crate::adapter::RegistryQueryError::Response {
             message,
             code,
             provider_updated,
         } => AuthConfigureFailure {
+            // These owner failures may occur after the preference was replaced.
+            unconfirmed: matches!(
+                code.as_deref(),
+                Some(
+                    "trial_preferences_io"
+                        | "trial_preferences_worker"
+                        | "trial_activation_save_failed_preference_restore_failed"
+                )
+            ),
             message,
             code,
             provider_updated,
@@ -271,6 +315,7 @@ pub(crate) struct AuthConfigureFailure {
     pub(super) provider_updated: bool,
     pub(super) message: String,
     pub(super) code: Option<String>,
+    pub(super) unconfirmed: bool,
 }
 
 impl AuthConfigureFailure {
@@ -320,6 +365,7 @@ mod auth_configure_failure_tests {
             message: "safe message".to_string(),
             code: Some(code.to_string()),
             provider_updated: false,
+            unconfirmed: false,
         }
     }
 

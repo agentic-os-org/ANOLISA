@@ -1,7 +1,7 @@
 //! Real service/Provider calls retire details while retaining a producer high-water mark.
 
 use super::*;
-use aw_service::{Binding, EventHandle};
+use aw_service::{Binding, EventHandle, ResultStatus};
 use std::collections::BTreeMap;
 
 fn register(binding: &Binding, sequence: u64, value: &Value) -> Operation {
@@ -33,8 +33,7 @@ fn hook(binding: &Binding, value: Value) -> Operation {
 #[test]
 fn producer_calls_reclaim_both_phases_and_reject_late_or_changed_callbacks() {
     let fixture = Fixture::new();
-    let service = Running::start(&fixture, &fixture.document());
-    let binding = fixture.bind(&service.client);
+    let (service, binding) = fixture.start_bound();
     service
         .client
         .call(
@@ -45,7 +44,7 @@ fn producer_calls_reclaim_both_phases_and_reject_late_or_changed_callbacks() {
             Instant::now() + TIMEOUT,
         )
         .unwrap();
-    let call = |operation| service.client.call(operation, Instant::now() + TIMEOUT);
+    let call = |operation| service.call(operation);
     call(Operation::EnableInvocations {
         instance_id: binding.instance_id.clone(),
     })
@@ -107,7 +106,7 @@ fn invocation_overload_is_observable_and_recovers_without_replaying_old_calls() 
     document["spec"]["daemon"]["limits"] = json!({"invocations_per_binding":1});
     let service = Running::start(&fixture, &document);
     let binding = fixture.bind(&service.client);
-    let call = |operation| service.client.call(operation, Instant::now() + TIMEOUT);
+    let call = |operation| service.call(operation);
     call(Operation::OwnInstance {
         instance_id: binding.instance_id.clone(),
         pid: std::process::id(),
@@ -119,6 +118,7 @@ fn invocation_overload_is_observable_and_recovers_without_replaying_old_calls() 
     .unwrap();
     let first = event(&binding, "tool.before", "allow");
     assert!(call(Operation::OpenEvent {
+        result_status: None,
         instance_id: binding.instance_id.clone(),
         event: first.clone()
     })
@@ -159,13 +159,58 @@ fn invocation_overload_is_observable_and_recovers_without_replaying_old_calls() 
 }
 
 #[test]
+fn full_event_capacity_does_not_commit_legacy_protocol() {
+    let fixture = Fixture::new();
+    let mut document = fixture.document();
+    document["spec"]["daemon"]["limits"] = json!({"events":1});
+    let service = Running::start(&fixture, &document);
+    let occupied = fixture.bind(&service.client);
+    let fresh = fixture.bind(&service.client);
+    let call = |operation| service.call(operation);
+    let slots = || call(Operation::Status).unwrap()["resources"]["usage"]["event_slots"].clone();
+    let held = open(
+        &service.client,
+        &occupied,
+        event(&occupied, "tool.before", "allow"),
+    );
+    assert_eq!(slots(), 1);
+
+    let completion = event(&fresh, "tool.after", "observe");
+    let rejected = call(Operation::OpenEvent {
+        instance_id: fresh.instance_id.clone(),
+        event: completion.clone(),
+        result_status: Some(ResultStatus::Success),
+    });
+    assert!(
+        matches!(rejected, Err(aw_service::Error::Rejected(ref code)) if code == "event_limit"),
+        "{rejected:?}"
+    );
+    assert_eq!(slots(), 1);
+    assert_eq!(close(&service.client, &held)["closed"], true);
+    assert_eq!(slots(), 0);
+
+    call(Operation::EnableInvocations {
+        instance_id: fresh.instance_id.clone(),
+    })
+    .unwrap();
+    call(register(&fresh, 1, &completion)).unwrap();
+    let already_used = call(Operation::EnableInvocations {
+        instance_id: occupied.instance_id,
+    });
+    assert!(
+        matches!(already_used, Err(aw_service::Error::Rejected(ref code)) if code == "invocation_protocol_requires_unused_binding"),
+        "{already_used:?}"
+    );
+}
+
+#[test]
 fn saturated_connections_reserve_capacity_for_invocation_drain_and_status() {
     let fixture = Fixture::new();
     let mut document = fixture.document();
     document["spec"]["daemon"]["limits"] = json!({"connections":1});
     let service = Running::start(&fixture, &document);
     let binding = fixture.bind(&service.client);
-    let call = |operation| service.client.call(operation, Instant::now() + TIMEOUT);
+    let call = |operation| service.call(operation);
     call(Operation::OwnInstance {
         instance_id: binding.instance_id.clone(),
         pid: std::process::id(),
@@ -211,6 +256,13 @@ fn saturated_connections_reserve_capacity_for_invocation_drain_and_status() {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(5));
     }
+    assert_eq!(
+        call(Operation::SdkControl {
+            command: aw_service::SdkControl::List
+        })
+        .unwrap()["applications"],
+        json!([])
+    );
     let mut second = first.clone();
     second["tool"]["call_id"] = json!("second");
     assert!(call(register(&binding, 2, &second))

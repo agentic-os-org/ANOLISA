@@ -96,3 +96,38 @@ packaging and this complete test target require Python 3.11 or later as
 `python3` on `PATH`. This does not change the installation helpers' Python
 compatibility. Follow the root platform restrictions before running native
 builds or Rust checks.
+
+## Mutation tool failure audits
+
+As applicable, `mem_write`/`mem_append` audit parent-directory creation
+failures, `mem_remove` audits deletion failures, and every file mutation tool
+audits non-`NotFound` metadata-probe errors before returning them.
+
+## Snapshot audit bytes
+
+`mem_snapshot_list` audits the serialized snapshot response length rather than
+the number of snapshots; `mem_snapshot` audits the archive size.
+
+## Journald audit fields
+
+Journald fan-out escapes control characters and caps field values so a path or
+error message cannot inject additional journal fields or break field framing.
+
+## Read cap convention
+
+`mem_read` and `mem_diff` enforce `max_read_bytes` on the bytes actually read
+through `tools::read::read_limited`, so a file that grows after the metadata
+check cannot bypass the response cap.
+
+## File tool audit rule
+
+`mem_mkdir` records every failed call through `AuditEntry::error` for
+path-validation, metadata-probe, and directory-creation errors, in addition
+to its success entry.
+
+## Tool metadata conventions
+
+Timestamps in frontmatter may use RFC3339, space-separated, compact-offset,
+offsetless, or date-only forms; parse them through
+`tools::memory_timestamp::parse_created_at`. `mem_log` treats a zero `limit`
+as an empty result rather than falling back to one entry.

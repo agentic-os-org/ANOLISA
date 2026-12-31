@@ -539,6 +539,7 @@ fn update_check_missing_default_reports_install() {
     // Installs are not "upgrades", but they still require action.
     assert!(!report.upgrade_available);
     assert!(report.action_required);
+    assert!(build_motd(&report).is_none());
 }
 
 #[test]
@@ -1441,7 +1442,7 @@ fn update_check_cli_not_rpm_owned_is_unsupported() {
 // ── MOTD rendering ──────────────────────────────────────────────────
 
 #[test]
-fn update_check_motd_text_lists_upgrades_and_installs() {
+fn update_check_motd_lists_upgrades_and_missing_defaults() {
     let report = UpdateCheckReport {
         target: Some("image-v1.0".to_string()),
         backend: "rpm".to_string(),
@@ -1460,9 +1461,9 @@ fn update_check_motd_text_lists_upgrades_and_installs() {
     let text = build_motd(&report).expect("motd text present");
     assert!(text.contains("ANOLISA toolchain update is available."));
     assert!(text.contains("1 component can be upgraded"));
-    assert!(text.contains("1 new default component can be installed"));
-    assert!(text.contains("Run: \"sudo anolisa upgrade\" to apply"));
-    assert!(text.contains("\"anolisa update --check\" for details"));
+    assert!(text.contains("1 missing default component"));
+    assert!(!text.contains("sudo anolisa upgrade"));
+    assert!(text.contains("\"anolisa --install-mode system update --check\" for details"));
 }
 
 #[test]

@@ -124,20 +124,7 @@ impl GenAISqliteStore {
             // migration blocks below, which guarantees the columns exist first.
         )?;
 
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS agent_resource_samples (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp_ns INTEGER NOT NULL,
-                pid INTEGER NOT NULL,
-                agent_name TEXT,
-                cpu_percent REAL NOT NULL,
-                memory_bytes INTEGER NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_resource_pid_timestamp
-                ON agent_resource_samples(pid, timestamp_ns);
-            CREATE INDEX IF NOT EXISTS idx_resource_timestamp
-                ON agent_resource_samples(timestamp_ns);",
-        )?;
+        super::resource_schema::initialize(&conn)?;
 
         // ── Forward-compatible migrations ──────────────────────────────────────
         // Each block checks for a column's existence before ALTER TABLE, making
@@ -257,6 +244,14 @@ impl GenAISqliteStore {
     ) -> Result<agentsight_sqlite_lifecycle::SizeSnapshot, Box<dyn std::error::Error>> {
         let conn = self.conn.lock().unwrap_or_else(|error| error.into_inner());
         measure_database(&self.db_path, &conn).map_err(Into::into)
+    }
+
+    pub(super) fn live_bytes(&self) -> Result<u64, Box<dyn std::error::Error>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|error| format!("GenAI capacity measurement mutex poisoned: {error}"))?;
+        crate::storage::checkpoint::live_bytes(&conn).map_err(Into::into)
     }
 
     #[cfg(test)]
@@ -424,18 +419,31 @@ impl GenAISqliteStore {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         let (resource_count, resource_bytes): (i64, i64) = conn.query_row(
-            "SELECT COUNT(*), COUNT(*) * 64 FROM agent_resource_samples",
+            "SELECT COUNT(*), COUNT(*) * 80 + (
+                SELECT COALESCE(SUM(octet_length(anomalies)), 0)
+                FROM agent_resource_samples WHERE anomalies IS NOT NULL
+             ) FROM agent_resource_samples",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         let (evaluation_count, evaluation_bytes): (i64, i64) =
             if table_exists(&conn, "evaluation_runs")? {
-                conn.query_row(
-                    "SELECT COUNT(*), COALESCE(SUM(octet_length(result_json)), 0)
-                     FROM evaluation_runs",
+                // A database written before `result_json` existed is a
+                // supported shape — the delete path below guards for it — so
+                // the candidate scan must not query the column blindly.
+                let has_payload: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('evaluation_runs') \
+                     WHERE name = 'result_json')",
                     [],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )?
+                    |row| row.get(0),
+                )?;
+                let sql = if has_payload {
+                    "SELECT COUNT(*), COALESCE(SUM(octet_length(result_json)), 0)
+                     FROM evaluation_runs"
+                } else {
+                    "SELECT COUNT(*), COUNT(*) * 64 FROM evaluation_runs"
+                };
+                conn.query_row(sql, [], |row| Ok((row.get(0)?, row.get(1)?)))?
             } else {
                 (0, 0)
             };
@@ -513,7 +521,7 @@ impl GenAISqliteStore {
                 expired_before,
             ),
             PruneTable::Resources => (
-                "SELECT id, 64 FROM agent_resource_samples
+                "SELECT id, 80 + COALESCE(octet_length(anomalies), 0) FROM agent_resource_samples
                  WHERE ?1 IS NULL OR timestamp_ns < ?1
                  ORDER BY timestamp_ns, id LIMIT ?2",
                 "DELETE FROM agent_resource_samples WHERE id = ?1
@@ -592,7 +600,7 @@ impl GenAISqliteStore {
             .conn
             .lock()
             .map_err(|error| format!("GenAI passive checkpoint mutex poisoned: {error}"))?;
-        agentsight_sqlite_lifecycle::checkpoint_passive(&conn).map_err(Into::into)
+        crate::storage::checkpoint::passive(&conn, "genai").map_err(Into::into)
     }
 
     pub(super) fn maintenance_checkpoint(
@@ -611,10 +619,10 @@ impl GenAISqliteStore {
             .map_err(|error| format!("GenAI maintenance mutex poisoned: {error}"))?;
         // Copy the bulk of the WAL without excluding the live writer. Only
         // attempt truncation after every frame was copied; its busy timeout is zero.
-        if agentsight_sqlite_lifecycle::checkpoint_passive(&conn)? == CheckpointOutcome::Busy {
+        if crate::storage::checkpoint::passive(&conn, "genai")? == CheckpointOutcome::Busy {
             return Ok(CheckpointOutcome::Busy);
         }
-        checkpoint_truncate(&conn).map_err(Into::into)
+        crate::storage::checkpoint::truncate(&conn, "genai").map_err(Into::into)
     }
 
     fn checkpoint_outcome(&self) -> Result<CheckpointOutcome, Box<dyn std::error::Error>> {

@@ -1,4 +1,7 @@
 use super::command_risk::CommandShape;
+use super::command_risk_parser_quotes::{
+    consume_line_continuations, consume_quoted_char, QuoteState,
+};
 
 /// Non-persistent output-suppression sink allowlist (issue #1667
 /// implementation boundaries): a `[N]>` / `[N]>>` redirection is treated
@@ -98,7 +101,7 @@ pub(super) fn parse_command(command: &str) -> ParsedCommand {
     let mut token = String::new();
     let mut stages: Vec<Vec<String>> = Vec::new();
     let mut shape = CommandShape::Simple;
-    let mut quote: Option<char> = None;
+    let mut quote: Option<QuoteState> = None;
     let mut dangling_escape = false;
     let mut requires_shell_expansion = false;
     let mut null_redirections = NullRedirections::default();
@@ -113,18 +116,27 @@ pub(super) fn parse_command(command: &str) -> ParsedCommand {
     let mut chars = command.chars().peekable();
 
     while let Some(ch) = chars.next() {
-        if let Some(quote_ch) = quote {
-            if ch == quote_ch {
-                quote = None;
-            } else {
-                requires_shell_expansion |= quote_ch == '"' && ch == '!';
-                token.push(ch);
+        if quote.is_some() {
+            if !consume_quoted_char(
+                ch,
+                &mut quote,
+                &mut chars,
+                &mut token,
+                &mut shape,
+                &mut requires_shell_expansion,
+            ) {
+                dangling_escape = true;
+                break;
             }
             continue;
         }
         match ch {
-            '\'' | '"' => {
-                quote = Some(ch);
+            '\'' => {
+                quote = Some(QuoteState::Single);
+                token_quoted = true;
+            }
+            '"' => {
+                quote = Some(QuoteState::Double);
                 token_quoted = true;
             }
             ' ' | '\t' => push_token(&mut tokens, &mut token, &mut token_quoted),
@@ -411,10 +423,30 @@ pub(super) fn parse_command(command: &str) -> ParsedCommand {
                 push_token(&mut tokens, &mut token, &mut token_quoted);
                 shape = max_shape(shape, CommandShape::CommandSubstitution);
             }
-            '$' if chars.peek().is_some_and(|next| *next == '(') => {
-                push_token(&mut tokens, &mut token, &mut token_quoted);
-                chars.next();
-                shape = max_shape(shape, CommandShape::CommandSubstitution);
+            '$' => {
+                if consume_line_continuations(&mut chars) {
+                    requires_shell_expansion = true;
+                }
+                match chars.peek().copied() {
+                    Some('$') => {
+                        chars.next();
+                        requires_shell_expansion = true;
+                        token.push_str("$$");
+                    }
+                    Some('(') => {
+                        push_token(&mut tokens, &mut token, &mut token_quoted);
+                        chars.next();
+                        shape = max_shape(shape, CommandShape::CommandSubstitution);
+                    }
+                    Some('\'') => {
+                        chars.next();
+                        quote = Some(QuoteState::AnsiC);
+                        token_quoted = true;
+                        requires_shell_expansion = true;
+                        token.push('$');
+                    }
+                    _ => token.push('$'),
+                }
             }
             '(' | ')' | '{' | '}' => {
                 push_token(&mut tokens, &mut token, &mut token_quoted);
@@ -422,8 +454,12 @@ pub(super) fn parse_command(command: &str) -> ParsedCommand {
             }
             '\\' => {
                 if let Some(next) = chars.next() {
-                    token.push(next);
-                    token_quoted = true;
+                    if next == '\n' {
+                        requires_shell_expansion = true;
+                    } else {
+                        token.push(next);
+                        token_quoted = true;
+                    }
                 } else {
                     // Bash and zsh disagree at EOF; never execute a truncated argv.
                     dangling_escape = true;
@@ -545,7 +581,7 @@ fn push_token(tokens: &mut Vec<String>, token: &mut String, token_quoted: &mut b
     *token_quoted = false;
 }
 
-fn max_shape(current: CommandShape, next: CommandShape) -> CommandShape {
+pub(super) fn max_shape(current: CommandShape, next: CommandShape) -> CommandShape {
     use CommandShape::*;
     let rank = |shape| match shape {
         Empty => 0,

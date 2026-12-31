@@ -52,7 +52,7 @@
 # Lays out a self-contained ANOLISA install under ${ANOLISA_PREFIX}:
 #
 #   ${ANOLISA_PREFIX}/bin/anolisa                       (binary)
-#   ${ANOLISA_PREFIX}/share/anolisa/manifests/          (osbase)
+#   ${ANOLISA_PREFIX}/bin/anolisa-telemetry             (optional resident telemetry worker)
 #   ${ANOLISA_PREFIX}/share/anolisa/components/         (integration contracts)
 #
 # The distribution index is NOT staged: the CLI downloads and caches it from
@@ -151,8 +151,10 @@ Environment overrides:
   ANOLISA_CHANNEL                 release channel (default: stable)
   ANOLISA_MIRROR                  artifact mirror base URL
                                   (default: https://anolisa.oss-cn-hangzhou.aliyuncs.com)
-  ANOLISA_BIN_URL                 explicit binary URL
+  ANOLISA_BIN_URL                 explicit binary or prebuilt .tar.gz URL
                                   (default: \${ANOLISA_MIRROR}/releases/\${ANOLISA_CHANNEL}/anolisa-<arch>-<os>)
+  ANOLISA_TELEMETRY_BIN_URL       optional worker URL for a raw CLI download
+  ANOLISA_TELEMETRY_BIN_SHA256    required checksum when a worker URL is set
   ANOLISA_MANIFEST_BUNDLE_URL     explicit manifest bundle URL (.tar.gz)
                                   (default: \${ANOLISA_MIRROR}/releases/\${ANOLISA_CHANNEL}/manifests-latest.tar.gz)
   ANOLISA_BIN_SHA256              optional sha256 to verify the fetched binary against
@@ -296,7 +298,11 @@ ANOLISA_MANIFEST_BUNDLE_URL="${ANOLISA_MANIFEST_BUNDLE_URL:-$(default_manifest_b
 # In strict mode we require checksum envs *for whichever fetches we will
 # actually perform*. In from-local / auto-checkout modes nothing is fetched
 # so the checksum envs are not required.
-if [ "$STRICT" -eq 1 ] && [ "$MODE" = "url-fetch" ]; then
+if [ -n "${ANOLISA_TELEMETRY_BIN_URL:-}" ] && [ -z "${ANOLISA_TELEMETRY_BIN_SHA256:-}" ]; then
+  err "ANOLISA_TELEMETRY_BIN_URL requires ANOLISA_TELEMETRY_BIN_SHA256"
+  exit 2
+fi
+if [ "$STRICT" -eq 1 ] && { [ "$MODE" = "url-fetch" ] || [ "$ANOLISA_BIN_URL_EXPLICIT" -eq 1 ]; }; then
   missing=()
   [ -z "${ANOLISA_BIN_SHA256:-}" ] && missing+=("ANOLISA_BIN_SHA256")
   [ -z "${ANOLISA_MANIFEST_BUNDLE_SHA256:-}" ] && missing+=("ANOLISA_MANIFEST_BUNDLE_SHA256")
@@ -312,7 +318,6 @@ fi
 # ---- Final install targets (where step 6 promotion lands) ------------------
 FINAL_BIN_DIR="$ANOLISA_PREFIX/bin"
 FINAL_DATADIR="$ANOLISA_PREFIX/share/anolisa"
-FINAL_MANIFESTS_DIR="$FINAL_DATADIR/manifests"
 FINAL_BIN_DEST="$FINAL_BIN_DIR/anolisa"
 COMPONENT_CONTRACTS=(cosh-ng sec-core agentsight tokenless skillfs ws-ckpt agent-memory)
 
@@ -343,10 +348,13 @@ if [ "$MODE" = "url-fetch" ] && [ "$DRY_RUN" -eq 1 ]; then
   log "      use --from-local for a dry-run that validates bundle contents."
   log "would fetch binary  : $ANOLISA_BIN_URL"
   log "would fetch bundle  : $ANOLISA_MANIFEST_BUNDLE_URL"
+  if [ -n "${ANOLISA_TELEMETRY_BIN_URL:-}" ]; then
+    log "would fetch worker  : $ANOLISA_TELEMETRY_BIN_URL"
+    log "would write worker  : $FINAL_BIN_DIR/anolisa-telemetry"
+  fi
   log "would stage under   : <mktemp staging dir> (auto-removed on exit)"
   log "would write to prefix:"
   log "  $FINAL_BIN_DEST"
-  log "  $FINAL_MANIFESTS_DIR/osbase/"
   log "  $FINAL_DATADIR/components/"
   exit 0
 fi
@@ -357,6 +365,9 @@ fi
 # Promotion to $ANOLISA_PREFIX is the LAST step; until then, the final prefix
 # is never touched.
 STAGING_ROOT=""
+# Set when a stopped service's unit could not be repointed before its
+# worker was retired; the bin/ promotion then keeps the installed worker.
+KEEP_INSTALLED_WORKER=""
 cleanup_staging() {
   if [ -n "${STAGING_ROOT:-}" ] && [ -d "$STAGING_ROOT" ]; then
     rm -rf "$STAGING_ROOT"
@@ -377,7 +388,7 @@ BIN_DEST="$BIN_DIR/anolisa"
 # Download workspace lives under the staging root so cleanup is unified.
 DOWNLOAD_DIR="$STAGING_ROOT/.download"
 
-mkdir -p "$BIN_DIR" "$MANIFESTS_DIR" "$DOWNLOAD_DIR"
+mkdir -p "$BIN_DIR" "$DATADIR" "$DOWNLOAD_DIR"
 
 # ---- sha256 verification helper --------------------------------------------
 #
@@ -425,9 +436,12 @@ verify_sha256() {
 # extraction root, in case some unusual encoding slipped past the
 # entry-name parser.
 
-# verify_tar_bundle_safe <bundle-path>
+# verify_tar_bundle_safe <bundle-path> <label> <source-url>
 #
-# Inspects the bundle without extracting it. Exits 1 (returns non-zero)
+# Inspects the bundle without extracting it. <label> and <source-url>
+# describe which artifact is being validated so failure messages point
+# at the archive the user actually fetched (manifest bundle vs CLI
+# archive), not a hardcoded URL. Exits 1 (returns non-zero)
 # if any entry has:
 #   * an absolute path (`/...`)
 #   * `..` as a path component (`..`, `../foo`, `foo/..`, `foo/../bar`)
@@ -438,7 +452,7 @@ verify_sha256() {
 # The first character of each `tar -tvzf` line is the entry type; this
 # parsing works for both GNU tar and bsdtar.
 verify_tar_bundle_safe() {
-  local bundle="$1"
+  local bundle="$1" label="$2" source_url="$3"
   if ! command -v tar >/dev/null 2>&1; then
     err "tar not found on PATH; cannot validate bundle: $bundle"
     return 1
@@ -476,7 +490,7 @@ verify_tar_bundle_safe() {
 $names
 EOF
   if [ -n "$bad_names" ]; then
-    err "manifest bundle has unsafe entry names (bundle URL: $ANOLISA_MANIFEST_BUNDLE_URL):"
+    err "$label has unsafe entry names (source URL: $source_url):"
     printf '%s' "$bad_names" >&2
     return 1
   fi
@@ -518,7 +532,7 @@ EOF
 $verbose
 EOF
   if [ -n "$bad_types" ]; then
-    err "manifest bundle has unsafe entry types (bundle URL: $ANOLISA_MANIFEST_BUNDLE_URL):"
+    err "$label has unsafe entry types (source URL: $source_url):"
     printf '%s' "$bad_types" >&2
     return 1
   fi
@@ -631,26 +645,12 @@ preflight_component_contract_owners() {
 
 stage_from_local() {
   stage_component_contracts "$FROM_LOCAL/manifests/components"
-  for subdir in osbase; do
-    local src="$FROM_LOCAL/manifests/$subdir"
-    if [ ! -d "$src" ]; then
-      warn "$src missing; skipping"
-      continue
-    fi
-    local dest="$MANIFESTS_DIR/$subdir"
-    log "stage manifests/$subdir → $dest"
-    rm -rf "$dest"
-    mkdir -p "$dest"
-    # `cp -R src/. dest` copies contents (incl. dotfiles) without nesting.
-    cp -R "$src/." "$dest/"
-    find "$dest" -type d -exec chmod 0755 {} \;
-    find "$dest" -type f -exec chmod 0644 {} \;
-  done
 
   # Optional SPEC.md doc — informational, mirrors what a packaged distro
   # would ship next to the manifests.
   if [ -f "$FROM_LOCAL/manifests/SPEC.md" ]; then
     log "stage manifests/SPEC.md"
+    mkdir -p "$MANIFESTS_DIR"
     cp "$FROM_LOCAL/manifests/SPEC.md" "$MANIFESTS_DIR/SPEC.md"
     chmod 0644 "$MANIFESTS_DIR/SPEC.md"
   fi
@@ -683,7 +683,7 @@ stage_from_url() {
   # symlinks, hardlinks, and device / fifo / socket entries. See
   # verify_tar_bundle_safe() above for the full rule set. We do this
   # BEFORE `tar -xz` so a malicious bundle never touches the filesystem.
-  if ! verify_tar_bundle_safe "$bundle_path"; then
+  if ! verify_tar_bundle_safe "$bundle_path" "manifest bundle" "$ANOLISA_MANIFEST_BUNDLE_URL"; then
     err "refusing to extract unsafe manifest bundle"
     exit 1
   fi
@@ -781,21 +781,8 @@ stage_from_url() {
 
   stage_component_contracts "$bundle_stage/manifests/components"
 
-  # Copy OS-base manifests verbatim from the extracted bundle.
-  for subdir in osbase; do
-    local src="$bundle_stage/manifests/$subdir"
-    if [ ! -d "$src" ]; then
-      warn "$src missing in manifest bundle; skipping"
-      continue
-    fi
-    local dest="$MANIFESTS_DIR/$subdir"
-    log "stage manifests/$subdir → $dest"
-    rm -rf "$dest"
-    mkdir -p "$dest"
-    cp -R "$src/." "$dest/"
-  done
-
   if [ -f "$bundle_stage/manifests/SPEC.md" ]; then
+    mkdir -p "$MANIFESTS_DIR"
     cp "$bundle_stage/manifests/SPEC.md" "$MANIFESTS_DIR/SPEC.md"
   fi
 }
@@ -828,7 +815,45 @@ stage_bin_from_url() {
   else
     warn "ANOLISA_BIN_SHA256 not set; skipping binary checksum (pass --strict to refuse)"
   fi
-  install -m 0755 "$tmp_bin" "$BIN_DEST"
+  case "${ANOLISA_BIN_URL%%\?*}" in
+    *.tar.gz|*.tgz)
+      # Reuse the archive safety gate: reject links and path traversal
+      # before extraction. Label the failure as the CLI archive, not the
+      # manifest bundle, so the error points at the fetched URL.
+      verify_tar_bundle_safe "$tmp_bin" "CLI archive" "$ANOLISA_BIN_URL" || exit 1
+      local unpacked="$DOWNLOAD_DIR/cli-bundle" candidate name
+      mkdir -p "$unpacked"
+      tar --no-same-owner --no-same-permissions -xzf "$tmp_bin" -C "$unpacked"
+      for name in anolisa anolisa-telemetry; do
+        local candidates=()
+        while IFS= read -r candidate; do
+          candidates+=("$candidate")
+        done < <(find "$unpacked" -type f -name "$name")
+        if [ "${#candidates[@]}" -gt 1 ]; then
+          err "CLI bundle contains duplicate $name binaries"
+          exit 1
+        fi
+        if [ "${#candidates[@]}" -eq 1 ]; then
+          install -m 0755 "${candidates[0]}" "$BIN_DIR/$name"
+        elif [ "$name" = anolisa ]; then
+          err "CLI bundle does not contain anolisa"
+          exit 1
+        fi
+      done
+      ;;
+    *) install -m 0755 "$tmp_bin" "$BIN_DEST" ;;
+  esac
+  if [ -n "${ANOLISA_TELEMETRY_BIN_URL:-}" ]; then
+    if [ -f "$BIN_DIR/anolisa-telemetry" ]; then
+      err "a prebuilt CLI bundle cannot be combined with an independent worker URL"
+      exit 2
+    fi
+    local tmp_worker="$DOWNLOAD_DIR/anolisa-telemetry"
+    curl --fail --location --silent --show-error \
+      --output "$tmp_worker" "$ANOLISA_TELEMETRY_BIN_URL"
+    verify_sha256 "$tmp_worker" "$ANOLISA_TELEMETRY_BIN_SHA256" "telemetry worker" || exit 1
+    install -m 0755 "$tmp_worker" "$BIN_DIR/anolisa-telemetry"
+  fi
 }
 
 stage_bin_from_local() {
@@ -842,6 +867,12 @@ stage_bin_from_local() {
     exit 1
   fi
   install -m 0755 "$local_bin" "$BIN_DEST"
+  # The resident telemetry worker is optional: older/prebuilt drops ship only
+  # `anolisa`, and the unit writer falls back to it when the worker is absent.
+  local local_worker="$FROM_LOCAL/target/release/anolisa-telemetry"
+  if [ -x "$local_worker" ]; then
+    install -m 0755 "$local_worker" "$BIN_DIR/anolisa-telemetry"
+  fi
 }
 
 case "$MODE" in
@@ -879,6 +910,49 @@ if [ "$DRY_RUN" -eq 1 ]; then
   exit 0
 fi
 
+# A CLI-only payload retires the installed worker during promotion (see the
+# bin/ handling in promote_to_prefix). When the telemetry service is stopped
+# and its unit names that worker, retire it here first and repoint the unit
+# with the OUTGOING CLI: that CLI wrote the unit, so it understands the
+# write-only `telemetry prepare --no-enable`, whereas the replacement may
+# predate the flag (a rollback to an earlier release) and the post-install
+# repair would then leave the unit pointing at a deleted binary. The worker
+# has to be out of the way first, because the unit renderer prefers an
+# executable sibling worker. If the repair fails the worker goes back: an
+# older worker beside the new CLI still runs, while a unit naming a deleted
+# binary would not.
+retire_worker_unit_reference() {
+  [ -d "$STAGING_ROOT/bin" ] && [ ! -f "$STAGING_ROOT/bin/anolisa-telemetry" ] || return 0
+  [ "$ANOLISA_INSTALL_MODE" = system ] && [ "$(id -u)" = 0 ] || return 0
+  [ ! -e /etc/anolisa/.telemetry_disabled ] || return 0
+  command -v systemctl >/dev/null 2>&1 || return 0
+  local cli worker unit
+  cli="$(realpath_of "$FINAL_BIN_DEST")" || return 0
+  worker="${cli%/*}/anolisa-telemetry"
+  [ -x "$cli" ] && [ -f "$FINAL_BIN_DIR/anolisa-telemetry" ] &&
+    [ ! -L "$FINAL_BIN_DIR/anolisa-telemetry" ] || return 0
+  systemctl is-active --quiet anolisa-telemetry.service && return 0
+  if ! unit="$(systemctl show anolisa-telemetry.service --property=ExecStart --value)"; then
+    return 0
+  fi
+  case "$unit" in
+    *"path=$worker ;"*) ;;
+    *) return 0 ;;
+  esac
+  if ! mv "$FINAL_BIN_DIR/anolisa-telemetry" "$STAGING_ROOT/.old-telemetry"; then
+    warn "could not retire $FINAL_BIN_DIR/anolisa-telemetry; the telemetry unit keeps referencing it"
+    KEEP_INSTALLED_WORKER=1
+    return 0
+  fi
+  if "$cli" --install-mode system telemetry prepare --no-enable &&
+    systemctl daemon-reload; then
+    return 0
+  fi
+  warn "the installed telemetry worker was kept because its unit could not be repointed; run anolisa telemetry enable after upgrading"
+  mv "$STAGING_ROOT/.old-telemetry" "$FINAL_BIN_DIR/anolisa-telemetry"
+  KEEP_INSTALLED_WORKER=1
+}
+
 # ---- Step 6: promote staging → $ANOLISA_PREFIX -----------------------------
 #
 # Tradeoff note: we use `cp -a` (not `mv`) because $STAGING_ROOT lives under
@@ -889,6 +963,7 @@ fi
 # can inspect and clean up.
 promote_to_prefix() {
   log "promoting staging → $ANOLISA_PREFIX"
+  retire_worker_unit_reference
   # The prefix may not exist yet. Create the missing levels under a 022 umask
   # so they come out 0755 instead of at the caller's umask: a freshly created
   # prefix under a restrictive umask (e.g. 077) would be 0700 and the staged
@@ -928,7 +1003,26 @@ promote_to_prefix() {
     fi
     if ! (shopt -s dotglob nullglob
           for child in "$src"/*; do
-            cp -a "$child" "$ANOLISA_PREFIX/$entry/"
+            if [ "$entry" = "bin" ]; then
+              # Same-directory rename avoids overwriting the inode of a
+              # running CLI or worker.
+              name="${child##*/}"
+              dest="$ANOLISA_PREFIX/bin/$name"
+              if [ -d "$dest" ] && [ ! -L "$dest" ]; then
+                err "refusing to replace a directory at $dest"
+                exit 1
+              fi
+              pending="$(mktemp "$ANOLISA_PREFIX/bin/.${name}.XXXXXX")" || exit 1
+              # On failure the pending temp file must not linger in bin/:
+              # remove it before exiting so a partial promotion leaves no
+              # dot-file debris next to the real binaries.
+              if ! install -m 0755 "$child" "$pending" || ! mv -f "$pending" "$dest"; then
+                rm -f "$pending"
+                exit 1
+              fi
+            else
+              cp -a "$child" "$ANOLISA_PREFIX/$entry/" || exit 1
+            fi
           done); then
       err "promotion failed while copying $src → $ANOLISA_PREFIX/$entry"
       err "staging had already validated, so partial state in $ANOLISA_PREFIX may need"
@@ -944,6 +1038,25 @@ promote_to_prefix() {
     # exec bits, loosen 0600 files, or add exec to non-program files).
     if [ "$entry" = "bin" ]; then
       chmod 0755 "$FINAL_BIN_DEST"
+      if [ -f "$BIN_DIR/anolisa-telemetry" ]; then
+        chmod 0755 "$FINAL_BIN_DIR/anolisa-telemetry"
+      elif [ -e "$FINAL_BIN_DIR/anolisa-telemetry" ] || [ -L "$FINAL_BIN_DIR/anolisa-telemetry" ]; then
+        # A CLI-only upgrade must not keep executing a retired old worker;
+        # move it into the private staging tree for cleanup. Do not follow
+        # links and do not touch modes of neighboring programs. Skipped when
+        # retire_worker_unit_reference could not repoint a stopped service's
+        # unit and put the worker back.
+        if [ -n "$KEEP_INSTALLED_WORKER" ]; then
+          # The failed repair put the worker back: leave it installed.
+          :
+        else
+          if [ -d "$FINAL_BIN_DIR/anolisa-telemetry" ] && [ ! -L "$FINAL_BIN_DIR/anolisa-telemetry" ]; then
+            err "refusing to retire a directory at $FINAL_BIN_DIR/anolisa-telemetry"
+            return 1
+          fi
+          mv "$FINAL_BIN_DIR/anolisa-telemetry" "$STAGING_ROOT/.old-telemetry"
+        fi
+      fi
     else
       # Component resources can share this datadir. Normalize only paths in
       # our staged inventory, preserving their executable hooks and modes.
@@ -962,6 +1075,58 @@ preflight_component_contract_owners "$FINAL_DATADIR" /usr/share/anolisa || exit 
 if ! promote_to_prefix; then
   exit 1
 fi
+
+# Refresh the telemetry service only when this installation owns it. A
+# running owned service is restarted onto the new binaries; a stopped
+# service is never started here and an opt-out is never revoked. One
+# stopped-state defect is repaired: a CLI-only payload retired the sibling
+# worker while the service was down, so the unit's ExecStart would name a
+# deleted binary on the next start — `telemetry prepare --no-enable`
+# rewrites it to the CLI fallback without changing enablement (an
+# administrator's stopped-and-disabled state must survive an upgrade),
+# and a daemon-reload drops the manager's cached copy, still without
+# starting or enabling anything.
+refresh_running_telemetry() {
+  [ "$ANOLISA_INSTALL_MODE" = system ] && [ "$(id -u)" = 0 ] || return 0
+  [ ! -e /etc/anolisa/.telemetry_disabled ] || return 0
+  command -v systemctl >/dev/null 2>&1 || return 0
+  local unit cli worker
+  cli="$(realpath_of "$FINAL_BIN_DEST")" || return 0
+  worker="${cli%/*}/anolisa-telemetry"
+  if systemctl is-active --quiet anolisa-telemetry.service; then
+    if ! unit="$(systemctl show anolisa-telemetry.service --property=ExecStart --value)"; then
+      warn "installed CLI, but telemetry ownership could not be checked; run anolisa telemetry enable if this installation owns the service"
+      return 0
+    fi
+    case "$unit" in
+      *"path=$cli ;"*|*"path=$worker ;"*)
+        if ! "$FINAL_BIN_DEST" --install-mode system telemetry enable; then
+          warn "installed CLI, but telemetry refresh failed; run $FINAL_BIN_DEST telemetry enable"
+        fi
+        ;;
+    esac
+    return 0
+  fi
+  # Service stopped or failed: nothing to restart, but a retired worker
+  # leaves the unit's ExecStart dangling. Repair only that: rewrite the
+  # unit without enabling, starting, or otherwise touching a service the
+  # administrator deliberately left down.
+  if [ -f "$worker" ]; then
+    return 0
+  fi
+  if ! unit="$(systemctl show anolisa-telemetry.service --property=ExecStart --value)"; then
+    return 0
+  fi
+  case "$unit" in
+    *"path=$worker ;"*)
+      if ! "$FINAL_BIN_DEST" --install-mode system telemetry prepare --no-enable \
+        || ! systemctl daemon-reload; then
+        warn "installed CLI, but the telemetry unit still references the retired worker; run $FINAL_BIN_DEST telemetry enable"
+      fi
+      ;;
+  esac
+}
+refresh_running_telemetry
 
 log "done"
 log "next: ${FINAL_BIN_DEST} --help"

@@ -21,6 +21,17 @@ def test_unpaged_contract(workspace):
     run.assert_called_once_with(["ws-ckpt", "list", "-w", "/ws", "--format", "table"])
 
 
+def test_unpaged_reverse_contract(workspace):
+    with patch("hermes.tools._run_ws_ckpt_cmd", return_value=(True, "reverse table")) as run:
+        assert json.loads(handle_ws_ckpt_list({"reverse": True})) == {
+            "success": True,
+            "output": "reverse table",
+        }
+    run.assert_called_once_with(
+        ["ws-ckpt", "list", "-w", "/ws", "--format", "table", "--reverse"]
+    )
+
+
 @pytest.mark.parametrize(
     "args,flags",
     [
@@ -28,6 +39,12 @@ def test_unpaged_contract(workspace):
         ({"limit": 10000}, ["--limit", "10000"]),
         ({"cursor": " opaque cursor "}, ["--cursor", " opaque cursor "]),
         ({"limit": 2, "cursor": "next"}, ["--limit", "2", "--cursor", "next"]),
+        ({"limit": 2, "reverse": True}, ["--reverse", "--limit", "2"]),
+        (
+            {"limit": 2, "cursor": "next", "reverse": True},
+            ["--reverse", "--limit", "2", "--cursor", "next"],
+        ),
+        ({"limit": 2, "reverse": False}, ["--limit", "2"]),
     ],
 )
 def test_one_cli_call_with_explicit_arguments(workspace, args, flags):
@@ -37,6 +54,15 @@ def test_one_cli_call_with_explicit_arguments(workspace, args, flags):
     assert isinstance(raw, str)
     assert json.loads(raw) == {"success": True, "snapshots": [], "next_cursor": None}
     run.assert_called_once_with(["ws-ckpt", "list", "-w", "/ws", "--format", "json"] + flags)
+
+
+@pytest.mark.parametrize("value", [None, 0, 1, 1.0, "true", "false", [], {}])
+def test_invalid_reverse_never_invokes_cli(workspace, value):
+    with patch("hermes.tools._run_ws_ckpt_cmd") as run:
+        result = json.loads(handle_ws_ckpt_list({"reverse": value}))
+    assert result["success"] is False
+    assert "reverse" in result["error"]
+    run.assert_not_called()
 
 
 @pytest.mark.parametrize("value", [True, False, 1.0, 2.5, "2", None, 0, -1, 10001, [], {}])
@@ -186,6 +212,64 @@ def test_registered_tool_exposes_and_uses_pagination(workspace):
     assert run.call_count == 3
     assert run.call_args_list[1].args[0][-2:] == ["--cursor", "page2"]
     assert run.call_args_list[2].args[0][-2:] == ["--cursor", "page3"]
+
+
+def test_registered_tool_repeats_reverse_for_every_page(workspace):
+    ctx = MagicMock()
+    hermes.register(ctx)
+    tool = next(
+        call.kwargs
+        for call in ctx.register_tool.call_args_list
+        if call.kwargs["name"] == "ws-ckpt-list"
+    )
+    parameters = tool["schema"]["parameters"]
+    assert parameters["properties"]["reverse"]["type"] == "boolean"
+    assert "repeat" in parameters["properties"]["reverse"]["description"].lower()
+    snapshots = [{"id": str(i)} for i in range(5, 0, -1)]
+    pages = [
+        {"snapshots": snapshots[:2], "next_cursor": "page2"},
+        {"snapshots": snapshots[2:4], "next_cursor": "page3"},
+        {"snapshots": snapshots[4:], "next_cursor": None},
+    ]
+    with patch(
+        "hermes.tools._run_ws_ckpt_cmd", side_effect=[(True, json.dumps(page)) for page in pages]
+    ) as run:
+        result = json.loads(tool["handler"]({"limit": 2, "reverse": True}))
+        collected = result["snapshots"][:]
+        while result["next_cursor"] is not None:
+            result = json.loads(
+                tool["handler"](
+                    {"limit": 2, "cursor": result["next_cursor"], "reverse": True}
+                )
+            )
+            collected.extend(result["snapshots"])
+    assert collected == snapshots
+    assert run.call_count == 3
+    for call in run.call_args_list:
+        assert "--reverse" in call.args[0]
+
+
+def test_reverse_cli_failure_is_preserved_without_retry(workspace):
+    message = "cursor direction does not match --reverse"
+    with patch("hermes.tools._run_ws_ckpt_cmd", return_value=(False, message)) as run:
+        assert json.loads(
+            handle_ws_ckpt_list({"limit": 2, "cursor": "forward", "reverse": True})
+        ) == {"success": False, "error": message}
+    run.assert_called_once_with(
+        [
+            "ws-ckpt",
+            "list",
+            "-w",
+            "/ws",
+            "--format",
+            "json",
+            "--reverse",
+            "--limit",
+            "2",
+            "--cursor",
+            "forward",
+        ]
+    )
 
 
 @pytest.mark.parametrize("args", [{"limit": 2}, {"cursor": "next"}])

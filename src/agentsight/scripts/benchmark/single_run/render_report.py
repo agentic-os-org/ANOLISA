@@ -7,11 +7,18 @@ import argparse
 import csv
 import gzip
 import json
+import logging
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
-from benchmark_stats import linear_slope, numeric, rolling_max_increase, stats
+from benchmark_stats import (
+    counter_increase,
+    linear_slope,
+    numeric,
+    rolling_max_increase,
+    stats,
+)
 from h2load_stats import summarize_h2load
 from validate_results import json_lines
 
@@ -83,6 +90,14 @@ def summarize_load(path: Path | None) -> dict[str, Any]:
     latency: dict[str, list[float]] = {name: [] for name in LOAD_METRICS}
     for item in json_lines(path):
         metric = item.get("metric")
+        # a valid JSON record can still carry a non-string metric name; it
+        # identifies no known metric, so skip the record instead of raising on
+        # the unhashable LOAD_METRICS lookup below. Mirror validate_results.py,
+        # which logs each malformed line it drops rather than skipping silently.
+        if not isinstance(metric, str):
+            logging.warning(
+                "skipping k6 record with a non-string metric name: %r", metric)
+            continue
         data = item.get("data")
         if not isinstance(data, dict):
             continue
@@ -159,7 +174,10 @@ def qps_key(value: Any) -> str:
     number = numeric(value)
     if number is None:
         return "unknown"
-    return str(int(number)) if number.is_integer() else f"{number:g}"
+    # Integral rates keep their integer display; fractional rates use the
+    # round-trip representation so distinct recorded rates never collapse
+    # into one group through display rounding.
+    return str(int(number)) if number.is_integer() else repr(number)
 
 
 def qps_sort_key(value: str) -> tuple[bool, float, str]:
@@ -195,17 +213,7 @@ def _summarize_qps_resource_rows(rows: list[dict[str, str]]) -> dict[str, Any]:
 
 def counter_delta(values: list[float]) -> int:
     """Return the increase in a cumulative counter, tolerating counter resets."""
-    if len(values) < 2:
-        return 0
-    total = 0.0
-    for previous, current in pairwise(values):
-        if current < previous:
-            # Counter reset: the new epoch's accumulated count already
-            # happened, so its first observed sample counts in full.
-            total += current
-        else:
-            total += current - previous
-    return int(total)
+    return int(counter_increase(values))
 
 
 def summarize_drops(
@@ -607,7 +615,7 @@ def main() -> int:
             f"average {agent_load['average_active_streams']:.2f}.",
             f"Received output: {agent_load['received_output_tokens_per_second']:.2f} tokens/s; "
             f"target per agent: {agent_load['target_tokens_per_second_per_agent']:.2f} tokens/s.",
-            "Fixture: ` x` verified with `cl100k_base`. Output rates cover the measurement window; "
+            "Fixture: synthetic ` x` (one test token per SSE delta). Output rates cover the measurement window; "
             "token reconciliation above includes synthetic input usage and drained responses.",
             "\n| Agent | PID | Measured output tok/s | Error |",
             "| ---: | ---: | ---: | --- |",

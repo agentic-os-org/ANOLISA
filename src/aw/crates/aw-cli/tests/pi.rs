@@ -7,6 +7,9 @@ use serde_json::{json, Value};
 use std::{fs, path::Path, process::Command};
 use support::{Fixture, Service};
 
+#[path = "pi/native_update.rs"]
+mod native_update;
+
 #[path = "pi/submission.rs"]
 mod submission;
 
@@ -14,18 +17,15 @@ mod submission;
 mod tool_scope;
 
 fn setup(fixture: &Fixture) -> Value {
-    let node = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .map(|p| p.join("node"))
-        .find(|p| p.is_file())
-        .expect("Pi fixtures require Node.js >=22.19");
+    let node = Fixture::node();
     let application = fixture.root.join("app.mjs");
     fs::copy(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pi/synthetic.mjs"),
         &application,
     )
     .unwrap();
-    for (name,source) in [("pi-agent-core","export class Agent { subscribe(){ return ()=>{}; } }".to_string()),
-        ("pi-coding-agent","import {Agent} from '@earendil-works/pi-agent-core'; export class AgentSession { constructor(){this.agent=new Agent();this.sessionManager={getSessionId:()=> 'session-1'};} dispose(){} }".to_string())] {
+    for (name,source) in [("pi-agent-core","export class Agent { subscribe(){ return ()=>{}; } async processEvents(){} }".to_string()),
+        ("pi-coding-agent","import {Agent} from '@earendil-works/pi-agent-core'; export class AgentSession { constructor(){this.agent=new Agent();this.extensionRunner={createContext:()=>({cwd:process.cwd()})};this.sessionManager={getSessionId:()=> 'session-1'};} dispose(){} }".to_string())] {
         let path=fixture.root.join("node_modules/@earendil-works").join(name);fs::create_dir_all(path.join("dist")).unwrap();
         fs::write(path.join("package.json"),json!({"name":format!("@earendil-works/{name}"),"version":"0.84.2","type":"module","exports":{".":{"import":"./dist/index.js"}}}).to_string()).unwrap();
         fs::write(path.join("dist/index.js"),source).unwrap();
@@ -35,12 +35,7 @@ fn setup(fixture: &Fixture) -> Value {
     document
 }
 fn launch(fixture: &Fixture) -> Command {
-    let mut command = fixture.command();
-    command
-        .args(["run", "--config"])
-        .arg(fixture.root.join("aw.json"))
-        .args(["--agent", "pi"]);
-    command
+    fixture.agent_command("run", "pi")
 }
 fn policy(fixture: &Fixture, document: &mut Value, behavior: &str) {
     for (event, label) in [("tool.before", "before"), ("tool.after", "after")] {
@@ -48,6 +43,12 @@ fn policy(fixture: &Fixture, document: &mut Value, behavior: &str) {
         document["spec"]["events"][event] = json!({"enabled":true,"required":true,"steps":[{"id":label,"provider":label,"effects":if label=="before" {vec!["observe","block"]}else{vec!["observe"]},"on_error":if label=="before" {"block"}else{"report"}}]});
     }
 }
+fn start_policy(fixture: &Fixture, behavior: &str) -> Service {
+    let mut document = setup(fixture);
+    policy(fixture, &mut document, behavior);
+    Service::start(fixture, &document)
+}
+
 fn events(fixture: &Fixture) -> Vec<Value> {
     fs::read_to_string(fixture.root.join("policy-events.jsonl"))
         .unwrap()
@@ -56,11 +57,108 @@ fn events(fixture: &Fixture) -> Vec<Value> {
         .collect()
 }
 #[test]
+fn pre_compact_observers_preserve_native_cancellation_after_a_provider_error() {
+    let f = Fixture::new();
+    let mut document = setup(&f);
+    f.compact_policy(&mut document, true);
+    fs::write(
+        f.root.join("app.mjs"),
+        r#"
+export function createSession({ sdk }) {
+  const session = new sdk.AgentSession();
+  session.extensionRunner.hasHandlers = () => false;
+  session.extensionRunner.emit = async () => ({ cancel: true });
+  return { session };
+}
+export async function run(session) {
+  const runner = session.extensionRunner;
+  if (!runner.hasHandlers("session_before_compact")) throw Error("missing callback");
+  console.log(JSON.stringify(await runner.emit({
+    type: "session_before_compact", reason: "overflow", branchEntries: ["unselected"],
+    preparation: {
+      messagesToSummarize: [{ role: "user", content: "selected" }],
+      turnPrefixMessages: [{ role: "assistant", content: "prefix" }],
+    },
+  })));
+}
+"#,
+    )
+    .unwrap();
+    let service = Service::start(&f, &document);
+    assert_eq!(f.successful(launch(&f)), json!({"cancel":true}));
+    let mut requests = f.compact_requests();
+    assert_eq!(requests.len(), 2);
+    requests.sort_by_key(|req| req["config"]["fail_compact"].as_bool().unwrap());
+    assert_eq!(requests[0]["config"]["fail_compact"], false);
+    assert_eq!(requests[1]["config"]["fail_compact"], true);
+    let snapshot = requests[0]["event"]
+        .as_object_mut()
+        .unwrap()
+        .remove("compaction_context");
+    assert_eq!(
+        snapshot,
+        Some(json!({"scope":"selected","messages":[
+            {"role":"user","content":"selected"},{"role":"assistant","content":"prefix"}
+        ]}))
+    );
+    let metadata = &requests[1]["event"];
+    assert_eq!(requests[0]["event"], *metadata);
+    assert_eq!(metadata["compaction"]["trigger"], "automatic");
+    assert_eq!(metadata["native"], json!({}));
+    service.released(&f);
+}
+
+#[test]
+fn factory_tool_cwd_must_match_the_binding_even_when_session_storage_matches() {
+    for entry in [
+        "export function run() { throw Error('unexpected run'); }",
+        "export async function runWorker({createSession}) { await createSession(); }",
+    ] {
+        let fixture = Fixture::new();
+        let document = setup(&fixture);
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pi/submission-sdk.mjs"),
+            fixture
+                .root
+                .join("node_modules/@earendil-works/pi-coding-agent/dist/index.js"),
+        )
+        .unwrap();
+        fs::write(
+            fixture.root.join("app.mjs"),
+            format!(
+                r#"
+export function createSession({{ sdk }}) {{
+  const session = new sdk.AgentSession(process.env.PI_TOOL_CWD);
+  session.sessionManager.getCwd = () => process.cwd();
+  return {{session}};
+}}
+{entry}
+"#
+            ),
+        )
+        .unwrap();
+        let service = Service::start(&fixture, &document);
+        let alias = fixture.root.join("alias");
+        std::os::unix::fs::symlink(&fixture.root, &alias).unwrap();
+        for cwd in [Path::new("/"), &alias] {
+            let mut command = launch(&fixture);
+            command.env("PI_TOOL_CWD", cwd);
+            let output = fixture.run(command);
+            assert!(!output.status.success());
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("admitted cwd"),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        service.released(&fixture);
+    }
+}
+
+#[test]
 fn foreground_factory_installs_both_hooks_and_releases_binding() {
     let fixture = Fixture::new();
-    let mut document = setup(&fixture);
-    policy(&fixture, &mut document, "normal");
-    let service = Service::start(&fixture, &document);
+    let service = start_policy(&fixture, "normal");
     assert_eq!(fixture.successful(launch(&fixture))["denied"], false);
     let events = events(&fixture);
     assert_eq!(events.len(), 2);
@@ -73,7 +171,7 @@ fn foreground_factory_installs_both_hooks_and_releases_binding() {
 }
 
 #[test]
-fn resident_observation_is_rejected_before_ready_but_off_is_allowed() {
+fn resident_observation_retains_unknown_coverage_without_source_identity() {
     for mode in ["auto", "off"] {
         let fixture = Fixture::new();
         let mut document = setup(&fixture);
@@ -87,18 +185,8 @@ fn resident_observation_is_rejected_before_ready_but_off_is_allowed() {
         let service = Service::start(&fixture, &document);
         let output = fixture.run(launch(&fixture));
         let stderr = String::from_utf8_lossy(&output.stderr);
-        if mode == "auto" {
-            assert!(!output.status.success());
-            assert!(
-                stderr.contains("AW resident Pi does not support AgentSight evidence"),
-                "{stderr}"
-            );
-            assert!(!stderr.contains("native hooks ready"));
-            assert!(!fixture.root.join("worker-started").exists());
-        } else {
-            assert!(output.status.success(), "{stderr}");
-            assert!(fixture.root.join("worker-started").exists());
-        }
+        assert!(output.status.success(), "{stderr}");
+        assert!(fixture.root.join("worker-started").exists());
         service.released(&fixture);
     }
 }
@@ -125,9 +213,7 @@ fn legacy_pi_observation_remains_supported() {
 fn policy_denial_and_native_mutation_skip_execution_and_after() {
     for variable in ["PI_DENY", "PI_MUTATE"] {
         let fixture = Fixture::new();
-        let mut document = setup(&fixture);
-        policy(&fixture, &mut document, "normal");
-        let service = Service::start(&fixture, &document);
+        let service = start_policy(&fixture, "normal");
         let mut command = launch(&fixture);
         command.env(variable, "1");
         assert_eq!(fixture.successful(command)["denied"], true);
@@ -141,9 +227,7 @@ fn policy_denial_and_native_mutation_skip_execution_and_after() {
 #[test]
 fn native_denial_keeps_precedence_and_never_invokes_aw() {
     let fixture = Fixture::new();
-    let mut document = setup(&fixture);
-    policy(&fixture, &mut document, "normal");
-    let service = Service::start(&fixture, &document);
+    let service = start_policy(&fixture, "normal");
     let mut command = launch(&fixture);
     command.env("PI_NATIVE_DENY", "1");
     assert_eq!(fixture.successful(command)["denied"], true);
@@ -154,9 +238,7 @@ fn native_denial_keeps_precedence_and_never_invokes_aw() {
 #[test]
 fn after_observes_native_replacement_and_error_flag() {
     let fixture = Fixture::new();
-    let mut document = setup(&fixture);
-    policy(&fixture, &mut document, "normal");
-    let service = Service::start(&fixture, &document);
+    let service = start_policy(&fixture, "normal");
     let mut command = launch(&fixture);
     command.env("PI_REPLACE", "1");
     fixture.successful(command);
@@ -171,9 +253,7 @@ fn after_observes_native_replacement_and_error_flag() {
 #[test]
 fn unavailable_before_policy_adopts_failure_block() {
     let fixture = Fixture::new();
-    let mut document = setup(&fixture);
-    policy(&fixture, &mut document, "error");
-    let service = Service::start(&fixture, &document);
+    let service = start_policy(&fixture, "error");
     assert_eq!(fixture.successful(launch(&fixture))["denied"], true);
     assert!(!fixture.root.join("side-effect").exists());
     service.released(&fixture);
@@ -252,15 +332,17 @@ else: print('{{}}')
         fs::write(fixture.root.join("app.mjs"), format!(r#"{application}
 import {{ readFileSync }} from 'node:fs';
 import {{ spawnSync }} from 'node:child_process';
+import {{ dirname }} from 'node:path';
 export async function run(session) {{
     const config = JSON.parse(readFileSync(process.env.AW_NATIVE_CONFIG, 'utf8'));
     const binding = JSON.parse(readFileSync(config.binding, 'utf8'));
+    const managementSocket = join(dirname(binding.socket), 'aw.sock');
     for (let i = 0; i < 41; i++) {{
         const context = {{ toolCall:{{id:'reused-model-id',name:'test'}},args:{{deny:i<40}},
             result:{{content:[{{type:'text',text:'okay'}}],details:{{}}}},isError:false }};
         const directive = await session.agent.beforeToolCall(context);
         if ((directive?.block === true) !== (i < 40)) throw Error('wrong denial');
-        const status = spawnSync(config.executable, ['status','--socket',binding.socket], {{encoding:'utf8',timeout:2000}});
+        const status = spawnSync(config.executable, ['service','status','--socket',managementSocket], {{encoding:'utf8',timeout:2000}});
         if (status.status !== 0 || (i < 40 && JSON.parse(status.stdout).result.events !== 0)) throw Error('live event leaked at '+i+': '+status.status+' '+status.stdout+' '+status.stderr);
         if (i === 40) await session.agent.afterToolCall(context);
     }}
@@ -338,7 +420,7 @@ fn execution_drain_fences_registration_and_transport_failures() {
     let output = fixture.run(command);
     let report = String::from_utf8_lossy(&output.stdout);
     assert!(
-        output.status.success() && report.contains("# pass 9") && report.contains("# fail 0"),
+        output.status.success() && report.contains("# pass 10") && report.contains("# fail 0"),
         "{report}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -380,7 +462,7 @@ fn strict_output_rejects_unverified_versions_before_application_import() {
             .root
             .join(format!("node_modules/@earendil-works/{name}/package.json"));
         let mut metadata: Value = serde_json::from_slice(&fs::read(&package).unwrap()).unwrap();
-        metadata["version"] = json!("0.84.3");
+        metadata["version"] = json!("0.85.1");
         fs::write(package, metadata.to_string()).unwrap();
         fs::write(
             fixture.root.join("app.mjs"),
@@ -391,8 +473,38 @@ fn strict_output_rejects_unverified_versions_before_application_import() {
         let output = fixture.run(launch(&fixture));
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success());
-        assert!(stderr.contains("AW strict Pi output requires"), "{stderr}");
+        assert!(
+            stderr.contains("policy admission rejected: failure action"),
+            "{stderr}"
+        );
         assert!(!stderr.contains("business module imported"), "{stderr}");
         service.released(&fixture);
     }
+}
+
+#[test]
+fn strict_output_requires_event_seam_before_application_import() {
+    let fixture = Fixture::new();
+    let mut document = setup(&fixture);
+    fs::write(
+        fixture
+            .root
+            .join("node_modules/@earendil-works/pi-agent-core/dist/index.js"),
+        "export class Agent { subscribe(){ return ()=>{}; } }",
+    )
+    .unwrap();
+    policy(&fixture, &mut document, "normal");
+    document["spec"]["events"]["tool.after"]["steps"][0]["on_error"] = json!("withhold_result");
+    fs::write(
+        fixture.root.join("app.mjs"),
+        "throw new Error('business module imported');",
+    )
+    .unwrap();
+    let service = Service::start(&fixture, &document);
+    let output = fixture.run(launch(&fixture));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains("native event dispatch seam"), "{stderr}");
+    assert!(!stderr.contains("business module imported"), "{stderr}");
+    service.released(&fixture);
 }

@@ -1,6 +1,6 @@
 use super::super::io::{
     now_ms, private_open_options, reset_session_file_read_count, session_file_read_count,
-    write_atomic_file,
+    try_exclusive_lock, write_atomic_file,
 };
 use super::super::listing::ListEntry;
 use super::super::summary::{
@@ -161,7 +161,10 @@ fn persisted_and_loaded_sessions_are_redacted() {
         ProviderSessionId::new(),
         store.workspace_scope().to_string(),
         "mock-model".to_string(),
-        vec![raw],
+        vec![
+            raw,
+            Message::assistant("done").with_reasoning(&format!("the key is api_key={secret}")),
+        ],
     );
 
     store.persist(&mut session).unwrap();
@@ -175,6 +178,16 @@ fn persisted_and_loaded_sessions_are_redacted() {
 
     let loaded = store.load(&session.session_id).unwrap();
     assert!(!loaded.messages[0].content.as_text().contains(secret));
+
+    let stored = envelope_json(&store, &session.session_id);
+    for reasoning in [
+        stored["messages"][1]["reasoning_content"].as_str(),
+        loaded.messages[1].reasoning_content.as_deref(),
+    ] {
+        let reasoning = reasoning.expect("reasoning is persisted");
+        assert!(reasoning.contains("<redacted>"), "{reasoning}");
+        assert!(!reasoning.contains(secret), "{reasoning}");
+    }
 }
 
 #[test]
@@ -253,6 +266,7 @@ fn loading_legacy_sessions_redacts_before_replay() {
         content: crate::provider::MessageContent::Text(format!("replay {secret}")),
         tool_call_id: None,
         name: None,
+        reasoning_content: None,
         tool_calls: None,
     };
     fs::write(
@@ -299,8 +313,8 @@ fn summaries_are_newest_first_and_derive_metadata() {
     store.persist(&mut older).unwrap();
     let mut newer = new_session(&store, "second prompt");
     store.persist(&mut newer).unwrap();
-    newer.updated_at_ms = older.updated_at_ms.saturating_add(10);
-    store.persist(&mut newer).unwrap();
+    set_mtime(&store.session_file(&older.session_id), 1_000);
+    set_mtime(&store.session_file(&newer.session_id), 2_000);
 
     let (summaries, cursor) = store.list(10, None, false).unwrap();
 
@@ -682,8 +696,9 @@ cwd: /root\n\n\
     let mut older = new_session(&store, &envelope("查看当前目录下的文件"));
     store.persist(&mut older).unwrap();
     let mut newer = new_session(&store, &envelope("帮我检查 nginx 服务状态"));
-    newer.updated_at_ms = older.updated_at_ms.saturating_add(10);
     store.persist(&mut newer).unwrap();
+    set_mtime(&store.session_file(&older.session_id), 1_000);
+    set_mtime(&store.session_file(&newer.session_id), 2_000);
 
     let (summaries, _) = store.list(10, None, false).unwrap();
 
@@ -1639,6 +1654,207 @@ fn clear_protects_active_session_and_reports_missing() {
 }
 
 #[test]
+fn clear_takes_the_session_lock_before_the_per_user_budget_lock() {
+    // `persist` holds the session lock while it waits for the per-user budget
+    // lock, so `clear` must take the session lock first as well. The other way
+    // round, `clear` queues on the budget lock behind a commit that owns the
+    // session lock, and whichever of the two wins the budget lock then fails
+    // the other's session lock. Holding the budget lock from outside pins the
+    // commit in exactly that state; the commit announces the session lock
+    // through a test-only signal, because probing that non-blocking lock from
+    // here could fail the commit instead.
+    let temp = tempfile::tempdir().unwrap();
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let store = store(&temp).with_persist_after_session_lock(move || {
+        let _ = locked_tx.send(());
+    });
+    let mut session = new_session(&store, "committed, then cleared");
+    store.persist(&mut session).unwrap();
+    let _ = locked_rx.try_recv();
+    let session_id = session.session_id.clone();
+
+    let budget_storage = ScopedStorage::new(store.budget.path.clone()).unwrap();
+    let budget_directory = budget_storage.directory(true).unwrap().unwrap();
+    let held_budget = budget_storage
+        .acquire_blocking_lock(&budget_directory, BUDGET_LOCK_FILENAME)
+        .unwrap();
+
+    std::thread::scope(|scope| {
+        let store = &store;
+        let mut next = session.clone();
+        let writer = scope.spawn(move || store.persist(&mut next));
+        locked_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the commit never took the session lock");
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let cleared_id = session_id.clone();
+        scope.spawn(move || {
+            let _ = done_tx.send(store.clear(&cleared_id, &[]));
+        });
+        let outcome = done_rx.recv_timeout(Duration::from_secs(5));
+        drop(held_budget);
+        let result = outcome.expect(
+            "clear queued on the per-user budget lock while a commit held the session lock",
+        );
+        assert!(
+            matches!(result, Err(SessionError::Conflict { .. })),
+            "a session locked by a commit in flight must be reported as a conflict: {result:?}"
+        );
+        writer.join().unwrap().unwrap();
+    });
+
+    assert!(
+        store.session_file(&session_id).exists(),
+        "the cleared session must survive the refused clear"
+    );
+}
+
+/// Persists `session`, then removes its envelope so the next `clear` lookup
+/// misses it, and returns the bytes a concurrent commit would publish.
+fn unpublished_session(store: &SessionStore, prompt: &str) -> (PersistedSession, Vec<u8>) {
+    let mut session = new_session(store, prompt);
+    store.persist(&mut session).unwrap();
+    let bytes = fs::read(store.session_file(&session.session_id)).unwrap();
+    fs::remove_file(store.session_file(&session.session_id)).unwrap();
+    (session, bytes)
+}
+
+#[test]
+fn clear_retries_with_the_session_lock_when_a_commit_lands_after_the_lookup() {
+    // The lookup misses, so no session lock is taken. A commit publishes the
+    // envelope before `clear` wins the budget lock, and the locked recheck sees
+    // it. `remove_session` requires the session lock, so `clear` must release
+    // the budget lock and start over in the session-lock-first order rather
+    // than delete underneath a lock it does not hold.
+    let temp = tempfile::tempdir().unwrap();
+    let store = store(&temp);
+    let (session, bytes) = unpublished_session(&store, "published after the lookup");
+    let envelope = store.session_file(&session.session_id);
+    let lock_file = store
+        .base_dir
+        .join(format!(".{}.lock", session.session_id.as_str()));
+    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let store = store.with_clear_after_session_lock({
+        let attempts = attempts.clone();
+        let envelope = envelope.clone();
+        move || {
+            if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                fs::write(&envelope, &bytes).unwrap();
+            }
+        }
+    });
+
+    store.clear(&session.session_id, &[]).unwrap();
+
+    assert_eq!(
+        attempts.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "the clear must restart once the recheck finds the published session"
+    );
+    assert!(
+        !envelope.exists(),
+        "the retried clear must remove the session"
+    );
+    assert!(
+        !lock_file.exists(),
+        "the retried clear must remove its lock file"
+    );
+}
+
+#[test]
+fn clear_reports_a_conflict_when_the_late_commit_still_owns_the_session_lock() {
+    // Same interleaving, but the commit that published the envelope still owns
+    // the session lock when `clear` restarts: the restart must report the
+    // conflict and leave the envelope alone, which is the guarantee the
+    // unlocked first pass could not provide.
+    let temp = tempfile::tempdir().unwrap();
+    let store = store(&temp);
+    let (session, bytes) = unpublished_session(&store, "still being committed");
+    let envelope = store.session_file(&session.session_id);
+    let lock_file = store
+        .base_dir
+        .join(format!(".{}.lock", session.session_id.as_str()));
+    let held = std::sync::Arc::new(std::sync::Mutex::new(None::<fs::File>));
+    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let store = store.with_clear_after_session_lock({
+        let held = held.clone();
+        let attempts = attempts.clone();
+        let envelope = envelope.clone();
+        move || {
+            if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) != 0 {
+                return;
+            }
+            fs::write(&envelope, &bytes).unwrap();
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lock_file)
+                .expect("open the session lock");
+            assert!(
+                try_exclusive_lock(&file).expect("take the session lock"),
+                "the published session must be unlocked before the test takes it"
+            );
+            *held.lock().unwrap() = Some(file);
+        }
+    });
+
+    let result = store.clear(&session.session_id, &[]);
+
+    assert!(
+        matches!(result, Err(SessionError::Conflict { .. })),
+        "a session whose commit owns the lock must not be deleted: {result:?}"
+    );
+    assert!(envelope.exists(), "the refused clear must keep the session");
+    drop(held.lock().unwrap().take());
+
+    store.clear(&session.session_id, &[]).unwrap();
+    assert!(
+        !envelope.exists(),
+        "the clear must succeed once the lock is free"
+    );
+}
+
+#[test]
+fn clear_removes_the_lock_file_it_created_for_a_session_deleted_in_between() {
+    // Another holder removes the session between the lookup and the locked
+    // recheck. The lock file this clear created for it must go with the
+    // refusal, and nothing else may be touched.
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = store(&temp);
+    let mut removed = new_session(&store, "deleted by another holder");
+    let mut kept = new_session(&store, "untouched neighbour");
+    store.persist(&mut removed).unwrap();
+    store.persist(&mut kept).unwrap();
+    let removed_lock = store
+        .base_dir
+        .join(format!(".{}.lock", removed.session_id.as_str()));
+    fs::remove_file(&removed_lock).unwrap();
+    let envelope = store.session_file(&removed.session_id);
+    store = store.with_clear_after_session_lock({
+        let envelope = envelope.clone();
+        move || fs::remove_file(&envelope).unwrap()
+    });
+
+    let result = store.clear(&removed.session_id, &[]);
+
+    assert!(
+        matches!(result, Err(SessionError::NotFound { .. })),
+        "a session deleted in between is reported as missing: {result:?}"
+    );
+    assert!(!envelope.exists());
+    assert!(
+        !removed_lock.exists(),
+        "the lock file created by this clear must not outlive its refusal"
+    );
+    assert!(store.session_file(&kept.session_id).exists());
+    assert!(store
+        .base_dir
+        .join(format!(".{}.lock", kept.session_id.as_str()))
+        .exists());
+}
+
+#[test]
 fn clear_missing_session_without_scoped_directory_reports_not_found() {
     let temp = tempfile::tempdir().unwrap();
     let store = store(&temp);
@@ -1848,6 +2064,74 @@ fn task_budget_counts_keep_session_temporary_bytes() {
     );
     assert_eq!(fs::read(store.session_file(&keep)).unwrap(), committed);
     assert_eq!(fs::read(path).unwrap(), vec![b'x'; 1024]);
+}
+
+#[test]
+fn replaced_budget_location_does_not_block_other_workspaces() {
+    // (persist dir, path moved away, whether a symlink or a file takes its place)
+    for (persist_dir, replaced, linked_back) in [
+        // A project with a `sessions/` folder was moved and linked back.
+        (DEFAULT_SESSION_PERSIST_DIR, "project", true),
+        // A file took the project's former path.
+        (DEFAULT_SESSION_PERSIST_DIR, "project", false),
+        // A file took the parent of a project-relative persist dir.
+        ("state/sessions", "project/state", false),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let other = temp.path().join("other");
+        fs::create_dir_all(project.join("sessions")).unwrap();
+        fs::create_dir_all(project.join("state/sessions")).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let namespace = temp.path().join("budget");
+        let open = |persist_dir: &str, workspace: &Path| {
+            workspace_store(persist_dir, workspace)
+                .unwrap()
+                .with_budget_namespace(namespace.clone())
+        };
+        let first = open(persist_dir, &project);
+        first.persist(&mut new_session(&first, "first")).unwrap();
+        let second = open(DEFAULT_SESSION_PERSIST_DIR, &other);
+        second.persist(&mut new_session(&second, "before")).unwrap();
+
+        let replaced = temp.path().join(replaced);
+        let moved = temp.path().join("moved");
+        fs::rename(&replaced, &moved).unwrap();
+        if linked_back {
+            std::os::unix::fs::symlink(&moved, &replaced).unwrap();
+        } else {
+            fs::write(&replaced, b"").unwrap();
+        }
+
+        let result = second.persist(&mut new_session(&second, "after"));
+
+        assert!(result.is_ok(), "{persist_dir}, {linked_back}: {result:?}");
+    }
+}
+
+#[test]
+fn persist_dir_moved_and_linked_back_keeps_accepting_sessions() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let persist_dir = data.join("sessions");
+    let namespace = temp.path().join("budget");
+    let open = || {
+        workspace_store(persist_dir.to_str().unwrap(), temp.path())
+            .unwrap()
+            .with_budget_namespace(namespace.clone())
+    };
+    let store = open();
+    let mut before = new_session(&store, "before");
+    store.persist(&mut before).unwrap();
+    let disk = temp.path().join("disk");
+    fs::rename(&data, &disk).unwrap();
+    std::os::unix::fs::symlink(&disk, &data).unwrap();
+
+    let store = open();
+    let result = store.persist(&mut new_session(&store, "after"));
+
+    assert!(result.is_ok(), "{result:?}");
+    assert!(store.load(&before.session_id).is_ok());
 }
 
 #[test]

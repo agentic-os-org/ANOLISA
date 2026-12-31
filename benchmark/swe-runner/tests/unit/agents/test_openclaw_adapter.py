@@ -26,7 +26,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from swe_runner.agents import AgentTimeoutError, get_agent
+from swe_runner.agents import AgentEnvironmentError, AgentTimeoutError, PreparedAgentRun, get_agent
 from swe_runner.agents.openclaw.adapter import (
     OpenClawAdapter,
     build_openclaw_agent_id,
@@ -37,6 +37,8 @@ from swe_runner.agents.openclaw.profile import OpenClawCaseProfileManager
 from swe_runner.agents.openclaw.sandbox import build_openclaw_agent_scope_key
 from swe_runner.common.commands import CommandResult
 from swe_runner.common.models import AgentConfig, Settings, SWEInstance
+from swe_runner.run.execution.complete import complete_instance_run
+from swe_runner.run.io.output_store import RunOutputStore
 
 
 def make_instance(instance_id: str = "django__django-13448") -> SWEInstance:
@@ -57,6 +59,7 @@ def make_settings(
     tokenless: bool = False,
     use_skill: bool = False,
     per_case_prompt: bool = False,
+    base_config: Path | None = None,
 ) -> Settings:
     return Settings(
         agent=AgentConfig(
@@ -67,6 +70,7 @@ def make_settings(
             tokenless=tokenless,
             use_skill=use_skill,
             per_case_prompt=per_case_prompt,
+            base_config=base_config,
         ),
         output={"output_dir": tmp_path / "run"},
     )
@@ -93,6 +97,95 @@ def test_profile_manager_copies_base_config_and_creates_symlink(tmp_path: Path) 
 
     assert not profile.link_path.exists()
     assert profile.directory.exists()
+
+
+def test_profile_manager_rejects_missing_explicit_base_config(tmp_path: Path) -> None:
+    link_root = tmp_path / "home"
+    link_root.mkdir()
+    manager = OpenClawCaseProfileManager(
+        output_dir=tmp_path / "run",
+        base_config_path=tmp_path / "absent-openclaw.json",
+        profile_link_root=link_root,
+    )
+
+    with pytest.raises(AgentEnvironmentError, match="base config not found"):
+        manager.prepare("django__django-13448")
+
+
+def test_profile_manager_uses_empty_config_when_only_the_default_base_config_is_missing(tmp_path: Path) -> None:
+    link_root = tmp_path / "home"
+    link_root.mkdir()
+    manager = OpenClawCaseProfileManager(
+        output_dir=tmp_path / "run",
+        base_config_path=None,
+        profile_link_root=link_root,
+    )
+
+    with patch(
+        "swe_runner.agents.openclaw.profile.resolve_openclaw_config_path",
+        return_value=tmp_path / "absent-openclaw.json",
+    ):
+        profile = manager.prepare("django__django-13448")
+
+    assert json.loads(profile.config_path.read_text(encoding="utf-8")) == {}
+
+
+@pytest.mark.parametrize("mirror", [None, "mirror.test"])
+def test_prepare_preserves_previous_workspace_on_image_failure(tmp_path: Path, mirror: str | None) -> None:
+    root = tmp_path / "workspace"
+    markers = [root / "repo" / "edit", root / "openclaw-workspace" / "notes"]
+    for marker in markers:
+        marker.parent.mkdir(parents=True)
+        marker.write_text("previous run", encoding="utf-8")
+
+    settings = make_settings(tmp_path)
+    settings.agent.docker_pull_registry = mirror
+    failed = CommandResult(("docker",), 1, "", "image unavailable")
+    success = CommandResult(("docker",), 0, "", "")
+    # A mirror pull can succeed while tagging the canonical name fails.
+    with (
+        patch("swe_runner.agents.openclaw.adapter.default_workspace_root", return_value=root),
+        patch("swe_runner.run.workspace.docker.run_command", side_effect=[success if mirror else failed, failed]) as run,
+        pytest.raises(RuntimeError, match="image unavailable"),
+    ):
+        OpenClawAdapter().prepare(make_instance(), settings)
+
+    assert [call.args[0][1] for call in run.call_args_list] == ["pull", "tag" if mirror else "image"]
+    assert [marker.read_text(encoding="utf-8") for marker in markers] == ["previous run", "previous run"]
+
+
+def test_prepare_cleans_stale_workspace_after_cached_image_check(tmp_path: Path) -> None:
+    root = tmp_path / "workspace"
+    stale = root / "openclaw-workspace" / "notes"
+    stale.parent.mkdir(parents=True)
+    stale.write_text("previous run", encoding="utf-8")
+
+    def run(cmd: list[str], **kwargs: object) -> CommandResult:
+        if cmd[1] == "pull":
+            return CommandResult(tuple(cmd), 1, "", "offline")
+        if cmd[1] == "image":
+            assert stale.exists()
+            return CommandResult(tuple(cmd), 0, "sha256:cached", "")
+        assert not stale.exists()
+        return CommandResult(tuple(cmd), 0, "", "")
+
+    def check_checkout(work_dir: Path) -> str:
+        assert work_dir == root / "repo"
+        assert (root / "repo").is_dir()
+        assert not stale.exists()
+        raise RuntimeError("checkout ready")
+
+    with (
+        patch("swe_runner.agents.openclaw.adapter.default_workspace_root", return_value=root),
+        patch("swe_runner.run.workspace.docker.run_command", side_effect=run),
+        patch("swe_runner.run.workspace.docker.install_repo_exclude_rules"),
+        patch("swe_runner.agents.openclaw.adapter.get_git_revision", side_effect=check_checkout),
+        pytest.raises(RuntimeError, match="checkout ready"),
+    ):
+        OpenClawAdapter().prepare(make_instance(), make_settings(tmp_path))
+
+    assert not root.exists()
+    assert not stale.exists()
 
 
 def test_prepare_creates_case_profile_and_single_local_sandbox_agent(tmp_path: Path) -> None:
@@ -176,6 +269,48 @@ def test_prepare_creates_case_profile_and_single_local_sandbox_agent(tmp_path: P
         "label=openclaw.sessionKey=agent:django__django-13448:main",
     ] in commands
     assert ["docker", "rm", "-f", "stale-container"] in commands
+
+
+def test_prepare_prefers_settings_base_config_over_adapter_default(tmp_path: Path) -> None:
+    def write_marked_config(path: Path, marker: str) -> Path:
+        path.write_text(json.dumps({"agents": {"list": [{"id": "main"}]}, "marker": marker}), encoding="utf-8")
+        return path
+
+    adapter_config = write_marked_config(tmp_path / "adapter-openclaw.json", "adapter")
+    settings_config = write_marked_config(tmp_path / "settings-openclaw.json", "settings")
+    workspace_root = tmp_path / "workspace"
+    openclaw_workspace_root = workspace_root / "openclaw-workspace"
+    work_dir = workspace_root / "repo"
+    link_root = tmp_path / "home"
+    link_root.mkdir()
+
+    def fake_prepare_workspace(*args: object, **kwargs: object) -> Path:
+        work_dir.mkdir(parents=True)
+        return work_dir
+
+    def fake_run(cmd: list[str], **kwargs: object) -> CommandResult:
+        if cmd[:2] == ["docker", "ps"]:
+            return CommandResult(args=tuple(cmd), returncode=0, stdout="", stderr="")
+        return CommandResult(
+            args=tuple(cmd),
+            returncode=0,
+            stdout=json.dumps({"sandbox": {"workspaceRoot": str(openclaw_workspace_root)}}),
+            stderr="",
+        )
+
+    agent = OpenClawAdapter(base_config_path=adapter_config, profile_link_root=link_root)
+    with (
+        patch("swe_runner.agents.openclaw.adapter.default_workspace_root", return_value=workspace_root),
+        patch("swe_runner.agents.openclaw.adapter.prepare_workspace_from_image", side_effect=fake_prepare_workspace),
+        patch("swe_runner.agents.openclaw.adapter.get_git_revision", return_value="base-rev"),
+        patch("swe_runner.agents.openclaw.adapter.build_openclaw_prompt", return_value="fix the bug"),
+        patch("swe_runner.agents.openclaw.sandbox.run_command", side_effect=fake_run),
+    ):
+        prepared = agent.prepare(make_instance(), make_settings(tmp_path, base_config=settings_config))
+
+    config = json.loads(Path(prepared.metadata["openclaw_config_path"]).read_text(encoding="utf-8"))
+
+    assert config["marker"] == "settings"
 
 
 def test_prepare_writes_skill_agents_when_skill_enabled(tmp_path: Path) -> None:
@@ -488,7 +623,10 @@ def test_run_records_tokenless_evidence_for_tokenless_runs(tmp_path: Path) -> No
         "[tokenless:rtk] rewrite: ls /testbed -> rtk ls /testbed"
     ]
     assert evidence["session"]["exec_tool_call_count"] == 1
-    assert evidence["trajectory"]["tokenless_status"] == "loaded"
+    assert evidence["schema_version"] == 2
+    assert evidence["trajectory"]["status"] == "loaded"
+    # A tokenless arm must not inherit a context engine from the copied host config.
+    assert evidence["config"]["context_engine_slot"] is None
 
 
 def test_run_writes_error_log_for_nonzero_openclaw_exit(tmp_path: Path) -> None:
@@ -521,6 +659,77 @@ def test_run_writes_error_log_for_nonzero_openclaw_exit(tmp_path: Path) -> None:
     assert "session_id=case-1-session" in error_log.read_text(encoding="utf-8")
     assert "stdout\nstderr" in error_log.read_text(encoding="utf-8")
     assert result.error == f"OpenClaw local exited with return code 2; see {error_log}"
+
+
+@pytest.mark.parametrize(
+    ("meta", "diagnostic"),
+    [
+        ('{"aborted":true}', "meta.aborted"),
+        ('{"stopReason":"aborted"}', "meta.stopReason=aborted"),
+        ('{"stopReason":"error"}', "meta.stopReason=error"),
+        ('{"error":{"kind":"role_ordering","message":"synthetic failure"}}', "meta.error.kind"),
+        ('{"aborted":true,"aborted":false}', "meta.aborted"),
+    ],
+)
+def test_reported_turn_failure_with_partial_patch_stays_retryable(tmp_path: Path, meta: str, diagnostic: str) -> None:
+    instance = make_instance("case-1")
+    settings = make_settings(tmp_path)
+    store = RunOutputStore(settings.output.output_dir)
+    prepared = PreparedAgentRun(
+        instance=instance,
+        settings=settings,
+        work_dir=tmp_path,
+        prompt="Fix the bug",
+        timeout=30,
+        max_turns=5,
+        metadata={"session_id": "session-1", "openclaw_profile": "test"},
+    )
+    stdout = '{"payloads":[], "meta":' + meta + "}\n"
+    reply = CommandResult(("openclaw",), 0, stdout, "CLI warning\n")
+    with (
+        patch("swe_runner.agents.openclaw.client.run_command", return_value=reply),
+        patch("swe_runner.run.execution.finalization.patches.extract_patch", return_value="partial diff"),
+    ):
+        result = complete_instance_run(
+            agent_name="openclaw",
+            prepared=prepared,
+            agent_result=OpenClawAdapter().run(prepared),
+            output_dir=store.output_dir,
+        )
+
+    assert not result.success
+    assert result.prediction is None
+    assert not store.predictions_path.exists()
+    saved = json.loads(store.result_path("case-1").read_text(encoding="utf-8"))
+    assert saved["success"] is False
+    assert saved["openclaw_returncode"] == "0"
+    assert diagnostic in saved["error"]
+    assert reply.output in Path(saved["openclaw_error_log"]).read_text(encoding="utf-8")
+    assert "case-1" not in store.check_resume("openclaw", successful_only=True)
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        '{"meta":{"aborted":false,"stopReason":"stop","error":null}}',
+        '{"meta":{"stopReason":"end_turn","error":{"kind":" "}}}',
+        '{"meta":{"stopReason":"tool_calls","aborted":"true"}}',
+        '{"payloads":[{"text":"aborted","meta":{"aborted":true}}]}',
+        'ordinary text with {"meta":{"aborted":true}}',
+        json.dumps({"payloads": [{"text": '{"meta":{"aborted":true}}'}], "meta": {"stopReason": "completed"}}),
+        '{"meta":{"stopReason":"length"}}',
+        "legacy output",
+    ],
+)
+def test_local_client_ignores_diagnostics_outside_turn_status(stdout: str) -> None:
+    reply = CommandResult(("openclaw",), 0, stdout, '{"meta":{"aborted":true}}')
+    with patch("swe_runner.agents.openclaw.client.run_command", return_value=reply):
+        outcome = OpenClawClient(profile="demo", agent_id="example").run_prompt(
+            "Fix the bug", session_id="session-1", timeout=30, max_steps=5
+        )
+    assert outcome.returncode == 0
+    assert outcome.error is None
+    assert outcome.raw_output == reply.output
 
 
 def test_local_client_builds_openclaw_command() -> None:

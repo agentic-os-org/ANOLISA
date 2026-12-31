@@ -10,9 +10,10 @@ ECS Metadata 是阿里云 ECS 实例内置的一个 HTTP 服务，用于提供�
 
 | 版本 | 端点 URL | 说明 |
 |------|----------|------|
-| V1 | `http://100.100.100.200/` | 简化访问，无需 token |
-| V2 | `http://100.100.100.200/latest/meta-data/` | 需要 IMDSv2 token，更安全 |
-| 兼容 | `http://169.254.169.254/` | AWS 兼容端点 |
+| V1 | `http://100.100.100.200/latest/meta-data/` | 无需 token，直接访问 |
+| V2 | `http://100.100.100.200/latest/meta-data/` | 需要 `X-aliyun-ecs-metadata-token` 请求头，更安全 |
+
+> V1 和 V2 使用相同的 metadata 路径；V2 的区别是先在 `PUT http://100.100.100.200/latest/api/token` 获取 token，再在请求头中携带。`169.254.169.254` 是 AWS/GCP/Azure 的链路本地 metadata 地址，不是阿里云 ECS metadata 端点。
 
 ---
 
@@ -21,16 +22,15 @@ ECS Metadata 是阿里云 ECS 实例内置的一个 HTTP 服务，用于提供�
 ### 实例基本信息
 
 ```bash
-curl http://100.100.100.200/latest/meta-data/instance-id          # 实例 ID
-curl http://100.100.100.200/latest/meta-data/instance-type        # 实例规格
-curl http://100.100.100.200/latest/meta-data/region-id            # 地域 ID
-curl http://100.100.100.200/latest/meta-data/zone-id              # 可用区 ID
-curl http://100.100.100.200/latest/meta-data/hostname             # 主机名
-curl http://100.100.100.200/latest/meta-data/serial-number        # 序列号
-curl http://100.100.100.200/latest/meta-data/image-id             # 镜像 ID
-curl http://100.100.100.200/latest/meta-data/os-type              # 操作系统类型
-curl http://100.100.100.200/latest/meta-data/os-name              # 操作系统名称
-curl http://100.100.100.200/latest/meta-data/launch-time          # 启动时间
+curl http://100.100.100.200/latest/meta-data/instance-id            # 实例 ID
+curl http://100.100.100.200/latest/meta-data/instance/instance-name # 实例名称
+curl http://100.100.100.200/latest/meta-data/instance/instance-type # 实例规格
+curl http://100.100.100.200/latest/meta-data/region-id              # 地域 ID
+curl http://100.100.100.200/latest/meta-data/zone-id                # 可用区 ID
+curl http://100.100.100.200/latest/meta-data/hostname               # 主机名
+curl http://100.100.100.200/latest/meta-data/serial-number          # 序列号
+curl http://100.100.100.200/latest/meta-data/owner-account-id       # 所属阿里云账号 ID
+curl http://100.100.100.200/latest/meta-data/image-id               # 镜像 ID
 ```
 
 ### 网络信息
@@ -48,15 +48,19 @@ curl http://100.100.100.200/latest/meta-data/network/interfaces/macs/<MAC>/vpc-i
 ### 安全相关
 
 ```bash
-curl http://100.100.100.200/latest/meta-data/security-groups      # 安全组列表
-curl http://100.100.100.200/latest/meta-data/ram-role-name        # RAM 角色名
+curl http://100.100.100.200/latest/meta-data/ram/security-credentials/            # 已绑定的 RAM 角色名列表
+curl http://100.100.100.200/latest/meta-data/ram/security-credentials/<ROLE_NAME> # 指定 RAM 角色的 STS 临时凭证
+curl http://100.100.100.200/latest/meta-data/public-keys/                         # SSH 公钥列表（仅启动时绑定密钥对可用）
 ```
+
+> 注：阿里云 ECS Metadata 不提供安全组列表或操作系统版本字段；查询安全组请使用 `aliyun ecs DescribeInstanceAttribute --InstanceId <实例ID>` 或 `aliyun ecs DescribeSecurityGroups`，查看系统版本请直接读取 `/etc/os-release`。
 
 ### 其他
 
 ```bash
+curl http://100.100.100.200/latest/meta-data/dns-conf/nameservers # DNS 服务器
 curl http://100.100.100.200/latest/meta-data/ntp-conf/ntp-servers # NTP 服务器
-curl http://100.100.100.200/latest/meta-data/source-address       # 请求源地址
+curl http://100.100.100.200/latest/meta-data/source-address       # 软件源镜像地址（yum/apt 源）
 ```
 
 ---
@@ -66,6 +70,25 @@ curl http://100.100.100.200/latest/meta-data/source-address       # 请求源地
 ```bash
 curl http://100.100.100.200/latest/meta-data/
 ```
+
+## 使用脚本获取
+
+```bash
+# V1（默认）
+./scripts/get-metadata.sh instance-id
+
+# IMDSv2
+./scripts/get-metadata.sh --v2 instance-id
+```
+
+路径必须非空，且不能包含前导 `/`、`..`、空白或控制字符（含 C1 控制字符、Unicode 空白与非法 UTF-8）、`?`、`#`、`%`、反斜杠或 curl 通配符 `[`、`]`、`{`、`}`；否则脚本在调用 `curl` 前以退出码 2 拒绝。脚本调用 `curl` 时始终传入 `-g`（`--globoff`），因此 `METADATA_BASE` 或 `TOKEN_URL` 中的通配符字符也按字面处理。
+
+```bash
+# 路径中的通配符字符会在请求前被拒绝
+./scripts/get-metadata.sh 'foo[1-2]'   # exit 2: Invalid metadata path
+```
+
+脚本调用 `curl` 时始终使用 `--noproxy '*'` 绕过环境代理并限制连接/总超时（`CONNECT_TIMEOUT` 默认 `2`、`MAX_TIME` 默认 `5`，均须为正整数），会自动去除 `METADATA_BASE` 末尾 `/`（为空时退出码 2）；`METADATA_BASE` 必须是 `http://` 或 `https://` URL，选项形式、空白/控制字符（含 C1 控制字符、Unicode 空白与非法 UTF-8）、反斜杠以及 `?`/`#` 会在调用 `curl` 前以退出码 2 拒绝，URL 始终位于 `--` 之后；`--v2` 模式还会校验 `TOKEN_URL` 为 `http://` 或 `https://` URL（V1 忽略未使用的 `TOKEN_URL`）并校验 `TOKEN_TTL` 为 `1`–`21600` 的整数，若 token 请求失败或未取得有效单行 token（响应在行尾换行之外还含多余换行、空行、C1 控制字符、Unicode 空白或非法 UTF-8 时同样视为无效），则打印 `Failed to obtain valid IMDSv2 token` 并以退出码 1 失败且不降级为 V1。
 
 ---
 
@@ -109,7 +132,7 @@ echo "Running on instance: $INSTANCE_ID"
 ### 2. 根据实例规格动态配置
 
 ```bash
-INSTANCE_TYPE=$(curl -s http://100.100.100.200/latest/meta-data/instance-type)
+INSTANCE_TYPE=$(curl -s http://100.100.100.200/latest/meta-data/instance/instance-type)
 case $INSTANCE_TYPE in
   *large*) WORKERS=4 ;;
   *xlarge*) WORKERS=8 ;;
@@ -119,9 +142,15 @@ esac
 ### 3. 获取 RAM 角色临时凭证
 
 ```bash
-ROLE_NAME=$(curl -s http://100.100.100.200/latest/meta-data/ram-role-name)
-curl -s http://100.100.100.200/latest/meta-data/ram/security-credentials/$ROLE_NAME
+ROLE_NAME=$(curl -fsS --noproxy 100.100.100.200 --connect-timeout 2 --max-time 5 \
+  http://100.100.100.200/latest/meta-data/ram/security-credentials/) &&
+ROLE_NAME=$(printf '%s\n' "$ROLE_NAME" | tr -d '\r' | head -n 1) &&
+[ -n "$ROLE_NAME" ] &&
+curl -fsS --noproxy 100.100.100.200 --connect-timeout 2 --max-time 5 \
+  "http://100.100.100.200/latest/meta-data/ram/security-credentials/$ROLE_NAME"
 ```
+
+> 若实例仅允许 IMDSv2 加固模式，可先使用 `./scripts/get-metadata.sh --v2 ram/security-credentials/` 获取角色名，再查询 `ram/security-credentials/<ROLE_NAME>`。
 
 ---
 

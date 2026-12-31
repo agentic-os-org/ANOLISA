@@ -34,7 +34,7 @@ def rows(name):
 
 def clean():
     result = json.loads(subprocess.check_output(
-        [AW, "status", "--socket", str(SOCKET)], timeout=5
+        [AW, "service", "status", "--socket", str(SOCKET)], timeout=5
     ))["result"]
     # The aw run root binding lives until this worker exits.
     assert result["bindings"] == 1 and result["events"] == 0, result
@@ -78,6 +78,12 @@ class LocalTool(ToolBase):
                 (ROOT / "tool-cancelled").touch()
         else:
             yield ToolChunk(content=[TextBlock(text="private-tool-result")], is_last=True)
+
+
+def input_scan_count():
+    return len(rows("scanner.jsonl")) if SECURITY else sum(
+        row["event"]["name"] == "input.submit" for row in rows("scans.jsonl")
+    )
 
 
 async def main():
@@ -161,9 +167,9 @@ async def main():
         # The controlled endpoint accepts this input without context compression.
         large = make("session-large", context_size=1000000)
         large_text = "x" * 1024 * 1024
-        scans_before = len(rows("scans.jsonl")) + len(rows("scanner.jsonl"))
+        scans_before = input_scan_count()
         await check("encoding-limit", UserMsg("user", large_text), not REPORT, target=large)
-        assert len(rows("scans.jsonl")) + len(rows("scanner.jsonl")) == scans_before
+        assert input_scan_count() == scans_before
         if REPORT:
             content = next(message["content"] for message in reversed(rows("models.jsonl")[-1]["messages"])
                            if message["role"] == "user")
@@ -207,7 +213,7 @@ async def main():
                     else:
                         raise AssertionError("reply admitted during tool teardown")
                     status = json.loads(subprocess.check_output(
-                        [AW, "status", "--socket", str(SOCKET)], timeout=5
+                        [AW, "service", "status", "--socket", str(SOCKET)], timeout=5
                     ))["result"]
                     assert status["bindings"] == 2, status
                 finally:
@@ -240,10 +246,10 @@ async def main():
             clean()
             cases.append(label + "-tool-stream-close")
             await check(label + "-tool-stream-recover", UserMsg("user", "clean"), target=target)
-        scans = len(rows("scanner.jsonl")) if SECURITY else sum(row["event"]["name"] == "input.submit" for row in rows("scans.jsonl"))
+        scans = input_scan_count()
         await check("resume", None)
         await check("history", AssistantMsg("assistant", "risk"))
-        assert (len(rows("scanner.jsonl")) if SECURITY else sum(row["event"]["name"] == "input.submit" for row in rows("scans.jsonl"))) == scans
+        assert input_scan_count() == scans
         streamed = make("session-stream", True)
         await check("stream-allow", UserMsg("user", "clean"), target=streamed, stream=True)
         await check("stream-deny", UserMsg("user", "risk"), True, target=streamed, stream=True)
@@ -259,11 +265,12 @@ async def main():
             if action != "close":
                 return await original_command(scope, action, *args, **kwargs)
             displaced = ROOT / "withheld.sock"
-            SOCKET.rename(displaced)
+            semantic = ROOT / "state/io.sock"
+            semantic.rename(displaced)
             try:
                 response = await original_command(scope, action, *args, **kwargs)
             finally:
-                displaced.rename(SOCKET)
+                displaced.rename(semantic)
             assert response[0] != 0, response
             failed_closes.append(scope)
             return response
@@ -320,6 +327,15 @@ async def main():
         await asyncio.gather(agent.reply(UserMsg("user", "one")), other.reply(UserMsg("user", "two")))
         clean()
         cases.append("parallel-agents")
+        # A second factory object restoring an active native session shares its start.
+        await make("session-one").reply(UserMsg("user", "restored"))
+        events = [row["event"] for row in rows("scans.jsonl")]
+        starts = [event["session_id"] for event in events if event["name"] == "session.start"]
+        assert sorted(starts) == sorted(["session-one", "session-large", "session-sequential",
+                                         "session-stream", "session-two"]), starts
+        assert all(next(event["name"] for event in events if event["session_id"] == session)
+                   == "session.start" for session in starts)
+        cases.append("session-start")
         scans = [row for row in rows("scans.jsonl") if row["event"]["name"] == "input.submit"]
         grouped = {}
         for row in scans:

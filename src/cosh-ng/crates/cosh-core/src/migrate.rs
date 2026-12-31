@@ -8,7 +8,7 @@ use aes_gcm::{
 };
 use scrypt::{scrypt, Params};
 
-use crate::config::config_dir;
+use crate::config::{config_dir, lock_user_config, replace_user_config};
 
 /// AES-256-GCM with 16-byte nonce (matching Node.js crypto.createCipheriv behavior).
 type Aes256Gcm16 = AesGcm<Aes256, U16>;
@@ -25,6 +25,17 @@ fn try_migrate_from_dir(dir: &Path) {
     let settings_path = dir.join("settings.json");
     let config_path = dir.join("config.toml");
 
+    if config_path.exists() || (!settings_path.exists() && !dir.join("aliyun_creds.json").exists())
+    {
+        return;
+    }
+    let _lock = match lock_user_config(dir, false) {
+        Ok(lock) => lock,
+        Err(error) => {
+            tracing::warn!("Migration warning: {error} (continuing with defaults)");
+            return;
+        }
+    };
     if config_path.exists() {
         return;
     }
@@ -77,11 +88,21 @@ fn try_migrate_aliyun_credentials(cfg_dir: &Path, config_path: &Path) {
         .as_str()
         .filter(|token| !token.is_empty());
 
-    let mut existing = if config_path.exists() {
-        std::fs::read_to_string(config_path).unwrap_or_default()
-    } else {
-        String::new()
+    let mut existing = match std::fs::read_to_string(config_path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            tracing::warn!("cannot read config for credential migration: {error}");
+            return;
+        }
     };
+
+    if st.is_none() {
+        // `migrate_settings` selects the ECS RAM role for every Aliyun login,
+        // and that source ignores configured keys. A pair without a security
+        // token is a long-lived AK/SK the user entered, so use it directly.
+        existing = existing.replace("auth_source = \"ecs_ram_role\"\n", "");
+    }
 
     if !existing.contains("[ai]") {
         existing.push_str("[ai]\n");
@@ -107,18 +128,8 @@ fn try_migrate_aliyun_credentials(cfg_dir: &Path, config_path: &Path) {
     provider.push_str("model = \"qwen3.7-plus\"\n");
     upsert_provider_section(&mut existing, "[ai.providers.aliyun]", &provider);
 
-    let pid = std::process::id();
-    let tmp_path = cfg_dir.join(format!("config.toml.tmp.{pid}"));
-    if std::fs::write(&tmp_path, &existing).is_err() {
-        return;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
-    }
-    if std::fs::rename(&tmp_path, config_path).is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
+    if let Err(error) = replace_user_config(cfg_dir, config_path, &existing, false) {
+        tracing::warn!("cannot save migrated credentials: {error}");
         return;
     }
 
@@ -126,9 +137,23 @@ fn try_migrate_aliyun_credentials(cfg_dir: &Path, config_path: &Path) {
 }
 
 fn escape_toml_migrate(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\u{8}' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{c}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\u{:04X}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn upsert_provider_section(content: &mut String, header: &str, section: &str) {
@@ -140,7 +165,46 @@ fn upsert_provider_section(content: &mut String, header: &str, section: &str) {
         .find("\n[")
         .map(|offset| start + header.len() + offset)
         .unwrap_or(content.len());
-    content.replace_range(start..end, section.trim_start_matches('\n'));
+    let existing_body = &content[start + header.len()..end];
+    let new_body = section
+        .trim_start_matches('\n')
+        .strip_prefix(header)
+        .unwrap_or(section)
+        .trim_start_matches('\n');
+    let credential_keys: Vec<&str> = new_body
+        .lines()
+        .filter_map(|line| line.split_once('=').map(|(key, _)| key.trim()))
+        .filter(|key| *key != "model")
+        .collect();
+    let mut merged = format!("{header}\n");
+    let mut has_model = false;
+    for line in existing_body.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((key, _)) = trimmed.split_once('=') {
+            let key = key.trim();
+            if credential_keys.contains(&key) {
+                continue;
+            }
+            if key == "model" {
+                has_model = true;
+            }
+        }
+        merged.push_str(line);
+        merged.push('\n');
+    }
+    for line in new_body.lines() {
+        if let Some((key, _)) = line.split_once('=') {
+            if key.trim() == "model" && has_model {
+                continue;
+            }
+        }
+        merged.push_str(line);
+        merged.push('\n');
+    }
+    content.replace_range(start..end, &merged);
 }
 
 fn migrate_settings(
@@ -151,8 +215,8 @@ fn migrate_settings(
     let content = std::fs::read_to_string(settings_path)
         .map_err(|e| format!("failed to read settings.json: {e}"))?;
 
-    let root: serde_json::Value =
-        serde_json::from_str(&content).map_err(|e| format!("invalid JSON: {e}"))?;
+    let root: serde_json::Value = serde_json::from_str(&strip_json_comments(&content))
+        .map_err(|e| format!("invalid JSON: {e}"))?;
 
     let auth = &root["security"]["auth"];
     let model = &root["model"];
@@ -215,16 +279,7 @@ fn migrate_settings(
         output_language,
     });
 
-    std::fs::write(config_path, toml.as_bytes())
-        .map_err(|e| format!("failed to write config.toml: {e}"))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(config_path, std::fs::Permissions::from_mode(0o600));
-    }
-
-    Ok(())
+    replace_user_config(cfg_dir, config_path, &toml, false)
 }
 
 fn decrypt_credential(encrypted: &str, salt_path: &Path) -> Option<String> {
@@ -263,19 +318,50 @@ fn decrypt_credential(encrypted: &str, salt_path: &Path) -> Option<String> {
 }
 
 fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    if !s.len().is_multiple_of(2) {
-        return None;
+    hex::decode(s).ok()
+}
+
+/// Remove `//` and `/* */` comments outside string literals. copilot-shell
+/// accepts them in settings.json, so a commented file is a valid source.
+fn strip_json_comments(content: &str) -> String {
+    let mut stripped = String::with_capacity(content.len());
+    let mut chars = content.chars().peekable();
+    let mut in_string = false;
+    while let Some(character) = chars.next() {
+        if in_string {
+            stripped.push(character);
+            match character {
+                '\\' => stripped.extend(chars.next()),
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match (character, chars.peek()) {
+            ('/', Some('/')) => while chars.next_if(|next| *next != '\n').is_some() {},
+            ('/', Some('*')) => {
+                chars.next();
+                let mut previous = ' ';
+                for next in chars.by_ref() {
+                    if previous == '*' && next == '/' {
+                        break;
+                    }
+                    previous = next;
+                }
+            }
+            _ => {
+                in_string = character == '"';
+                stripped.push(character);
+            }
+        }
     }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
-        .collect()
+    stripped
 }
 
 fn map_approval_mode(mode: &str) -> &str {
     match mode {
         "YOLO" | "yolo" => "trust",
-        "AUTO_EDIT" | "auto_edit" => "auto",
+        "AUTO_EDIT" | "auto_edit" | "auto-edit" => "auto",
         "PLAN" | "plan" => "recommend",
         _ => "recommend",
     }
@@ -318,28 +404,49 @@ fn build_toml(fields: &MigratedFields<'_>) -> String {
     out.push_str("# Original: ~/.copilot-shell/settings.json\n\n");
 
     out.push_str("[ai]\n");
-    out.push_str(&format!("active_provider = \"{active_provider}\"\n"));
+    out.push_str(&format!(
+        "active_provider = \"{}\"\n",
+        escape_toml_migrate(active_provider)
+    ));
     if !active_model.is_empty() {
-        out.push_str(&format!("active_model = \"{active_model}\"\n"));
+        out.push_str(&format!(
+            "active_model = \"{}\"\n",
+            escape_toml_migrate(active_model)
+        ));
     }
     if let Some(lang) = output_language {
-        out.push_str(&format!("output_language = \"{lang}\"\n"));
+        out.push_str(&format!(
+            "output_language = \"{}\"\n",
+            escape_toml_migrate(lang)
+        ));
     }
     out.push('\n');
 
     out.push_str(&format!("[ai.providers.{provider_id}]\n"));
-    out.push_str(&format!("type = \"{provider_type}\"\n"));
+    out.push_str(&format!(
+        "type = \"{}\"\n",
+        escape_toml_migrate(provider_type)
+    ));
     if let Some(source) = auth_source {
-        out.push_str(&format!("auth_source = \"{source}\"\n"));
+        out.push_str(&format!(
+            "auth_source = \"{}\"\n",
+            escape_toml_migrate(source)
+        ));
     }
     if !base_url.is_empty() {
-        out.push_str(&format!("base_url = \"{base_url}\"\n"));
+        out.push_str(&format!(
+            "base_url = \"{}\"\n",
+            escape_toml_migrate(base_url)
+        ));
     }
     if !api_key.is_empty() {
-        out.push_str(&format!("api_key = \"{api_key}\"\n"));
+        out.push_str(&format!("api_key = \"{}\"\n", escape_toml_migrate(api_key)));
     }
     if !provider_model.is_empty() {
-        out.push_str(&format!("model = \"{provider_model}\"\n"));
+        out.push_str(&format!(
+            "model = \"{}\"\n",
+            escape_toml_migrate(provider_model)
+        ));
     }
     out.push('\n');
 
@@ -349,7 +456,10 @@ fn build_toml(fields: &MigratedFields<'_>) -> String {
     if has_agent_section {
         out.push_str("[agent]\n");
         if let Some(mode) = approval_mode {
-            out.push_str(&format!("approval_mode = \"{mode}\"\n"));
+            out.push_str(&format!(
+                "approval_mode = \"{}\"\n",
+                escape_toml_migrate(mode)
+            ));
         }
         if let Some(turns) = max_turns {
             out.push_str(&format!("max_turns = {turns}\n"));
@@ -411,6 +521,8 @@ mod tests {
         assert_eq!(map_approval_mode("YOLO"), "trust");
         assert_eq!(map_approval_mode("yolo"), "trust");
         assert_eq!(map_approval_mode("AUTO_EDIT"), "auto");
+        // The value copilot-shell itself writes to settings.json.
+        assert_eq!(map_approval_mode("auto-edit"), "auto");
         assert_eq!(map_approval_mode("PLAN"), "recommend");
         assert_eq!(map_approval_mode("unknown"), "recommend");
     }
@@ -549,6 +661,34 @@ api_key = "sk-current"
     }
 
     #[test]
+    fn settings_with_comments_are_migrated() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            tmp.path().join("settings.json"),
+            r#"{
+            // work account
+            "security": {"auth": {
+                "selectedType": "openai",
+                "apiKey": "sk-plain\"//key", /* rotated
+                monthly */
+                "baseUrl": "https://example.com/v1",
+                "openaiModel": "test-model" // default
+            }}
+        }"#,
+        )
+        .unwrap();
+
+        try_migrate_from_dir(tmp.path());
+
+        let content = std::fs::read_to_string(tmp.path().join("config.toml")).unwrap();
+        let config: crate::config::CoreConfig = toml::from_str(&content).unwrap();
+        let provider = config.ai.providers.get("default").unwrap();
+        assert_eq!(provider.api_key.as_deref(), Some("sk-plain\"//key"));
+        assert_eq!(provider.base_url.as_deref(), Some("https://example.com/v1"));
+        assert_eq!(provider.model.as_deref(), Some("test-model"));
+    }
+
+    #[test]
     fn aliyun_settings_migration_selects_aliyun_ecs_provider() {
         let tmp = tempfile::TempDir::new().unwrap();
         let settings_path = tmp.path().join("settings.json");
@@ -616,7 +756,7 @@ api_key = "sk-current"
         let provider = config.ai.providers.get("aliyun").unwrap();
 
         assert_eq!(config.ai.active_provider.as_deref(), Some("aliyun"));
-        assert_eq!(provider.auth_source.as_deref(), None);
+        assert_eq!(provider.auth_source.as_deref(), Some("ecs_ram_role"));
         assert_eq!(provider.access_key_id.as_deref(), Some("legacy-ak"));
         assert_eq!(provider.access_key_secret.as_deref(), Some("legacy-sk"));
         assert_eq!(provider.security_token.as_deref(), Some("legacy-token"));
@@ -684,8 +824,175 @@ api_key = "sk-current"
         assert!(provider.security_token.is_none());
     }
 
+    #[test]
+    fn hex_decode_rejects_non_ascii_without_panicking() {
+        // Multi-byte UTF-8 with even byte length must not panic on char-boundary slicing.
+        assert_eq!(hex_decode("中文"), None);
+        assert_eq!(hex_decode("00中0"), None);
+        assert_eq!(hex_decode("abc"), None);
+        assert_eq!(hex_decode("zz"), None);
+        assert_eq!(hex_decode("0g"), None);
+        assert_eq!(hex_decode("00ff"), Some(vec![0x00, 0xff]));
+        assert_eq!(hex_decode(""), Some(vec![]));
+    }
+
+    #[test]
+    fn decrypt_credential_returns_none_for_multibyte_hex_field() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let salt_path = tmp.path().join(".encryption-salt");
+        std::fs::write(&salt_path, [0x42u8; 32]).unwrap();
+
+        let result = decrypt_credential("enc:中文:00112233445566778899aabbccddeeff:00", &salt_path);
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn migration_survives_multibyte_encrypted_credential() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let settings_path = tmp.path().join("settings.json");
+        let salt_path = tmp.path().join(".encryption-salt");
+
+        std::fs::write(&salt_path, [0x42u8; 32]).unwrap();
+        std::fs::write(
+            &settings_path,
+            r#"{"security":{"auth":{"selectedType":"openai","apiKey":"enc:中文:00112233445566778899aabbccddeeff:00","baseUrl":"https://example.com/v1"}}}"#,
+        )
+        .unwrap();
+
+        try_migrate_from_dir(tmp.path());
+
+        let content = std::fs::read_to_string(tmp.path().join("config.toml")).unwrap();
+        let config: crate::config::CoreConfig = toml::from_str(&content).unwrap();
+        let provider = config.ai.providers.get("default").unwrap();
+        assert!(provider.api_key.is_none());
+        assert!(!content.contains("enc:"));
+        assert!(!content.contains("中文"));
+    }
+
     fn hex_encode(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn escape_toml_migrate_escapes_control_characters() {
+        assert_eq!(escape_toml_migrate("sk-plain-Key_123"), "sk-plain-Key_123");
+        assert_eq!(escape_toml_migrate("\\"), "\\\\");
+        assert_eq!(escape_toml_migrate("\""), "\\\"");
+        assert_eq!(escape_toml_migrate("\r"), "\\r");
+        assert_eq!(escape_toml_migrate("\t"), "\\t");
+        assert_eq!(escape_toml_migrate("\u{8}"), "\\b");
+        assert_eq!(escape_toml_migrate("\u{c}"), "\\f");
+        assert_eq!(escape_toml_migrate("\n"), "\\n");
+        assert_eq!(escape_toml_migrate("\u{1}"), "\\u0001");
+        assert_eq!(escape_toml_migrate("\u{1f}"), "\\u001F");
+        assert_eq!(escape_toml_migrate("\u{7f}"), "\\u007F");
+
+        let cases = [
+            "sk-copied\rkey",
+            "tab\tsep",
+            "bell\u{7}del\u{7f}",
+            "mixed \"quote\" and \\backslash\\ and\nnewline",
+            "\u{1f}\u{0}\u{7f}",
+        ];
+        for case in cases {
+            let doc = format!("key = \"{}\"", escape_toml_migrate(case));
+            let parsed: toml::Value =
+                toml::from_str(&doc).unwrap_or_else(|e| panic!("escaped value must parse: {e}"));
+            assert_eq!(
+                parsed["key"].as_str().unwrap(),
+                case,
+                "round-trip: {case:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_toml_escapes_control_characters_and_quotes() {
+        let toml_str = build_toml(&MigratedFields {
+            active_provider: "default",
+            provider_id: "default",
+            provider_type: "custom\rtype",
+            auth_source: None,
+            base_url: "https://example.com/v1\t",
+            api_key: "sk-copied\rkey\"quoted\"",
+            provider_model: "qwen3-plus",
+            active_model: "qwen3-plus",
+            session_token_limit: None,
+            max_turns: None,
+            approval_mode: None,
+            output_language: Some("zh-CN"),
+        });
+
+        let config: crate::config::CoreConfig =
+            toml::from_str(&toml_str).expect("migrated config must parse");
+        let provider = config.ai.providers.get("default").unwrap();
+        assert_eq!(
+            provider.api_key.as_deref(),
+            Some("sk-copied\rkey\"quoted\"")
+        );
+        assert_eq!(provider.provider_type.as_deref(), Some("custom\rtype"));
+        assert_eq!(
+            provider.base_url.as_deref(),
+            Some("https://example.com/v1\t")
+        );
+    }
+
+    #[test]
+    fn migration_survives_control_char_in_api_key() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let settings_path = tmp.path().join("settings.json");
+        let config_path = tmp.path().join("config.toml");
+
+        std::fs::write(
+            &settings_path,
+            "{\"security\":{\"auth\":{\"selectedType\":\"openai\",\"apiKey\":\"sk-copied\\rkey\",\"openaiModel\":\"qwen-plus\"}},\"model\":{\"name\":\"qwen-plus\"}}",
+        )
+        .unwrap();
+
+        migrate_settings(&settings_path, &config_path, tmp.path()).unwrap();
+
+        let content = std::fs::read_to_string(&config_path).unwrap();
+        assert!(
+            !content.contains('\r'),
+            "config.toml must not contain raw CR: {content:?}"
+        );
+        let config: crate::config::CoreConfig =
+            toml::from_str(&content).expect("migrated config.toml must parse");
+        let provider = config.ai.providers.get("default").unwrap();
+        assert_eq!(provider.api_key.as_deref(), Some("sk-copied\rkey"));
+    }
+
+    #[test]
+    fn aliyun_credential_migration_preserves_existing_provider_fields() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        let salt = [0x42u8; 32];
+        std::fs::write(tmp.path().join(".encryption-salt"), salt).unwrap();
+        let settings = r#"{"security":{"auth":{"selectedType":"aliyun","apiKey":"sk-custom","baseUrl":"https://custom.example/v1","aliyunModel":"qwen-custom"}}}"#;
+        std::fs::write(tmp.path().join("settings.json"), settings).unwrap();
+        let creds = r#"{"accessKeyId":"LTAI-test","accessKeySecret":"secret-test"}"#;
+        std::fs::write(
+            tmp.path().join("aliyun_creds.json"),
+            encrypt_test_credential(creds, &salt),
+        )
+        .unwrap();
+
+        try_migrate_from_dir(tmp.path());
+
+        let content = std::fs::read_to_string(&config_path).unwrap();
+        let config: crate::config::CoreConfig =
+            toml::from_str(&content).expect("migrated config.toml must parse");
+        let provider = config.ai.providers.get("aliyun").unwrap();
+        assert_eq!(provider.model.as_deref(), Some("qwen-custom"));
+        assert_eq!(
+            provider.base_url.as_deref(),
+            Some("https://custom.example/v1")
+        );
+        assert_eq!(provider.api_key.as_deref(), Some("sk-custom"));
+        assert_eq!(provider.access_key_id.as_deref(), Some("LTAI-test"));
+        assert_eq!(provider.access_key_secret.as_deref(), Some("secret-test"));
+        // The ECS role source would ignore the migrated long-lived pair.
+        assert_eq!(provider.auth_source.as_deref(), None);
     }
 
     fn encrypt_test_credential(plaintext: &str, salt: &[u8; 32]) -> String {

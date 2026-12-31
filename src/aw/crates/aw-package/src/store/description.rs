@@ -82,6 +82,12 @@ impl PackageDescription {
             &self.files,
             self.provider.as_ref(),
         )?;
+        if let Some(provider) = &self.provider {
+            require(
+                provider.protocol == aw_config::PROVIDER_PROTOCOL,
+                "unsupported package Provider protocol",
+            )?;
+        }
         if let Some(commit) = &self.source_commit {
             commit_sha(commit)?;
         }
@@ -208,8 +214,8 @@ pub(crate) fn package_fields(
     }
     if let Some(provider) = provider {
         require(
-            provider.protocol == "aw-provider/v1alpha1",
-            "unsupported package Provider protocol",
+            !provider.protocol.is_empty() && provider.protocol.len() <= 128,
+            "invalid installed Provider protocol",
         )?;
     }
     Ok(())

@@ -122,3 +122,37 @@ def test_finalize_patch_error_returns_post_processing_failure_and_cleans_up() ->
     assert result.agent_result.error == "Post-processing error: git failed"
     assert result.agent_result.metadata == {"session_id": "sess-1"}
     cleanup.assert_called_once_with()
+
+
+def test_finalize_inside_caller_except_uses_normal_cleanup_and_propagates_interrupt() -> None:
+    import pytest
+
+    cleanup = Mock()
+    prepared = _prepared(cleanup)
+    agent_result = AgentResult(raw_output="ok", patch=None, success=True, duration_seconds=1.0)
+
+    try:
+        raise RuntimeError("unrelated outer exception")
+    except RuntimeError:
+        with (
+            patch("swe_runner.run.execution.finalization.patches.extract_patch", return_value=SAMPLE_DIFF),
+            patch.object(prepared, "cleanup_after_abort") as abort_cleanup,
+        ):
+            result = finalize_instance_result(agent_name="cosh", prepared=prepared, agent_result=agent_result)
+
+    assert result.success is True
+    cleanup.assert_called_once_with()
+    abort_cleanup.assert_not_called()
+
+    interrupt_cleanup = Mock(side_effect=KeyboardInterrupt())
+    interrupt_prepared = _prepared(interrupt_cleanup)
+    with pytest.raises(KeyboardInterrupt):
+        try:
+            raise RuntimeError("unrelated outer exception")
+        except RuntimeError:
+            with patch("swe_runner.run.execution.finalization.patches.extract_patch", return_value=SAMPLE_DIFF):
+                finalize_instance_result(
+                    agent_name="cosh",
+                    prepared=interrupt_prepared,
+                    agent_result=agent_result,
+                )

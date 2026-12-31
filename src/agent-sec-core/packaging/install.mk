@@ -54,11 +54,37 @@ GATEWAY_SOURCE_DIR ?= $(BUILD_DIR)/gateway
 SYSTEM_SEC_CORE_CONFIG_DIR ?= /etc/agent-sec
 SYSTEMD_SKILLSEC_CONFIG ?=
 SYSTEMD_SKILLSEC_CONFIG_ARGS = $(if $(SYSTEMD_SKILLSEC_CONFIG), --skillsec-config "$(SYSTEMD_SKILLSEC_CONFIG)")
+sandbox_shell_quote = '$(subst ','"'"',$(1))'
+
+.PHONY: install-sandbox-permissions
+install-sandbox-permissions: ## Install the administrator-owned default without replacing edits
+	install -d -m 0755 $(call sandbox_shell_quote,$(DESTDIR)$(SYSTEM_SEC_CORE_CONFIG_DIR)/sandbox)
+	@if [ ! -e $(call sandbox_shell_quote,$(DESTDIR)$(SYSTEM_SEC_CORE_CONFIG_DIR)/sandbox/permissions.json.template) ] && \
+		[ ! -L $(call sandbox_shell_quote,$(DESTDIR)$(SYSTEM_SEC_CORE_CONFIG_DIR)/sandbox/permissions.json.template) ]; then \
+		install -m 0644 packaging/sandbox/permissions.json.template \
+			$(call sandbox_shell_quote,$(DESTDIR)$(SYSTEM_SEC_CORE_CONFIG_DIR)/sandbox/permissions.json.template); \
+	fi
+
+define install_cosh_extension
+	install -d -m 0755 $(call sandbox_shell_quote,$(DESTDIR)$(EXTENSIONDIR))
+	cp -rp $(call sandbox_shell_quote,$(BUILD_DIR)/cosh-extension/.) $(call sandbox_shell_quote,$(DESTDIR)$(EXTENSIONDIR)/)
+	python3 -c 'import pathlib, sys; pathlib.Path(sys.argv[1]).write_text("\"\"\"Installation-owned sandbox permission template path.\"\"\"\n\nDEFAULT_PERMISSIONS_TEMPLATE = " + repr(sys.argv[2]) + "\n", encoding="utf-8")' \
+		$(call sandbox_shell_quote,$(DESTDIR)$(EXTENSIONDIR)/hooks/sandbox_paths.py) \
+		$(call sandbox_shell_quote,$(SYSTEM_SEC_CORE_CONFIG_DIR)/sandbox/permissions.json.template)
+endef
 
 .PHONY: install-sandbox
 install-sandbox: ## Install linux-sandbox binary only
 	install -d -m 0755 $(DESTDIR)$(BINDIR)
 	install -p -m 0755 $(BUILD_DIR)/linux-sandbox $(DESTDIR)$(BINDIR)/
+
+# Debian packages can stage this AppArmor 4 profile without loading host policy.
+.PHONY: stage-sandbox-apparmor
+stage-sandbox-apparmor: ## Stage the AppArmor profile for /usr/bin/linux-sandbox
+	@test -n $(call sandbox_shell_quote,$(DESTDIR)) && test $(call sandbox_shell_quote,$(BINDIR)) = /usr/bin || \
+		{ echo 'Set DESTDIR to the package root and PREFIX to /usr' >&2; exit 1; }
+	install -Dm 0644 packaging/apparmor/anolisa-linux-sandbox \
+		$(call sandbox_shell_quote,$(DESTDIR)/etc/apparmor.d/anolisa-linux-sandbox)
 
 .PHONY: install-tool
 install-tool: ## Install sign-skill.sh to LIBEXECDIR
@@ -87,7 +113,7 @@ install-cli-site: ## RPM: Copy staged site-packages to private dir + wrappers
 	install -p -m 0755 scripts/agent-sec-cli-wrapper.sh $(DESTDIR)/usr/bin/agent-sec-cli
 	install -p -m 0755 scripts/agent-sec-daemon-wrapper.sh $(DESTDIR)/usr/bin/agent-sec-daemon
 
-V2_RUNTIME_BINARIES := agent-sec-cli agent-sec-daemon agent-sec-daemon-health
+V2_RUNTIME_BINARIES := agent-sec-cli agent-sec-daemon agent-sec-daemon-health asc-sandbox-docker-guard
 
 define install_v2_binaries
 	install -d -m 0755 "$(DESTDIR)$(1)"
@@ -175,8 +201,7 @@ install-qoder-plugin: ## Install qoder-plugin hooks and install script
 install-cosh-hook: ## Install cosh hooks (linux-sandbox + extension)
 	install -d -m 0755 $(DESTDIR)$(BINDIR)
 	install -p -m 0755 $(BUILD_DIR)/linux-sandbox $(DESTDIR)$(BINDIR)/
-	install -d -m 0755 $(DESTDIR)$(EXTENSIONDIR)
-	cp -rp $(BUILD_DIR)/cosh-extension/. $(DESTDIR)$(EXTENSIONDIR)/
+	$(install_cosh_extension)
 
 .PHONY: install-component-manifest
 install-component-manifest: ## Install the selected component contract to DESTDIR
@@ -206,6 +231,7 @@ require-source-v2-artifacts: ## Fail unless every V2 source-install artifact has
 		"$(V2_BIN_BUILD_DIR)/agent-sec-cli" \
 		"$(V2_BIN_BUILD_DIR)/agent-sec-daemon" \
 		"$(V2_BIN_BUILD_DIR)/agent-sec-daemon-health" \
+		"$(V2_BIN_BUILD_DIR)/asc-sandbox-docker-guard" \
 		"$(BUILD_DIR)/linux-sandbox"; do \
 		if [ ! -f "$$artifact" ]; then \
 			echo "ERROR: refusing to remove the V1 source runtime; missing V2 artifact: $$artifact" >&2; \
@@ -232,8 +258,7 @@ install-source-v2-host: ## Install V2 host runtime for source builds
 
 .PHONY: install-source-v2-cosh-extension
 install-source-v2-cosh-extension: ## Install the cosh extension for a V2 source build
-	install -d -m 0755 $(DESTDIR)$(EXTENSIONDIR)
-	cp -rp $(BUILD_DIR)/cosh-extension/. $(DESTDIR)$(EXTENSIONDIR)/
+	$(install_cosh_extension)
 
 .PHONY: install-source-v2-assets
 install-source-v2-assets: install-source-v2-cosh-extension install-codex-plugin install-qoder-plugin install-openclaw-plugin install-hermes-plugin install-qwen-code-extension install-skills-files ## Install source-build integration assets
@@ -260,21 +285,38 @@ install-all-for-rpmbuild-v2: QODER_PLUGIN_DIR := $(RPM_QODER_PLUGIN_DIR)
 install-all-for-rpmbuild-v2: install-cli-v2 $(filter-out install-component-manifest,$(RPM_INSTALL_COMMON_TARGETS)) install-systemd-system install-gateway ## Install all (V2 RPM build)
 
 .PHONY: install-systemd-system
-install-systemd-system: ## Stage V2 system unit and preserve existing settings
+install-systemd-system: install-sandbox-permissions ## Stage V2 system unit and preserve existing settings
 	install -d -m 0755 $(DESTDIR)$(SYSTEMD_SYSTEM_UNIT_DIR)
+	install -d -m 0755 $(DESTDIR)$(SYSTEM_SEC_CORE_CONFIG_DIR)
+	@# Preserve discovery only for a legacy unit that used the missing default
+	@# file. A mask or an explicit config path does not imply prior discovery.
+	@config="$(DESTDIR)$(SYSTEM_SEC_CORE_CONFIG_DIR)/skillsec.json"; \
+	unit="$(DESTDIR)$(SYSTEMD_SYSTEM_UNIT_DIR)/agent-sec-core.service"; \
+	legacy_unit=$(call sandbox_shell_quote,$(DESTDIR)$(SOURCE_SYSTEMD_SYSTEM_UNIT_DIR)/agent-sec-core.service); \
+	v2_unit="$(DESTDIR)/usr/lib/systemd/system/agent-sec-core.service"; \
+	default_config="$(DESTDIR)/etc/agent-sec/skillsec.json"; \
+	if [ ! -e "$$config" ] && [ ! -L "$$config" ]; then \
+		if [ ! -e "$$unit" ] && [ ! -L "$$unit" ]; then \
+			unit="$$legacy_unit"; \
+			if [ ! -e "$$unit" ] && [ ! -L "$$unit" ] && [ "$(SYSTEM_SEC_CORE_CONFIG_DIR)" = /etc/agent-sec ]; then \
+				unit="$$v2_unit"; \
+			fi; \
+		fi; \
+		if [ ! -e "$$default_config" ] && [ ! -L "$$default_config" ] && \
+			[ ! -L "$$unit" ] && [ -f "$$unit" ] && \
+			grep -Eq '^ExecStart="/[^"]*/agent-sec-daemon" serve$$' "$$unit"; then \
+			(umask 077; set -C; printf '%s\n' '{"enableDefaultSkillDirs":true}' > "$$config"); \
+		else \
+			install -m 0600 packaging/systemd/skillsec.json "$$config"; \
+		fi; \
+	fi
 	sed -e 's|{bindir}|$(SYSTEMD_SERVICE_BINDIR)|g' \
 		-e 's|^\(ExecStart=.* serve\)$$|\1$(SYSTEMD_SKILLSEC_CONFIG_ARGS)|' $(SYSTEMD_SYSTEM_UNIT_TEMPLATE) \
 		> $(DESTDIR)$(SYSTEMD_SYSTEM_UNIT_DIR)/agent-sec-core.service
 	chmod 0644 $(DESTDIR)$(SYSTEMD_SYSTEM_UNIT_DIR)/agent-sec-core.service
-	install -d -m 0755 $(DESTDIR)$(SYSTEM_SEC_CORE_CONFIG_DIR)
-	@if [ ! -e "$(DESTDIR)$(SYSTEM_SEC_CORE_CONFIG_DIR)/skillsec.json" ] && \
-		[ ! -L "$(DESTDIR)$(SYSTEM_SEC_CORE_CONFIG_DIR)/skillsec.json" ]; then \
-		install -m 0600 packaging/systemd/skillsec.json \
-			"$(DESTDIR)$(SYSTEM_SEC_CORE_CONFIG_DIR)/skillsec.json"; \
-	fi
 
 .PHONY: install-systemd-system-source
-install-systemd-system-source: ## Install V2 system unit for source builds
+install-systemd-system-source: install-sandbox-permissions ## Install V2 system unit for source builds
 	install -d -m 0755 $(DESTDIR)$(SOURCE_SYSTEMD_SYSTEM_UNIT_DIR)
 	sed -e 's|{bindir}|$(BINDIR)|g' $(SYSTEMD_SYSTEM_UNIT_TEMPLATE) \
 		> $(DESTDIR)$(SOURCE_SYSTEMD_SYSTEM_UNIT_DIR)/agent-sec-core.service
@@ -285,7 +327,8 @@ install-gateway: ## Install prebuilt gateway assets without activation or mitmpr
 	install -d -m 0755 "$(DESTDIR)$(GATEWAY_DATADIR)"
 	install -m 0644 "$(GATEWAY_SOURCE_DIR)/asc_gateway_addon.py" \
 		"$(GATEWAY_SOURCE_DIR)/asc_gateway_policy.py" "$(GATEWAY_SOURCE_DIR)/mitmproxy.provenance" \
-		"$(GATEWAY_SOURCE_DIR)/github-policy.json" "$(DESTDIR)$(GATEWAY_DATADIR)/"
+		"$(GATEWAY_SOURCE_DIR)/github.cedar" \
+		"$(DESTDIR)$(GATEWAY_DATADIR)/"
 	install -m 0755 "$(GATEWAY_SOURCE_DIR)/install-mitmproxy.sh" "$(DESTDIR)$(GATEWAY_DATADIR)/"
 	install -d -m 0755 "$(DESTDIR)$(SYSTEMD_SYSTEM_UNIT_DIR)/agent-sec-core.service.d"
 	sed -e 's|{datadir}|$(GATEWAY_DATADIR)|g' "$(GATEWAY_SOURCE_DIR)/agent-sec-gateway.service.in" \
@@ -343,23 +386,23 @@ uninstall-cosh-hook: ## Remove linux-sandbox and cosh extension
 
 .PHONY: uninstall-openclaw-plugin
 uninstall-openclaw-plugin: ## Remove openclaw plugin
-	rm -rf $(DESTDIR)$(OPENCLAW_PLUGIN_DIR)
+	rm -rf $(call sandbox_shell_quote,$(DESTDIR)$(OPENCLAW_PLUGIN_DIR))
 
 .PHONY: uninstall-hermes-plugin
 uninstall-hermes-plugin: ## Remove hermes plugin
-	rm -rf $(DESTDIR)$(HERMES_PLUGIN_DIR)
+	rm -rf $(call sandbox_shell_quote,$(DESTDIR)$(HERMES_PLUGIN_DIR))
 
 .PHONY: uninstall-qwen-code-extension
 uninstall-qwen-code-extension: ## Remove Qwen Code extension
-	rm -rf $(DESTDIR)$(QWEN_CODE_EXTENSION_DIR)
+	rm -rf $(call sandbox_shell_quote,$(DESTDIR)$(QWEN_CODE_EXTENSION_DIR))
 
 .PHONY: uninstall-codex-plugin
 uninstall-codex-plugin: ## Remove codex plugin
-	rm -rf $(DESTDIR)$(CODEX_PLUGIN_DIR)
+	rm -rf $(call sandbox_shell_quote,$(DESTDIR)$(CODEX_PLUGIN_DIR))
 
 .PHONY: uninstall-qoder-plugin
 uninstall-qoder-plugin: ## Remove qoder plugin
-	rm -rf $(DESTDIR)$(QODER_PLUGIN_DIR)
+	rm -rf $(call sandbox_shell_quote,$(DESTDIR)$(QODER_PLUGIN_DIR))
 
 .PHONY: uninstall-skills
 uninstall-skills: ## Remove sec-core's own skill subdirs from SKILLDIR
@@ -374,29 +417,28 @@ uninstall-component-manifest: ## Remove component manifest
 	rm -rf $(DESTDIR)$(COMPONENT_DIR)
 
 .PHONY: uninstall
-uninstall: INSTALL_PROFILE := system
-uninstall: uninstall-all-source-v2 ## Uninstall all V2 source-build artifacts
 
 .PHONY: uninstall-source-v2-host
 uninstall-source-v2-host: uninstall-cli-v2-source uninstall-source-v2-sandbox uninstall-systemd-system-source ## Remove V2 source-build host runtime
 
 .PHONY: uninstall-source-v2-sandbox
 uninstall-source-v2-sandbox: ## Remove the V2 source-build sandbox binary
-	rm -f $(DESTDIR)$(BINDIR)/linux-sandbox
+	rm -f $(call sandbox_shell_quote,$(DESTDIR)$(BINDIR)/linux-sandbox)
 
 .PHONY: uninstall-cli-v2-source
 uninstall-cli-v2-source: ## Remove V2 source-build CLI and daemon binaries
-	rm -f $(DESTDIR)$(BINDIR)/agent-sec-cli
-	rm -f $(DESTDIR)$(BINDIR)/agent-sec-daemon
-	rm -f $(DESTDIR)$(BINDIR)/agent-sec-daemon-health
+	rm -f $(call sandbox_shell_quote,$(DESTDIR)$(BINDIR)/agent-sec-cli)
+	rm -f $(call sandbox_shell_quote,$(DESTDIR)$(BINDIR)/agent-sec-daemon)
+	rm -f $(call sandbox_shell_quote,$(DESTDIR)$(BINDIR)/agent-sec-daemon-health)
+	rm -f $(call sandbox_shell_quote,$(DESTDIR)$(BINDIR)/asc-sandbox-docker-guard)
 
 .PHONY: uninstall-systemd-system-source
 uninstall-systemd-system-source: ## Remove V2 source-build system unit
-	rm -f $(DESTDIR)$(SOURCE_SYSTEMD_SYSTEM_UNIT_DIR)/agent-sec-core.service
+	rm -f $(call sandbox_shell_quote,$(DESTDIR)$(SOURCE_SYSTEMD_SYSTEM_UNIT_DIR)/agent-sec-core.service)
 
 .PHONY: uninstall-source-v2-cosh-extension
 uninstall-source-v2-cosh-extension: ## Remove the V2 source-build cosh extension
-	rm -rf $(DESTDIR)$(EXTENSIONDIR)
+	rm -rf $(call sandbox_shell_quote,$(DESTDIR)$(EXTENSIONDIR))
 
 .PHONY: uninstall-source-v2-assets
 uninstall-source-v2-assets: uninstall-source-v2-cosh-extension uninstall-codex-plugin uninstall-qoder-plugin uninstall-openclaw-plugin uninstall-hermes-plugin uninstall-qwen-code-extension uninstall-skills ## Remove source-build integration assets

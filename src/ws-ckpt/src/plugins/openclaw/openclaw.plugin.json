@@ -1,6 +1,17 @@
 {
   "id": "ws-ckpt",
   "kind": "tool",
+  "contracts": {
+    "tools": [
+      "ws-ckpt-checkpoint",
+      "ws-ckpt-rollback",
+      "ws-ckpt-list",
+      "ws-ckpt-delete",
+      "ws-ckpt-diff",
+      "ws-ckpt-config",
+      "ws-ckpt-status"
+    ]
+  },
   "activation": { 
     "onStartup": true 
   },

@@ -2,6 +2,7 @@
 import asyncio
 import json
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -42,8 +43,10 @@ class Agent:
 
 for name, members in {
     "agentscope": {}, "agentscope.agent": {"Agent": Agent},
+    "agentscope.model": {"OpenAIChatModel": object},
     "agentscope.message": {"Msg": Msg, "TextBlock": TextBlock},
     "agentscope.middleware": {"MiddlewareBase": object},
+    "agentscope.tool": {"ToolChunk": object, "ToolResponse": object},
     "agentscope.event": {name: type(name, (), {}) for name in [
         "ExternalExecutionResultEvent", "UserConfirmResultEvent", "UserInterruptEvent"]},
 }.items():
@@ -76,6 +79,7 @@ import aw_scope_ledger as ledger
 class Scope:
     def __init__(self):
         self.closed = False
+        self.failed = False
         self.execution = None
         self.cleanup_task = None
         self.tasks = set()
@@ -86,12 +90,18 @@ class Scope:
     async def invoke(self, hook, payload, timeout):
         self.calls.append((hook, payload, timeout))
         self.entered.set()
-        if self.mode == "cancel":
+        mode = self.mode[hook["step"]] if isinstance(self.mode, dict) else self.mode
+        if mode == "cancel":
             await asyncio.Future()
-        if self.mode == "timeout":
+        if mode == "timeout":
+            raise TimeoutError()
+        if mode == "pipe":
+            raise BrokenPipeError()
+        if mode == "lost":
+            self.closed = True
             raise TimeoutError()
         return {"allow": (0, b"", b""), "deny": (2, b"", b""),
-                "error": (1, b"", b""), "invalid": (0, b"{}", b"")}[self.mode]
+                "error": (1, b"", b""), "invalid": (0, b"{}", b"")}[mode]
     async def release(self):
         pass
     async def close(self):
@@ -124,6 +134,177 @@ class Tests(unittest.IsolatedAsyncioTestCase):
 
     def user(self, text="hello"):
         return Msg("user", [TextBlock(text)])
+
+    async def test_optional_worker_can_start_another_reply_after_service_loss(self):
+        self.config.update(native_fallback=True, hooks=[])
+        async def lost(scope):
+            scope.closed = False
+            scope.reservation = "retained"
+        with patch.object(bridge, "close_turn_scope", lost):
+            self.assertEqual(await self.agent.reply(self.user()), "model-result")
+        with patch.object(bridge, "open_turn_scope", side_effect=CallbackFailure("unavailable")):
+            self.assertEqual(await self.agent.reply(self.user()), "model-result")
+            self.agent._aw_execution_factory = object()
+            with self.assertRaises(CallbackFailure):
+                await self.agent.reply(self.user())
+        self.assertEqual(self.agent.model_calls, 2)
+
+    async def test_optional_reply_respects_pending_native_drain_and_failed_revocation(self):
+        from aw_execution import AwExecution
+        self.config.update(native_fallback=True, hooks=[])
+        previous = AwTaskScope(self.config)
+        previous.closed = True
+        pending = asyncio.create_task(asyncio.Event().wait())
+        previous.tasks.add(pending)
+        with patch.object(ledger, "_unclosed_scopes", {previous}), patch.object(
+            bridge, "open_turn_scope", ledger.open_turn_scope
+        ):
+            try:
+                with self.assertRaisesRegex(CallbackFailure, "aw_scope_cleanup_failed"):
+                    await self.agent.reply(self.user())
+                self.assertEqual(self.agent.model_calls, 0)
+            finally:
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+            previous.reservation = "earlier-reply"
+            previous.execution = AwExecution(None)
+            previous.execution.failed = True
+            with self.assertRaisesRegex(CallbackFailure, "aw_private_cleanup_failed_restart_worker"):
+                await self.agent.reply(self.user())
+            self.assertEqual(self.agent.model_calls, 0)
+            self.assertEqual(previous.reservation, "earlier-reply")
+
+    async def test_unconfigured_model_calls_keep_the_native_handler(self):
+        with patch.object(self.agent, "_aw_model_boundary", side_effect=AssertionError):
+            async with self.agent._aw_reply():
+                self.assertNotIn("_call_model", vars(self.agent))
+                self.assertNotIn("_model_call_middlewares", vars(self.agent))
+                self.assertNotIn("aw_model", sys.modules)
+
+    async def test_model_callback_decisions_and_reuse(self):
+        self.hooks[:] = [
+            dict(event="model.before_request", step=action, on_error=action, budget_ms=ms)
+            for action, ms in [("report", 100), ("block", 2000)]
+        ]
+        agent = self.agent
+        agent.state.reply_id = "turn"
+        agent._model_call_middlewares = []
+        agent.model = object()
+        agent.model_config = types.SimpleNamespace(fallback_model=None)
+
+        async def client(model, check):
+            return check
+
+        async def infer(agent):
+            async def send(current_model):
+                await current_model({"model": "fixture"})
+                agent.model_calls += 1
+            return await agent._model_call_middlewares[-1].on_model_call(
+                agent, {"current_model": agent.model}, send,
+            )
+
+        async def attempt(report, block, expected=None, *, elapsed=0.1):
+            self.mode = {"report": report, "block": block}
+            before = agent.model_calls
+            async def dispatch():
+                async with agent._aw_reply():
+                    await agent._call_model()
+            with patch("aw_model.monotonic", side_effect=[0, 0, elapsed]):
+                if expected:
+                    with self.assertRaisesRegex(*expected):
+                        await dispatch()
+                else:
+                    await dispatch()
+            self.assertEqual(agent.model_calls - before, int(expected is None))
+            scope = self.scopes[-1]
+            self.assertTrue(scope.closed)
+            self.assertEqual([(h["step"], timeout) for h, _, timeout in scope.calls],
+                             [("report", 3.1)] if report in {"deny", "lost"} or elapsed >= 3.1
+                             else [("report", 3.1), ("block", 3.0)])
+            self.assertNotIn("_call_model", vars(agent))
+
+        versions = {"agentscope": "2.0.6", "openai": "3.46.0", "httpx2": "2.17.0"}
+        veto = (bridge.ModelRequestDenied, "blocked by AW policy")
+        with patch.dict(sys.modules), patch.object(Agent, "_call_model", infer, create=True), \
+                patch("importlib.metadata.version", versions.__getitem__), \
+                patch("aw_model.checked_client", client):
+            for fault in ("timeout", "invalid", "error", "pipe"):
+                await attempt(fault, "allow")
+            await attempt("timeout", "deny", veto)
+            await attempt("allow", "allow")
+            await attempt("deny", "allow", veto)
+            await attempt("lost", "allow", (CallbackFailure, "aw_model_scope_changed"))
+            await attempt("allow", "timeout", (bridge.ModelRequestDenied, "check failed"))
+            await attempt("timeout", "allow", (bridge.ModelRequestDenied, "check failed"), elapsed=3.1)
+            await attempt("allow", "allow")
+
+    async def test_private_redaction_cannot_change_model_metadata(self):
+        scope = AwTaskScope({})
+        scope.handle = {}
+        scope.execution = object()
+
+        def redact(payload):
+            payload["model_request"]["model"] = "other"
+            return payload
+
+        request = {"model_request": {"model": "original"}}
+        with patch("aw_execution.public_value", redact):
+            with self.assertRaisesRegex(CallbackFailure, "aw_model_metadata_changed"):
+                await scope.invoke({"event": "model.before_request"}, request, 1)
+        self.assertEqual(request["model_request"]["model"], "original")
+
+    async def test_start_is_shared_by_restored_agents_and_bound_to_the_worker(self):
+        self.config["binding"] = "start-fixture"
+        self.hooks[:] = [{"event": "session.start", "step": "start", "on_error": "report", "budget_ms": 200}]
+        await asyncio.gather(*(self.make(session).reply(self.user()) for session in ["one", "two", "one"]))
+        await self.make("one").reply(self.user())
+        events = [payload for scope in self.scopes for _, payload, _ in scope.calls]
+        self.assertCountEqual(events, [
+            {"event": "session.start", "seam": "on_reply", "session_id": session} for session in ["one", "two"]
+        ])
+        self.config["binding"] = "another-binding"
+        await self.make("one").reply(self.user())
+        self.assertEqual(len(self.scopes[-1].calls), 1)
+
+    async def test_start_observers_share_one_subprocess_deadline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            helper = Path(directory) / "helper"
+            starts = Path(directory) / "starts"
+            helper.write_text(f"#!{sys.executable}\n"
+                              "import os, sys, time\n"
+                              "from pathlib import Path\n"
+                              f"with Path({str(starts)!r}).open('a') as log:\n"
+                              "    print(os.getpid(), sys.argv[sys.argv.index('--step')+1], file=log)\n"
+                              "time.sleep(30)\n")
+            helper.chmod(0o700)
+            scope = AwTaskScope({"executable": str(helper), "binding": "shared-deadline"})
+            scope.handle = {"id": "scope"}
+            hooks = [{"event": "session.start", "step": name, "on_error": "report", "budget_ms": 100}
+                     for name in ["first", "second"]]
+            await bridge._observe(scope, hooks, {"event": "session.start", "session_id": "same"})
+            pid, step = starts.read_text().split()
+            self.assertEqual(step, "first")
+            self.assertFalse(Path(f"/proc/{pid}").exists())
+
+    async def test_another_agent_waits_for_the_same_pending_start(self):
+        self.config["binding"] = "pending-start-fixture"
+        self.hooks[:] = [{"event": "session.start", "step": "start", "on_error": "report", "budget_ms": 200}]
+        self.mode = "cancel"
+        first = asyncio.create_task(self.agent.reply(self.user()))
+        while not self.scopes:
+            await asyncio.sleep(0)
+        await self.scopes[0].entered.wait()
+        other = self.make("session")
+        waiting = asyncio.create_task(other.reply(self.user()))
+        while len(self.scopes) < 2:
+            await asyncio.sleep(0)
+        self.assertEqual(other.model_calls, 0)
+        first.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await first
+        await asyncio.wait_for(waiting, 1)
+        self.assertEqual(other.model_calls, 1)
+        self.assertEqual(self.scopes[1].calls, [])
 
     async def test_steps_share_identity_and_budget_turns_recover(self):
         await self.agent.reply(self.user())

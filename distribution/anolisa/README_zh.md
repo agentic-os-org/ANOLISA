@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-ANOLISA 统一 CLI 网关——管理组件生命周期、框架适配器、OS 基础层和系统服务。anolisa 是 [ANOLISA](../../README_zh.md) 项目的主用户入口，通过一条命令完成所有组件的安装、更新、诊断和编排。
+ANOLISA 统一 CLI 网关——管理组件生命周期、框架适配器与遥测配置。anolisa 是 [ANOLISA](../../README_zh.md) 项目的主用户入口，通过一条命令完成所有组件的安装、更新、诊断和编排。
 
 ## 快速开始
 
@@ -50,13 +50,10 @@ anolisa update all
 | 命令 | 说明 |
 |------|------|
 | `adapter` | 管理组件到框架的适配器 |
-| `osbase kernel` | 内核模块与 eBPF 管理 |
-| `osbase sandbox` | 沙箱运行时管理（runc、gvisor、firecracker 等） |
-| `osbase security` | 安全覆盖层管理 |
-| `system` | 系统辅助守护进程生命周期 |
 | `register` | 加入/离开 Agentic OS Co-Build Program |
 | `env` | 显示环境检测结果 |
 | `bug` | 生成 bug 报告（`--component cosh-ng` 时附加 cosh-shell 诊断包摘要；`COSH_SHELL_BIN` 可覆盖二进制路径） |
+| `telemetry` | 管理遥测采集与上报 |
 
 默认情况下，`anolisa adapter enable <component> openclaw` 会在宿主的各条命令
 支持 capability consent 时同意插件声明的能力。添加 `--no-accept-capabilities`
@@ -118,10 +115,10 @@ RPM 后端不支持此选项，会明确报错。
 | Crate | 职责 |
 |-------|------|
 | `anolisa-cli` | 命令解析、分发、终端 UI |
-| `anolisa-core` | 组件解析、适配器管理、osbase 安装逻辑 |
+| `anolisa-core` | 组件解析、生命周期规划、适配器管理 |
 | `anolisa-env` | 环境检测（发行版、架构、能力） |
 | `anolisa-build` | 构建时代码生成与资源嵌入 |
-| `anolisa-platform` | 文件系统布局、原生包查询与事务、systemd、IPC、权限辅助 |
+| `anolisa-platform` | 文件系统布局、原生包查询与事务、systemd、权限辅助 |
 
 支持双后端：**raw**（OSS tar.gz）和 **RPM**（yum/dnf 事务）。生命周期
 planner 区分 ANOLISA 自有文件与 native package authority，并在副作用前
@@ -133,7 +130,19 @@ ANOLISA 在 `share/anolisa/components/` 中交付 RPM 集成合同。组件 RPM 
 `bash scripts/package-manifests.sh /absolute/manifests.tar.gz` 可生成
 `scripts/install-anolisa.sh` 使用的数据包。
 预构建归档和 native npm 包在 `bin/anolisa` 旁交付同一套 registry；请一起
-保留 `bin/` 和 `share/` 目录。手工只复制一个二进制文件时，需要另用安装器
+保留 `bin/` 和 `share/` 目录。包含 `bin/anolisa-telemetry` 的构建会同时交付
+与 CLI 同目录的常驻 worker；它只链接遥测核心，以减少常驻代码页。
+未包含该程序的安装仍使用 CLI 的上报循环。升级时，RPM 安装/升级
+scriptlet 与 `anolisa update self` 会重新执行 `telemetry enable`，重写 unit
+并只重启本安装拥有的服务——即 `ExecStart` 指向本安装的 CLI 或 worker 的
+服务；已选择退出采集的主机不会被重启。不再交付 worker 的升级会退休
+旧二进制，并将 unit 重新指向 CLI 回退路径：运行中的服务经重写后的
+unit 重启，未运行的服务只重写 unit 并 reload 管理器——不会被启动，
+enablement 状态也保持不变，
+因此下次启动不会指向已删除的二进制，被主动禁用的服务也不会被重新启用。离线的 `telemetry prepare --no-service`
+路径只写入并启用 unit，供目标系统首次启动拉起，不会在构建环境中
+reload 或启动任何服务。用户可感知的命令见
+[telemetry 命令参考](../../docs/user-guide/zh/getting-started/anolisa-cli.md#telemetry)。手工只复制一个二进制文件时，需要另用安装器
 部署数据包，才能管理 RPM 适配器。若 registry 合同仍由旧组件 RPM 所有，
 安装器会拒绝覆盖；请先升级这些组件包。
 

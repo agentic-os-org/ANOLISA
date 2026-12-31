@@ -598,7 +598,11 @@ impl RegistrationManager {
     /// 2. Otherwise fall back to `service <name> status` (SysVinit / OpenRC compatible)
     fn is_service_running(unit: &str) -> bool {
         Self::is_service_running_with(unit, Self::has_systemd, |program, args| {
-            std::process::Command::new(program).args(args).status()
+            // SysV status scripts can print messages before the CLI's JSON response.
+            std::process::Command::new(program)
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .status()
         })
     }
 

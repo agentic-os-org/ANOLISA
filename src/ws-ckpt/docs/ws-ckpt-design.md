@@ -133,7 +133,7 @@ pub enum ErrorCode {
 | ------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- | ------------------------------------------ |
 | `WorkspaceNotFound`                                                                                                     | 工作区未注册                                                                     | 调用方传了未 init 的路径                   |
 | `SnapshotNotFound`                                                                                                      | 快照不存在 / 前缀无法解析 / 祖先链断裂                                           | rollback / delete 目标找不到；`-n` 遇到 head 为空、parent 链中断或深度不足 |
-| `AlreadyInitialized`                                                                                                    | 工作区已被 daemon 管理                                                           | init 重复调用（幂等成功）                  |
+| `AlreadyInitialized`                                                                                                    | 工作区已被 daemon 管理                                                           | 显式 init 重复调用返回该错误；Plugin 可据此确认注册仍存活并继续创建基线 |
 | `SnapshotAlreadyExists`                                                                                                 | 同 workspace 内 snapshot id 冲突                                                 | checkpoint id 重复                         |
 | `WriteLockConflict`                                                                                                     | 工作区正在写入                                                                   | inotify 检测到 in-flight 写                |
 | `CwdOccupied`                                                                                                           | 确认有进程把 cwd 设在工作区内                                                    | init / rollback 拒绝执行（NOT retryable）  |
@@ -225,7 +225,8 @@ ws-ckpt init -w <workspace>
 设计取舍：
 
 - **路径作为身份**：用 path-hash 而非 inode，是为了让 daemon 重启 / 子卷恢复后还能找回工作区（inode 会变，path 不变）
-- **三种重入路径**：① 已注册工作区的 init 是幂等 no-op；② daemon 重启后发现 symlink 仍指向 `<data_root>/<ws_id>`，触发 `adopt_existing_subvol` 重新登记；③ symlink 不存在但 ws_id 命中持久化记录，按"恢复模式"重建索引
+- **三种重入路径**：① 已注册工作区的显式 init 返回 `AlreadyInitialized`，不再替换目录；Hermes Plugin 将该错误视为注册存活的确认并继续创建基线；② daemon 重启后发现 symlink 仍指向 `<data_root>/<ws_id>`，触发 `adopt_existing_subvol` 重新登记；③ symlink 不存在但 ws_id 命中持久化记录，按“恢复模式”重建索引
+- **绝对路径边界**：显式 `Init` 请求在 lookup、恢复或 bootstrap 之前拒绝相对路径，避免旧客户端把名字解析到 daemon 的工作目录；`status` / `list` 仍接受工作区 ID
 - **cwd 占用守卫**：在 rsync 之前调用 `guard_cwd_occupants`（含 bind-mount 别名推导），避免 symlink swap 撕掉其他进程的 cwd。扫描失败返回 `CwdScanFailed`（可重试），确认有占用返回 `CwdOccupied`（不可重试）
 - **非 UTF-8 路径拒绝**：canonicalize 后检查 `to_str().is_none()`，拒绝非 UTF-8 路径——lossy 字符串写入 manifest 后 daemon 重启会 IO 失败
 - **故障安全**：BtrfsBase InPlace 模式下先 `rename` 原目录为 `.pre-init-bak`，再用 `cp --reflink=always`（CoW 零拷贝）迁移数据；任何步骤失败都能从 backup 完整恢复用户数据。`backup_owned` 标记保证只有本次 init 创建的 backup 才会被 cleanup 还原，不会覆盖用户的其他数据
@@ -273,7 +274,7 @@ ws-ckpt rollback -w <workspace> -s <snapshot> --preview # 仅预览文件变更
 2. `btrfs subvolume snapshot <snap> <ws_path>` — 从目标只读快照创建可写子卷，直接放到原 ws_path 位置
 3. `delete_subvolume(.rollback-tmp)` — 删除旧子卷（non-fatal）
 
-锁策略：read lock 取 workspace path → 释放 → `guard_cwd_occupants`（慢 /proc 扫描在锁外）→ write lock 执行 rollback。慢 IO 不在 RwLock 内跑，避免阻塞其他工作区的并发请求。
+锁策略：read lock 取 workspace path → 释放 → `guard_cwd_occupants`（慢 /proc 扫描在锁外）→ write lock 内先 `check_workspace_quiescent`（同 `checkpoint`，有活跃写则返回 `WriteLockConflict`）→ 执行 rollback。慢 IO 不在 RwLock 内跑，避免阻塞其他工作区的并发请求。
 
 设计取舍：
 
@@ -335,7 +336,7 @@ ws-ckpt diff -w <workspace> -f <from> -t <to>
 ### `cleanup`
 
 ```bash
-ws-ckpt cleanup -w <workspace> [--keep <N>]
+ws-ckpt cleanup -w <workspace> [--keep <N>] [--preview]
 ```
 
 手动触发的 cleanup，不指定 `keep` 参数时默认保留 20 个快照。区别于后台 `auto_cleanup_loop`：
@@ -347,7 +348,7 @@ ws-ckpt cleanup -w <workspace> [--keep <N>]
 | 范围       | 单一工作区          | 所有工作区                                    |
 | 必填工作区 | 是                  | 否                                            |
 
-两者共用 `backend.cleanup_snapshots()`，CLI 路径选哪些 id 由 `snapshot_mgr` 决定。
+两者共用 `backend.cleanup_snapshots()`，CLI 路径选哪些 id 由 `cleanup_plan` 决定。`--preview` 使用同一选择逻辑，但走独立的 `CleanupPreview` 请求：只读，不触发存储初始化，旧版 daemon 无法解码时直接失败，不会执行清理。
 
 ### `status`
 
@@ -420,6 +421,12 @@ ws-ckpt recover --all [--force]
 使用不覆盖目标的原子 rename 保留内容并释放原备份名，允许重新 init。
 归档失败会返回包含检查、移动备份指引的警告。
 
+init 成功后清理备份时，先把 `.pre-init-bak` 原子改名为同目录下的
+`.ws-ckpt-discard.<inode>`，再递归删除，因此 `.pre-init-bak` 始终是完整备份。
+daemon 在删除途中被杀或删除出错时，会留下 `.ws-ckpt-discard.<inode>`：内容可能不完整，
+ws-ckpt 不会用它恢复，也不会自动回收，只占用磁盘空间，可以手工删除。
+之后在同一父目录下执行 init 时，daemon 日志会以 warn 级别给出它的绝对路径。
+
 常规响应保持 `RecoverOk { workspace }`；需要用户检查保留数据时返回
 `RecoverWithWarning { workspace, warning }`。`Unregister`、`RecoverWithWarning`
 和 `UnregisterOk` 追加在实际 IPC 枚举末尾，保留旧 bincode 变体编号与字段布局。
@@ -461,13 +468,18 @@ ws-ckpt 的写操作会替换工作区 inode（btrfs subvolume + symlink swap）
 
 ### 2. 工作区写锁（inotify）
 
-`fs_watcher::WorkspaceWatcher` 监听工作区 inotify 事件，`snapshot_mgr::checkpoint` 在创建快照前调用 `check_workspace_quiescent` 检查是否有 in-flight 写：
+`fs_watcher::WorkspaceWatcher` 监听工作区 inotify 事件，`snapshot_mgr::checkpoint` 在创建快照前调用 `check_workspace_quiescent`，要求工作区在最近 200 ms（`QUIET_WINDOW_MS`）内没有写相关事件（Create/Modify/Remove/`CLOSE_WRITE`）：
 
 ```rust
-if !state.check_workspace_quiescent(&ws.ws_id).await {
-    return Response::Error { code: WriteLockConflict, .. };
+match state.check_workspace_quiescent(&ws.ws_id, Some(&ws.path)).await {
+    Quiescence::Safe => {}
+    Quiescence::Writing | Quiescence::MonitoringUnavailable => {
+        return Ok(Response::Error { code: WriteLockConflict, .. })
+    }
 }
 ```
+
+每个工作区记录最近一次写相关事件的单调时钟时间戳；任一文件的 `CLOSE_WRITE` 也算活动，不会清掉其他写者的活动（#4048）。新挂上的 watch（daemon 重启恢复、回滚 re-arm）先观察满一个窗口才可能放行。窗口模型无法区分“写者在两次突发之间暂停”与“写者已结束”：写入间隔小于窗口的写者会被拦住，间隔明显大于窗口的突发之间仍可能被快照。
 
 避免在 Agent 工具调用半途切快照导致快照内文件残缺。
 
@@ -538,8 +550,11 @@ pub trait StorageBackend: Send + Sync {
 责任；记录的挂载移到另一位置则硬错误，不自动跟随。
 
 显式修改 `btrfs_mount` 是有意换根，允许启动但在 bootstrap/reconciliation 前警告：
-旧快照不再可见，`state_dir/indexes` 中未 pinned 的记录可能被 reconciliation 清除，
-切回原根不会恢复已清除记录。显式换后端类型也不采用旧后端数据，并输出同样的索引风险。
+旧快照不再可见，`state_dir/indexes` 中未 pinned 的记录可能被 reconciliation 清除。
+切回原根不会恢复已清除记录，其 message、创建时间和父子链均会丢失；
+原根上仍存在的快照子卷会以 recovered orphan 身份重新纳入（`pinned = true`，
+`created_at` 为纳入时间），不会被自动清理，需用 `list --orphans` 查看并显式 `delete`。
+显式换后端类型也不采用旧后端数据，并输出同样的索引风险。
 同类型 Loop 恢复仍要求镜像存在；从 Base 显式切到 Loop 则可创建自己的新镜像。
 `btrfs_mount` 为 restart-only，reload 不改运行中的根目录；`--mount-path` 只服务 Loop，
 Base 发现自定义该参数时提示它不会选择 Base 位置。
@@ -624,12 +639,18 @@ pub struct DaemonState {
    mount/data root 就绪后同步恢复可证明的 interrupted rollback，再重建 in-memory state 和 watcher，
    并按 Btrfs lineage 校正过期的 `index.head`
 6. `save_manifest`：持久化初始状态（bootstrap 可能改了 backend 选择）
-7. `util::ensure_symlinks`：重启后修复工作区 symlink
+7. `util::ensure_symlinks`：重启后仅在父目录为真实非 symlink 目录时重建缺失（`ENOENT`）的工作区 symlink 并补挂 watcher；已存在的条目（包括健康注册以及损坏/失配的 symlink、普通文件或目录等异常条目）保持原样不修改，异常时记录告警并提示人工恢复步骤
 8. `seccomp::apply_seccomp_filter`
-9. `scheduler::start_scheduler` 启动后台任务
-10. 注册 SIGTERM / SIGINT 处理器；SIGHUP 改成 no-op（reload 走 IPC）
+9. 注册 SIGTERM / SIGINT 处理器，SIGHUP 保持 no-op（reload 走 IPC）
+10. `scheduler::start_scheduler` 启动后台任务并返回停止令牌
 11. spawn `listener::run_listener` 进入 accept 循环
-12. 等待 shutdown 信号 → cancel token → drain listener → flush 所有 index.json → save final state.json → 删 lockfile
+12. 收到退出信号后取消并等待 listener。listener 意外退出也会执行以下收尾步骤。
+13. 通知调度器停止，等待连接处理任务和调度任务结束。已开始的自动清理会完成本轮操作。
+14. 等待这些任务提交到阻塞线程池的索引、清单和策略写入完成。即使连接处理任务已经被取消，
+    仍需等待它提交的写入，以免旧索引覆盖最终状态。策略更新和重置会持有工作区变更锁和策略锁，
+    直到内存同步完成，避免排队的自动清理沿用旧策略。已进入索引归档阶段的注销操作会持有
+    初始化锁和工作区变更锁，直到清单提交或索引回滚完成，避免最终写盘把索引和策略分开。
+15. 写入各工作区的 `index.json`，保存最终的 `state.json`，再释放并删除 lockfile。
 
 ---
 

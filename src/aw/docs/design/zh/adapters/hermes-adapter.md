@@ -6,7 +6,8 @@ Hermes 适配器通过框架原生 Plugin 和 shell Hook API，将已有本地 p
 接入 AW 服务，使用 Linux 上的 Python `chat` 入口。已验证基线为官方
 `NousResearch/hermes-agent` 提交 `952c941e741e922a9be8fc403c8944c6e96318bb`，
 其他修订需保留 profile、插件与 shell Hook 接口。
-Gateway、ACP、Desktop 和独立 TUI 入口尚未支持，使用 `.container-mode` 将 CLI
+Hermes `0.23.1` 的 CLI chat 使用内部 Gateway，通过会话绑定启用 AW 插件。
+独立 Gateway 客户端、ACP、Desktop 和独立 TUI 入口尚未支持，使用 `.container-mode` 将 CLI
 转入托管容器的 profile 也会被拒绝。
 AW 加入原生 `--cli`，防止环境或配置中的 TUI 偏好切换入口。只接受完整的受支持
 chat 参数，拒绝 profile 切换、worktree、恢复会话、禁用插件与原生长选项缩写。
@@ -15,6 +16,8 @@ script 以非阻塞方式打开，再通过描述符核验类型并限量读取 
 替换为 FIFO，也不会阻塞 shebang 解析。执行探测前，AW 要求脚本、解释器及路径
 组成项属于调用者或 root，除 sticky 目录外均不可被组或其他用户写入；符号链接
 目标也会校验。AW 固定解析后的脚本路径，保留 venv 解释器路径，不修改原生文件权限。
+冻结安装的 0.23.1 使用官方启动脚本，通过 `AW_HERMES_PYTHON` 指定独立依赖 venv。隔离探测在导入框架前核对官方完整源码树摘要。摘要按目录逐层以文件名的字节序遍历，每个普通文件依次计入相对路径、NUL、表示所有者可执行位的 `x` 或 `-`，以及内容的二进制 SHA-256。如果镜像记录了打包修订，该值须与固定提交一致。应用自行启动 Gateway 时，插件在 API 开放前安装轮次守卫，控制端连接时确认运行代码和原生回调。见[SDK 部署](../../../../../../docs/developer-guide/zh/aw/deployment/python-sdk.md#hermes-gateway-工作进程)。
+
 来源发现使用 console script 的 venv 解释器，以 `-I -S` 和标准库发行包元数据
 读取本地 editable `hermes-agent` 安装的 `direct_url.json`。venv 和 editable
 checkout 路径须为 UTF-8；不支持非 UTF-8 安装路径，发现阶段会在原生导入或发布
@@ -92,8 +95,8 @@ checkout 检查前，非空 `GIT_CONFIG_SYSTEM`、`GIT_CONFIG_GLOBAL`、
 原有 Hook 和配置保持不变，原生操作继续使用原值。
 临时索引目录显式指定 0700 权限，在成功、失败或取消后清理。
 这些覆盖只用于 AW 检查，原生 Git 命令保留原有环境与行为。
-随后要求 `git status --porcelain --untracked-files=no` 输出为空。这些检查限时且
-可取消，允许未跟踪的环境与构建文件，不承担包完整性审计。
+随后要求 `git status --porcelain --untracked-files=no` 输出为空。这些检查按每项
+Git 探测限制 30 秒且可取消，允许未跟踪的环境与构建文件，不承担包完整性审计。
 
 版本探测通过已校验的解释器以 `-P` 运行已检查的脚本，排除脚本目录的隐式导入，
 即使该目录带 sticky bit 且可写也不会从中加载同名包。调用者管理的 Python 配置
@@ -105,12 +108,12 @@ AW 保留这些配置，不递归审计它们选择的外部导入根或依赖�
 该设置，也不重试失败。输出的安装目录必须与已校验的元数据来源一致，不使用可能
 随 `origin/main` 变化的 banner 作为版本依据。
 
-元数据发现探针复用已有有界数据执行器，JSON 输出限制为 4 MiB，保留 5 秒期限和
+元数据发现探针复用已有有界数据执行器，JSON 输出限制为 4 MiB，保留 30 秒期限和
 取消；版本字符串仍限制为 4 KiB。原生导入前继续检查 source 和 site 路径。
 
 dotenv 探针通过字节数组传递选定环境的名称和值，复用 Python 文件系统编码和
 Rust OsString 保留 Linux 环境字节，包括非 UTF-8 的 PATH 项。JSON 使用已有
-4 MiB 数据输出限额，保留 5 秒期限、取消和 stderr
+4 MiB 数据输出限额，保留 30 秒期限、取消和 stderr
 限额；版本输出仍限制为 4 KiB。超过 4 KiB 的继承 PATH 与 profile 定义 PATH
 均在共享预检及真实 install/chat 入口验证。限额作用于序列化 JSON，包括字节数组
 开销；序列化 JSON 超过该限额的环境不属于此有界探针的支持范围。
@@ -124,7 +127,7 @@ Hermes 从 profile 目录读取 `config.yaml`。该版本没有临时配置覆�
 且只加载已启用的插件，因此 AW 提供显式安装步骤：
 
 ```bash
-aw install --config aw.yaml --agent hermes --native-profile /absolute/profile
+aw connect --config aw.yaml --agent hermes --native-profile /absolute/profile
 aw run --config aw.yaml --agent hermes --native-profile /absolute/profile -- chat
 ```
 
@@ -205,8 +208,8 @@ Desktop 进程热加载插件。AW 只更新本地文件，不复制或重写 pr
 
 启动要求匹配的 AW 插件已经安装并启用。AW 保留选定的 `HERMES_HOME`，显式
 指定对应的原生 `--profile`，防止 sticky `active_profile` 改变目标目录，并
-保留启动工作目录。普通 Hermes 启动没有 AW 启动器的进程内会话绑定时，
-已安装插件不会注册任何回调。
+保留启动工作目录。普通 Hermes 启动没有 AW 启动器的会话绑定时，
+已安装插件不会产生 AW 效果。
 
 当 `providers` 和 `events` 为空时，AW 注册零个回调并正常启动。已有原生 Hook
 仍会执行；AW 记录会话生命周期，不表示执行了每工具策略检查或工具审计。
@@ -214,9 +217,21 @@ Desktop 进程热加载插件。AW 只更新本地文件，不复制或重写 pr
 
 ## Hook 语义
 
-每个准入的 AW step 对应独立的原生 shell Hook 回调，通过
-`PluginContext.register_hook` 注册。Hermes 按登记顺序串行执行回调，工具批次
-的串行或并行仍由 Hermes 调度。已有配置中的 Hook 继续执行；AW 不导入或
+进程内路径将每个准入的 AW step 注册为原生 Hook 回调。`0.23.1` 中，CLI
+在原生会话处理前通过插件 RPC 登记 Gateway 会话。Gateway 为会话保存不可变的
+launch 快照，在原生 admission 认领时使用真实 request ID 或 admission ID 建立
+唯一活动绑定。排队消息、adopted 轮次和后台通知共用此边界。原生执行返回时释放
+绑定，包括 `settled_unknown`；发生异常时保留绑定，直到原生 admission 账本
+确认终态。Gateway 插件在对应原生 Hook 回调中运行准入的步骤。
+Gateway 在 AW 会话保持登记期间拒绝卸载插件，避免排队轮次在两轮之间失去回调。
+原生 CLI 退出后，父 AW 进程读取私有会话清单，对每个会话向 Gateway 调用
+`retire`。注销会等待 queued、started 和 unknown admission 全部结算。同一
+launch 的 prime 和 retire 可重试；旧 launch 的 retire 不会删除新登记，同路径
+launch 快照变化也不能绕过 drain。CLI 在发送 prime 前记录待对账会话，因此首次
+回执丢失仍会执行注销。只有 Gateway 确认全部注销，AW 才释放服务实例和 launch
+文件。信号或 drain 故障导致无法确认时，AW 报告并保留两项资源，供运维对账。
+注销后，同一会话可由新的 AW 启动重新登记，插件也可卸载。
+工具批次的串行或并行仍由 Hermes 调度。已有配置中的 Hook 继续执行；AW 不导入或
 重排其配置。已验证基线的原生 Hook 配置没有逐 Hook 的环境变量对象。
 
 原生命令收到回调进程的实际环境，包括 profile 的 `.env` 变量，以及 Hermes
@@ -225,8 +240,9 @@ Desktop 进程热加载插件。AW 只更新本地文件，不复制或重写 pr
 
 | 原生事件 | AW 事件 | 可用行为 |
 | --- | --- | --- |
-| `pre_tool_call` | `tool.before` | 结构化 observe/block；原生命令保留 stdout 与退出状态语义 |
+| `pre_tool_call` | `tool.before` | observe、block 和受检输入替换；原生命令保留 stdout 与退出状态语义 |
 | `post_tool_call` | `tool.after` | 观察，包括被阻断、失败、取消及超时的工具结果 |
+| `transform_tool_result` | `tool.after` | post 回调后替换模型接收的结果 |
 
 原生载荷提供 `session_id`、`extra.api_request_id` 和 `extra.tool_call_id`。
 归一化 call ID 对请求与工具调用 ID 一起取哈希，允许模型在后续请求中复用同一
@@ -237,21 +253,24 @@ JSON 字符串。缺少原生 call ID 时不会生成替代值。
 Hermes 将原生 `action: block` 或退出码 2 解释为阻断。阻断不会使后续登记的
 before 回调停止执行。原生 `action: approve` 表示请求人工确认，不表示自动
 放行；结构化 AW `ask` 尚未支持。配置 AW before 回调时，启动器先执行原生
-指令归并，再阻断所有生效的参数改写并丢弃修改后的参数。原生回调均检查原始
-参数，随后才归并改写；直接执行改写结果会绕过 AW 检查。所有回调仍会执行，
-已有原生阻断理由保持不变。该 guard 不随插件重新发现而失效，在原生 main
-退出时恢复。同一启动作用域也包装原生 tool-execution middleware：在执行链之前
-冻结 JSON 参数，参数变化时返回原生工具错误，阻止真实 dispatch。该边界覆盖
-`execute_code` 内部的 `CellAuthority`/RPC 调用，它们的前置检查发生在执行
-middleware 之前。值相同的新字典仍可使用；嵌套原地修改及值类型变化会被拒绝。配置 AW before
-回调时，仅原生 JSON 值类型和字符串字典键可进入 dispatch；tuple 和整数键不能
-通过序列化内容相同绕过检查。
-整数必须处于 i64/u64 范围，浮点数必须有限，字符串值及键必须由 Unicode scalar
-组成；不支持的输入直接拒绝，不做转换。
-配置 AW before 回调时，顶层和嵌套调用均不支持执行 middleware 改写；共用一个
-原生执行边界，不重复运行策略回调。原生 after 回调仍观察工具错误。两个 guard
-均不随插件重载丢失，在 main 退出时恢复。空策略和仅 after 路由保留原生改写
-行为。Post 回调不能撤销工具或替换结果。
+指令归并；只有 AW 标记为已检查的修改参数才可采用。进程内路径检查原生归并后的
+实际参数；`0.23.1` Gateway 路径按会话、请求和工具调用保存受检参数。两个路径
+都会在工具执行处再次比较参数，原生 Hook 或 middleware 后续改写时返回工具错误。
+Gateway 的 registry 和 inline 工具在 schema 参数转换后也会检查受检输入。
+原生阻断继续生效。空策略和仅 after 路由保留原生改写
+行为。在固定的 0.23.1 修订上，SDK 和严格路由在 Hermes 写入工具历史前检查最终结果。普通 CLI 替换沿用原生结果转换，保留原有的工具拒绝处理。
+命中替换步骤后，如果检查失败，`report` 和 `withhold_result` 都向模型返回 `AW result withheld`。
+工具已经执行，模型可以继续调用下一个工具。检查成功且只返回观测时保留原结果。
+未命中的结果超过 1 MiB 事件上限时，AW 不会仅因该上限暂扣结果。Gateway 仍需先完成绑定才能确定适用步骤。
+
+应用自行启动 Gateway 时，SDK 自动添加的前置观察只记录元数据，允许原生中间件改写参数。
+本轮已知策略下，结果检查失联只影响命中的工具。原生任务退出后，Gateway 先移除本轮映射，
+再释放独立的 Scope。释放未确认时，旧 Scope 不能授权新调用。SDK 按原身份重试释放。
+原生 Gateway 桥接可在下一轮收尾时重试上一份工作目录回执。根实例释放时清理其余子 Scope。
+原生注册命令未能启动时，下一轮可重新尝试。命令启动后若未收到回执，注册状态无法确认。
+该原生插件没有独立的重新挂接接口，需核对注册状态并重启 Gateway 以重新挂接。
+SDK worker 可按 PID 重新挂接。
+若 Hermes 将多个连接器结果收进同一个 `tool_call`，该历史条目缺少独立工具身份，严格策略会暂扣整个聚合结果。
 
 AW 事件期限与 Hermes 回调期限共同生效。原生命令期限及清理余量超过
 `plugins.hook_callback_timeout` 时，启动会拒绝该配置。自动补入的纯观测回调与配置中的
@@ -321,6 +340,15 @@ python src/aw/crates/aw-cli/tests/fixtures/hermes/native_contract.py \
   --plugin /absolute/anolisa/src/aw/crates/aw-adapter/native/hermes
 ```
 
+SDK 原生验收覆盖服务启动前的 Gateway 引导、首个工具等待超时、PID 挂接、结果替换和 Provider 故障。使用 Gateway venv 的 Python、可导入的匹配版本 AW SDK，以及通过权限检查的冻结源码树执行。
+
+```bash
+cd /absolute/anolisa/src/aw
+PYTHONPATH=/opt/hermes-agent PYTHONDONTWRITEBYTECODE=1 /opt/hermes-venv/bin/python \
+  crates/aw-cli/tests/fixtures/hermes/gateway_live.py --sdk \
+  --aw "$PWD/target/debug/aw" --hermes /opt/hermes-agent/hermes --output /tmp/hermes-sdk-results
+```
+
 `live_cli.py` 使用确定性的本地 OpenAI 兼容服务、真实 AW daemon 与示例
 Provider，运行官方 `chat --oneshot`。测试使用固定的 Hermes Python 环境，并以
 `--source` 指定该源码目录，检查允许、阻断和空策略是否被采用、原生 dotenv 的
@@ -339,7 +367,7 @@ before/after 命令、profile 与原生 YAML 值保留、回调环境、实例�
 
 ## 回退
 
-先停止会话与配置写入者，再恢复 `aw install` 返回的文件。检查并合并
+先停止会话与配置写入者，再恢复 `aw connect` 返回的文件。检查并合并
 `displaced` 中的并发或迟到修改；`backup` 保存最初的原始字节。将选定文件
 恢复到同一 profile 的 `config.yaml`，删除 AW 创建的 `plugins/aw-native-hooks`
 和 `.aw-install.lock`。两个恢复文件按用户的保留策略处理。普通 Hermes 启动也可以

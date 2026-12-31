@@ -161,6 +161,33 @@ fn mkdir_idempotent() {
 }
 
 #[test]
+fn mkdir_symlink_failure_is_audited() {
+    let (_t, svc) = setup();
+    let outside = tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), svc.mount.root.join("link")).unwrap();
+
+    let err = svc.mkdir("link/sub").unwrap_err();
+
+    assert!(
+        matches!(err, MemoryError::PathOutsideMount(_)),
+        "expected path-outside error, got {err:?}"
+    );
+    let entries: Vec<serde_json::Value> = svc
+        .session
+        .as_ref()
+        .unwrap()
+        .read_log()
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .filter(|entry: &serde_json::Value| entry["tool"] == "mem_mkdir")
+        .collect();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["ok"], false);
+    assert_eq!(entries[0]["path"], "link/sub");
+}
+
+#[test]
 fn remove_file_then_dir() {
     let (_t, svc) = setup();
     svc.write("d/x.md", "x", false).unwrap();
@@ -221,6 +248,97 @@ fn list_hides_meta_dir() {
         )
         .unwrap();
     assert!(!entries.iter().any(|e| e.path.starts_with(".anolisa")));
+}
+
+#[test]
+fn list_and_grep_hide_reserved_git_internals_but_keep_github() {
+    let tmp = tempdir().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.global.user_id = "tester".into();
+    cfg.memory.profile = Profile::Advanced;
+    cfg.memory.paths.base_dir = tmp.path().to_string_lossy().into();
+    cfg.memory.mount.strategy = agent_memory::mount::MountStrategyKind::Userland;
+    cfg.memory.git.enabled = true;
+    cfg.memory.git.auto_commit = true;
+    let svc = MemoryService::new(cfg).unwrap();
+
+    svc.write("notes/alpha.md", "ordinary note", false).unwrap();
+    svc.write(".github/workflow.md", "github marker ref: ok", false)
+        .unwrap();
+    std::fs::write(svc.mount.root.join(".gitattributes"), "* text=auto\n").unwrap();
+    assert!(svc.mount.root.join(".git/HEAD").is_file());
+    assert!(svc.mount.root.join(".gitignore").is_file());
+
+    let flat = svc.list("", ListOptions::default()).unwrap();
+    assert!(
+        !flat.iter().any(|e| {
+            e.path.starts_with(".anolisa")
+                || e.path == ".git"
+                || e.path.starts_with(".git/")
+                || e.path == ".gitignore"
+                || e.path == ".gitattributes"
+        }),
+        "unexpected reserved entry in flat list: {flat:?}"
+    );
+    assert!(flat.iter().any(|e| e.path == ".github"));
+
+    let recursive = svc
+        .list(
+            "",
+            ListOptions {
+                recursive: true,
+                glob: None,
+            },
+        )
+        .unwrap();
+    assert!(
+        !recursive.iter().any(|e| {
+            e.path.starts_with(".anolisa")
+                || e.path == ".git"
+                || e.path.starts_with(".git/")
+                || e.path == ".gitignore"
+                || e.path == ".gitattributes"
+        }),
+        "unexpected reserved entry in recursive list: {recursive:?}"
+    );
+    assert!(recursive.iter().any(|e| e.path == ".github/workflow.md"));
+
+    let ref_hits = svc.grep("ref:", GrepOptions::default()).unwrap();
+    assert!(
+        !ref_hits.iter().any(|h| h.path.starts_with(".git/")
+            || h.path == ".gitignore"
+            || h.path == ".gitattributes"),
+        "grep leaked .git internals: {ref_hits:?}"
+    );
+    assert!(ref_hits.iter().any(|h| h.path == ".github/workflow.md"));
+
+    let gitignore_hits = svc.grep("text=auto", GrepOptions::default()).unwrap();
+    assert!(
+        gitignore_hits.is_empty(),
+        "grep leaked .gitattributes: {gitignore_hits:?}"
+    );
+
+    let dotgit_list = svc
+        .list(
+            ".git",
+            ListOptions {
+                recursive: true,
+                glob: None,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(dotgit_list, MemoryError::TargetIsReserved(_)));
+
+    let dotgit_grep = svc
+        .grep(
+            "ref:",
+            GrepOptions {
+                dir: ".git".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(dotgit_grep, MemoryError::TargetIsReserved(_)));
 }
 
 /// A `tracing_subscriber` writer that captures formatted output into a
@@ -308,6 +426,59 @@ fn list_caps_entries_at_max() {
     );
 }
 
+#[test]
+fn list_warns_only_when_matching_entries_exceed_cap() {
+    for glob in [None, Some("**/*.md".to_string())] {
+        let (tmp, svc) = setup();
+        let bulk = tmp.path().join("user-tester/bulk");
+        std::fs::create_dir_all(&bulk).unwrap();
+        for i in 0..4999 {
+            std::fs::File::create(bulk.join(format!("f{i:05}.md"))).unwrap();
+        }
+        if glob.is_some() {
+            // Extra filesystem entries do not imply extra matching results.
+            std::fs::File::create(bulk.join("ignored.txt")).unwrap();
+        }
+
+        for count in 4999..=5001 {
+            if count > 4999 {
+                std::fs::File::create(bulk.join(format!("f{:05}.md", count - 1))).unwrap();
+            }
+            for recursive in [false, true] {
+                let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                let sink = captured.clone();
+                let guard = tracing_subscriber::fmt()
+                    .with_writer(move || CaptureWriter(sink.clone()))
+                    .with_ansi(false)
+                    .set_default();
+                let entries = svc
+                    .list(
+                        "bulk",
+                        ListOptions {
+                            recursive,
+                            glob: glob.clone(),
+                        },
+                    )
+                    .unwrap();
+                drop(guard);
+
+                assert_eq!(entries.len(), count.min(5000));
+                assert!(entries.iter().all(|entry| entry.path.ends_with(".md")));
+                let logged =
+                    String::from_utf8(std::mem::take(&mut *captured.lock().unwrap())).unwrap();
+                assert_eq!(
+                    logged.contains("listing truncated"),
+                    count > 5000,
+                    "count={count}, recursive={recursive}, glob={glob:?}: {logged}"
+                );
+                if count > 5000 {
+                    assert!(logged.contains("under 'bulk'"), "{logged}");
+                }
+            }
+        }
+    }
+}
+
 // ---------- mem_grep ----------
 
 #[test]
@@ -327,6 +498,53 @@ fn grep_finds_matches_with_line_numbers() {
     assert_eq!(hits[0].path, "notes/a.md");
     assert_eq!(hits[0].line, 2);
     assert!(hits[0].text.contains("hello"));
+}
+
+#[test]
+fn grep_skips_invalid_utf8_lines_and_keeps_physical_line_numbers() {
+    let (_t, svc) = setup();
+    let notes = svc.mount.root.join("notes");
+    std::fs::create_dir_all(&notes).unwrap();
+    let cases = [
+        (
+            b"alpha first\n\xff\xfe alpha bad\nomega last\n".as_slice(),
+            vec![(1, "alpha first"), (3, "omega last")],
+        ),
+        (
+            b"\xff alpha bad\r\n\xfe omega bad\r\n\r\nalpha first\r\nomega last".as_slice(),
+            vec![(4, "alpha first"), (5, "omega last")],
+        ),
+        (
+            b"alpha first\n\xe4\xb8".as_slice(),
+            vec![(1, "alpha first")],
+        ),
+        (b"\xff alpha bad\n\xfe omega bad".as_slice(), vec![]),
+        (
+            "alpha 中文\n\nomega 最后".as_bytes(),
+            vec![(1, "alpha 中文"), (3, "omega 最后")],
+        ),
+    ];
+
+    for (content, expected) in cases {
+        std::fs::write(notes.join("mixed.md"), content).unwrap();
+        let hits = svc
+            .grep(
+                "alpha|omega",
+                GrepOptions {
+                    dir: "notes".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        for hit in &hits {
+            assert_eq!(hit.path, "notes/mixed.md");
+        }
+        let actual: Vec<_> = hits
+            .iter()
+            .map(|hit| (hit.line, hit.text.as_str()))
+            .collect();
+        assert_eq!(actual, expected, "input: {content:?}");
+    }
 }
 
 #[test]

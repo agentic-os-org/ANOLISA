@@ -208,3 +208,54 @@ impl WaitingText {
         }
     }
 }
+
+/// Reviewed activation guidance (guide + console link) shared by the ECS
+/// waiting-activation panel and the non-ECS OAuth not-activated guidance, so
+/// both reuse one audited copy and one activation entry.
+pub(crate) fn activation_guidance(language: Language) -> String {
+    let text = WaitingText::new(language);
+    let account = match language {
+        Language::ZhCn => "请使用当前阿里云登录账号，开通操作系统控制台或完成服务关联角色授权。",
+        Language::EnUs => {
+            "Use the Alibaba Cloud account you signed in with to activate OS Console or authorize its service-linked role."
+        }
+    };
+    format!("{account}\n{}", text.console_link)
+}
+
+pub(crate) fn activation_wait_guidance(language: Language) -> String {
+    let account = match language {
+        Language::ZhCn => "请使用模型接入所属账号开通或授权：ECS 使用实例所属账号；非 ECS 使用浏览器授权账号。",
+        Language::EnUs => "Activate or authorize the model access account: the account that owns the ECS instance, or the browser-authorized account for non-ECS login.",
+    };
+    format!("{account}\n{}", WaitingText::new(language).console_link)
+}
+
+#[cfg(test)]
+library_tests! {
+mod oauth_guidance_tests {
+    use super::*;
+
+    #[test]
+    fn non_ecs_guidance_names_the_oauth_account_not_an_ecs_owner() {
+        for language in [Language::ZhCn, Language::EnUs] {
+            let guidance = activation_guidance(language);
+            assert!(!guidance.contains("ECS"), "{guidance}");
+            assert!(guidance.contains(CONSOLE_URL), "{guidance}");
+            assert!(guidance.contains("阿里云登录账号") || guidance.contains("signed in"));
+        }
+    }
+
+    #[test]
+    fn ecs_activation_copy_keeps_its_existing_owner_guidance() {
+        assert_eq!(
+            WaitingText::new(Language::ZhCn).guide,
+            "请使用当前 ECS 所属账号，开通操作系统控制台。"
+        );
+        assert_eq!(
+            WaitingText::new(Language::EnUs).guide,
+            "Activate OS Console with the account owning this ECS."
+        );
+    }
+}
+}

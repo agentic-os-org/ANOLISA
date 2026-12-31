@@ -23,14 +23,14 @@ pub(crate) struct HermesSession {
     pub(crate) cwd: Option<String>,
     pub(crate) started_at: f64,
     pub(crate) ended_at: Option<f64>,
-    pub(crate) input_tokens: i64,
-    pub(crate) output_tokens: i64,
-    pub(crate) cache_read_tokens: i64,
-    pub(crate) cache_write_tokens: i64,
-    pub(crate) reasoning_tokens: i64,
+    pub(crate) input_tokens: Option<i64>,
+    pub(crate) output_tokens: Option<i64>,
+    pub(crate) cache_read_tokens: Option<i64>,
+    pub(crate) cache_write_tokens: Option<i64>,
+    pub(crate) reasoning_tokens: Option<i64>,
     pub(crate) estimated_cost_usd: Option<f64>,
     pub(crate) actual_cost_usd: Option<f64>,
-    pub(crate) api_call_count: i64,
+    pub(crate) api_call_count: Option<i64>,
 }
 
 #[derive(Debug)]
@@ -41,7 +41,7 @@ pub(crate) struct HermesMessage {
     pub(crate) tool_call_id: Option<String>,
     pub(crate) tool_calls: Option<String>,
     pub(crate) tool_name: Option<String>,
-    pub(crate) timestamp: f64,
+    pub(crate) timestamp: Option<f64>,
     pub(crate) finish_reason: Option<String>,
     pub(crate) reasoning: Option<String>,
     pub(crate) reasoning_content: Option<String>,
@@ -95,10 +95,10 @@ pub(crate) fn convert_session(
         "hermes_session_id".into(),
         Value::String(session.id.clone()),
     );
-    if let Some(parent) = &session.parent_session_id {
+    if let Some(parent) = parent_session_id(session) {
         trajectory_extra.insert(
             "hermes_parent_session_id".into(),
-            Value::String(parent.clone()),
+            Value::String(parent.to_string()),
         );
         trajectory_extra.insert(
             "parent_session_id".into(),
@@ -145,7 +145,7 @@ fn message_step(
         step_id,
         source,
         message: content_text(message.content.as_deref()),
-        timestamp: format_timestamp(message.timestamp),
+        timestamp: message.timestamp.and_then(format_timestamp),
         model_name: None,
         reasoning_effort: None,
         reasoning_content: message
@@ -158,6 +158,7 @@ fn message_step(
         extra: Some(extra),
         llm_call_count: (message.role == "assistant").then_some(1),
         is_copied_context: None,
+        message_is_content_parts: false,
     }
 }
 
@@ -236,7 +237,7 @@ fn attach_tool_result(
                 call.tool_call_id = id;
             }
             result.source_call_id = Some(call.tool_call_id.clone());
-            if let Some(timestamp) = format_timestamp(message.timestamp) {
+            if let Some(timestamp) = message.timestamp.and_then(format_timestamp) {
                 call.extra
                     .get_or_insert_with(HashMap::new)
                     .insert("result_timestamp".into(), Value::String(timestamp));
@@ -255,7 +256,7 @@ fn attach_tool_result(
         step_id: steps.len() + 1,
         source: StepSource::Agent,
         message: String::new(),
-        timestamp: format_timestamp(message.timestamp),
+        timestamp: message.timestamp.and_then(format_timestamp),
         model_name: None,
         reasoning_effort: None,
         reasoning_content: None,
@@ -267,6 +268,7 @@ fn attach_tool_result(
         extra: None,
         llm_call_count: None,
         is_copied_context: None,
+        message_is_content_parts: false,
     });
 }
 
@@ -346,22 +348,23 @@ fn content_text(raw: Option<&str>) -> String {
 
 fn final_metrics(session: &HermesSession, total_steps: usize) -> FinalMetrics {
     let mut extra = HashMap::new();
-    extra.insert("api_call_count".into(), Value::from(session.api_call_count));
-    extra.insert(
-        "cache_write_tokens".into(),
-        Value::from(session.cache_write_tokens),
-    );
-    extra.insert(
-        "reasoning_tokens".into(),
-        Value::from(session.reasoning_tokens),
-    );
+    for (name, value) in [
+        ("api_call_count", session.api_call_count),
+        ("cache_write_tokens", session.cache_write_tokens),
+        ("reasoning_tokens", session.reasoning_tokens),
+    ] {
+        if let Some(value) = value {
+            extra.insert(name.into(), Value::from(value));
+        }
+    }
+    let tokens = |value: Option<i64>| value.and_then(|n| u64::try_from(n).ok());
     FinalMetrics {
-        total_prompt_tokens: u64::try_from(session.input_tokens).ok(),
-        total_completion_tokens: u64::try_from(session.output_tokens).ok(),
-        total_cached_tokens: u64::try_from(session.cache_read_tokens).ok(),
+        total_prompt_tokens: tokens(session.input_tokens),
+        total_completion_tokens: tokens(session.output_tokens),
+        total_cached_tokens: tokens(session.cache_read_tokens),
         total_cost_usd: session.actual_cost_usd.or(session.estimated_cost_usd),
         total_steps: Some(total_steps),
-        extra: Some(extra),
+        extra: (!extra.is_empty()).then_some(extra),
     }
 }
 
@@ -387,12 +390,30 @@ pub(crate) fn timestamp_ns(timestamp: f64) -> i64 {
     }
 }
 
+fn parent_session_id(session: &HermesSession) -> Option<&str> {
+    session
+        .parent_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+}
+
+pub(crate) fn is_subagent(session: &HermesSession) -> bool {
+    parent_session_id(session).is_some()
+}
+
 pub(crate) fn source_fingerprint(
     schema_version: Option<i64>,
     session: &HermesSession,
     messages: &[HermesMessage],
 ) -> i64 {
     let mut hasher = DefaultHasher::new();
+    // Domain tag child sessions so legacy unchanged rows stored with
+    // `is_subagent = 0` invalidate their scan state while main sessions keep
+    // identical fingerprints.
+    if is_subagent(session) {
+        "hermes-subagent-v1".hash(&mut hasher);
+    }
     schema_version.hash(&mut hasher);
     session.id.hash(&mut hasher);
     session.source.hash(&mut hasher);
@@ -400,12 +421,21 @@ pub(crate) fn source_fingerprint(
     session.parent_session_id.hash(&mut hasher);
     session.cwd.hash(&mut hasher);
     session.started_at.to_bits().hash(&mut hasher);
-    session.input_tokens.hash(&mut hasher);
-    session.output_tokens.hash(&mut hasher);
-    session.cache_read_tokens.hash(&mut hasher);
-    session.cache_write_tokens.hash(&mut hasher);
-    session.reasoning_tokens.hash(&mut hasher);
-    session.api_call_count.hash(&mut hasher);
+    let counters = [
+        session.input_tokens,
+        session.output_tokens,
+        session.cache_read_tokens,
+        session.cache_write_tokens,
+        session.reasoning_tokens,
+        session.api_call_count,
+    ];
+    // Keep existing scan fingerprints for fully populated sessions, including evicted ones.
+    if counters.iter().any(Option::is_none) {
+        counters.map(|counter| counter.is_some()).hash(&mut hasher);
+    }
+    for counter in counters.into_iter().flatten() {
+        counter.hash(&mut hasher);
+    }
     session
         .estimated_cost_usd
         .map(f64::to_bits)
@@ -419,7 +449,7 @@ pub(crate) fn source_fingerprint(
         message.tool_call_id.hash(&mut hasher);
         message.tool_calls.hash(&mut hasher);
         message.tool_name.hash(&mut hasher);
-        message.timestamp.to_bits().hash(&mut hasher);
+        message.timestamp.map(f64::to_bits).hash(&mut hasher);
         message.finish_reason.hash(&mut hasher);
         message.reasoning.hash(&mut hasher);
         message.reasoning_content.hash(&mut hasher);

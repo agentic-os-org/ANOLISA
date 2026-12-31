@@ -247,6 +247,7 @@ pub(crate) struct Candidate<'a> {
     pub span: Span,
     pub bytes: Range<usize>,
     pub metadata: BTreeMap<String, serde_json::Value>,
+    pub full_mask: Option<&'static str>,
 }
 
 impl Candidate<'_> {
@@ -255,6 +256,12 @@ impl Candidate<'_> {
         self.span
             .cmp(&other.span)
             .then(self.kind.cmp(other.kind))
+            .then_with(|| {
+                other
+                    .metadata
+                    .contains_key("provider")
+                    .cmp(&self.metadata.contains_key("provider"))
+            })
             .then((self.severity != Severity::Deny).cmp(&(other.severity != Severity::Deny)))
             .then_with(|| other.confidence.total_cmp(&self.confidence))
     }

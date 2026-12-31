@@ -38,5 +38,41 @@
     },
     "canonical": "{\"10\":\"ten\",\"2\":\"two\",\"a\":\"after\"}",
     "digest": "cd3d25c4dba69ed0aa625ac5de7fdf9cc282263404a8972baf5be44a923410e4"
+  },
+  {
+    "input": {
+      "version": "aw-instrumentation-profile/v1alpha1",
+      "id": "release-keys",
+      "origin": "builtin",
+      "runtime": "js",
+      "package": {
+        "name": "demo",
+        "versions": ">=1"
+      },
+      "targets": [
+        {
+          "id": "run",
+          "module": "demo",
+          "qualname": "run",
+          "call": "sync",
+          "hooks": {
+            "session.start": {
+              "mode": "observe",
+              "effects": [
+                "observe"
+              ],
+              "failure_actions": []
+            }
+          },
+          "fields": {},
+          "code_sha256": {
+            "2": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "10": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        }
+      ]
+    },
+    "canonical": "{\"id\":\"release-keys\",\"origin\":\"builtin\",\"package\":{\"name\":\"demo\",\"versions\":\">=1\"},\"runtime\":\"js\",\"targets\":[{\"call\":\"sync\",\"code_sha256\":{\"10\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"2\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"},\"fields\":{},\"hooks\":{\"session.start\":{\"effects\":[\"observe\"],\"failure_actions\":[],\"mode\":\"observe\"}},\"id\":\"run\",\"module\":\"demo\",\"qualname\":\"run\"}],\"version\":\"aw-instrumentation-profile/v1alpha1\"}",
+    "digest": "1ed5cbd8fb8901d7259286f0f0e9899d929b481eecb637edcae988b44cb828f3"
   }
 ]

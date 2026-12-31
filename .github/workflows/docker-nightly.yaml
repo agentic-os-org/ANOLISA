@@ -34,7 +34,7 @@ jobs:
     outputs:
       cosh-version: ${{ steps.cosh.outputs.version }}
       skill-version: ${{ steps.skill.outputs.version }}
-      sec-core-ref: ${{ steps.detect-sec-core.outputs.ref }}
+      sec-core-commit: ${{ steps.detect-sec-core.outputs.commit }}
       sec-core-version: ${{ steps.sec-core.outputs.version }}
       sight-version: ${{ steps.sight.outputs.version }}
       tokenless-version: ${{ steps.tokenless.outputs.version }}
@@ -66,28 +66,26 @@ jobs:
         id: detect-sec-core
         shell: bash
         run: |
-          # Support both release/sec-core/v* and release/agent-sec-core/v*
-          BRANCH=$(
-            git branch -r --list 'origin/release/sec-core/v*' \
-                         --list 'origin/release/agent-sec-core/v*' \
-              | sort -V | tail -1 | tr -d ' '
-          )
+          set -euo pipefail
+          # Compare the version field across both release branch prefixes.
+          BRANCH=$(git for-each-ref --format='%(refname)' \
+            'refs/remotes/origin/release/sec-core/v*' 'refs/remotes/origin/release/agent-sec-core/v*' \
+            | sort -t/ -k6,6V | tail -1)
           if [ -n "$BRANCH" ]; then
-            REF="${BRANCH#origin/}"
-            echo "ref=${REF}" >> $GITHUB_OUTPUT
-            echo "Found sec-core release branch: ${REF}"
+            COMMIT=$(git rev-parse --verify "$BRANCH^{commit}")
+            echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+            echo "Found sec-core release branch: $BRANCH ($COMMIT)"
           else
             echo "::warning::No release/(agent-)sec-core/v* branch found, skipping sec-core"
-            echo "ref=" >> $GITHUB_OUTPUT
           fi
 
       - name: "Version: agent-sec-core"
         id: sec-core
-        if: steps.detect-sec-core.outputs.ref != ''
+        if: steps.detect-sec-core.outputs.commit != ''
         uses: ./.github/actions/calculate-version
         with:
           tag-match: "sec-core/v*"
-          ref: ${{ steps.detect-sec-core.outputs.ref }}
+          ref: ${{ steps.detect-sec-core.outputs.commit }}
 
       - name: "Version: image (os-release)"
         id: image
@@ -319,24 +317,52 @@ jobs:
     name: "Package: agent-sec-core"
     runs-on: anolisa-k8s-amd-nightly
     needs: versions
-    if: needs.versions.outputs.sec-core-ref != ''
+    if: needs.versions.outputs.sec-core-commit != ''
+    outputs:
+      spec: ${{ steps.release.outputs.spec }}
+      version: ${{ steps.release.outputs.version }}
+      release-suffix: ${{ steps.release.outputs.release-suffix }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          ref: ${{ needs.versions.outputs.sec-core-commit }}
+          path: sec-core-release
+          sparse-checkout: src/agent-sec-core
+          persist-credentials: false
 
-      - name: Overlay sec-core from release branch
+      - name: Select the release RPM template and version
+        id: release
+        working-directory: sec-core-release/src/agent-sec-core
+        env:
+          VERSION: ${{ needs.versions.outputs.sec-core-version }}
         run: |
-          REF="${{ needs.versions.outputs.sec-core-ref }}"
-          echo "Overlaying src/agent-sec-core/ from branch: ${REF}"
-          git fetch origin "$REF"
-          git checkout FETCH_HEAD -- src/agent-sec-core/
+          set -euo pipefail
+          # Older branches also ship an offline-only V2 template.
+          spec=agent-sec-core.spec.in
+          for candidate in packaging/rpm/agent-sec-core.spec.v2.in agent-sec-core.spec.v2.in; do
+            if [[ -f "$candidate" ]] && grep -q '^%bcond_with nightly_online' "$candidate"; then
+              spec=$candidate
+              break
+            fi
+          done
+          [[ -f "$spec" ]] || { echo "::error::Missing sec-core RPM template $spec"; exit 1; }
+          echo "spec=$spec" >> "$GITHUB_OUTPUT"
+
+          # The installed contract must match RPM Version. Keep the nightly
+          # identifier in Release so builds after the tag remain distinct.
+          base=${VERSION%%~nightly.*}
+          suffix=${VERSION#"$base"}
+          echo "version=$base" >> "$GITHUB_OUTPUT"
+          echo "release-suffix=$suffix" >> "$GITHUB_OUTPUT"
 
       - uses: ./.github/actions/package-source
         with:
           component: agent-sec-core
-          version: ${{ needs.versions.outputs.sec-core-version }}
-          artifact-suffix: ".nightly"
+          sec-core-source-root: sec-core-release
+          sec-core-spec: ${{ steps.release.outputs.spec }}
+          version: ${{ steps.release.outputs.version }}
+          artifact-suffix: "${{ steps.release.outputs.release-suffix }}.nightly"
           retention-days: "7"
           skill-sign-private-key: ${{ secrets.SKILL_SIGN_PRIVATE_KEY }}
           skill-sign-public-key: ${{ vars.SKILL_SIGN_PUBLIC_KEY }}
@@ -387,14 +413,16 @@ jobs:
   rpm-sec-core:
     name: "RPM: agent-sec-core (${{ matrix.arch }})"
     needs: [versions, package-sec-core]
-    if: needs.versions.outputs.sec-core-ref != ''
+    if: needs.versions.outputs.sec-core-commit != ''
     strategy:
       matrix:
         arch: [amd64, arm64]
     uses: ./.github/workflows/_rpm-build.yaml
     with:
       component: agent-sec-core
-      version: ${{ needs.versions.outputs.sec-core-version }}
+      version: ${{ needs.package-sec-core.outputs.version }}
+      sec-core-spec: ${{ needs.package-sec-core.outputs.spec }}
+      sec-core-release-suffix: ${{ needs.package-sec-core.outputs.release-suffix }}
       arch: ${{ matrix.arch }}
       source-artifact: "agent-sec-core-${{ needs.versions.outputs.sec-core-version }}.nightly"
       sec-core-nightly-online: true

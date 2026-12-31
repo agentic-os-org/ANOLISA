@@ -1,12 +1,18 @@
 use aw_provider::{Error, Protocol, Reply, MAX_DEPTH, MAX_MESSAGE_BYTES, VERSION};
 use serde_json::{json, Value};
 
-fn bytes(value: &Value) -> Vec<u8> {
-    serde_json::to_vec(value).unwrap()
-}
+#[path = "support/wire.rs"]
+mod wire;
+use wire::{bytes, describe, invocation_reply, outcome};
 
 fn request(method: &str) -> Value {
     json!({"api_version": VERSION, "method": method, "request_id": "request-1"})
+}
+
+fn validation_request(config: Value) -> Value {
+    let mut value = request("validate_config");
+    value["config"] = config;
+    value
 }
 
 fn response() -> Value {
@@ -31,12 +37,17 @@ fn invoke(event: &str, effects: Value) -> Value {
     value
 }
 
+fn hook_request() -> Value {
+    let mut value = invoke("tool.before", json!(["block"]));
+    value["operation"] = json!("invoke");
+    value["config"] = json!({});
+    value
+}
+
 #[test]
 fn methods_keep_description_private_config_and_candidate_effects_distinct() {
     let protocol = Protocol::new().unwrap();
-    let describe = protocol
-        .parse_request(&bytes(&request("describe")))
-        .unwrap();
+    let describe = describe(&protocol, "request-1");
     let mut reply = response();
     reply["operations"] = json!([{
         "name": "check", "events": ["tool.before", "tool.after"],
@@ -46,8 +57,7 @@ fn methods_keep_description_private_config_and_candidate_effects_distinct() {
         protocol.check_response(&describe, &bytes(&reply)),
         Ok(Reply::Description(_))
     ));
-    let mut validation = request("validate_config");
-    validation["config"] = json!({"阈值": 1.25, "<<": "ordinary JSON key"});
+    let validation = validation_request(json!({"阈值": 1.25, "<<": "ordinary JSON key"}));
     let validation = protocol.parse_request(&bytes(&validation)).unwrap();
     let Reply::Configuration(checked) = protocol
         .check_response(&validation, &bytes(&response()))
@@ -59,28 +69,19 @@ fn methods_keep_description_private_config_and_candidate_effects_distinct() {
     let invoke = protocol
         .bind_invocation(invoke("tool.before", json!(["observe", "block"])))
         .unwrap();
-    let mut reply = response();
-    reply["input_digest"] = invoke.as_value()["input_digest"].clone();
-    reply["effects"] = json!([{"type": "block", "reason_code": "policy_match"}]);
-    let Reply::Invocation(outcome) = protocol.check_response(&invoke, &bytes(&reply)).unwrap()
-    else {
-        panic!("expected candidate effects")
-    };
-    assert!(outcome.requests_block());
+    let mut reply = invocation_reply(
+        &invoke,
+        json!([{"type": "block", "reason_code": "policy_match"}]),
+    );
+    assert!(outcome(&protocol, &invoke, &reply).requests_block());
     reply["effects"] = json!([]);
-    let Reply::Invocation(outcome) = protocol.check_response(&invoke, &bytes(&reply)).unwrap()
-    else {
-        panic!("expected neutral candidate")
-    };
-    assert!(!outcome.requests_block());
+    assert!(!outcome(&protocol, &invoke, &reply).requests_block());
 }
 
 #[test]
 fn response_identity_method_and_status_cannot_be_mixed() {
     let protocol = Protocol::new().unwrap();
-    let describe = protocol
-        .parse_request(&bytes(&request("describe")))
-        .unwrap();
+    let describe = describe(&protocol, "request-1");
     for change in [
         json!({"request_id": "other"}),
         json!({"api_version": "aw-provider/v2"}),
@@ -100,8 +101,7 @@ fn response_identity_method_and_status_cannot_be_mixed() {
     assert!(protocol
         .check_response(&describe, &bytes(&response()))
         .is_err());
-    let mut validation = request("validate_config");
-    validation["config"] = json!({});
+    let validation = validation_request(json!({}));
     let validation = protocol.parse_request(&bytes(&validation)).unwrap();
     let mut wrong = response();
     wrong["effects"] = json!([]);
@@ -114,9 +114,7 @@ fn response_identity_method_and_status_cannot_be_mixed() {
 #[test]
 fn provider_errors_are_not_blocks_and_do_not_leak_diagnostics() {
     let protocol = Protocol::new().unwrap();
-    let describe = protocol
-        .parse_request(&bytes(&request("describe")))
-        .unwrap();
+    let describe = describe(&protocol, "request-1");
     let reply = json!({"api_version":VERSION,"request_id":"request-1",
                        "status":"error","error_code":"private_rule_failure"});
     let error = match protocol.check_response(&describe, &bytes(&reply)) {
@@ -138,9 +136,7 @@ fn provider_errors_are_not_blocks_and_do_not_leak_diagnostics() {
 #[test]
 fn descriptions_reject_ambiguous_or_unknown_capabilities() {
     let protocol = Protocol::new().unwrap();
-    let describe = protocol
-        .parse_request(&bytes(&request("describe")))
-        .unwrap();
+    let describe = describe(&protocol, "request-1");
     let op = json!({"name":"check","events":["tool.before"],"effects":["observe"]});
     for operations in [
         json!([]),
@@ -206,9 +202,7 @@ fn invocation_binds_config_event_budget_and_identity_without_canonical_coercion(
 #[test]
 fn hook_binding_preserves_event_limits_without_relaxing_provider_wire_limits() {
     let protocol = Protocol::new().unwrap();
-    let mut value = invoke("tool.before", json!(["block"]));
-    value["operation"] = json!("invoke");
-    value["config"] = json!({});
+    let mut value = hook_request();
     value["event"]["tool"]["input"] = json!("");
     let overhead = bytes(&value["event"]).len();
     value["event"]["tool"]["input"] = json!("I".repeat(MAX_MESSAGE_BYTES - overhead));
@@ -216,13 +210,8 @@ fn hook_binding_preserves_event_limits_without_relaxing_provider_wire_limits() {
     assert!(protocol.bind_invocation(value.clone()).is_err());
     let hook = protocol.bind_hook_invocation(value.clone()).unwrap();
     assert!(protocol.parse_request(&bytes(hook.as_value())).is_err());
-    let mut reply = response();
-    reply["input_digest"] = hook.as_value()["input_digest"].clone();
-    reply["effects"] = json!([{"type":"block"}]);
-    assert!(matches!(
-        protocol.check_response(&hook, &bytes(&reply)),
-        Ok(Reply::Invocation(_))
-    ));
+    let reply = invocation_reply(&hook, json!([{"type":"block"}]));
+    outcome(&protocol, &hook, &reply);
     value["event"]["tool"]["input"] = json!("I".repeat(MAX_MESSAGE_BYTES - overhead + 1));
     assert!(protocol.bind_hook_invocation(value.clone()).is_err());
     let mut nested = json!("leaf");
@@ -240,9 +229,7 @@ fn hook_binding_preserves_event_limits_without_relaxing_provider_wire_limits() {
 #[test]
 fn hook_binding_keeps_request_shape_and_capability_validation() {
     let protocol = Protocol::new().unwrap();
-    let mut value = invoke("tool.before", json!(["block"]));
-    value["operation"] = json!("invoke");
-    value["config"] = json!({});
+    let mut value = hook_request();
     let hook = protocol.bind_hook_invocation(value.clone()).unwrap();
     let provider = protocol.bind_invocation(value.clone()).unwrap();
     assert_eq!(
@@ -256,7 +243,7 @@ fn hook_binding_keeps_request_shape_and_capability_validation() {
         ("/request_id", json!("R".repeat(129))),
         ("/config_revision", json!("invalid")),
         ("/budget_ms", json!(0)),
-        ("/allowed_effects", json!(["ask"])),
+        ("/allowed_effects", json!(["replace_result"])),
         ("/event/tool/result", json!({"unexpected":true})),
     ] {
         let mut invalid = value.clone();
@@ -297,8 +284,8 @@ fn responses_cannot_escalate_effects_or_change_request_binding() {
     let request = protocol
         .bind_invocation(invoke("tool.before", json!(["observe"])))
         .unwrap();
-    let mut reply = response();
-    reply["input_digest"] = request.as_value()["input_digest"].clone();
+    let mut reply = invocation_reply(&request, json!([]));
+    assert!(protocol.check_response(&request, &bytes(&reply)).is_ok());
     for effects in [
         json!([{"type":"block"}]),
         json!([{"type":"ask"}]),
@@ -314,8 +301,8 @@ fn responses_cannot_escalate_effects_or_change_request_binding() {
     reply["input_digest"] = json!(format!("sha256:{}", "0".repeat(64)));
     assert!(protocol.check_response(&request, &bytes(&reply)).is_err());
     for (event, effect) in [
-        ("tool.before", "ask"),
-        ("tool.before", "replace_input"),
+        ("tool.after", "ask"),
+        ("input.submit", "replace_input"),
         ("tool.after", "block"),
         ("tool.before", "replace_result"),
     ] {
@@ -354,12 +341,9 @@ fn parser_rejects_duplicate_keys_trailing_documents_and_resource_overflow() {
     for _ in 0..MAX_DEPTH + 1 {
         nested = json!([nested]);
     }
-    let mut validation = request("validate_config");
-    validation["config"] = json!({"nested":nested});
+    let validation = validation_request(json!({"nested":nested}));
     assert!(protocol.parse_request(&bytes(&validation)).is_err());
-    let describe = protocol
-        .parse_request(&bytes(&request("describe")))
-        .unwrap();
+    let describe = describe(&protocol, "request-1");
     let duplicate = format!(
         r#"{{"api_version":"{VERSION}","request_id":"r","request_id":"request-1","status":"error","error_code":"no"}}"#
     );
@@ -382,6 +366,29 @@ fn protocol_event_vocabulary_matches_configuration() {
     assert_eq!(events.len(), 16);
     assert_eq!(declared.len(), events.len());
     assert!(events.keys().all(|event| declared.contains(&json!(event))));
+}
+
+#[test]
+fn malformed_number_tokens_report_json_syntax_errors() {
+    let protocol = Protocol::new().unwrap();
+    let describe = describe(&protocol, "request-1");
+    for input in ["not-json", "-", "a-b", "--1", r#"{"n":-}"#] {
+        for error in [
+            protocol.parse_request(input.as_bytes()).err().unwrap(),
+            protocol
+                .check_response(&describe, input.as_bytes())
+                .err()
+                .unwrap(),
+        ] {
+            assert!(
+                matches!(
+                    error,
+                    Error::Invalid("expected one bounded, unambiguous JSON value")
+                ),
+                "{input}: {error}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -410,8 +417,9 @@ fn integer_tokens_cannot_silently_become_rounded_floats() {
         let input = format!("{prefix}{number}}}}}");
         assert!(protocol.parse_request(input.as_bytes()).is_ok(), "{number}");
     }
-    let mut value = request("validate_config");
-    value["config"] = json!({"id": "18446744073709551617", "quoted": "\"-9223372036854775809"});
+    let value = validation_request(
+        json!({"id": "18446744073709551617", "quoted": "\"-9223372036854775809"}),
+    );
     assert!(protocol.parse_request(&bytes(&value)).is_ok());
 }
 
@@ -442,9 +450,10 @@ fn block_text_is_a_bounded_reason_and_never_an_input_replacement() {
     let request = protocol
         .bind_invocation(invoke("tool.before", json!(["block"])))
         .unwrap();
-    let mut reply = response();
-    reply["input_digest"] = request.as_value()["input_digest"].clone();
-    reply["effects"] = json!([{"type":"block","text":"Retry with new arguments"}]);
+    let mut reply = invocation_reply(
+        &request,
+        json!([{"type":"block","text":"Retry with new arguments"}]),
+    );
     assert!(protocol.check_response(&request, &bytes(&reply)).is_ok());
     for text in [
         "".to_owned(),
@@ -464,13 +473,11 @@ fn replacement_requires_one_text_payload_and_a_projected_after_result() {
     value["event"]["tool"]["result_projection"] =
         json!({"text":"original","status":"success","content_origin":"api_response"});
     let request = protocol.bind_invocation(value.clone()).unwrap();
-    let mut reply = response();
-    reply["input_digest"] = request.as_value()["input_digest"].clone();
-    reply["effects"] = json!([{"type":"replace_result","text":"compact"}]);
-    assert!(matches!(
-        protocol.check_response(&request, &bytes(&reply)),
-        Ok(Reply::Invocation(_))
-    ));
+    let mut reply = invocation_reply(
+        &request,
+        json!([{"type":"replace_result","text":"compact"}]),
+    );
+    outcome(&protocol, &request, &reply);
     for effects in [
         json!([{"type":"replace_result"}]),
         json!([{"type":"replace_result","text":""}]),
@@ -526,21 +533,17 @@ fn submission_binds_text_and_turn_without_tool_fields() {
         }
         assert!(protocol.bind_invocation(invalid).is_err(), "{pointer}");
     }
-    let mut reply = response();
-    reply["input_digest"] = request.as_value()["input_digest"].clone();
-    reply["effects"] = json!([{"type":"block","reason_code":"input_risk"}]);
-    assert!(matches!(
-        protocol.check_response(&request, &bytes(&reply)),
-        Ok(Reply::Invocation(_))
-    ));
+    let reply = invocation_reply(
+        &request,
+        json!([{"type":"block","reason_code":"input_risk"}]),
+    );
+    outcome(&protocol, &request, &reply);
 }
 
 #[test]
 fn operation_adapter_constraints_are_bounded_and_reference_declared_events() {
     let protocol = Protocol::new().unwrap();
-    let describe = protocol
-        .parse_request(&bytes(&request("describe")))
-        .unwrap();
+    let describe = describe(&protocol, "request-1");
     let mut reply = response();
     reply["operations"] = json!([{
         "name": "check", "events": ["input.submit", "tool.before"],
@@ -572,4 +575,88 @@ fn operation_adapter_constraints_are_bounded_and_reference_declared_events() {
             "{reply}"
         );
     }
+}
+
+#[test]
+fn event_working_directory_is_optional_absolute_and_control_free() {
+    let protocol = Protocol::new().unwrap();
+    let mut request = invoke("tool.before", json!(["observe"]));
+    protocol.validate_event(&request["event"]).unwrap();
+    protocol.bind_invocation(request.clone()).unwrap();
+    for path in [
+        "/".into(),
+        "/work/目录".into(),
+        format!("/{}", "a".repeat(4095)),
+    ] {
+        request["event"]["cwd"] = json!(path);
+        protocol.validate_event(&request["event"]).unwrap();
+        protocol.bind_invocation(request.clone()).unwrap();
+    }
+    for path in [
+        "".into(),
+        "relative".into(),
+        "C:/work".into(),
+        "/work\n".into(),
+        "/bad\0path".into(),
+        "/bad\u{0085}path".into(),
+        format!("/{}", "a".repeat(4096)),
+    ] {
+        request["event"]["cwd"] = json!(path);
+        assert!(
+            protocol.validate_event(&request["event"]).is_err(),
+            "{path:?}"
+        );
+        assert!(
+            protocol.bind_invocation(request.clone()).is_err(),
+            "{path:?}"
+        );
+    }
+}
+
+#[test]
+fn input_replacement_is_a_single_bound_object_effect_before_execution() {
+    let protocol = Protocol::new().unwrap();
+    let request = protocol
+        .bind_invocation(invoke(
+            "tool.before",
+            json!(["observe", "block", "replace_input"]),
+        ))
+        .unwrap();
+    let mut reply = invocation_reply(
+        &request,
+        json!([{"type":"replace_input","input":{"价格":1.25,"command":"new","nested":[1,false]}}]),
+    );
+    protocol.check_response(&request, &bytes(&reply)).unwrap();
+    reply["effects"] = json!([{"type":"block","reason_code":"denied"}]);
+    protocol.check_response(&request, &bytes(&reply)).unwrap();
+    for effects in [
+        json!([{"type":"replace_input","input":{"价格":1.25}},{"type":"block"}]),
+        json!([{"type":"replace_input"}]),
+        json!([{"type":"replace_input","input":"command"}]),
+        json!([{"type":"replace_input","input":{}},{"type":"replace_input","input":{}}]),
+        json!([{"type":"replace_input","input":{},"text":"approve"}]),
+        json!([{"type":"replace_input","input":{}},{"type":"observe"}]),
+    ] {
+        reply["effects"] = effects;
+        assert!(protocol.check_response(&request, &bytes(&reply)).is_err());
+    }
+}
+
+#[test]
+fn permission_prompt_requires_a_pre_tool_snapshot_and_bounded_ask_metadata() {
+    let protocol = Protocol::new().unwrap();
+    let mut value = invoke("permission.request", json!(["ask"]));
+    let tool = &mut value["event"]["tool"];
+    tool["requested_permissions"] = json!({"read":["/work"]});
+    tool["reason_code"] = json!("read_workspace");
+    let request = protocol.bind_invocation(value.clone()).unwrap();
+    let mut reply = invocation_reply(
+        &request,
+        json!([{"type":"ask","requested_permissions":{"read":["/work"]},"text":"Read workspace"}]),
+    );
+    outcome(&protocol, &request, &reply);
+    reply["effects"][0]["requested_permissions"]["read"] = json!(["/work", "/work"]);
+    assert!(protocol.check_response(&request, &bytes(&reply)).is_err());
+    value["event"]["tool"]["result"] = json!("already executed");
+    assert!(protocol.bind_invocation(value).is_err());
 }

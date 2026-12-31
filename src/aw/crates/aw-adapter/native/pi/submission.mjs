@@ -1,7 +1,7 @@
 /** Text-only factory submissions retain native text and reject alternate ingress. */
 import { isDeepStrictEqual } from "node:util";
 
-export function inputBoundary(session) {
+export function inputBoundary(session, convertToLlm) {
   let dispatch = null;
   const reject = () => { throw new Error("AW Pi input.submit requires session.prompt text input"); };
   const own = (object, key, value) => Object.defineProperty(object, key,
@@ -11,8 +11,13 @@ export function inputBoundary(session) {
     if (dispatch) dispatch.error ??= error;
     throw error;
   };
-  const userContent = messages => {
+  const userContent = (messages, projectSummary = false) => {
     if (!Array.isArray(messages)) violation("user content");
+    // The SDK renders a compaction summary as a user message. Pin only that
+    // native projection. Other user additions and altered summaries still fail.
+    if (projectSummary && convertToLlm)
+      messages = messages.flatMap(message => message?.role === "compactionSummary"
+        ? convertToLlm([message]) : [message]);
     return messages.filter(message => message?.role === "user").map(message =>
       typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content);
   };
@@ -27,7 +32,8 @@ export function inputBoundary(session) {
       const result = await callback.call(this, candidate, ...args);
       const output = structuredClone(key === "onPayload" && result === undefined ? candidate : result);
       const payload = key === "onPayload";
-      if (!isDeepStrictEqual(payload ? before : userContent(before), payload ? output : userContent(output)))
+      if (!isDeepStrictEqual(payload ? before : userContent(before, key === "convertToLlm"),
+          payload ? output : userContent(output)))
         violation(payload ? "provider payload" : "user content");
       return output;
     });
@@ -38,14 +44,16 @@ export function inputBoundary(session) {
     own(session.agent, key, reject);
   const nativePrompt = session.agent.prompt.bind(session.agent);
   own(session.agent, "prompt", async (messages, ...args) => {
-    // Check the final SDK projection as well as the public prompt boundary.
-    const content = messages?.[0]?.content;
+    // Pi 1.3 prepends its system message; the submitted user text must still be exact.
+    const userIndex = messages?.[0]?.role === "system" ? 1 : 0;
+    const content = messages?.[userIndex]?.content;
     if (!dispatch || dispatch.used || !Array.isArray(messages) ||
-        messages[0]?.role !== "user" || content?.length !== 1 ||
+        messages[userIndex]?.role !== "user" || content?.length !== 1 ||
         content[0]?.type !== "text" || content[0].text !== dispatch.text ||
-        messages.slice(1).some(message => message.role === "user")) reject();
+        messages.slice(userIndex + 1).some(message =>
+          message.role === "user" || message.role === "system")) reject();
     dispatch.used = true;
-    dispatch.users = structuredClone(userContent([...(session.agent.state?.messages ?? []), ...messages]));
+    dispatch.users = structuredClone(userContent([...(session.agent.state?.messages ?? []), ...messages], true));
     return await nativePrompt(messages, ...args);
   });
   const nativeContinue = session.agent.continue.bind(session.agent);

@@ -1035,11 +1035,8 @@ class TestEventsPagination:
         assert result.returncode != 0
         assert "Invalid value" in result.stderr or "Error" in result.stderr
 
-    def test_count_with_offset(self):
-        """TC-034: --count should respect --offset parameter.
-
-        Expected: Count of events after applying offset
-        """
+    def test_count_ignores_offset(self):
+        """TC-034: --count aggregates the full filtered set, ignoring --offset."""
         self._create_multiple_events(13)
         time.sleep(0.1)
 
@@ -1047,18 +1044,14 @@ class TestEventsPagination:
         result_total = run_cli("events", "--count")
         total_count = json.loads(result_total.stdout)
 
-        # Get count with offset
+        # An aggregate has no rows to skip, so offset must not reduce it
         result_offset = run_cli("events", "--offset", "10", "--count")
         offset_count = json.loads(result_offset.stdout)
 
-        # Should be different (offset count < total count)
-        assert offset_count < total_count
+        assert offset_count == total_count
 
-    def test_count_by_with_offset(self):
-        """TC-034 (extended): --count-by should respect --offset parameter.
-
-        Expected: Count-by statistics after applying offset
-        """
+    def test_count_by_ignores_offset(self):
+        """TC-034: --count-by groups the full filtered set, ignoring --offset."""
         self._create_multiple_events(13)
         time.sleep(0.1)
 
@@ -1070,18 +1063,14 @@ class TestEventsPagination:
         total_events = sum(full_counts.values())
         assert total_events >= 13
 
-        # Get count-by with offset 10
+        # Offset paging belongs to list output; grouping must be unchanged
         result_offset = run_cli(
             "events", "--offset", "10", "--count-by", "category", "--output", "json"
         )
         assert result_offset.returncode == 0
         offset_counts = json.loads(result_offset.stdout)
 
-        offset_total = sum(offset_counts.values())
-
-        # After offset 10, should have fewer events
-        assert offset_total < total_events
-        assert offset_total == total_events - 10
+        assert offset_counts == full_counts
 
 
 # ---------------------------------------------------------------------------

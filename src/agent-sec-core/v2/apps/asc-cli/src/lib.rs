@@ -17,7 +17,8 @@ use clap::Parser;
 use commands::Command;
 pub use commands::{
     CapabilitiesCommand, DefaultPolicy, EventsCommand, EventsRunError, EventsTransport,
-    IntentFailure, PiiOutputFormat, PromptScanPlan, ScanPromptInputError,
+    IntentFailure, KeyCommand, LocalCommand, PiiOutputFormat, PromptScanPlan, ScanPromptInputError,
+    SkillScoreCommand,
 };
 
 /// Parsed invocation for one CLI command.
@@ -33,14 +34,19 @@ pub struct Cli {
 /// How a parsed invocation reaches its result.
 #[derive(Debug)]
 pub enum Plan<'a> {
+    /// Run a program locally with Landlock.
+    #[cfg(target_os = "linux")]
+    Landlock(&'a commands::landlock::LandlockRun),
     /// Run a direct sandbox or the internal host authorization handoff.
     Sandbox(&'a sandbox::SandboxCommand),
-    /// Rendered from the process environment without any daemon involvement.
-    Local(&'a CapabilitiesCommand),
+    /// Approved local operation without any daemon involvement.
+    Local(LocalCommand<'a>),
     /// Rendered from the embedded default policy without any daemon involvement.
     PolicyDefault(&'a DefaultPolicy),
     /// Generate the observability record schema without a daemon endpoint.
     ObservabilitySchema,
+    /// Run the assessment without a daemon or shared telemetry runtime.
+    SkillScore(&'a SkillScoreCommand),
     /// Sent to the daemon listening on `socket`.
     Daemon {
         /// Resolved absolute endpoint of the running daemon.
@@ -100,10 +106,25 @@ impl Cli {
         // V1 validates bootstrap context before help/command parsing.
         context::parse(None, trace_context_input.as_deref())?;
         let arguments = Arguments::try_parse_from(&argv)?;
+        if arguments.command.skill_score().is_some() {
+            for (option, present) in [
+                ("--socket", arguments.socket.is_some()),
+                ("--timeout-ms", arguments.timeout_ms.is_some()),
+                ("--otel-context", arguments.otel_context.is_some()),
+                ("--trace-context", trace_context_input.is_some()),
+            ] {
+                if present {
+                    return Err(clap::Error::raw(
+                        clap::error::ErrorKind::ArgumentConflict,
+                        format!("{option} is not supported by local skillsec score commands"),
+                    ));
+                }
+            }
+        }
         // Clap propagates global values across subcommands using last-wins.
         // Scan text/code accept hyphen values, so their next token is data even
         // when it happens to spell a global option.
-        for option in ["--socket", "--timeout-ms", "--otel-context"] {
+        for option in context::GLOBAL_VALUE_OPTIONS {
             let mut tokens = argv.iter().skip(1);
             let mut count = 0;
             while let Some(argument) = tokens.next() {
@@ -131,6 +152,8 @@ impl Cli {
             Some(_) => None,
             None if arguments.command.is_observability_schema()
                 || arguments.command.policy_default().is_some()
+                || arguments.command.skill_score().is_some()
+                || arguments.command.is_landlock()
                 || arguments
                     .command
                     .sandbox()
@@ -151,7 +174,9 @@ impl Cli {
                         .unwrap_or(u32::MAX)
                 } else if arguments.command.is_intent() {
                     45_000
-                } else if arguments.command.is_skill_sec() || arguments.command.gateway().is_some()
+                } else if arguments.command.is_skill_sec()
+                    || arguments.command.gateway().is_some()
+                    || arguments.command.inject_credential().is_some()
                 {
                     60_000
                 } else {
@@ -172,8 +197,15 @@ impl Cli {
 
     /// Reports whether this invocation runs locally or against the daemon.
     pub fn plan(&self) -> Plan<'_> {
+        #[cfg(target_os = "linux")]
+        if let Some(command) = self.command.landlock() {
+            return Plan::Landlock(command);
+        }
         if let Some(command) = self.command.sandbox() {
             return Plan::Sandbox(command);
+        }
+        if let Some(command) = self.command.skill_score() {
+            return Plan::SkillScore(command);
         }
         if self.command.is_observability_schema() {
             return Plan::ObservabilitySchema;
@@ -296,11 +328,29 @@ impl Cli {
             .map(|command| command.run(socket, self.timeout(), stdout, stderr))
     }
 
+    /// Runs one-step credential injection, or returns `None` for another command.
+    ///
+    /// # Errors
+    /// Returns file, daemon transport or output failures.
+    pub fn run_inject_credential(
+        &self,
+        socket: &Path,
+        stdout: &mut impl std::io::Write,
+        stderr: &mut impl std::io::Write,
+    ) -> Option<std::io::Result<u8>> {
+        self.command
+            .inject_credential()
+            .map(|command| command.run(socket, self.timeout(), stdout, stderr))
+    }
+
     /// The events query command, or `None` for another command.
     pub const fn events(&self) -> Option<&EventsCommand> {
         self.command.events()
     }
 }
+
+/// Daemon endpoint used when neither `--socket` nor the environment names one.
+pub(crate) const DEFAULT_SOCKET: &str = "/run/agent-sec-core/daemon.sock";
 
 /// Resolves the daemon endpoint from the option, then the environment.
 fn resolve_socket(
@@ -312,7 +362,7 @@ fn resolve_socket(
         None => daemon_socket_path_from_env(
             socket_env
                 .filter(|path| !path.is_empty())
-                .or(Some(OsStr::new("/run/agent-sec-core/daemon.sock"))),
+                .or(Some(OsStr::new(DEFAULT_SOCKET))),
         )
         .map_err(|error| {
             clap::Error::raw(clap::error::ErrorKind::ValueValidation, error.to_string())
@@ -362,14 +412,40 @@ pub enum InputError {
     #[error("Error: {0}")]
     Observability(String),
     /// The V1-compatible scan-code command received no non-whitespace source.
-    #[error("Error: --code is required (use --code '<source>')")]
+    #[error(
+        "Error: a code source is required (use --code '<source>', --code-file <path>, or --stdin)"
+    )]
     EmptyCode,
+    /// The scan-code source file or stdin could not be read.
+    #[error("cannot read scan-code input: {0}")]
+    CodeRead(#[source] std::io::Error),
+    /// The scan-code source file or stdin is not valid UTF-8.
+    #[error("scan-code input must be valid UTF-8")]
+    CodeUtf8,
+    /// The encoded scan-code request exceeds the daemon business frame.
+    #[error("scan-code input exceeds the 4 MiB business frame limit")]
+    CodeTooLarge,
+    /// `--code` was combined with a second source channel.
+    #[error("Error: --code cannot be combined with --code-file or --stdin")]
+    CodeSourceConflict,
+    /// The scan-code engine mode is neither `regex` nor `llm`.
+    #[error("Error: Invalid mode '{0}'. Choose from: regex, llm")]
+    InvalidCodeMode(String),
     /// Policy template file access failed.
     #[error("cannot read Policy template: {0}")]
     Read(#[from] std::io::Error),
     /// Bound input before parsing or constructing a request.
     #[error("Policy template exceeds the 4194304-byte input limit")]
     TooLarge,
+    /// Cedar text is passed through verbatim and never lossily repaired.
+    #[error("Cedar Policy source must be valid UTF-8")]
+    PolicyUtf8,
+    /// A JSON source names its own schema, so the flags would be silently ignored.
+    #[error("--schema-id and --schema-revision require --language cedar")]
+    SchemaWithJson,
+    /// A Cedar policy specified a schema this CLI does not support.
+    #[error(transparent)]
+    CedarSchema(#[from] asc_policy_cedar::CedarError),
     /// Invalid authoring JSON or request serialization.
     #[error("invalid Policy request input: {0}")]
     Json(#[from] serde_json::Error),
@@ -404,16 +480,25 @@ impl InputError {
     #[must_use]
     pub const fn is_usage_hint(&self) -> bool {
         match self {
-            Self::EmptyCode | Self::Events(_) => true,
+            Self::EmptyCode
+            | Self::Events(_)
+            | Self::CodeSourceConflict
+            | Self::InvalidCodeMode(_) => true,
             Self::ScanPrompt(error) => error.is_usage_hint(),
             Self::PiiRead(_)
             | Self::Observability(_)
             | Self::PiiUtf8
             | Self::PiiTooLarge
+            | Self::CodeRead(_)
+            | Self::CodeUtf8
+            | Self::CodeTooLarge
             | Self::SkillSec(_)
             | Self::AnalyzeInput { .. }
             | Self::Read(_)
             | Self::TooLarge
+            | Self::PolicyUtf8
+            | Self::SchemaWithJson
+            | Self::CedarSchema(_)
             | Self::Json(_)
             | Self::LocalCommand
             | Self::PromptScanBatch
@@ -427,6 +512,37 @@ impl InputError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sandbox_hook_keeps_socket_while_score_remains_local() {
+        let hook = Cli::parse_from_with_socket_env(
+            [
+                "agent-sec-cli",
+                "--socket",
+                "/run/hook.sock",
+                "sandbox",
+                "hook",
+                "prepare",
+                "--permissions",
+                "permissions.json",
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(hook.socket(), Some(Path::new("/run/hook.sock")));
+        assert!(matches!(
+            hook.plan(),
+            Plan::Sandbox(sandbox::SandboxCommand::Hook(_))
+        ));
+
+        let score = Cli::parse_from_with_socket_env(
+            ["agent-sec-cli", "skillsec", "score", "plan", "skill"],
+            Some(OsStr::new("relative-invalid-socket")),
+        )
+        .unwrap();
+        assert!(score.socket().is_none());
+        assert!(matches!(score.plan(), Plan::SkillScore(_)));
+    }
 
     #[test]
     fn sandbox_never_resolves_a_daemon_and_preserves_target_options() {
@@ -656,14 +772,26 @@ mod tests {
     }
 
     #[test]
-    fn the_capability_view_parses_without_any_deployment_endpoint() {
+    fn approved_local_commands_parse_without_any_deployment_endpoint() {
         for socket_env in [None, Some(OsStr::new("relative")), Some(OsStr::new(""))] {
-            let cli =
-                Cli::parse_from_with_socket_env(["agent-sec-cli", "capabilities"], socket_env)
-                    .expect("the capability view never needs a daemon");
-            assert_eq!(cli.socket(), None);
-            assert!(matches!(cli.plan(), Plan::Local(_)));
-            assert!(matches!(cli.request(), Err(InputError::LocalCommand)));
+            for arguments in [
+                vec!["agent-sec-cli", "capabilities"],
+                vec![
+                    "agent-sec-cli",
+                    "key",
+                    "generate-fake",
+                    "--real-token-file",
+                    "/missing-real",
+                    "--output",
+                    "/missing-fake",
+                ],
+            ] {
+                let cli = Cli::parse_from_with_socket_env(arguments, socket_env)
+                    .expect("approved local commands never need a daemon");
+                assert_eq!(cli.socket(), None);
+                assert!(matches!(cli.plan(), Plan::Local(_)));
+                assert!(matches!(cli.request(), Err(InputError::LocalCommand)));
+            }
         }
     }
 }

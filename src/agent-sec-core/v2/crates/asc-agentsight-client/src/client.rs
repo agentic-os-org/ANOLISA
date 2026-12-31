@@ -3,8 +3,8 @@
 use std::path::Path;
 
 use asc_agentsight_protocol::{
-    FILE_PROTECTION_POLICY_MEDIA_TYPE, FILE_PROTECTION_POLICY_VERSION, FileProtectionPolicy,
-    FileProtectionTargetKind,
+    AGENTSIGHT_BINDING_PLAN_SCHEMA_VERSION, FILE_PROTECTION_POLICY_MEDIA_TYPE,
+    FILE_PROTECTION_POLICY_VERSION, FileProtectionPolicy, FileProtectionTargetKind,
 };
 use asc_policy_types::identifiers::{ResourceId, Revision};
 use asc_policy_types::target::TargetBindingPlan;
@@ -21,13 +21,17 @@ use crate::{
     ENFORCEMENT_HEALTH_PATH,
 };
 
+mod cgroup;
+mod enforcer;
+pub(crate) mod violations;
+pub use cgroup::{CGROUP_ROUTE, CgroupClient, CgroupRegistration, DEFAULT_ENFORCER_SOCKET};
+pub use violations::{FileDenial, ProcessFileQuery};
 mod reconciliation;
 pub use reconciliation::{
     AGENTSIGHT_PREPARED_APPLY_FORMAT, AgentSightClientFactory, DEFAULT_AGENTSIGHT_ROUTE,
 };
 
 const BINDING_PLAN_FORMAT: &str = "agentsight.actplane.binding.v2";
-const BINDING_PLAN_SCHEMA_VERSION: u16 = 2;
 const ACTPLANE_POLICY_MEDIA_TYPE: &str = "application/vnd.actplane.dsl.v1";
 const MAX_PLAN_BYTES: usize = 1024 * 1024;
 const BINDING_ID_NAME_PREFIX: &str = "urn:agentseccore:agentsight-binding:";
@@ -99,10 +103,27 @@ impl AgentSightClient<UreqAgentSightTransport, ProcProcessIdentityResolver> {
         base_url: &str,
         token_file: impl AsRef<Path>,
     ) -> Result<Self, AgentSightClientConfigError> {
-        let transport = UreqAgentSightTransport::from_token_file(base_url, token_file)?;
+        Ok(Self::with_http_transport(
+            UreqAgentSightTransport::from_token_file(base_url, token_file)?,
+        ))
+    }
+
+    /// Creates a local diagnostics client. Its HTTP transport permits only
+    /// the violations GET and never reads or sends the dashboard credential.
+    ///
+    /// # Errors
+    /// Returns an error unless the API root uses HTTP on literal loopback.
+    pub fn new_local_diagnostics(base_url: &str) -> Result<Self, AgentSightClientConfigError> {
+        Ok(Self::with_http_transport(
+            UreqAgentSightTransport::local_diagnostics(base_url)?,
+        ))
+    }
+
+    fn with_http_transport(transport: UreqAgentSightTransport) -> Self {
+        let endpoint = transport.endpoint().to_owned();
         let mut client = Self::with_dependencies(transport, ProcProcessIdentityResolver);
-        client.endpoint = Some(crate::transport::normalize_base_url(base_url)?);
-        Ok(client)
+        client.endpoint = Some(endpoint);
+        client
     }
 }
 
@@ -223,6 +244,21 @@ where
                 if target.protections.ordinary_write && !caps.ordinary_write_protection {
                     return Err(rejected("AGENTSIGHT_ORDINARY_WRITE_PROTECTION_UNAVAILABLE"));
                 }
+                if target.protections.read {
+                    let (available, code) = match target.kind {
+                        FileProtectionTargetKind::ExactFile => (
+                            caps.file_read_protection,
+                            "AGENTSIGHT_FILE_READ_PROTECTION_UNAVAILABLE",
+                        ),
+                        FileProtectionTargetKind::DirectoryTree => (
+                            caps.directory_tree_read_protection,
+                            "AGENTSIGHT_DIRECTORY_TREE_READ_PROTECTION_UNAVAILABLE",
+                        ),
+                    };
+                    if !available {
+                        return Err(rejected(code));
+                    }
+                }
             }
         } else if !caps.file_delete_guard {
             return Err(rejected("AGENTSIGHT_FILE_DELETE_GUARD_UNAVAILABLE"));
@@ -267,6 +303,10 @@ struct EnforcementCapabilities {
     #[serde(default)]
     ordinary_write_protection: bool,
     #[serde(default)]
+    file_read_protection: bool,
+    #[serde(default)]
+    directory_tree_read_protection: bool,
+    #[serde(default)]
     static_mount_topology: bool,
 }
 
@@ -304,13 +344,17 @@ fn valid_file_protection(policy: &FileProtectionPolicy) -> bool {
     policy.version == FILE_PROTECTION_POLICY_VERSION
         && !policy.targets.is_empty()
         && policy.targets.len() <= 64
-        && policy
-            .targets
-            .iter()
-            .all(|target| target.protections.delete || target.protections.ordinary_write)
+        && policy.targets.iter().all(|target| {
+            (target.protections.delete
+                || target.protections.ordinary_write
+                || target.protections.read)
+                && (!target.protections.read
+                    || target.kind == FileProtectionTargetKind::DirectoryTree
+                    || target.exclusions.is_empty())
+        })
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Deserialize)]
 struct EnforcementBinding {
     request: ApplyBindingRequest,
     state: EnforcementState,
@@ -349,7 +393,7 @@ struct AgentSightBindingPlan {
     scope: AgentSightScopePlan,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct AgentSightSourceBinding {
     binding_id: ResourceId,
@@ -374,6 +418,9 @@ struct AgentSightPolicyPlan {
     deny_unknown_fields
 )]
 enum AgentSightScopePlan {
+    Cgroup {
+        instance: asc_policy_types::binding::CgroupIdentity,
+    },
     ProcessTree {
         root_pid: i32,
         process: asc_policy_types::process_discovery::ProcessIdentity,
@@ -411,16 +458,26 @@ impl DecodedPlan {
     }
 }
 
-fn decode_plan(plan: &TargetBindingPlan) -> Result<DecodedPlan, AgentSightClientError> {
+fn parse_plan(plan: &TargetBindingPlan) -> Result<AgentSightBindingPlan, AgentSightClientError> {
     if plan.format != BINDING_PLAN_FORMAT {
         return Err(rejected("AGENTSIGHT_UNSUPPORTED_PLAN_FORMAT"));
     }
     if plan.content.len() > MAX_PLAN_BYTES {
         return Err(rejected("AGENTSIGHT_INVALID_PLAN"));
     }
-    let plan: AgentSightBindingPlan =
-        serde_json::from_slice(&plan.content).map_err(|_| rejected("AGENTSIGHT_INVALID_PLAN"))?;
-    if plan.schema_version != BINDING_PLAN_SCHEMA_VERSION {
+    serde_json::from_slice(&plan.content).map_err(|_| rejected("AGENTSIGHT_INVALID_PLAN"))
+}
+
+fn file_policy(content: &str) -> Result<FileProtectionPolicy, AgentSightClientError> {
+    serde_json::from_str(content)
+        .ok()
+        .filter(valid_file_protection)
+        .ok_or_else(|| rejected("AGENTSIGHT_INVALID_FILE_PROTECTION_POLICY"))
+}
+
+fn decode_plan(plan: &TargetBindingPlan) -> Result<DecodedPlan, AgentSightClientError> {
+    let plan = parse_plan(plan)?;
+    if plan.schema_version != AGENTSIGHT_BINDING_PLAN_SCHEMA_VERSION {
         return Err(rejected("AGENTSIGHT_UNSUPPORTED_PLAN_SCHEMA"));
     }
     let AgentSightSourceBinding {
@@ -435,16 +492,13 @@ fn decode_plan(plan: &TargetBindingPlan) -> Result<DecodedPlan, AgentSightClient
             (plan.policy.content, None)
         }
         FILE_PROTECTION_POLICY_MEDIA_TYPE => {
-            let policy: FileProtectionPolicy = serde_json::from_str(&plan.policy.content)
-                .map_err(|_| rejected("AGENTSIGHT_INVALID_FILE_PROTECTION_POLICY"))?;
-            if !valid_file_protection(&policy) {
-                return Err(rejected("AGENTSIGHT_INVALID_FILE_PROTECTION_POLICY"));
-            }
-            (String::new(), Some(policy))
+            (String::new(), Some(file_policy(&plan.policy.content)?))
         }
         _ => return Err(rejected("AGENTSIGHT_UNSUPPORTED_POLICY_ARTIFACT")),
     };
-    let AgentSightScopePlan::ProcessTree { root_pid, process } = plan.scope;
+    let AgentSightScopePlan::ProcessTree { root_pid, process } = plan.scope else {
+        return Err(rejected("AGENTSIGHT_INVALID_SCOPE"));
+    };
     if root_pid <= 0
         || u32::try_from(root_pid).ok() != Some(process.pid)
         || process.start_time == 0

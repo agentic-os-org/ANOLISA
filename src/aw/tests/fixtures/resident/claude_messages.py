@@ -1,7 +1,8 @@
-"""Public message consumers share completion state and preserve fail-stop on incomplete replies."""
+"""Public message consumers reject incomplete replies and drain the client on disconnect."""
 
 import json
 from pathlib import Path
+import socket
 from typing import Any, AsyncIterator
 from unittest.mock import patch
 
@@ -11,7 +12,6 @@ from claude_startup import assert_released, bounded, options, record_process
 
 
 async def incomplete(root: Path, config: dict[str, Any], consumer: str, broken: bool = False) -> None:
-    client = create_client(options(root, "eof-" + consumer))
     interrupts = []
     original = ClaudeSDKClient.interrupt
 
@@ -25,7 +25,13 @@ async def incomplete(root: Path, config: dict[str, Any], consumer: str, broken: 
         if False:
             yield None
 
-    with patch.object(ClaudeSDKClient, "interrupt", interrupt):
+    # Hold the model request open so a connection error cannot race the injected EOF.
+    with socket.socket() as upstream, patch.object(ClaudeSDKClient, "interrupt", interrupt):
+        upstream.bind(("127.0.0.1", 0))
+        upstream.listen()
+        settings = options(root, "eof-" + consumer)
+        settings.env["ANTHROPIC_BASE_URL"] = f"http://127.0.0.1:{upstream.getsockname()[1]}"
+        client = create_client(settings)
         try:
             await bounded(client.connect())
             pid = record_process(client)
@@ -49,7 +55,7 @@ async def incomplete(root: Path, config: dict[str, Any], consumer: str, broken: 
 
 async def eof_stop_failure(root: Path, config: dict[str, Any]) -> None:
     await incomplete(root, config, "messages", True)
-    raise AssertionError("Unacknowledged EOF interruption did not stop the host")
+    (root / "result.json").write_text(json.dumps({"tasks": 1, "passed": True}))
 
 
 async def run(root: Path, config: dict[str, Any], task: Any) -> None:

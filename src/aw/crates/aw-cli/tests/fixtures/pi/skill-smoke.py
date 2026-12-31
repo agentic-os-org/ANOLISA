@@ -72,7 +72,7 @@ def main():
                 'execution': {'guarantee': 'native_hook', 'default_event_budget_ms': 8000},
                 'audit': {'enabled': True, 'payload': 'metadata_only'},
                 'agents': {'pi': {'adapter': 'pi', 'argv': [shutil.which('node'), str(root / 'skill-native.mjs')]}},
-                'providers': {'security': {'protocol': 'aw-provider/v1alpha1',
+                'providers': {'security': {'protocol': 'aw-provider/v1alpha2',
                     'transport': {'type': 'stdio', 'location': 'agent', 'argv': [str(args.sec_core_provider.resolve()),
                         '--cli', str(root / 'skill-scanner.py'), '--socket', str(root / 'scanner.sock')]},
                     'timeout_ms': 5000, 'max_output_bytes': 65536, 'config': {'version': 1, 'mode': 'block', 'skill': True,
@@ -96,17 +96,16 @@ def main():
                 row = json.loads(out)
                 assert row['passed'] and len(requests) == row['model_calls'], (scenario, row, requests)
                 assert len(requests) == (1 if scenario in ['signed', 'plain'] else 0), (scenario, requests)
-                status = json.loads(call([aw, 'status', '--config', path], root, env)[1])['result']
+                status = json.loads(call([aw, 'service', 'status', '--config', path], root, env)[1])['result']
                 assert status['bindings'] == 0 and status['events'] == 0, status
                 assert status['resources']['usage']['invocations'] == 0, status
                 for line in (root / 'scanner.jsonl').read_text().splitlines():
                     scanner = json.loads(line)
-                    proc = Path(f"/proc/{scanner['pid']}/stat")
-                    assert not proc.exists() or proc.read_text().rsplit(')', 1)[1].split()[19] != scanner['start'], scanner
+                    submission.assert_scanner_exited(scanner)
                 rows.append({'case': scenario, **row, 'bindings': 0, 'events': 0, 'invocations': 0})
             finally:
                 try:
-                    stopped = call([aw, 'stop', '--config', path], root, env, timeout=15)
+                    stopped = call([aw, 'service', 'stop', '--config', path], root, env, timeout=15)
                     assert stopped[0] == 0, stopped
                     deadline = time.monotonic() + 5
                     while (root / 'state/aw.sock').exists() and time.monotonic() < deadline:
@@ -122,4 +121,8 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    submission.own_children()
+    try:
+        main()
+    finally:
+        submission.reap_children()

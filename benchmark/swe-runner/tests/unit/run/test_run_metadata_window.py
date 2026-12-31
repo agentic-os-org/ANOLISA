@@ -22,7 +22,11 @@ to the Unix epoch. Trace extraction then resolves its window from this file, so
 one legacy or hand-edited payload widened it to every trace file on disk.
 """
 
-from swe_runner.run.io.run_metadata import merge_run_metadata
+import json
+from pathlib import Path
+
+from swe_runner.run.io.output_store import RunOutputStore
+from swe_runner.run.io.run_metadata import _MAX_TIMESTAMP_NS, RunMetadataSnapshot, merge_run_metadata
 
 STARTED = 1_700_000_000_000_000_000
 ENDED = 1_700_000_100_000_000_000
@@ -75,3 +79,74 @@ class TestMergedWindow:
         assert merged["run_count"] == 2
         assert merged["succeeded"] == 2
         assert merged["instance_count"] == 2
+
+    def test_overflowing_existing_timestamps_are_ignored(self):
+        merged = merge_run_metadata(
+            {
+                "started_at_ns": 10**25,
+                "ended_at_ns": _MAX_TIMESTAMP_NS + 1,
+                "instance_ids": ["django__django-2"],
+                "succeeded": 1,
+                "failed": 0,
+                "run_count": 1,
+            },
+            CURRENT,
+        )
+
+        assert merged["started_at_ns"] == STARTED
+        assert merged["ended_at_ns"] == ENDED
+        assert merged["started_at"] == "2023-11-14T22:13:20+00:00"
+        assert merged["ended_at"] == "2023-11-14T22:15:00+00:00"
+        assert merged["run_count"] == 2
+
+    def test_max_representable_timestamp_is_preserved(self):
+        merged = merge_run_metadata({"started_at_ns": STARTED, "ended_at_ns": _MAX_TIMESTAMP_NS}, CURRENT)
+
+        assert merged["ended_at_ns"] == _MAX_TIMESTAMP_NS
+        assert merged["ended_at"] == "9999-12-31T23:59:59.999999+00:00"
+
+    def test_all_overflowing_timestamps_fall_back_to_epoch(self):
+        merged = merge_run_metadata(
+            {"started_at_ns": _MAX_TIMESTAMP_NS + 1, "ended_at_ns": 10**25},
+            {"started_at_ns": _MAX_TIMESTAMP_NS + 1, "ended_at_ns": 10**25, "run_count": 1},
+        )
+
+        assert merged["started_at_ns"] == 0
+        assert merged["ended_at_ns"] == 0
+        assert merged["started_at"] == "1970-01-01T00:00:00+00:00"
+        assert merged["ended_at"] == "1970-01-01T00:00:00+00:00"
+
+    def test_write_run_metadata_survives_overflowing_existing_timestamps(self, tmp_path: Path):
+        store = RunOutputStore(tmp_path)
+        store.run_metadata_path.write_text(
+            json.dumps(
+                {
+                    "started_at_ns": 10**25,
+                    "ended_at_ns": 10**25,
+                    "agent_name": "cosh",
+                    "instance_ids": ["django__django-2"],
+                    "succeeded": 1,
+                    "failed": 0,
+                    "run_count": 1,
+                }
+            ),
+            encoding="utf-8",
+        )
+        snapshot = RunMetadataSnapshot(
+            started_at_ns=STARTED,
+            ended_at_ns=ENDED,
+            agent_name="cosh",
+            workers=2,
+            instance_ids=["django__django-1"],
+            succeeded=1,
+        )
+
+        path = store.write_run_metadata(snapshot)
+        saved = json.loads(path.read_text(encoding="utf-8"))
+
+        assert saved["started_at_ns"] == STARTED
+        assert saved["ended_at_ns"] == ENDED
+        assert saved["started_at"] == "2023-11-14T22:13:20+00:00"
+        assert saved["ended_at"] == "2023-11-14T22:15:00+00:00"
+        assert saved["run_count"] == 2
+        assert saved["instance_ids"] == ["django__django-2", "django__django-1"]

@@ -92,8 +92,11 @@ class ResidentPolicyTests:
                    for line in path.read_text().splitlines()]
         facts = [record["record"].get("plan", {}).get("executionEvent") for record in records]
         observed = [fact for fact in facts if fact and fact["data"]["subject"]["configRevision"]["value"] == mw.config["policy_revision"]]
-        self.assertEqual({fact["data"]["name"] for fact in observed}, {"tool.before", "tool.after"})
-        self.assertTrue(all(fact["data"]["association"]["status"] == "verified" for fact in observed))
+        self.assertEqual({fact["data"]["name"] for fact in observed},
+                         {"instance.started", "tool.before", "tool.after"})
+        for fact in observed:
+            expected = "unassociated" if fact["data"]["name"] == "instance.started" else "verified"
+            self.assertEqual(fact["data"]["association"]["status"], expected)
         self.assertNotEqual(mw.config["policy_revision"], first_revision)
         await self.update_policy(self.document)
         call.input = '{"deny":true}'
@@ -118,7 +121,7 @@ class ResidentPolicyTests:
             provider["transport"]["argv"][0], "-c",
             "import json,sys\nr=json.load(sys.stdin)\n"
             "if r['method']=='invoke': sys.exit(1)\n"
-            "out={'api_version':'aw-provider/v1alpha1','request_id':r['request_id'],'status':'ok'}\n"
+            "out={'api_version':'aw-provider/v1alpha2','request_id':r['request_id'],'status':'ok'}\n"
             "if r['method']=='describe': out['operations']=[{'name':'record','events':['tool.after'],'effects':['observe']}]\n"
             "print(json.dumps(out))",
         ]

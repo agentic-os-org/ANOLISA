@@ -92,6 +92,32 @@ fi
 if [ "${1:-}" = "plugins" ] && [ "${2:-}" = "list" ] && [ "${3:-}" = "--json" ]; then
     if [ ! -f "$marker" ]; then
         echo '[]'
+    elif [ -n "${QODER_STUB_INVENTORY_CASE:-}" ]; then
+        python3 - <<'PYEOF'
+import json
+import os
+
+user = {
+    "id": "tokenless@local",
+    "scope": "user",
+    "enabled": True,
+    "resources": {"hooks": ["hooks/hooks.json"]},
+}
+project = {**user, "scope": "project", "projectPath": "/fixture/another-project"}
+local = {**user, "scope": "local", "projectPath": "/fixture/local-project"}
+cases = {
+    "user-and-project": [user, project],
+    "project-and-user": [project, user],
+    "user-and-local": [user, local],
+    "wrapped-mixed-scopes": {"plugins": [project, local, user]},
+    "user-and-unrelated": [user, {**user, "id": "foreign@local"}],
+    "project-only": [project],
+    "duplicate-user": [user, project, user],
+    "disabled-user-and-project": [{**user, "enabled": False}, project],
+    "hookless-user-and-project": [{**user, "resources": {"hooks": []}}, project],
+}
+print(json.dumps(cases[os.environ["QODER_STUB_INVENTORY_CASE"]]))
+PYEOF
     elif [ "${QODER_STUB_NO_HOOKS:-0}" = "1" ]; then
         echo '[{"id":"tokenless@local","scope":"user","enabled":true,"resources":{"hooks":[]}}]'
     else
@@ -177,6 +203,33 @@ if HOME="$FAKE_HOME" ANOLISA_ADAPTER_DIR="$ADAPTER_DIR" bash "$INSTALL_SH" >/dev
 else
     fail "native plugin reinstallation failed"
 fi
+
+# The CLI inventory includes installations outside the requested user scope.
+while IFS='|' read -r scenario expected_status diagnostic; do
+    if inventory_out="$(HOME="$FAKE_HOME" ANOLISA_ADAPTER_DIR="$ADAPTER_DIR" \
+            QODER_STUB_INVENTORY_CASE="$scenario" bash "$INSTALL_SH" 2>&1)"; then
+        inventory_status=0
+    else
+        inventory_status=$?
+    fi
+    if [ "$inventory_status" = "$expected_status" ] && \
+            printf '%s\n' "$inventory_out" | grep -Fq -- "$diagnostic"; then
+        pass "inventory verification: $scenario"
+    else
+        fail "inventory verification: $scenario (expected exit $expected_status, got $inventory_status)"
+        printf '%s\n' "$inventory_out" >&2
+    fi
+done <<'CASEEOF'
+user-and-project|0|installed and activated.
+project-and-user|0|installed and activated.
+user-and-local|0|installed and activated.
+wrapped-mixed-scopes|0|installed and activated.
+user-and-unrelated|0|installed and activated.
+project-only|1|found 0
+duplicate-user|1|found 2
+disabled-user-and-project|1|is not enabled
+hookless-user-and-project|1|loaded no hook resources
+CASEEOF
 
 if HOME="$FAKE_HOME" ANOLISA_ADAPTER_DIR="$ADAPTER_DIR" \
         QODER_STUB_NO_HOOKS=1 bash "$INSTALL_SH" >/dev/null 2>&1; then
@@ -289,6 +342,81 @@ if HOME="$FAKE_HOME" ANOLISA_ADAPTER_DIR="$ADAPTER_DIR" bash "$UNINSTALL_SH" >/d
 else
     fail "real uninstall stopped working after the dry-run coverage"
 fi
+
+# qodercli lookup in detect.sh, install.sh and uninstall.sh: a versioned CLI
+# under a HOME that contains spaces must be found, an unset HOME must fall back
+# to qodercli on PATH, and uninstall.sh must fail closed when it can neither
+# find qodercli nor inspect the Qoder store. The lookup stub logs every call to
+# $LOOKUP_LOG, so assertions check which binary ran rather than message wording.
+LOOKUP_LOG="$SANDBOX/lookup.log"
+LOOKUP_STUB="$SANDBOX/lookup-stub"
+cat > "$LOOKUP_STUB" <<'STUBEOF'
+#!/usr/bin/env bash
+printf '%s %s\n' "$0" "$*" >> "$LOOKUP_LOG"
+# An empty plugin inventory: nothing is registered.
+if [ "${1:-} ${2:-}" = "plugins list" ] && [ "${3:-}" != "--help" ]; then
+    echo '[]'
+    exit 0
+fi
+case "${1:-} ${2:-}" in
+    "plugins install"|"plugins list"|"plugins uninstall"|"plugins validate") exit 0 ;;
+esac
+exit 2
+STUBEOF
+chmod +x "$LOOKUP_STUB"
+
+SPACED_HOME="$SANDBOX/home with spaces"
+SPACED_CLI="$SPACED_HOME/.qoder/bin/qodercli/qodercli-1.2.3"
+mkdir -p "$(dirname "$SPACED_CLI")"
+cp "$LOOKUP_STUB" "$SPACED_CLI"
+EMPTY_PATH_DIR="$SANDBOX/empty-path"
+PATH_ONLY_DIR="$SANDBOX/path-only"
+mkdir -p "$EMPTY_PATH_DIR" "$PATH_ONLY_DIR"
+cp "$LOOKUP_STUB" "$PATH_ONLY_DIR/qodercli"
+
+# lookup_run <script> <env(1) args...> -- runs a lifecycle script with only the
+# given environment changes; sets lookup_status and lookup_out.
+lookup_run() {
+    local script="$1"
+    shift
+    : > "$LOOKUP_LOG"
+    lookup_status=0
+    # Dry-run mode still resolves and probes qodercli but registers nothing.
+    lookup_out="$(env "$@" LOOKUP_LOG="$LOOKUP_LOG" ANOLISA_DRY_RUN=1 \
+        ANOLISA_ADAPTER_DIR="$ADAPTER_DIR" bash "$script" 2>&1)" || lookup_status=$?
+}
+
+for script_name in detect install uninstall; do
+    script="$ADAPTER_DIR/qoder/scripts/$script_name.sh"
+
+    lookup_run "$script" HOME="$SPACED_HOME" PATH="$EMPTY_PATH_DIR:/usr/bin:/bin"
+    if [ "$lookup_status" -eq 0 ] && grep -qF "$SPACED_CLI plugins" "$LOOKUP_LOG"; then
+        pass "$script_name.sh uses the versioned qodercli under a HOME with spaces"
+    else
+        fail "$script_name.sh missed the versioned qodercli under a HOME with spaces \
+(exit $lookup_status): $lookup_out"
+    fi
+
+    lookup_run "$script" -u HOME PATH="$PATH_ONLY_DIR:/usr/bin:/bin"
+    if [ "$lookup_status" -eq 0 ] && grep -qF "$PATH_ONLY_DIR/qodercli plugins" "$LOOKUP_LOG"; then
+        pass "$script_name.sh falls back to qodercli on PATH when HOME is unset"
+    else
+        fail "$script_name.sh did not fall back to PATH without HOME \
+(exit $lookup_status): $lookup_out"
+    fi
+done
+
+lookup_run "$UNINSTALL_SH" -u HOME PATH="$EMPTY_PATH_DIR:/usr/bin:/bin"
+case "$lookup_out" in
+    *"unbound variable"*|*"nothing to unregister"*)
+        fail "uninstall.sh without HOME or qodercli did not fail closed: $lookup_out" ;;
+    *)
+        if [ "$lookup_status" -ne 0 ]; then
+            pass "uninstall.sh fails closed without HOME or qodercli"
+        else
+            fail "uninstall.sh reported success without HOME or qodercli: $lookup_out"
+        fi ;;
+esac
 
 echo ""
 echo "Qoder adapter tests: $PASS passed, $FAIL failed"

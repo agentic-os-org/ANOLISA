@@ -24,6 +24,7 @@
 
 pub mod atif;
 pub mod chrome_trace;
+mod cmdline_match;
 pub mod config;
 pub mod database;
 pub mod ecs_metadata;
@@ -69,6 +70,8 @@ pub mod agent_sec;
 pub mod aggregator;
 #[cfg(target_os = "linux")]
 pub mod analyzer;
+#[cfg(target_os = "linux")]
+pub mod aw_audit;
 #[cfg(target_os = "linux")]
 pub(crate) mod background;
 #[cfg(target_os = "linux")]

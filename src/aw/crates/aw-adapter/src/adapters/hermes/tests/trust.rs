@@ -9,13 +9,24 @@ fn callback_probe_ignores_project_modules_and_keeps_explicit_import_paths() {
         .expect("Hermes tests require python3 on PATH");
     let project = Profile::new("{}");
     let native = Profile::new("{}");
-    let package = native.0.join("hermes_cli");
-    fs::create_dir(&package).unwrap();
+    let imports = native
+        .0
+        .join("opentelemetry/instrumentation/auto_instrumentation");
+    let package = imports.join("hermes_cli");
+    fs::create_dir_all(&package).unwrap();
     fs::write(package.join("__init__.py"), "").unwrap();
-    fs::write(package.join("main.py"), "").unwrap();
+    fs::write(
+        package.join("main.py"),
+        "print('Hermes initialization banner')\n",
+    )
+    .unwrap();
     fs::write(
         package.join("plugins.py"),
-        "def _resolve_hook_callback_timeout(): return 30\n",
+        r#"import os
+def _resolve_hook_callback_timeout():
+    assert "OTEL_SDK_DISABLED" not in os.environ
+    return float(os.environ["BUSINESS_HOOK_TIMEOUT"])
+"#,
     )
     .unwrap();
     fs::write(
@@ -27,7 +38,10 @@ fn callback_probe_ignores_project_modules_and_keeps_explicit_import_paths() {
         program: "hermes".into(),
         args: vec![],
         cwd: project.0.clone(),
-        environment: BTreeMap::from([("PYTHONPATH".into(), native.0.as_os_str().into())]),
+        environment: BTreeMap::from([
+            ("PYTHONPATH".into(), imports.into()),
+            ("BUSINESS_HOOK_TIMEOUT".into(), "75".into()),
+        ]),
     };
     let cache = tempfile::tempdir().unwrap();
     assert_eq!(
@@ -39,7 +53,7 @@ fn callback_probe_ignores_project_modules_and_keeps_explicit_import_paths() {
             &std::sync::atomic::AtomicBool::new(false)
         )
         .unwrap(),
-        30.0
+        75.0
     );
 }
 
@@ -124,7 +138,7 @@ fn mismatched_or_incomplete_plugins_support_explicit_reinstallation() {
             assert!(error.contains(plugin.to_str().unwrap()), "{error}");
             assert!(error.contains("stop Hermes sessions"));
             assert!(error.contains("move this directory to a backup outside"));
-            assert!(error.contains("rerun aw install"));
+            assert!(error.contains("rerun aw connect"));
             if let Some(name) = missing {
                 assert!(error.contains(name) && error.contains("No such file or directory"));
             }
@@ -330,4 +344,43 @@ fn profile_rejects_non_utf8_canonical_targets_before_installation() {
         b"unknown: keep\n"
     );
     assert_eq!(fs::read_dir(&profile).unwrap().count(), 1);
+}
+
+#[test]
+fn profile_rejects_replaceable_ancestors_and_accepts_sticky_parents() {
+    let parent = Profile::new("parent: keep\n");
+    let leaf = parent.0.join("profile");
+    fs::create_dir(&leaf).unwrap();
+    fs::set_permissions(&leaf, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(leaf.join("config.yaml"), "unknown: keep\n").unwrap();
+    let alias = parent.0.join("alias");
+    symlink(&leaf, &alias).unwrap();
+    for mode in [0o775, 0o777] {
+        fs::set_permissions(&parent.0, fs::Permissions::from_mode(mode)).unwrap();
+        let error = install::profile(leaf.to_str().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("ancestor permits replacement"));
+        assert!(error.contains(parent.0.to_str().unwrap()));
+        assert_eq!(
+            fs::read(leaf.join("config.yaml")).unwrap(),
+            b"unknown: keep\n"
+        );
+    }
+    for mode in [0o700, 0o755, 0o1777] {
+        fs::set_permissions(&parent.0, fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(install::profile(leaf.to_str().unwrap()).unwrap(), leaf);
+    }
+    // Resolve ancestor aliases before checking the paths Hermes will use.
+    let nested = leaf.join("nested");
+    fs::create_dir(&nested).unwrap();
+    fs::set_permissions(&nested, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&leaf, fs::Permissions::from_mode(0o775)).unwrap();
+    assert!(install::profile(alias.join("nested").to_str().unwrap()).is_err());
+    fs::set_permissions(&leaf, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        install::profile(alias.join("nested").to_str().unwrap()).unwrap(),
+        nested
+    );
+    assert!(install::profile(alias.to_str().unwrap()).is_err());
 }

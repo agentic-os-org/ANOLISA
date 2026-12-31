@@ -36,11 +36,23 @@ from trace_context import with_trace_context
 # -- config ----------------------------------------------------------------
 
 _HOOK_ENABLED = env_flag_enabled("PROMPT_SCANNER_HOOK_ENABLED", True)
-MODE = os.environ.get("PROMPT_SCANNER_MODE", "observe").lower()
-try:
-    TIMEOUT = int(os.environ.get("PROMPT_SCANNER_TIMEOUT", "10"))
-except (ValueError, TypeError):
-    TIMEOUT = 10
+MODE = os.environ.get("PROMPT_SCANNER_MODE", "observe").strip().lower()
+_DEFAULT_TIMEOUT = 10
+_MAX_TIMEOUT = 300
+
+
+def _read_timeout() -> int:
+    """Read a bounded positive subprocess timeout, falling back to the default."""
+    try:
+        timeout = int(os.environ.get("PROMPT_SCANNER_TIMEOUT", str(_DEFAULT_TIMEOUT)))
+    except (ValueError, TypeError):
+        return _DEFAULT_TIMEOUT
+    if timeout <= 0:
+        return _DEFAULT_TIMEOUT
+    return min(timeout, _MAX_TIMEOUT)
+
+
+TIMEOUT = _read_timeout()
 _RAW_SCAN_MODE = os.environ.get("PROMPT_SCANNER_SCAN_MODE", "standard").strip().lower()
 _DEFAULT_SCAN_MODE = _RAW_SCAN_MODE
 if _DEFAULT_SCAN_MODE not in {"fast", "standard", "strict"}:
@@ -93,16 +105,40 @@ def _block(scan_result: dict) -> None:
 # -- main ------------------------------------------------------------------
 
 
+def _configure_utf8_stdio() -> None:
+    """Ensure stdio uses UTF-8 so non-ASCII locales cannot cause fail-open."""
+    stdin_reconfigure = getattr(sys.stdin, "reconfigure", None)
+    if callable(stdin_reconfigure):
+        try:
+            stdin_reconfigure(encoding="utf-8")
+        except (OSError, ValueError):
+            pass
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main() -> None:
     if not _HOOK_ENABLED:
         return
 
+    _configure_utf8_stdio()
     _warn_invalid_scan_mode()
 
     # 1. Read stdin JSON (fail-open: empty stdout = allow in Codex)
     try:
         input_data = json.load(sys.stdin)
-    except (json.JSONDecodeError, EOFError, ValueError):
+    except (json.JSONDecodeError, EOFError, OSError, RecursionError, ValueError):
+        return
+
+    # Valid JSON that is not an object (array/scalar/null) has no hook fields
+    # to read: exit silently so Codex treats it as allow, same as undecodable
+    # input above - mirroring the observability hook's payload guard.
+    if not isinstance(input_data, dict):
         return
 
     # 2. Extract user prompt text
@@ -132,6 +168,8 @@ def main() -> None:
             cmd,
             capture_output=True,
             check=False,
+            encoding="utf-8",
+            errors="replace",
             input=prompt_text,
             text=True,
             timeout=TIMEOUT,
@@ -145,14 +183,20 @@ def main() -> None:
     # 4. Parse ScanResult JSON from stdout
     try:
         scan_result = json.loads(proc.stdout)
-    except (json.JSONDecodeError, ValueError):
+    except (json.JSONDecodeError, RecursionError, TypeError, ValueError):
         return  # fail-open on parse error
+
+    # Valid JSON that is not an object (array/scalar/null) carries no verdict
+    # field: fail open, mirroring the qwen/qoder/hermes prompt scanners.
+    if not isinstance(scan_result, dict):
+        return
 
     # 5. Mode-based output
     verdict = scan_result.get("verdict", "pass")
-
-    if verdict in ("pass", "error"):
-        return  # allow (fail-open for error)
+    # Only explicit "warn"/"deny" verdicts can trigger enforcement; malformed,
+    # error, or unknown verdicts fail open instead of blocking.
+    if not isinstance(verdict, str) or verdict not in {"warn", "deny"}:
+        return  # allow (fail-open)
 
     # verdict is "warn" or "deny":
     # - agent-sec-cli 返回 warn 表示有风险但不严重

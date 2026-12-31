@@ -3,6 +3,8 @@ use asc_daemon_protocol::TraceCarrierV1;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt as _;
 
+pub(crate) const GLOBAL_VALUE_OPTIONS: [&str; 3] = ["--socket", "--timeout-ms", "--otel-context"];
+
 pub(crate) fn extract_trace_context_input(
     argv: &mut Vec<OsString>,
 ) -> Result<Option<String>, clap::Error> {
@@ -31,6 +33,18 @@ pub(crate) fn extract_trace_context_input(
                     .to_owned(),
             );
             argv.remove(index);
+        } else if GLOBAL_VALUE_OPTIONS
+            .iter()
+            .any(|option| bytes == option.as_bytes())
+        {
+            // A separate global option value is not the start of a subcommand.
+            if argv
+                .get(index + 1)
+                .is_none_or(|arg| arg.as_bytes().starts_with(b"-"))
+            {
+                break;
+            }
+            index += 2;
         } else {
             if !bytes.starts_with(b"-") {
                 break;
@@ -107,6 +121,7 @@ mod tests {
             ["cli", "policy", "--trace-context=x"],
             ["cli", "--", "--trace-context=x"],
             ["cli", "socket-value", "--trace-context=x"],
+            ["cli", "--socket", "--trace-context=x"],
         ] {
             let mut argv = args.map(OsString::from).to_vec();
             assert!(extract_trace_context_input(&mut argv).unwrap().is_none());

@@ -50,3 +50,30 @@ def test_query_correlation_candidates_logs_warning_on_sqlalchemy_error(caplog) -
     assert record.session_id == "sess-1"
     assert record.run_id == "run-1"
     assert record.data == {"error_type": "OperationalError"}
+
+
+class _RaisingExecuteSession:
+    """Context-managed session whose execute raises SQLAlchemyError."""
+
+    def __enter__(self) -> "_RaisingExecuteSession":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        return None
+
+    def execute(self, _stmt: object) -> object:
+        raise OperationalError("SELECT ...", {}, Exception("simulated"))
+
+
+def test_count_by_category_and_result_returns_none_on_sqlalchemy_error() -> None:
+    store = MagicMock()
+    store.session_factory.return_value = lambda: _RaisingExecuteSession()
+    repo = SecurityEventRepository(store)
+
+    result = repo.count_by_category_and_result(
+        session_id="sess-1",
+        categories=["code_scan"],
+    )
+
+    assert result is None
+    store.dispose.assert_called_once()

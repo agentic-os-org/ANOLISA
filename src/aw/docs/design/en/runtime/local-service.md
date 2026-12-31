@@ -28,33 +28,96 @@ Core execution/adoption receipts. Provider-private settings remain in
 `spec.providers.<name>.config`; no security-engine rules are embedded in the
 service.
 
+
+The accept loop polls owner pidfds alongside the two sockets. Its wait is bounded by
+pending confirmation and bridge-validity deadlines and the existing 5 ms
+external-cancellation interval. Owner checks retain a procfs directory descriptor
+and verify live UID and PID namespace; the pidfd pins process lifetime without
+reopening and parsing `/proc/<pid>/stat` on every check. Opening a watch revalidates
+the original identity. If pidfd setup is unavailable, checks use the existing
+procfs path. Cancelled owners leave the poll set while preparation and cleanup
+drain, preventing repeated wakeups from an already-readable exit descriptor.
+Registration replay records retain only process identity. Active preparation,
+owners and in-flight polls hold watch descriptors; cleanup closes them after
+the last holder finishes, while replay fences remain for the daemon generation.
+
+## Endpoints
+
+One daemon publishes two Unix sockets under its private state directory.
+`aw.sock` accepts administrative operations such as binding, policy updates,
+service stop, audit inspection and CLI attachment intents. `io.sock` accepts
+protocol discovery, owner-verified SDK registration and acknowledgement,
+task scopes and semantic callbacks. It rejects administrative requests with
+`management_endpoint_required` at the listener boundary. Status on `io.sock`
+advertises protocol versions. Runtime inventories and audit stay on `aw.sock`.
+
+Keep `aw.sock` and the service state directory in the management environment.
+`aw.sock` is a fully trusted management capability; same-UID processes with
+access to the state directory share that trust. The sockets enforce different
+trust levels only when deployment exposes `io.sock` without `aw.sock`, for
+example through a separate application filesystem namespace. The service checks
+same-UID Unix peer credentials and pins the peer's process generation. SDK
+callbacks and task RPCs use the exact owner process. Native Hook transports and
+native factory readiness/release use the recorded process ancestry. SDK
+registration selects an admitted configuration snapshot. On `io.sock`, any
+supplied configuration bytes must match the daemon's startup snapshot.
+`aw-service/v1alpha7` framing and SDK operation shapes are preserved.
+After an unclean shutdown, restart in the same private state directory to reopen the journal.
+
 ## Local protocol
 
 [wire.rs](../../../../crates/aw-service/src/wire.rs) defines the experimental
 `aw-service/v1alpha7` protocol. Version 6 daemons lack producer registration and
 retirement, so discovery rejects them before binding. Version 5 task-scope daemons lack the native-request
 idle check for `unbind` and are rejected during discovery. It is separate from the Provider stdio protocol
-`aw-provider/v1alpha1`. Each connection carries one length-framed JSON request
-and one response; a frame is limited to 8 MiB. Native stdin and normalized event data each retain
-a separate 1 MiB limit; the frame accounts for JSON byte-array expansion.
+`aw-provider/v1alpha2`. Each connection carries one length-framed JSON request
+and one response. Each frame can contain up to 9 MiB. The decoder accepts up to
+40 levels of nesting and 1,638,402 JSON values per frame. Each scalar, array and
+object counts once, including the root. The frame budget covers three parts.
+
+- A 1 MiB native input uses 1,048,577 values, one per byte plus the array itself.
+- The normalized event has a separate 1 MiB limit. Each additional value needs
+  at least two bytes on average, including JSON syntax. The budget allows
+  1,048,576 / 2 + 1 = 524,289 values for the event.
+- The budget includes 65,536 more values for the RPC envelope, environment and
+  diagnostics.
 
 A request contains `api_version`, `identity`, `deadline_ns` and `operation`.
+`Client::connect_with_status` returns the authenticated discovery status with
+the retained client. Service adoption checks the revision, PID and audit health
+from that response without issuing another Status RPC. It is a snapshot at
+discovery time; subsequent calls still validate the retained identity.
+
 The initial `status` request may omit identity. Every subsequent request must
 match the service's fresh generation and the SHA-256 revision of its original
 configuration bytes. Restarting the service invalidates existing clients and
 handles, even when the file is unchanged. Editing the file does not reload a
 running service.
 
+`Client::connect` discovers an unknown service identity. Callback transports
+with an already-issued binding use `Client::from_identity` to retain that
+identity without an extra Status exchange. Construction performs no I/O;
+every operation still checks the Unix peer, protocol, generation, configuration
+and deadline. A stale binding fails without rediscovery or automatic retry.
+
+The shared JavaScript and Python Scope transports acknowledge the installed
+native routes, enable invocations and obtain the watch revision through one
+`aw scope --action activate` child. The service operations retain their order
+and share the CLI's five-second deadline. The native owner checks its seams
+before and after activation and closes the child scope on failure, including
+a lost response after acknowledgement. The individual scope actions remain
+available to existing callers.
+
 | `operation.method` | Input beyond the envelope | Result |
 | --- | --- | --- |
-| `status` | None | PID, resource counts, audit health and unverified adoption status |
+| `status` | None | PID, `semantic_endpoint`, resource counts, audit health and unverified adoption status |
 | `bind` | `target`, trusted `capabilities`, absolute `cwd`, complete `environment` | Service-issued `instance_id`, identity and preparation `audit_key` |
 | `own_instance` | `instance_id`, launcher `pid` | Immutable process ownership and an audit key |
 | `open_scope` | root `parent_id`, launcher or descendant worker `pid`, absolute `cwd`, complete `environment` | Independently prepared task binding under the root policy |
 | `acknowledge_scope` | task `instance_id` | Enable callbacks after the owner receives its handle, within five seconds of preparation |
 | `unbind` | `instance_id` | Release after events close; reloadable instances also require complete native request/tool idle |
 | `release_instance` | `instance_id` | Cancel and drain this instance, then release its binding without stopping the shared service |
-| `open_event` | `instance_id`, normalized `event` | Event ID, instance ID and admitted step IDs |
+| `open_event` | `instance_id`, normalized `event`, optional `result_status` for tool.after | Event ID, instance ID and admitted step IDs |
 | `enable_submissions` | `instance_id`, before any input claim | Enable monotonic input turns and reclaim details after closure |
 | `close_input_event` | `instance_id`, `session_id`, `turn_id` | Cancel and drain a submission; retire details for sequenced bindings |
 | `open_hook_event` | `instance_id`, normalized `event`, exact `native_input` bytes | Shared native event handle; repeated callbacks retain the original deadline |
@@ -67,6 +130,15 @@ running service.
 | `freeze_context` | `event_id`, `instance_id`, original `candidate_revision` | One immutable bounded evidence context; no step invocation |
 | `audit` | Preparation or event `key` | Verified durable envelopes and a `terminal` flag |
 | `stop` | None | Acknowledge requested shutdown; process exit completes cleanup |
+
+For manual tool completion, `open_event` accepts a typed operation-level
+`result_status` or the existing `event.tool.result_projection.status`. The
+service compares the reported status with any recognized native completion
+callback outcome and persists the ExecutionEvent before acknowledging the open.
+The operation field requires valid public metadata. A projection-only request
+with missing public metadata keeps its Provider path and records an audit gap.
+See the
+[completion input and runnable audit example](../../../../../../docs/developer-guide/en/aw/reference/cli.md#manual-rpc-completion-audit).
 
 Event handles include the original `candidate_revision`. The explicit
 `freeze_context` operation uses only configured sources and corroborated native
@@ -98,6 +170,11 @@ write also releases the created instance. `aw run` observes termination while
 waiting for this reply; the reusable client exposes `call_cancellable` for callers
 with their own cancellation flag. Preparation side effects are not rolled back.
 
+Binding, task-scope and policy preparation wake the connection monitor when the
+worker finishes, including failure. A private socket pair carries completion;
+the same poll observes peer disconnects and retains the bounded shutdown and
+deadline checks. Completed work does not wait for the next cancellation poll.
+
 For raw native commands, `invoke_step.native_environment` can carry the complete
 callback environment using the same byte-preserving encoding. It replaces, rather
 than merges with, the bound environment;
@@ -125,7 +202,8 @@ configuration and Provider protocols.
 `own_instance` pins the same-user launcher's PID, start ticks and PID namespace.
 `open_scope` inherits the root's admitted target, capabilities and configuration,
 then runs Provider preparation with the task's own cwd and complete environment.
-Nested scopes, restricted reloadable roots and active observation are rejected.
+Nested scopes and restricted reloadable roots are rejected. Existing root observation
+retains run metadata while each acknowledged task owns independent observation.
 Ordinary resident Qoder SDK/QwenPaw roots may enable idle policy updates; their
 whole-task reservations and immutable child snapshots follow
 [the policy update contract](policy-reload.md#ordinary-resident-task-snapshots). The owning
@@ -147,13 +225,31 @@ serializes concurrent closes. A closing root admits no new scopes. Connection
 loss cancels preparation; an undeliverable successful response releases its slot.
 Maintenance reaps dead launcher/worker scopes and checks start time to reject PID
 reuse. Queued steps recheck both owners after ordered predecessors and again after
-durable audit, immediately before Provider invocation. Failed cleanup
-retains the draining state and returns an error; maintenance retries bounded work.
+durable audit, immediately before Provider invocation. If the wait for cleanup
+times out, the binding stays in `draining`. Maintenance retries bounded work.
+
+An approval notification holds an instance reference through the final audit attempt.
+An executor cleanup error fences its owner and records an unconfirmed result on that reference.
+Once the last worker drops its reference, release checks the result before removing the binding.
+An unconfirmed result blocks release of the instance and its parent with `instance_cleanup_unconfirmed`.
+Maintenance stops retrying those bindings for this Service generation and continues with other owners.
+The Service cannot safely reuse the PID or repeat the notification. A restart frees the slots and requires new registrations.
+It does not verify cleanup of the old process group.
 
 Concurrent budgets live in `spec.daemon.limits`: bindings 64 (including roots),
-live events 128, Provider calls 64, connections 128 and active invocations per
+event slots 128, Provider calls 64, connections 128 and active invocations per
 binding 256 by default. Each field accepts 1..4096; status exposes usage, peaks and
 rejection reasons. Preparing, idle and draining bindings count toward capacity.
+An event that expires before a step is claimed retains only that step's failure
+reply and original policy action. Its worker and event payload are released;
+no extra Host reference is kept.
+Live events and retained expiry handles share the event-slot limit; status exposes
+`resources.usage.event_slots` and `resources.usage.expired_events`. Each step
+can consume its retained reply once. Explicit `close_event` or unbind reclaims
+the handle; native events also reclaim it after all retained replies are consumed
+or their native correlation is closed. The terminal audit records `expired` and
+the retained steps' failure actions. Expired handles do not count as active work
+for idle policy updates. Closed or unknown handles still return `unknown_event`.
 Resident Pi/Claude and ordinary Qoder SDK producers register strictly increasing
 invocation sequences. Each ordinary Qoder Query owns one acknowledged child scope;
 its native queue and original callbacks drain before invocation retirement and scope release.
@@ -165,8 +261,8 @@ Unknown/retired callbacks fail closed while the sequence high-water mark rejects
 old registrations. Slow active calls remain retained. These bindings have no
 cumulative correlation quota. Legacy bindings retain their 1,024-claim boundary.
 See [long sessions](../adapters/resident-sdk.md) for model identity and callback drain.
-Audit disk and SDK conversation history need separate retention; disk/audit failures
-stop admission. Service generation and owner checks remain mandatory.
+[Audit retention](#audit-retention) is independent of SDK conversation history.
+Disk or audit failures stop admission. Service generation and owner checks remain mandatory.
 
 Upgrade CLI and daemon together to `aw-service/v1alpha7` after draining old
 sessions and stopping the old daemon. The configuration and Provider protocols
@@ -316,7 +412,12 @@ Event is stored beside its owning Host in a self-referential registry.
 Concurrent limits are configurable through `spec.daemon.limits`; defaults and
 usage are documented above. Each binding permits at most 64 configured steps across its events.
 All live connections, including control RPCs, consume the shared connection limit.
-Sixteen additional connection workers admit only control/cleanup operations above that limit.
+The service allows 16 extra workers for control and cleanup. The `io.sock`
+listener can use up to 8 of them, including workers that are still reading the
+first frame. This lets semantic clients check status and close events when
+ordinary requests reach the limit. Even if slow semantic clients use all these
+slots, at least 8 workers remain exclusive to `aw.sock`. After decoding, the
+service admits only control and cleanup operations above the shared limit.
 Overload fails visibly without retries or new execution budgets.
 
 ## Audit and uncertain outcomes
@@ -346,6 +447,20 @@ records, but cannot resume their events, recover their handles or replay them.
 Journal digests detect corruption; they are not protection against the same
 user rewriting the storage.
 
+### Audit retention
+
+`aw-service` keeps one queue for the last 4,096 released ordinary and observation
+chains. Under the journal lock, each release adds an eligible chain to the queue.
+The service deletes the oldest excess chains and their shadow records.
+Active chains stay outside the queue. Lifecycle claims bypass the queue because
+their files serve as receipts for duplicate detection.
+
+Release times are not stored. On restart, the service rebuilds the queue from
+verified, closed ordinary and observation chains and applies the same limit.
+It sorts by file modification time and uses the chain key to break ties.
+Recovery skips lifecycle receipts, incomplete chains and records it cannot
+identify or verify. See [incremental audit reads](audit-export.md) for the effect on cursors.
+
 ## Endpoint, shutdown and restart
 
 The foreground CLI accepts an absolute `--state-dir`. Its existing parent must
@@ -358,7 +473,7 @@ sandbox or isolation from other processes of that user.
 
 Explicit `spec.daemon.state_dir` and `spec.daemon.endpoint` values must match the
 selected directory and socket. `auto` leaves path selection to the launcher;
-`aw serve` still requires `--state-dir`. `aw run` implements on-demand startup;
+`aw service serve` still requires `--state-dir`. `aw run` implements on-demand startup;
 `external` requires an existing service. With both paths set to `auto`, the
 launcher chooses `$XDG_RUNTIME_DIR/aw/<revision-prefix>` or
 `/tmp/aw-UID/<revision-prefix>` when the runtime variable is unset. An explicitly
@@ -366,10 +481,26 @@ supplied runtime directory must already be private and owned by the current user
 The path uses a shortened revision to fit a Unix socket; reuse still verifies
 the entire configuration revision.
 
+The service validates its startup document once and passes that immutable
+configuration to resource-limit and evidence-source initialization. Evidence
+validation and public audit projection share the same process-wide compiled
+contract registry. New bindings and policy updates retain their own document
+validation and Provider admission; no readiness or policy result is cached.
+
+When creating or refreshing a connection record, the CLI waits for the
+configuration path lock within the caller's deadline. It holds the lock from
+reading the record through startup and publication of the new identity.
+A direct restart or a detached child can temporarily remove `aw.sock` while
+holding `service.lock`. Before switching to another endpoint, the CLI takes
+the previous service's existing lock, checks that the socket is still absent
+and keeps the lock until the switch completes. SDK discovery and Agent
+execution run outside both locks.
+
 Startup holds a private per-state lock and writes an immutable configuration
 snapshot. A new service runs in a separate session with null stdin/stdout and a
 private stderr log. Existing services are reused only after identity and audit
-health checks. Unknown or stale endpoints are not silently replaced, and failed
+health checks. The launcher may start a replacement after a refused connection
+and a successful probe of the existing service lock. The child owns recovery. Failed
 startup cleans up only its own child. No supervisor is installed. `status` and
 `stop` accept either `--config FILE` for the same resolver or an explicit socket.
 
@@ -380,17 +511,18 @@ timed-out release leaves the instance draining and rejects new events; a later
 release can finish cleanup without repeating event execution.
 
 `Server` installs no signal handlers; its owner supplies a cancellation flag.
-The `aw serve` CLI handles SIGINT/SIGTERM, cancels active work and joins connection
+The `aw service serve` CLI handles SIGINT/SIGTERM, cancels active work and joins connection
 and event workers. A successful `stop` reply acknowledges the request; wait for
 the foreground process to exit before treating shutdown as complete. Executor
 cleanup and filesystem synchronization are not hard real-time guarantees.
 
-Normal shutdown removes only the socket inode created by that service. It retains
-`service.lock` and `journal/`. After a forced kill, an existing socket causes a
-visible startup error. Confirm that the previous service process has exited
-before explicitly removing that owned `aw.sock`; do not remove a live service's
-socket or its lock file. Restarting with the same directory preserves audit
-history and allocates a new generation.
+Normal shutdown removes the service's socket inodes and retains `service.lock`
+and `journal/`. After a forced exit, direct and on-demand starts can recover
+`aw.sock` and `io.sock` under an exclusive flock on the pre-existing, same-user,
+singly linked mode-0600 regular lock file. Each existing endpoint must be a
+same-user mode-0600 Unix socket that refuses a connection. The new service
+publishes private endpoints and uses a new generation. It applies the
+[audit retention limit](#audit-retention) and leaves interrupted events incomplete.
 
 ## Source entry points
 
@@ -407,10 +539,11 @@ history and allocates a new generation.
 Custom hooks default to `aw-hook/v1alpha1`, with `operation: invoke` omitted
 or explicit. The Host performs local admission and executes the configured
 command directly for an event, without discovery/private-validation processes.
-The command returns only a JSON boolean; the Host projects all step effects and
+The Host accepts [extended replies](../../../../../../docs/developer-guide/en/aw/configuration.md#command-hook-replies) only with an explicit `reply: decision`.
+By default, the command returns one JSON boolean. The Host projects all step effects and
 its optional reason code on true, and no effects on false. It retains correlation,
 shared budgets, once-only claims and ordinary immediate process-group cleanup.
-Boolean stdout is capped at 32 bytes. Nonzero exits, incomplete input, timeout,
+The default format caps stdout at 32 bytes. In this format, nonzero exits, incomplete input, timeout,
 oversized output and invalid booleans remain invocation failures. Package
 configuration generation now emits this form; explicitly versioned structured
 and native Providers retain their existing behavior.
@@ -420,7 +553,7 @@ in the core payload. Its command reads a normalized event and returns one JSON
 boolean. Private configuration declares the matched `observe`/`block` effect;
 no security engine or rule is compiled into the service. The bridge supplies
 all three existing Provider methods and echoes the correlated invoke digest.
-These fields remain on `aw-provider/v1alpha1`; they are not exposed to the user
+These fields remain on `aw-provider/v1alpha2`; they are not exposed to the user
 command. The digest binds content but does not authenticate Provider identity.
 
 The command reuses `aw-exec` for literal argv, a pinned working directory and
@@ -462,7 +595,11 @@ and retired-identity protection. Evidence uses the owning Host snapshot.
 The [policy reload design](policy-reload.md) defines the lifecycle, process
 association, pinned entrypoints, manual acceptance and later attach/steer scope.
 
-Owned roots may use observation while no scopes exist. Task scopes and roots with preparing or active scopes reject observation; active root observation rejects opening a scope.
+Roots can start observation before opening task scopes. Once scopes exist, the root
+cannot start a new observer. Acknowledgement starts each task's configured observer
+after its ownership and policy checks; closure drains reads and releases source
+claims. Initialization failure cancels the acknowledged scope for maintenance
+cleanup. Source identity and coverage retain the existing Adapter contract.
 
 ## Independent registration
 
@@ -474,12 +611,16 @@ The stable CLI envelope and integration sequence are defined in the
 
 The request key binds the application PID/start identity and client request ID.
 Service authenticates direct-owner or direct-child Unix peers and retains a digest
-of the complete registration input. A changed target, capability, cwd or environment
-under that key is a conflict. Each fresh key uses the same `bind_id` preparation
+of the complete registration input. A changed target, capability, cwd, environment
+or candidate configuration under that key is a conflict. Each fresh key uses the same `bind_id` preparation
 as `Bind`: Core preflight, Host discovery, Core admission and Host construction
 consume the matching preparation evidence/resources. Configuration digest equality
 does not share prepared resources across instances. The ordinary Adapter route
-projection validates wiring constraints before Provider discovery.
+projection validates wiring constraints before Provider discovery. Optional
+`config` carries complete configuration text validated against the daemon's
+startup policy-update boundary. It selects the new instance's Host revision;
+the binding retains the original service identity. Omitting it uses the daemon's
+startup configuration.
 
 An owned reservation is visible during preparation. Cancellation, owner loss and
 connection loss reach its preparation flag. Successful preparation starts a
@@ -490,12 +631,24 @@ checks the exact immutable policy revision. Repeating the same registration or
 Ready cannot renew its original deadline. Audit failure keeps admission closed
 and the daemon retains its existing fail-stop behavior.
 
-Independent roots only admit task scopes after Ready. Scope workers must descend
-from the root, and Service authenticates the exact worker/direct CLI child for
-every existing instance operation. This check also covers legacy RPC paths, so a
-forwarded handle cannot bypass the independent entrypoint. Fixed scope routes use
-the ordinary resident projection without enabling policy reload. Existing `aw run`
-and attachment contracts retain their admission paths.
+`Register` creates an ordinary factory root. After Ready, it admits task Scopes
+and requires child Scopes for Hook execution. Workers must belong to the owner
+process tree; Service authenticates each exact worker or direct CLI child on
+existing instance operations, including legacy RPC paths. Each task retains an
+immutable ordinary resident route snapshot through native cleanup.
+
+`RegisterNative` is restricted to admitted Qoder/OpenClaw/Hermes command bridges. Ready
+and process association remain owner-authenticated. Root callbacks require a peer
+in that owner's process tree, and the stable bridge reserves complete native
+requests and tools. Pending roots and unrelated callers cannot dispatch events;
+ordinary SDK roots retain their Scope requirement.
+
+Native preparation explicitly enables supported idle policy updates. Actual
+native readiness confirms the bridge before update or work admission, and active
+tasks or unfinished root requests keep updates busy. Registration alone does not
+confirm native wiring or enable execution. Existing `aw run` and attachment
+contracts retain their admission paths. See [native startup ownership](../architecture.md#application-owned-native-startup)
+for the CLI/Adapter/Service preparation flow.
 
 Release fences admission and reuses `release_instance`: cancel sibling scopes,
 wait for Provider workers and descendants, then drop Host resources. Maintenance

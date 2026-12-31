@@ -15,7 +15,7 @@ import {
   type EnforcementViolation,
   type EnforcementPolicyMode,
 } from '../utils/apiClient';
-import { effectiveBindingMode } from '../utils/enforcementMode';
+import { effectiveBindingMode, firstCorrelatedCaseId } from '../utils/enforcementMode';
 import { useI18n, useLocaleTag } from '../i18n';
 import type { MessageKey } from '../i18n';
 
@@ -143,12 +143,14 @@ export const RiskEnforcementPage: React.FC = () => {
       setBindings(bindingsResult.value.bindings);
       setBindingsError('');
     } else {
+      setBindings([]);
       setBindingsError(errorMessage(bindingsResult.reason));
     }
     if (violationsResult.status === 'fulfilled') {
       setViolations(violationsResult.value.violations);
       setViolationsError('');
     } else {
+      setViolations([]);
       setViolationsError(errorMessage(violationsResult.reason));
     }
     setLoading(false);
@@ -156,6 +158,9 @@ export const RiskEnforcementPage: React.FC = () => {
 
   useEffect(() => {
     void loadAll();
+    return () => {
+      loadEpoch.current += 1;
+    };
   }, [loadAll]);
 
   // Highlight binding from URL param
@@ -187,11 +192,10 @@ export const RiskEnforcementPage: React.FC = () => {
     ? violations.filter((v) => v.agent_id === agentIdFilter)
     : violations;
 
-  // The bindings table below shows `filteredBindings`, and `filteredBindings`
-  // is the full list when no agent filter is active, so both the summary card
-  // and the binding-limit check must derive from it to agree with the visible
-  // rows and the filter banner.
+  // The summary describes the visible agent filter. Backend capacity applies
+  // to every agent, so hiding a row must not free an enforcement slot.
   const activeBindings = filteredBindings.filter((binding) => binding.state === 'enforced');
+  const globalActiveBindings = bindings.filter((binding) => binding.state === 'enforced').length;
   // The table below shows `filteredViolations`; the summary card must count
   // the same set or it disagrees with the visible rows and the filter banner.
   const displayedViolations = enforcementViolationTotal(filteredViolations, health);
@@ -200,7 +204,7 @@ export const RiskEnforcementPage: React.FC = () => {
   );
   const maxActiveBindings = health?.capabilities.max_active_bindings;
   const bindingLimitReached = typeof maxActiveBindings === 'number'
-    && activeBindings.length >= maxActiveBindings;
+    && globalActiveBindings >= maxActiveBindings;
   const canCreate = Boolean(
     health?.ready === true
       && !submitting
@@ -213,11 +217,20 @@ export const RiskEnforcementPage: React.FC = () => {
     .sort((left, right) => right.occurred_at_ns - left.occurred_at_ns);
   const paginatedViolations = newestViolations.slice(violationOffset, violationOffset + VIOLATION_LIMIT);
   // The list can shrink under the current offset (a refresh prunes expired
-  // bindings and their violations), leaving the slice empty; Pagination then
-  // hides itself once total <= limit, stranding the table with no control to
-  // go back. Clamp the offset to the newest list.
+  // bindings and their violations, or an agent filter narrows it). Clamping to
+  // `length - 1` leaves an unaligned tail offset (e.g. 14 for 15 rows) where
+  // Pagination hides itself (`total <= limit`) and strands the earlier rows,
+  // or leaves `<` disabled before reaching row 0 on multi-page lists. Align to
+  // the start of the last valid page, matching SystemAuditPage.
   useEffect(() => {
-    setViolationOffset((current) => Math.min(current, Math.max(0, newestViolations.length - 1)));
+    const lastPageOffset = Math.max(
+      0,
+      Math.floor(Math.max(0, newestViolations.length - 1) / VIOLATION_LIMIT) * VIOLATION_LIMIT,
+    );
+    setViolationOffset((current) => Math.min(
+      Math.floor(Math.max(0, current) / VIOLATION_LIMIT) * VIOLATION_LIMIT,
+      lastPageOffset,
+    ));
   }, [newestViolations.length]);
   const handleCreate = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -301,6 +314,11 @@ export const RiskEnforcementPage: React.FC = () => {
   const bindingPath = (binding: EnforcementBinding): string =>
     binding.request.file_protection_policy?.targets.map((target) => target.path).join(', ')
       || policyFilePath(binding.request.policy_dsl || '');
+  // Only violations correlated into a risk case have evidence to show. A
+  // generic link would otherwise send the operator to an empty System Audit,
+  // and the case must come from the agent-filtered set: an unfiltered hit would
+  // hand the operator evidence for an agent the table is not showing.
+  const firstViolationCaseId = firstCorrelatedCaseId(violations, agentIdFilter);
 
   return (
     <div className="mx-auto w-full max-w-screen-xl space-y-6 p-6">
@@ -578,9 +596,14 @@ export const RiskEnforcementPage: React.FC = () => {
         <div className="border-b border-gray-200 px-5 py-4">
           <div className="flex items-center justify-between gap-4">
             <h2 className="font-semibold text-gray-900">{t('risk.violations.title')}</h2>
-            <a href="#/audit" className="text-sm font-medium text-blue-600">
-              {t('risk.violations.linkToAudit')}
-            </a>
+            {firstViolationCaseId && (
+              <a
+                href={`#/audit?case_id=${firstViolationCaseId}`}
+                className="text-sm font-medium text-blue-600"
+              >
+                {t('risk.violations.linkToAudit')}
+              </a>
+            )}
           </div>
           {violationsError && <p className="mt-1 text-sm text-red-600">{violationsError}</p>}
         </div>

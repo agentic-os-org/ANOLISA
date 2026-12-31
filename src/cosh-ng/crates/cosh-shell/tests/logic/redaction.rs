@@ -35,6 +35,7 @@ fn provider_prompt_redacts_extended_secret_assignments_and_flags() {
             "assignment_canary_4301",
         ),
         ("secret_key=lowercase_canary_4301", "lowercase_canary_4301"),
+        ("MY_SECRET_KEY+=append_canary_4301", "append_canary_4301"),
         ("private_key='private span canary'", "private span canary"),
         ("access_key=access_canary_4301", "access_canary_4301"),
         ("client_secret=client_canary_4301", "client_canary_4301"),

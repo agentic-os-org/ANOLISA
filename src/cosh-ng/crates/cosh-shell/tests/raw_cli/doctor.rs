@@ -52,6 +52,236 @@ fn doctor_failed_environment_exits_two() {
     assert!(stdout.contains("[critical]"), "stdout={stdout}");
 }
 
+/// Runs `cosh-shell doctor` live against an isolated HOME whose
+/// `config.toml` is `config`. Resource collectors stay disabled, so only the
+/// environment collectors run, against a ready (`fake`) provider. Returns
+/// (exit_code, stdout + stderr).
+fn run_live_doctor_with_config(config: &str) -> (Option<i32>, String) {
+    let home = tempfile::tempdir().unwrap();
+    let config_dir = home.path().join(".copilot-shell");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(config_dir.join("config.toml"), config).unwrap();
+    let output = raw_cli_command(env!("CARGO_BIN_EXE_cosh-shell"))
+        .arg("doctor")
+        .current_dir(home.path())
+        .env("HOME", home.path())
+        .env("COSH_SHELL_ADAPTER", "fake")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run cosh-shell doctor");
+    let mut report = String::from_utf8_lossy(&output.stdout).into_owned();
+    report.push_str(&String::from_utf8_lossy(&output.stderr));
+    (output.status.code(), report)
+}
+
+/// What the invalid-config control run established about the live health
+/// worker, which is the only place the environment collectors run.
+#[derive(Debug, PartialEq, Eq)]
+enum InvalidConfigControl {
+    /// The config collector ran and flagged the invalid config.
+    Flagged,
+    /// The control exited 1 and the report states that the config check itself
+    /// could not run, so the worker delivered no config facts on this host.
+    ConfigUnavailable,
+    /// Anything else: a normal report without the warning, an unexpected
+    /// exit code, or output that is not a doctor report.
+    Unexpected,
+}
+
+/// Doctor renders a check that could not run as
+/// `[<severity>] <check>: <reason>`.
+fn check_unavailable(report: &str, check: &str) -> bool {
+    let label = format!("{check}: ");
+    report.lines().any(|line| {
+        line.trim_start()
+            .strip_prefix('[')
+            .and_then(|rest| rest.split_once("] "))
+            .is_some_and(|(_, tail)| tail.starts_with(&label))
+    })
+}
+
+/// Doctor lists the checks that completed as `checks: a, b, c`.
+fn check_ran(report: &str, check: &str) -> bool {
+    report
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix("checks: "))
+        .any(|list| list.split(',').any(|done| done.trim() == check))
+}
+
+/// Any exit status other than 1 fails the control before the report is
+/// consulted, so an unavailable gap cannot excuse an abnormal exit.
+fn classify_invalid_config_control(code: Option<i32>, report: &str) -> InvalidConfigControl {
+    if code != Some(1) {
+        return InvalidConfigControl::Unexpected;
+    }
+    let warned = report
+        .lines()
+        .any(|line| line.trim() == "[warning] configuration unavailable");
+    if check_unavailable(report, "config") {
+        InvalidConfigControl::ConfigUnavailable
+    } else if warned {
+        InvalidConfigControl::Flagged
+    } else {
+        InvalidConfigControl::Unexpected
+    }
+}
+
+/// Legacy simple `key = value` config (not valid TOML) that the shell's
+/// config loader consumes must not degrade doctor: the config collector
+/// reports it parseable, so with a ready provider the run stays as healthy
+/// as the same setting written as valid TOML (exit 0 on a host where every
+/// environment collector runs) instead of warning `configuration
+/// unavailable` and exiting 1. Regression for the missing
+/// shell.integration / shell.login_identity keys in the doctor's old
+/// legacy-key list.
+///
+/// The environment collectors only run inside the live health worker, whose
+/// startup is independent of legacy config parsing. An invalid-config control
+/// run through the same path must warn and exit 1; only a report stating the
+/// config check could not run skips the legacy assertions, because the
+/// env-config behavior is then unobservable on this host. The valid-TOML
+/// baseline carries the same setting, so an unrelated collector gap (for
+/// example a permissions probe the file system does not support) shapes both
+/// runs alike and only the config verdict makes them differ.
+#[test]
+fn doctor_stays_healthy_on_legacy_simple_config_with_ready_provider() {
+    let (invalid_code, invalid_report) = run_live_doctor_with_config("this = = not valid toml\n");
+    match classify_invalid_config_control(invalid_code, &invalid_report) {
+        InvalidConfigControl::Flagged => {}
+        InvalidConfigControl::ConfigUnavailable => {
+            eprintln!(
+                "skipping live env-config assertions: the health worker could not run the config check\n{invalid_report}"
+            );
+            return;
+        }
+        InvalidConfigControl::Unexpected => panic!(
+            "invalid config must warn configuration unavailable and exit 1, got exit {invalid_code:?}\n{invalid_report}"
+        ),
+    }
+
+    let (baseline_code, baseline_report) =
+        run_live_doctor_with_config("shell.integration = \"enhanced\"\n");
+    assert!(
+        check_ran(&baseline_report, "config") && !check_unavailable(&baseline_report, "config"),
+        "the config check must run for the valid TOML baseline: {baseline_report}"
+    );
+    assert!(
+        baseline_code.is_some(),
+        "the valid TOML baseline was killed by a signal: {baseline_report}"
+    );
+
+    for config in [
+        "shell.integration = enhanced\n",
+        "shell.login_identity = off\n",
+    ] {
+        let (code, report) = run_live_doctor_with_config(config);
+        assert!(
+            check_ran(&report, "config") && !check_unavailable(&report, "config"),
+            "the config check must run for the legacy config: {report}"
+        );
+        assert!(
+            !report.contains("[warning] configuration unavailable"),
+            "legacy simple config must not warn configuration unavailable: {report}"
+        );
+        assert!(
+            exits_like_baseline(baseline_code, code),
+            "legacy config must exit like the valid TOML baseline ({baseline_code:?}): {report}"
+        );
+    }
+}
+
+/// A legacy run exits like the baseline only when both finished normally
+/// with the same code. A run killed by a signal (`None`) produced no
+/// complete doctor report, so it never matches, not even another `None`.
+fn exits_like_baseline(baseline: Option<i32>, run: Option<i32>) -> bool {
+    baseline.is_some() && baseline == run
+}
+
+/// Both runs signal-terminated is not a match; a nonzero baseline caused by
+/// an unrelated collector gap still is.
+#[test]
+fn legacy_exit_comparison_rejects_signal_terminated_runs() {
+    assert!(!exits_like_baseline(None, None));
+    assert!(!exits_like_baseline(Some(0), None));
+    assert!(!exits_like_baseline(None, Some(0)));
+    assert!(!exits_like_baseline(Some(0), Some(1)));
+    assert!(exits_like_baseline(Some(0), Some(0)));
+    assert!(exits_like_baseline(Some(1), Some(1)));
+}
+
+/// Only the completed-checks line proves a check ran; an empty or unrelated
+/// report does not.
+#[test]
+fn check_ran_requires_the_completed_checks_line() {
+    assert!(check_ran("checks: config, hooks, pty\n", "config"));
+    assert!(!check_ran("", "config"));
+    assert!(!check_ran("[unavailable] config: parse error\n", "config"));
+    assert!(!check_ran("checks: hooks, pty\n", "config"));
+}
+
+/// The skip is reserved for an exit-1 report that explicitly marks the
+/// config check as unavailable; gaps of other collectors and any other exit
+/// status do not qualify.
+#[test]
+fn invalid_config_control_skips_only_on_explicit_config_unavailable_gap() {
+    let unavailable = "cosh-shell doctor\nstatus: warning\n[unavailable] config: parse error\n";
+    assert_eq!(
+        classify_invalid_config_control(Some(1), unavailable),
+        InvalidConfigControl::ConfigUnavailable
+    );
+    // The same gap does not excuse an exit status other than 1.
+    for code in [Some(0), Some(2), None] {
+        assert_eq!(
+            classify_invalid_config_control(code, unavailable),
+            InvalidConfigControl::Unexpected,
+            "exit {code:?}"
+        );
+    }
+
+    let other_gap = "cosh-shell doctor\nstatus: warning\nchecks: config, hooks\n[unavailable] pty: parse error\n";
+    assert_eq!(
+        classify_invalid_config_control(Some(1), other_gap),
+        InvalidConfigControl::Unexpected
+    );
+}
+
+/// A report that ran the config check but lacks the warning, comes with an
+/// unexpected exit code, or is not a doctor report fails the control.
+#[test]
+fn invalid_config_control_fails_without_warning_or_with_unexpected_exit() {
+    let healthy = "cosh-shell doctor\nstatus: healthy\nchecks: config, hooks, permissions, provider, pty\nall checks passed\n";
+    assert_eq!(
+        classify_invalid_config_control(Some(1), healthy),
+        InvalidConfigControl::Unexpected
+    );
+
+    let warned = "cosh-shell doctor\nstatus: warning\nchecks: config\n[warning] configuration unavailable\n  remediation: repair ~/.copilot-shell/config.toml\n";
+    assert_eq!(
+        classify_invalid_config_control(Some(1), warned),
+        InvalidConfigControl::Flagged
+    );
+    for code in [Some(0), Some(2), None] {
+        assert_eq!(
+            classify_invalid_config_control(code, warned),
+            InvalidConfigControl::Unexpected,
+            "exit {code:?}"
+        );
+    }
+    assert_eq!(
+        classify_invalid_config_control(
+            Some(1),
+            "status: warning\n  remediation: repair configuration unavailable\n"
+        ),
+        InvalidConfigControl::Unexpected
+    );
+    assert_eq!(
+        classify_invalid_config_control(Some(1), ""),
+        InvalidConfigControl::Unexpected
+    );
+}
+
 #[test]
 fn slash_health_renders_health_card() {
     let output = run_raw_cli_with_env(

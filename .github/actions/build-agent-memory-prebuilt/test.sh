@@ -30,6 +30,7 @@ root = Path(sys.argv[1]) / "plugin"
                          "src/index.ts": {"bytesInOutput": 0}}}}}))
 PYFIXTURE
 python3 "$ACTION_DIR/plugin-sbom.py" "$TEMPORARY/plugin" "$TEMPORARY/plugin-sbom.json"
+python3 "$ACTION_DIR/test_plugin_sbom.py"
 
 for pair in linux-x86_64 linux-aarch64; do
     os="${pair%-*}"; arch="${pair#*-}"

@@ -73,6 +73,7 @@ SHARED_HOOKS="$FAKE_HOME/.local/share/anolisa/adapters/tokenless/common/hooks"
 PLUGIN_ID="tokenless@anolisa-tokenless"
 CALL_LOG="$TEST_DIR/claude-calls.log"
 STUB_MODE_FILE="$TEST_DIR/stub-mode"
+PLUGIN_LISTING_FILE="$TEST_DIR/plugin-listing"
 FLAKY_MARKER="$TEST_DIR/flaky-marker"
 # Synthetic adapter tree handed to detect.sh through ANOLISA_ADAPTER_DIR, so
 # the scenarios control whether marketplace.json / plugin.json are staged.
@@ -118,6 +119,7 @@ fail() {
 # Stub claude CLI. `plugin list` behaviour is steered via $STUB_MODE_FILE:
 #   ready  — the list succeeds and contains the tokenless plugin (default)
 #   absent — the list succeeds but does not contain the plugin
+#   listing — the list succeeds with the contents of $PLUGIN_LISTING_FILE
 #   flaky  — the first `plugin list` call fails while the registry
 #            initializes; later calls succeed
 #   late   — the first $LATE_OMISSIONS `plugin list` calls succeed but
@@ -141,6 +143,10 @@ case "${1:-}" in
     echo "claude 9.9.9-test"
     ;;
 plugin)
+    if [ "$mode" = "listing" ]; then
+        cat "$PLUGIN_LISTING_FILE"
+        exit 0
+    fi
     if [ "$mode" = "absent" ]; then
         echo "NAME                          STATUS"
         exit 0
@@ -262,6 +268,7 @@ run_detect() { # run_detect <retries> <retry-delay> <plugin-relists> [relist-win
     PATH="/usr/local/bin:/usr/bin:/bin" \
     CALL_LOG="$CALL_LOG" \
     STUB_MODE_FILE="$STUB_MODE_FILE" \
+    PLUGIN_LISTING_FILE="$PLUGIN_LISTING_FILE" \
     FLAKY_MARKER="$FLAKY_MARKER" \
     LATE_COUNT_FILE="$LATE_COUNT_FILE" \
     LATE_OMISSIONS="$LATE_OMISSIONS" \
@@ -642,5 +649,43 @@ calls="$(plugin_list_calls)"
 requested="$(awk '{ total += $1 } END { printf "%.3f", total }' "$SLEEP_LOG")"
 awk -v v="$requested" 'BEGIN { exit !(v <= 3) }' \
     || fail "the 30s backoff should have been clamped to the 3s window (requested ${requested}s)" "$out"
+
+# --- Scenario 15: only the exact qualified plugin ID counts as installed ---
+assert_plugin_listing() { # assert_plugin_listing <scenario> <listing> <status>
+    local scenario="$1" listing="$2" expected="$3" out rc=0
+    reset_env
+    install_claude_stub
+    stage_adapter yes yes
+    echo listing >"$STUB_MODE_FILE"
+    printf '%b\n' "$listing" >"$PLUGIN_LISTING_FILE"
+    out="$(run_detect 0 0 0 0)" || rc=$?
+    [ "$rc" -eq "$expected" ] \
+        || fail "$scenario: expected exit $expected, got $rc" "$out"
+    if [ "$expected" -eq 0 ]; then
+        grep -qF "installed ($PLUGIN_ID)" <<<"$out" \
+            || fail "$scenario: exact plugin should be reported installed" "$out"
+        grep -qF "claude-code: ready" <<<"$out" \
+            || fail "$scenario: adapter should be ready" "$out"
+    else
+        grep -qF "claude-code: not installed (ready to install)" <<<"$out" \
+            || fail "$scenario: adapter should be installable" "$out"
+    fi
+    [ "$(plugin_list_calls)" -eq 1 ] \
+        || fail "$scenario: disabled retries should make exactly one list call" "$out"
+    [ "$(sleep_calls)" -eq 0 ] \
+        || fail "$scenario: disabled retries should not sleep" "$out"
+}
+
+assert_plugin_listing "marketplace suffix" "${PLUGIN_ID}-extra   enabled" 1
+assert_plugin_listing "plugin prefix" "my${PLUGIN_ID}   enabled" 1
+assert_plugin_listing "different marketplace" "tokenless@other-marketplace" 1
+assert_plugin_listing "different plugin" "other@anolisa-tokenless" 1
+assert_plugin_listing "exact standalone ID" "$PLUGIN_ID" 0
+assert_plugin_listing "indented table row" "NAME   STATUS\n  ${PLUGIN_ID}\tenabled" 0
+# Claude Code 2.1.79 prints a bullet before the qualified ID, then metadata.
+assert_plugin_listing "human-readable inventory" \
+    "Installed plugins:\n\n  ❯ ${PLUGIN_ID}\n    Version: 1.0.0\n    Scope: user\n    Status: ✔ enabled" 0
+assert_plugin_listing "exact ID among similar IDs" \
+    "${PLUGIN_ID}-extra   enabled\nmy${PLUGIN_ID}   enabled\n${PLUGIN_ID}   enabled" 0
 
 echo "claude-code detect retry test passed"

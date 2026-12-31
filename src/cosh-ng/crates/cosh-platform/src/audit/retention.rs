@@ -120,50 +120,67 @@ pub fn schedule_retention(root: PathBuf, settings: AuditSettings, component: Aud
         return;
     }
     std::thread::spawn(move || {
-        let result = execute_retention(&root, &settings, Utc::now());
-        let mut state = read_state(&root)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| AuditOperationalState::new(settings.clone()));
-        match result {
-            Ok(execution) => {
-                if execution.status == RetentionExecutionStatus::SkippedBusy {
-                    return;
-                }
-                let event_result = emit_retention_event(&root, component, &execution, &settings);
-                if let Err(error) = &event_result {
-                    tracing::warn!(target: "cosh_audit", ?error, "scheduled retention event write failed");
-                }
-                if execution.status == RetentionExecutionStatus::Complete && event_result.is_ok() {
-                    state.last_retention_success = Some(Utc::now());
-                    state.last_retention_error = None;
-                } else {
-                    state.last_retention_error = Some(AuditStateError {
-                        operation: "retention".to_string(),
-                        code: if event_result.is_err() {
-                            "event_write_failed".to_string()
-                        } else if execution.status == RetentionExecutionStatus::Blocked {
-                            "lifecycle_scan_blocked".to_string()
-                        } else {
-                            "partial_delete".to_string()
-                        },
-                        occurred_at: Utc::now(),
-                    });
-                }
+        run_retention_pass(&root, settings, component);
+    });
+}
+
+/// Executes one scheduled pass and persists its health state.
+///
+/// Split out of the detached worker so tests can drive the exact
+/// production path — including the logged persist failure — without
+/// spawning or joining a thread.
+fn run_retention_pass(root: &Path, settings: AuditSettings, component: AuditComponentName) {
+    let result = execute_retention(root, &settings, Utc::now());
+    let mut state = read_state(root)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| AuditOperationalState::new(settings.clone()));
+    match result {
+        Ok(execution) => {
+            if execution.status == RetentionExecutionStatus::SkippedBusy {
+                return;
             }
-            Err(error) => {
+            let event_result = emit_retention_event(root, component, &execution, &settings);
+            if let Err(error) = &event_result {
+                tracing::warn!(target: "cosh_audit", ?error, "scheduled retention event write failed");
+            }
+            if execution.status == RetentionExecutionStatus::Complete && event_result.is_ok() {
+                state.last_retention_success = Some(Utc::now());
+                state.last_retention_error = None;
+            } else {
                 state.last_retention_error = Some(AuditStateError {
                     operation: "retention".to_string(),
-                    code: format!("{:?}", error.code).to_ascii_lowercase(),
+                    code: if event_result.is_err() {
+                        "event_write_failed".to_string()
+                    } else if execution.status == RetentionExecutionStatus::Blocked {
+                        "lifecycle_scan_blocked".to_string()
+                    } else {
+                        "partial_delete".to_string()
+                    },
                     occurred_at: Utc::now(),
                 });
             }
         }
-        let _ = update_state(&root, settings, |current| {
-            current.last_retention_error = state.last_retention_error;
-            current.last_retention_success = state.last_retention_success;
-        });
-    });
+        Err(error) => {
+            state.last_retention_error = Some(AuditStateError {
+                operation: "retention".to_string(),
+                code: format!("{:?}", error.code).to_ascii_lowercase(),
+                occurred_at: Utc::now(),
+            });
+        }
+    }
+    // A failed persist leaves the health diagnostics showing stale
+    // retention state — an old error that was actually cleared, or a
+    // missing one — so surface it instead of dropping it silently.
+    if let Err(error) = update_state(root, settings, |current| {
+        current.last_retention_error = state.last_retention_error;
+        current.last_retention_success = state.last_retention_success;
+    }) {
+        tracing::warn!(
+            target: "cosh_audit",
+            "failed to persist retention health state: {error}"
+        );
+    }
 }
 
 fn emit_retention_event(
@@ -243,14 +260,16 @@ struct SegmentInfo {
 ///
 /// # Errors
 ///
-/// Returns a safe audit error when the segment tree cannot be inspected.
+/// Returns a safe audit error when the segment tree cannot be inspected or
+/// `retention_days` exceeds the supported timestamp range.
 pub fn plan_retention(
     root: &Path,
     settings: &AuditSettings,
     now: DateTime<Utc>,
 ) -> Result<RetentionPlan, CoshError> {
+    let cutoff = retention_cutoff(now, settings)?;
     let (segments, truncated) = discover_segments(root)?;
-    let (plan, protection) = build_retention_plan(segments, truncated, settings, now);
+    let (plan, protection) = build_retention_plan(segments, truncated, cutoff, settings);
     protection.ok_or_else(|| retention_error("lifecycle_scan_blocked"))?;
     Ok(plan)
 }
@@ -262,12 +281,14 @@ pub fn plan_retention(
 ///
 /// # Errors
 ///
-/// Returns a safe audit error when the segment tree cannot be inspected.
+/// Returns a safe audit error when the segment tree cannot be inspected or
+/// `retention_days` exceeds the supported timestamp range.
 pub fn plan_retention_dry_run(
     root: &Path,
     settings: &AuditSettings,
     now: DateTime<Utc>,
 ) -> Result<RetentionPlan, CoshError> {
+    let cutoff = retention_cutoff(now, settings)?;
     let (mut segments, truncated) = discover_segments(root)?;
     let mut orphan_locks = Vec::new();
     for segment in segments.iter_mut().filter(|segment| segment.active) {
@@ -282,16 +303,37 @@ pub fn plan_retention_dry_run(
         orphan_locks.push(lock);
     }
     drop(orphan_locks);
-    let (plan, protection) = build_retention_plan(segments, truncated, settings, now);
+    let (plan, protection) = build_retention_plan(segments, truncated, cutoff, settings);
     protection.ok_or_else(|| retention_error("lifecycle_scan_blocked"))?;
     Ok(plan)
+}
+
+/// Latest segment timestamp that age-based retention still selects.
+///
+/// The subtraction saturates `DateTime` before `retention_days` saturates
+/// `u32`, so a value the config layer accepts can still be unrepresentable.
+/// Reject it instead of panicking: an age limit that reaches past the
+/// timestamp range is a configuration error, not an empty selection.
+fn retention_cutoff(
+    now: DateTime<Utc>,
+    settings: &AuditSettings,
+) -> Result<DateTime<Utc>, CoshError> {
+    now.checked_sub_signed(Duration::days(i64::from(settings.retention_days)))
+        .ok_or_else(|| {
+            CoshError::new(
+                ErrorCode::InvalidInput,
+                "retention_days is outside the supported timestamp range",
+                "audit",
+            )
+            .with_hint("lower retention_days in the existing [audit] table")
+        })
 }
 
 fn build_retention_plan(
     mut segments: Vec<SegmentInfo>,
     truncated: bool,
+    cutoff: DateTime<Utc>,
     settings: &AuditSettings,
-    now: DateTime<Utc>,
 ) -> (RetentionPlan, Option<lifecycle::Protection>) {
     segments.sort_by(|left, right| {
         left.timestamp
@@ -306,7 +348,6 @@ fn build_retention_plan(
         .as_ref()
         .map(|guard| guard.order(&segments))
         .unwrap_or_default();
-    let cutoff = now - Duration::days(i64::from(settings.retention_days));
     let mut candidates = Vec::new();
     let mut selected = BTreeSet::new();
     let mut selected_bytes = 0_u64;
@@ -394,13 +435,16 @@ pub fn recover_orphans(root: &Path) -> Result<Vec<OrphanRecovery>, CoshError> {
 ///
 /// # Errors
 ///
-/// Returns a stable error when lock setup or safe discovery cannot proceed.
+/// Returns a stable error when lock setup, safe discovery, or the configured
+/// age limit cannot proceed. An unrepresentable `retention_days` fails before
+/// the lock is taken or any orphan segment is recovered.
 /// A busy lock returns an execution with no mutation.
 pub fn execute_retention(
     root: &Path,
     settings: &AuditSettings,
     now: DateTime<Utc>,
 ) -> Result<RetentionExecution, CoshError> {
+    let cutoff = retention_cutoff(now, settings)?;
     ensure_private_dir(root)?;
     ensure_private_dir(&root.join("v1"))?;
     let Some(_lock) = try_retention_lock(root)? else {
@@ -416,7 +460,7 @@ pub fn execute_retention(
             .cmp(&right.timestamp)
             .then_with(|| left.basename.cmp(&right.basename))
     });
-    let (plan, protection) = build_retention_plan(segments.clone(), truncated, settings, now);
+    let (plan, protection) = build_retention_plan(segments.clone(), truncated, cutoff, settings);
     let mut removed = BTreeSet::new();
     let mut deleted = Vec::new();
     let mut failed = Vec::new();
@@ -644,6 +688,36 @@ mod tests {
         assert_eq!(event.outcome.status, AuditOutcomeStatus::Success);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn run_retention_pass_warns_when_persist_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = private_root();
+        // The owner keeps read access, so the v1 tree still passes the
+        // private-directory checks, but every state publish inside it now
+        // fails: exactly the persist failure the warn branch witnesses.
+        std::fs::set_permissions(
+            root.path().join("v1"),
+            std::fs::Permissions::from_mode(0o500),
+        )
+        .unwrap();
+        crate::audit::capture_logs(|logs| {
+            run_retention_pass(
+                root.path(),
+                AuditSettings::default(),
+                AuditComponentName::CoshCore,
+            );
+            let output = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+            assert!(output.contains("cosh_audit"), "log output: {output}");
+            assert!(
+                output.contains("failed to persist retention health state"),
+                "log output: {output}"
+            );
+        });
+        assert!(!root.path().join("v1/state.json").exists());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn scheduled_event_serializes_with_startup_writer_admission() {
@@ -750,5 +824,59 @@ mod tests {
         assert_eq!(plan.candidates.len(), 1);
         assert_eq!(plan.candidates[0].basename, "old.jsonl");
         assert_eq!(plan.candidates[0].reason, RetentionReason::Age);
+    }
+
+    #[cfg(unix)]
+    fn aged_root(retention_days: u32) -> (crate::audit::AuditTestDir, AuditSettings) {
+        let root = private_root();
+        let date = root.path().join("v1/segments/2020-01-01");
+        ensure_private_dir(&date).unwrap();
+        std::fs::write(date.join("old.jsonl"), vec![b'\n'; 10]).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                date.join("old.jsonl"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+        }
+        let settings = AuditSettings {
+            retention_days,
+            ..AuditSettings::default()
+        };
+        (root, settings)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unrepresentable_retention_days_is_a_stable_error() {
+        let (root, settings) = aged_root(u32::MAX);
+        for error in [
+            plan_retention(root.path(), &settings, Utc::now()).unwrap_err(),
+            plan_retention_dry_run(root.path(), &settings, Utc::now()).unwrap_err(),
+            execute_retention(root.path(), &settings, Utc::now()).unwrap_err(),
+        ] {
+            assert_eq!(error.code, ErrorCode::InvalidInput);
+            assert_eq!(
+                error.message,
+                "retention_days is outside the supported timestamp range"
+            );
+        }
+        // The age limit is rejected before the lock or any recovery mutates
+        // the tree.
+        assert!(!root.path().join("v1/retention.lock").exists());
+        assert!(root
+            .path()
+            .join("v1/segments/2020-01-01/old.jsonl")
+            .exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn representable_large_retention_days_plans_without_age_candidates() {
+        let (root, settings) = aged_root(100_000);
+        let plan = plan_retention(root.path(), &settings, Utc::now()).unwrap();
+        assert!(plan.candidates.is_empty());
+        assert_eq!(plan.total_bytes, 10);
     }
 }

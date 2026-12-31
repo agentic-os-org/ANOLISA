@@ -14,6 +14,7 @@ use super::super::{
     update_input_mode, PromptGhostCandidate, RawInputCapture, RawObserverAction, RawRelayAction,
     UserPtyInputGeneration,
 };
+use super::bash_submission_guard::bash_submission_needs_guard_with_overage;
 use super::*;
 use crate::input::AssistanceControl;
 
@@ -107,6 +108,7 @@ fn selection_input_mode() -> Arc<Mutex<RawInputMode>> {
         route: PromptGhostRoute::AgentSelection {
             candidates,
             active: 0,
+            generation: 0,
         },
     }))
 }
@@ -1079,6 +1081,7 @@ fn prompt_ghost_candidate_cycle_during_read_does_not_drop_input() {
             route: PromptGhostRoute::AgentSelection {
                 candidates,
                 active: 1,
+                generation: 0,
             },
         };
     }
@@ -1455,6 +1458,7 @@ fn selection_bare_escape_times_out_without_waiting_for_another_key() {
         route: PromptGhostRoute::AgentSelection {
             candidates,
             active: 0,
+            generation: 0,
         },
     }));
     let relay = super::super::spawn_raw_input_relay(
@@ -1497,6 +1501,7 @@ fn selection_action_wait_flushes_escape_at_the_deadline() {
                 suggestion_id: "health-1".to_string(),
             }],
             active: 0,
+            generation: 0,
         },
     }));
     let relay = super::super::spawn_raw_action_relay(
@@ -1537,6 +1542,8 @@ fn selection_shift_tab_cycles_when_arriving_in_one_chunk() {
     assert_eq!(output, b"exit\n");
     assert!(events.contains(&RawInputEvent::PromptGhostCycle {
         text: "continue deployment".to_string(),
+        suggestion_id: Some("personal-1".to_string()),
+        generation: 0,
     }));
     assert!(events.contains(&RawInputEvent::PromptGhostDismissed));
     assert!(matches!(mode, RawInputMode::Passthrough));
@@ -1616,7 +1623,7 @@ fn selection_shift_tab_received_before_deadline_survives_a_delayed_relay() {
 
     assert!(rx.try_iter().any(|event| matches!(
         event,
-        RawInputEvent::PromptGhostCycle { text } if text == "continue deployment"
+        RawInputEvent::PromptGhostCycle { text, .. } if text == "continue deployment"
     )));
     assert_eq!(fs::read(&path).expect("read test output"), b"");
     fs::remove_file(path).ok();
@@ -1674,6 +1681,7 @@ fn selection_pending_escape_at_eof_after_route_change_is_cancelled() {
             suggestion_id: "old-1".to_string(),
         }],
         active: 0,
+        generation: 0,
     };
     let input_mode = Arc::new(Mutex::new(RawInputMode::PromptGhost {
         text: "old selection".to_string(),
@@ -1699,6 +1707,7 @@ fn selection_pending_escape_at_eof_after_route_change_is_cancelled() {
                 suggestion_id: "new-1".to_string(),
             }],
             active: 0,
+            generation: 0,
         },
     };
     finish_input_relay(&mut master, &tx, &classifier, &input_mode, &mut state)
@@ -1725,6 +1734,7 @@ fn selection_route_change_before_deadline_dismisses_then_forwards_shift_tab() {
             suggestion_id: "old-1".to_string(),
         }],
         active: 0,
+        generation: 0,
     };
     let input_mode = Arc::new(Mutex::new(RawInputMode::PromptGhost {
         text: "old selection".to_string(),
@@ -1758,6 +1768,7 @@ fn selection_route_change_before_deadline_dismisses_then_forwards_shift_tab() {
                 },
             ],
             active: 0,
+            generation: 0,
         },
     };
 
@@ -1795,6 +1806,7 @@ fn selection_expired_escape_dismisses_instead_of_rebuffering_for_a_new_route() {
             suggestion_id: "old-1".to_string(),
         }],
         active: 0,
+        generation: 0,
     };
     let input_mode = Arc::new(Mutex::new(RawInputMode::PromptGhost {
         text: "old selection".to_string(),
@@ -1823,6 +1835,7 @@ fn selection_expired_escape_dismisses_instead_of_rebuffering_for_a_new_route() {
                 suggestion_id: "new-1".to_string(),
             }],
             active: 0,
+            generation: 0,
         },
     };
     relay_input_bytes(
@@ -2254,8 +2267,11 @@ fn zsh_candidate_submit_precedes_later_tab_in_same_read() {
     assert!(
         events.iter().any(|event| matches!(
             event,
-            RawInputEvent::NativePathPromptIntercept { input, .. }
-                if input == "打开./definitely-not-command"
+            RawInputEvent::NativePathPromptIntercept {
+                input,
+                hold_until_prompt_boundary: None,
+                ..
+            } if input == "打开./definitely-not-command"
         )),
         "{events:?}"
     );
@@ -2493,6 +2509,8 @@ fn selection_shift_tab_cycles_and_tab_inserts_the_active_prompt() {
     let (events, output, mode) = relay.finish();
     assert!(events.contains(&RawInputEvent::PromptGhostCycle {
         text: "continue deployment".to_string(),
+        suggestion_id: Some("personal-1".to_string()),
+        generation: 0,
     }));
     assert!(events.contains(&RawInputEvent::PromptGhostAccepted {
         suggestion_id: Some("personal-1".to_string()),
@@ -2511,6 +2529,7 @@ fn selection_enter_submits_the_active_prompt_without_shell_execution() {
             suggestion_id: "health-disk".to_string(),
         }],
         active: 0,
+        generation: 0,
     };
     let input_mode = Arc::new(Mutex::new(RawInputMode::PromptGhost {
         text: "inspect disk pressure".to_string(),
@@ -4236,6 +4255,70 @@ fn recoverable_history_submission_uses_distinct_guard() {
 }
 
 #[test]
+fn legacy_bash_uses_short_guards_without_changing_modern_transport() {
+    let state = crate::input::BashReadlineState::default();
+    state.set_legacy_available(true);
+    let classifier = InputClassifier::default().with_bash_readline_state(state);
+    let line_submits = LineSubmitCounter::default();
+    for (private, recoverable, expected) in [
+        (false, false, b"/help\x18\x1d\n".as_slice()),
+        (true, false, b"/help\x18\x1e\n".as_slice()),
+        (true, true, b"/help\x18\x1f\n".as_slice()),
+    ] {
+        assert_eq!(
+            guarded_bash_submission(
+                true,
+                private,
+                recoverable,
+                &classifier,
+                &line_submits,
+                b"/help\n"
+            ),
+            Some(expected.to_vec())
+        );
+    }
+    let modern = InputClassifier::default();
+    assert_eq!(
+        guarded_bash_submission(true, false, false, &modern, &line_submits, b"/help\n"),
+        Some(b"/help\x1b[99~\n".to_vec())
+    );
+}
+
+#[test]
+fn legacy_bash_requires_a_readline_proof_for_clean_natural_language() {
+    let modern = InputClassifier::default().with_bash_slash_submission_guard(true);
+    let readline = crate::input::BashReadlineState::default();
+    readline.set_legacy_available(true);
+    let legacy = modern.clone().with_bash_readline_state(readline);
+    let state = NativeLineState::default();
+    let counter = LineSubmitCounter::default();
+    assert!(bash_submission_needs_guard(
+        false,
+        true,
+        &legacy,
+        &state,
+        &counter,
+        b"Explain the new task\n"
+    ));
+    assert!(!bash_submission_needs_guard(
+        false,
+        true,
+        &modern,
+        &state,
+        &counter,
+        b"Explain the new task\n"
+    ));
+    assert!(!bash_submission_needs_guard(
+        false,
+        false,
+        &legacy,
+        &state,
+        &counter,
+        b"Explain the new task\n"
+    ));
+}
+
+#[test]
 fn slash_guard_precedes_ctrl_o_submission() {
     let classifier = InputClassifier::default();
     let line_submits = LineSubmitCounter::default();
@@ -4336,7 +4419,7 @@ fn slash_guard_does_not_trust_blank_bytes_with_dirty_mirror() {
 
 #[test]
 fn bash_slash_guard_skips_clean_ordinary_and_empty_submissions() {
-    let classifier = InputClassifier::default();
+    let classifier = InputClassifier::default().with_bash_slash_submission_guard(true);
     let line_submits = LineSubmitCounter::default();
     let mut state = NativeLineState::default();
 
@@ -4361,8 +4444,273 @@ fn bash_slash_guard_skips_clean_ordinary_and_empty_submissions() {
 }
 
 #[test]
-fn bash_slash_guard_keeps_exact_and_readline_owned_submissions() {
+fn bash_memory_overage_requires_clean_submission_guard() {
     let classifier = InputClassifier::default();
+    let line_submits = LineSubmitCounter::default();
+    let mut state = NativeLineState::default();
+    state.observe_shell_bytes(b"echo ordinary");
+    assert!(!bash_submission_needs_guard_with_overage(
+        true,
+        true,
+        true,
+        &classifier,
+        &state,
+        &line_submits,
+        b"\r",
+        false,
+    ));
+    assert!(bash_submission_needs_guard_with_overage(
+        true,
+        true,
+        true,
+        &classifier,
+        &state,
+        &line_submits,
+        b"\r",
+        true,
+    ));
+    assert!(bash_submission_needs_guard_with_overage(
+        false,
+        true,
+        true,
+        &classifier,
+        &state,
+        &line_submits,
+        b"\r",
+        true,
+    ));
+    assert!(!bash_submission_needs_guard_with_overage(
+        false,
+        false,
+        true,
+        &classifier,
+        &state,
+        &line_submits,
+        b"\r",
+        true,
+    ));
+    assert!(!bash_submission_needs_guard_with_overage(
+        true,
+        true,
+        false,
+        &classifier,
+        &state,
+        &line_submits,
+        b"\r",
+        true,
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn memory_overage_follows_runtime_cgroup_migration() {
+    let root = std::env::temp_dir().join(format!(
+        "cosh-memory-overage-migration-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(root.join("session.scope")).unwrap();
+    fs::create_dir_all(root.join("throttled")).unwrap();
+    fs::write(root.join("session.scope/memory.high"), "max\n").unwrap();
+    fs::write(root.join("session.scope/memory.current"), "10\n").unwrap();
+    fs::write(root.join("throttled/memory.high"), "100\n").unwrap();
+    fs::write(root.join("throttled/memory.current"), "200\n").unwrap();
+    let membership = root.join("cgroup");
+    fs::write(&membership, "0::/session.scope\n").unwrap();
+    assert!(!super::bash_submission_guard::memory_overage_at(
+        &membership,
+        &root
+    ));
+    fs::write(&membership, "0::/throttled\n").unwrap();
+    assert!(super::bash_submission_guard::memory_overage_at(
+        &membership,
+        &root
+    ));
+    fs::remove_dir_all(root).ok();
+}
+
+#[test]
+fn bash_pressure_guard_is_independent_of_history_privacy() {
+    let relay = include_str!("relay.rs");
+    let calls: Vec<&str> = relay
+        .split("bash_submission_needs_guard(")
+        .skip(1)
+        .collect();
+    assert_eq!(calls.len(), 2);
+    for call in calls {
+        let capability_args = call
+            .split("at_prompt,")
+            .next()
+            .expect("prompt gate argument");
+        assert!(
+            capability_args.contains("bash_pressure_guard_enabled()"),
+            "pressure guard must use its own capability: {capability_args}"
+        );
+        assert!(
+            !capability_args.contains("bash_readline_history_privacy_enabled()"),
+            "history privacy must not enable the pressure guard: {capability_args}"
+        );
+    }
+}
+
+#[test]
+fn bash_pressure_probe_runs_only_after_submission_admission() {
+    let script = include_str!("relay/bash_submission_guard.rs");
+    let function = script
+        .split("pub(super) fn bash_submission_needs_guard(")
+        .nth(1)
+        .expect("guard function")
+        .split("pub(super) fn bash_submission_needs_guard_with_overage(")
+        .next()
+        .expect("guard body");
+    let admission = function
+        .find("first_submission(bytes)")
+        .expect("submission admission");
+    let probe = function
+        .find("bash_memory_overage()")
+        .expect("pressure probe");
+    assert!(
+        admission < probe,
+        "pressure probe must not run for ordinary keystrokes"
+    );
+}
+
+#[test]
+fn bash_pressure_recovery_guard_requires_prompt_submission() {
+    let root = std::env::temp_dir().join(format!(
+        "cosh-pressure-recovery-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let recovery = root.join("ps0-pressure");
+    fs::write(&recovery, b"1").unwrap();
+    let classifier = InputClassifier::default()
+        .with_bash_pressure_guard(true)
+        .with_bash_pressure_recovery_file(recovery.clone());
+    let state = NativeLineState::default();
+    let submits = LineSubmitCounter::default();
+    assert!(bash_submission_needs_guard(
+        true,
+        true,
+        &classifier,
+        &state,
+        &submits,
+        b"printf ordinary\r",
+    ));
+    for bytes in [
+        b"".as_slice(),
+        b"printf ordinary",
+        b"\x1b[A",
+        b"\x1b[200~paste\n",
+    ] {
+        assert!(!bash_submission_needs_guard(
+            true,
+            true,
+            &classifier,
+            &state,
+            &submits,
+            bytes,
+        ));
+    }
+    assert!(!bash_submission_needs_guard(
+        true,
+        false,
+        &classifier,
+        &state,
+        &submits,
+        b"foreground\r",
+    ));
+    assert!(!bash_submission_needs_guard(
+        false,
+        true,
+        &classifier,
+        &state,
+        &submits,
+        b"ordinary\r",
+    ));
+    let paste = b"\x1b[200~paste\ntext\x1b[201~";
+    for split in 0..=paste.len() {
+        let mut partial = LineSubmitCounter::default();
+        partial.count(&paste[..split]);
+        assert!(
+            !bash_submission_needs_guard(
+                true,
+                true,
+                &classifier,
+                &state,
+                &partial,
+                &paste[split..],
+            ),
+            "split {split}"
+        );
+        partial.count(&paste[split..]);
+        assert!(
+            bash_submission_needs_guard(true, true, &classifier, &state, &partial, b"\r",),
+            "submit after split {split}"
+        );
+    }
+    for value in [b"".as_slice(), b"1"] {
+        fs::write(&recovery, value).unwrap();
+        assert_eq!(
+            classifier.bash_pressure_recovery_pending(),
+            !value.is_empty()
+        );
+    }
+    fs::remove_file(&recovery).unwrap();
+    assert!(!classifier.bash_pressure_recovery_pending());
+    fs::create_dir(&recovery).unwrap();
+    assert!(!classifier.bash_pressure_recovery_pending());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn bash_pressure_only_guard_drops_prompt_after_untracked_binding() {
+    let (path, mut master) = output_file("pressure-only-ctrl-x");
+    let (tx, rx) = mpsc::channel();
+    let mode = Arc::new(Mutex::new(RawInputMode::Passthrough));
+    let mut buffer = CandidateLineBuffer::default();
+    let mut native = NativeLineState::default();
+    let mut exit = ExplicitExitTracker::default();
+    let classifier = InputClassifier::default().with_bash_pressure_guard(true);
+    let generation = UserPtyInputGeneration::default();
+    let mut submits = LineSubmitCounter::default();
+    let gate = super::super::MainPromptGate::default();
+    gate.set_at_prompt(true);
+    let mut relay = passthrough_relay_fixture(
+        &mut master,
+        &tx,
+        &mode,
+        &mut buffer,
+        &mut native,
+        &mut exit,
+        &classifier,
+        &generation,
+        &mut submits,
+        &gate,
+    );
+    relay_passthrough_input(b"\x18", &mut relay).unwrap();
+    assert!(
+        !gate.is_at_prompt(),
+        "custom accept-line can transfer PTY ownership"
+    );
+    relay_passthrough_input(b"foreground\r", &mut relay).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"\x18foreground\r");
+    assert!(rx
+        .try_iter()
+        .all(|event| !matches!(event, RawInputEvent::UserIntercept(..))));
+    fs::remove_file(path).ok();
+}
+
+#[test]
+fn bash_slash_guard_keeps_exact_and_readline_owned_submissions() {
+    let classifier = InputClassifier::default().with_bash_slash_submission_guard(true);
     let line_submits = LineSubmitCounter::default();
     let mut state = NativeLineState::default();
 
@@ -4703,3 +5051,6 @@ fn native_hint_prefix_slash_keeps_rust_intercept_when_routed() {
 
 #[path = "relay_tests/routing_recovery.rs"]
 mod routing_recovery;
+
+#[path = "relay_tests/paste_echo_budget.rs"]
+mod paste_echo_budget;

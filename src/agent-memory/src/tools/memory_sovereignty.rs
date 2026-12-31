@@ -10,16 +10,19 @@
 //! - `memory_auto_created`: List all auto-created memories for review
 //! - `memory_consent`: Set auto-memory preferences
 
-use std::collections::HashMap;
 use std::fs;
 use std::os::fd::AsFd;
+use std::path::Path;
 
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use walkdir::WalkDir;
 
 use crate::audit::AuditEntry;
 use crate::error::{MemoryError, Result};
 use crate::service::MemoryService;
+
+use super::memory_timestamp::{compare_created_at_descending, parse_created_at};
 
 // ── memory_about ────────────────────────────────────────────────
 
@@ -62,14 +65,56 @@ pub fn memory_about(svc: &MemoryService, topic: &str, limit: usize) -> Result<St
 
 // ── memory_forget ───────────────────────────────────────────────
 
+/// Resolve `[memory].agent_scope` for destructive `memory_forget`.
+///
+/// Unlike read-only `memory_search` (which warns and falls back to unscoped
+/// search when `MCP_CLIENT_NAME` is unset), `memory_forget` deletes files on
+/// disk and must fail closed whenever a scoped policy cannot be enforced.
+fn resolve_forget_agent_scope(
+    svc: &MemoryService,
+    client_name: Option<&str>,
+) -> Result<Option<String>> {
+    let config_scope = svc.config.memory.agent_scope.as_str();
+    if config_scope.is_empty() || config_scope == "shared" {
+        return Ok(None);
+    }
+    if !matches!(config_scope, "isolated" | "filter") {
+        return Err(MemoryError::InvalidArgument(format!(
+            "memory.agent_scope={config_scope:?} is not a recognised value \
+             (expected \"shared\", \"isolated\", or \"filter\"); \
+             refusing destructive memory_forget"
+        )));
+    }
+    let agent_id = client_name
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            MemoryError::InvalidArgument(format!(
+                "memory.agent_scope={config_scope:?} requires a non-empty MCP_CLIENT_NAME \
+                 for memory_forget; refusing unscoped deletion"
+            ))
+        })?;
+    Ok(Some(format!("{config_scope}:{agent_id}")))
+}
+
 /// Search and optionally delete memories about a topic.
 pub fn memory_forget(svc: &MemoryService, topic: &str, confirm: bool) -> Result<String> {
+    let client_name = std::env::var("MCP_CLIENT_NAME").ok();
+    memory_forget_with_client(svc, topic, confirm, client_name.as_deref())
+}
+
+fn memory_forget_with_client(
+    svc: &MemoryService,
+    topic: &str,
+    confirm: bool,
+    client_name: Option<&str>,
+) -> Result<String> {
     let index = svc
         .index
         .as_ref()
         .ok_or_else(|| MemoryError::NotImplemented("index required for memory_forget"))?;
 
-    let hits = index.search(topic, 20)?;
+    let scope = resolve_forget_agent_scope(svc, client_name)?;
+    let hits = index.search_scoped(topic, 20, scope.as_deref(), None)?;
 
     // BM25 scores are negative (closer to 0 = better match). We rely on the
     // search engine's own ranking (top-20) rather than a secondary score
@@ -140,10 +185,62 @@ pub struct AutoCreatedEntry {
     pub created_at: String,
 }
 
-/// List all memories created automatically (by consolidation or auto-capture).
-pub fn memory_auto_created(svc: &MemoryService, limit: usize) -> Result<String> {
+fn auto_created_entry(content: &str, relative: &Path) -> Option<AutoCreatedEntry> {
+    // Borrow the header without normalizing or copying the whole body.
+    let (header, _) = content
+        .strip_prefix("---\n")
+        .or_else(|| content.strip_prefix("---\r\n"))?
+        .split_once("\n---")?;
+
+    let mut source = "";
+    let mut created_at = "";
+    let mut title = None;
+    let mut category = "uncategorized";
+    for line in header.lines() {
+        let Some((key, value)) = line.split_once(": ") else {
+            continue;
+        };
+        let value = value.trim().trim_matches('"');
+        match key.trim() {
+            "source" => source = value,
+            "created_at" => created_at = value,
+            "title" => title = Some(value),
+            "category" => category = value,
+            _ => {}
+        }
+    }
+    if !source.starts_with("auto-") {
+        return None;
+    }
+    let path = relative.to_string_lossy().into_owned();
+    Some(AutoCreatedEntry {
+        title: title.unwrap_or(&path).to_owned(),
+        path,
+        category: category.to_owned(),
+        source: source.to_owned(),
+        created_at: created_at.to_owned(),
+    })
+}
+
+type DatedEntry = (Option<DateTime<Utc>>, AutoCreatedEntry);
+
+fn keep_newest(entries: &mut Vec<DatedEntry>, limit: usize) {
+    entries.sort_by(|(left_time, left), (right_time, right)| {
+        compare_created_at_descending(
+            (left_time, &left.created_at, &left.path),
+            (right_time, &right.created_at, &right.path),
+        )
+    });
+    entries.truncate(limit);
+}
+
+fn recent_auto_created(svc: &MemoryService, limit: usize) -> Vec<AutoCreatedEntry> {
+    if limit == 0 {
+        return Vec::new();
+    }
+
     let meta_dir = svc.mount.meta_dir.clone();
-    let mut entries: Vec<(String, AutoCreatedEntry)> = Vec::new();
+    let mut entries = Vec::new();
 
     for dir_entry in WalkDir::new(&svc.mount.root)
         .follow_links(false)
@@ -167,42 +264,26 @@ pub fn memory_auto_created(svc: &MemoryService, limit: usize) -> Result<String> 
             Err(_) => continue,
         };
 
-        let fm = parse_frontmatter_flat(&content);
-        let source = fm.get("source").cloned().unwrap_or_default();
-
-        // Only include auto-created memories
-        if !source.starts_with("auto-") {
+        let relative = path.strip_prefix(&svc.mount.root).unwrap_or(path);
+        let Some(entry) = auto_created_entry(&content, relative) else {
             continue;
+        };
+        entries.push((parse_created_at(&entry.created_at), entry));
+
+        // Keep only the best prefix after each batch. Stable sorting keeps
+        // scan order even when two paths have the same lossy representation.
+        if entries.len() == limit.saturating_mul(2) {
+            keep_newest(&mut entries, limit);
         }
-
-        let rel_path = path
-            .strip_prefix(&svc.mount.root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .to_string();
-
-        let created_at = fm.get("created_at").cloned().unwrap_or_default();
-        let title = fm.get("title").cloned().unwrap_or_else(|| rel_path.clone());
-        let category = fm
-            .get("category")
-            .cloned()
-            .unwrap_or_else(|| "uncategorized".into());
-
-        entries.push((
-            created_at.clone(),
-            AutoCreatedEntry {
-                path: rel_path,
-                title,
-                category,
-                source,
-                created_at,
-            },
-        ));
     }
 
-    // Sort by created_at descending
-    entries.sort_by(|a, b| b.0.cmp(&a.0));
-    let entries: Vec<AutoCreatedEntry> = entries.into_iter().take(limit).map(|(_, e)| e).collect();
+    keep_newest(&mut entries, limit);
+    entries.into_iter().map(|(_, entry)| entry).collect()
+}
+
+/// List all memories created automatically (by consolidation or auto-capture).
+pub fn memory_auto_created(svc: &MemoryService, limit: usize) -> Result<String> {
+    let entries = recent_auto_created(svc, limit);
 
     svc.audit_log(
         AuditEntry::new("memory_auto_created")
@@ -255,31 +336,59 @@ impl Default for ConsentConfig {
     }
 }
 
+/// The state a present-but-uninterpretable consent file is already enforcing.
+///
+/// Both gates deny while the file cannot be interpreted, so repairing one scope
+/// must not grant the other by starting from default-allow. Only an absent file
+/// keeps the documented default-allow, through `Err(NotFound)` above.
+fn repairable_config(config: Option<ConsentConfig>) -> ConsentConfig {
+    config.unwrap_or(ConsentConfig {
+        auto_consolidation: ConsentAction::Deny,
+        auto_capture: ConsentAction::Deny,
+    })
+}
+
 /// Set or query memory consent preferences.
 pub fn memory_consent(
     svc: &MemoryService,
     action: Option<&str>,
     scope: Option<&str>,
 ) -> Result<String> {
-    let consent_path = svc.mount.meta_dir.join("consent.toml");
-
     // Load existing config
-    let mut config = if consent_path.exists() {
-        let content = fs::read_to_string(&consent_path)?;
-        toml::from_str::<ConsentConfig>(&content).unwrap_or_default()
-    } else {
-        ConsentConfig::default()
+    let consent_rel = std::path::Path::new(".anolisa/consent.toml");
+    let config = match crate::safe_fs::read_to_string(svc.mount.root_fd.as_fd(), consent_rel) {
+        // `None` keeps "present but uninterpretable" distinct from "absent":
+        // a query must not report allow for a file it could not read, while a
+        // mutation can still repair one.
+        //
+        // The invariant is about a file that carries *no* content, not about a
+        // per-key default: each field is `#[serde(default)]` and defaults to
+        // allow, so a file that spells out one scope leaves the other at allow.
+        // Narrowing that to "an omitted key means deny" would change behaviour
+        // for every store that sets a single scope, so it is deliberately not
+        // part of this change.
+        Ok(content) if content.trim().is_empty() => None,
+        Ok(content) => toml::from_str::<ConsentConfig>(&content).ok(),
+        Err(MemoryError::NotFound(_)) => Some(ConsentConfig::default()),
+        Err(e) => return Err(e),
     };
 
     let action = action.unwrap_or("query");
 
     match action {
         "query" => {
-            let json = serde_json::to_string_pretty(&config)
+            let Some(config) = config.as_ref() else {
+                return Err(MemoryError::InvalidArgument(
+                    "cannot report consent: .anolisa/consent.toml is empty or not valid TOML"
+                        .into(),
+                ));
+            };
+            let json = serde_json::to_string_pretty(config)
                 .map_err(|e| MemoryError::Other(format!("serialize: {e}")))?;
             Ok(format!("Current consent settings:\n{json}"))
         }
         "allow" => {
+            let mut config = repairable_config(config);
             let scope = scope.unwrap_or("all");
             if !matches!(scope, "all" | "consolidation" | "capture") {
                 return Err(MemoryError::InvalidArgument(format!(
@@ -298,6 +407,9 @@ pub fn memory_consent(
             Ok(format!("Consent updated: {scope} = allow"))
         }
         "deny" => {
+            // A mutation may repair an uninterpretable file; only reporting it
+            // is refused.
+            let mut config = repairable_config(config);
             let scope = scope.unwrap_or("all");
             if !matches!(scope, "all" | "consolidation" | "capture") {
                 return Err(MemoryError::InvalidArgument(format!(
@@ -324,14 +436,29 @@ pub fn memory_consent(
 fn write_consent(config: &ConsentConfig, svc: &MemoryService) -> Result<()> {
     let content = toml::to_string_pretty(config)
         .map_err(|e| MemoryError::Other(format!("serialize consent: {e}")))?;
-    // Write via safe_fs (openat2 + RESOLVE_BENEATH) for sandbox consistency.
+    // Sandbox consistency (openat2 + RESOLVE_BENEATH) is not enough here:
+    // `safe_fs::write` truncates before it writes, and an empty file parses as
+    // `#[serde(default)]` allow, so a writer killed between truncate and write
+    // would turn a recorded deny into a permanent allow. Stage beside the
+    // destination and rename, so the file is either the old consent or the new
+    // one. A file that has to be created still fails closed if it tears.
     let rel = std::path::Path::new(".anolisa/consent.toml");
-    crate::safe_fs::write(svc.mount.root_fd.as_fd(), rel, content.as_bytes())?;
-
-    // Update cache
-    let mut cache = svc.consent_cache.lock().unwrap_or_else(|e| e.into_inner());
-    *cache = Some(config.clone());
-
+    let root_fd = svc.mount.root_fd.as_fd();
+    let meta_dir = std::path::Path::new(".anolisa");
+    // No `create_dir_all` here: `.anolisa` is created when the mount opens, and
+    // both helpers below open their parent through openat2 with
+    // RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS, so a symlinked `.anolisa` already
+    // fails there. An unsandboxed mkdir would be the only write syscall in this
+    // path that follows symlinks, and the probe that would guard it leaves a
+    // window between the probe and the call.
+    match crate::safe_fs::write_create_new(root_fd, rel, content.as_bytes()) {
+        Err(MemoryError::AlreadyExists(_)) => {
+            crate::safe_fs::write_atomic(root_fd, meta_dir, rel, content.as_bytes())?;
+        }
+        result => {
+            result?;
+        }
+    }
     Ok(())
 }
 
@@ -345,6 +472,17 @@ pub(super) fn capture_allowed(svc: &MemoryService) -> Result<bool> {
         Err(MemoryError::NotFound(_)) => return Ok(true),
         Err(e) => return Err(e),
     };
+    if content.trim().is_empty() {
+        // Checked before parsing, as `is_source_allowed` and `memory_consent`
+        // both do: an empty document parses fine, so the ordering is what keeps
+        // the rule visible to the next edit.
+        // A zero-length file is a truncating writer's intermediate state, not a
+        // decision. `#[serde(default)]` would read it as allow, which would
+        // turn a killed write into a revoked-consent bypass.
+        return Err(MemoryError::InvalidArgument(
+            "cannot read capture consent from .anolisa/consent.toml: file is empty".into(),
+        ));
+    }
     let config: ConsentConfig = toml::from_str(&content).map_err(|_| {
         // TOML diagnostics include source text, which must not reach the MCP caller.
         MemoryError::InvalidArgument(
@@ -355,61 +493,44 @@ pub(super) fn capture_allowed(svc: &MemoryService) -> Result<bool> {
 }
 
 /// Check whether a given source is allowed by consent config.
-/// Uses cached consent config from MemoryService for performance.
+///
+/// Reads the persisted file on every call instead of caching it. Consent is
+/// shared per user store, and another client can change it while this process
+/// keeps running; a cache would honour a revoked preference until restart, and
+/// would keep a revoked-then-restored one disabled for the same reason.
 pub fn is_source_allowed(svc: &MemoryService, source: &str) -> bool {
-    // Hold lock throughout to avoid TOCTOU: another thread could modify
-    // the consent file between our cache miss and our file read.
-    let config = {
-        let mut cache = svc.consent_cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref cfg) = *cache {
-            cfg.clone()
-        } else {
-            // Not cached yet — load from disk while holding the lock.
-            let consent_path = svc.mount.meta_dir.join("consent.toml");
-            let config = if consent_path.exists() {
-                fs::read_to_string(&consent_path)
-                    .ok()
-                    .and_then(|c| toml::from_str::<ConsentConfig>(&c).ok())
-                    .unwrap_or_default()
-            } else {
-                ConsentConfig::default()
-            };
-            *cache = Some(config.clone());
-            config
+    // Manual sources never consult consent, so a preference file that cannot be
+    // interpreted must not start blocking them either.
+    if !matches!(source, "auto-consolidation" | "auto-capture") {
+        return true;
+    }
+    // An absent file is the documented default-allow. A file that is present
+    // but cannot be read or parsed is not an absent preference, so it denies.
+    // Read through the sandbox anchor like capture_allowed does: a consent.toml
+    // symlinked to a file outside the mount must fail closed here too, instead
+    // of authorising consolidation off a file the user never wrote.
+    let rel = std::path::Path::new(".anolisa/consent.toml");
+    let config = match crate::safe_fs::read_to_string(svc.mount.root_fd.as_fd(), rel) {
+        Ok(content) => {
+            // Empty is not "no preference": this rejects a file with no content
+            // at all, not one that omits a key -- an omitted key falls back to
+            // `#[serde(default)]` = allow. See the note in `memory_consent`.
+            if content.trim().is_empty() {
+                return false;
+            }
+            match toml::from_str::<ConsentConfig>(&content) {
+                Ok(config) => config,
+                Err(_) => return false,
+            }
         }
+        Err(MemoryError::NotFound(_)) => ConsentConfig::default(),
+        Err(_) => return false,
     };
 
     match source {
         "auto-consolidation" => config.auto_consolidation.is_allowed(),
-        // Legacy cached inspection only. Actual capture writes must use
-        // capture_allowed, which reads fresh consent and fails closed.
-        "auto-capture" => config.auto_capture.is_allowed(),
-        _ => true, // Manual sources are always allowed
+        _ => config.auto_capture.is_allowed(),
     }
-}
-
-// ── Helpers ─────────────────────────────────────────────────────
-
-fn parse_frontmatter_flat(content: &str) -> HashMap<String, String> {
-    let mut fm = HashMap::new();
-
-    // Handle both LF and CRLF line endings
-    let content = content.replace("\r\n", "\n");
-
-    if let Some(rest) = content.strip_prefix("---\n") {
-        if let Some(end) = rest.find("\n---") {
-            for line in rest[..end].lines() {
-                if let Some((key, value)) = line.split_once(": ") {
-                    let key = key.trim();
-                    let value = value.trim().trim_matches('"');
-                    if !key.starts_with(' ') && !key.starts_with('-') {
-                        fm.insert(key.to_string(), value.to_string());
-                    }
-                }
-            }
-        }
-    }
-    fm
 }
 
 #[cfg(test)]
@@ -434,6 +555,251 @@ mod tests {
         assert_eq!(parsed.auto_consolidation, ConsentAction::Deny);
     }
 
+    /// A service whose consent cache is empty, rooted in a throwaway store.
+    fn service_in(dir: &std::path::Path) -> MemoryService {
+        let mut config = crate::config::AppConfig::default();
+        config.memory.paths.base_dir = dir.to_string_lossy().to_string();
+        config.memory.index.enabled = false;
+        config.memory.git.enabled = false;
+        config.memory.session.base_dir = dir.join("sessions").to_string_lossy().to_string();
+        MemoryService::new(config).unwrap()
+    }
+
+    #[test]
+    fn auto_created_keeps_the_ranked_prefix_and_original_fields() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = service_in(tmp.path());
+        let root = &svc.mount.root;
+        fs::create_dir_all(root).unwrap();
+        for n in (0..45).rev() {
+            fs::write(
+                root.join(format!("note-{n:02}.md")),
+                "---\nsource: auto-capture\ncreated_at: 2026-01-01\n---\nbody",
+            )
+            .unwrap();
+        }
+        fs::write(
+            root.join("recent.md"),
+            "---\r\nsource: manual\r\nsource: auto-extra\r\ntitle: \"A: title\"\r\n\
+             category: review\r\ncreated_at: 2025-12-31T20:00:00-05:00\r\n---\r\nsource: manual",
+        )
+        .unwrap();
+        fs::write(root.join("undated.md"), "---\nsource: auto-capture\n---").unwrap();
+        fs::write(
+            root.join("manual.md"),
+            "---\nsource: manual\n---\nsource: auto-capture",
+        )
+        .unwrap();
+
+        assert_eq!(
+            memory_auto_created(&svc, 0).unwrap(),
+            "(no auto-created memories found)"
+        );
+        let read = |limit| {
+            serde_json::from_str::<Vec<serde_json::Value>>(
+                &memory_auto_created(&svc, limit).unwrap(),
+            )
+            .unwrap()
+        };
+        let all = read(usize::MAX);
+        assert_eq!(all.len(), 47);
+        assert_eq!(
+            all[0],
+            serde_json::json!({
+                "path": "recent.md", "title": "A: title", "category": "review",
+                "source": "auto-extra", "created_at": "2025-12-31T20:00:00-05:00"
+            })
+        );
+        for n in 0..45 {
+            assert_eq!(all[n + 1]["path"], format!("note-{n:02}.md"));
+        }
+        assert_eq!(all[46]["title"], "undated.md");
+        assert_eq!(all[46]["category"], "uncategorized");
+        for limit in [1, 3, 20, 46, 47] {
+            assert_eq!(read(limit), all[..limit]);
+        }
+    }
+
+    #[test]
+    fn unreadable_consent_denies_automatic_sources() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = service_in(tmp.path());
+        let consent_path = svc.mount.meta_dir.join("consent.toml");
+        fs::create_dir_all(&consent_path).unwrap();
+
+        // A directory in place of the file fails to read the same way a
+        // permission error does, and fails identically for root.
+        assert!(!is_source_allowed(&svc, "auto-consolidation"));
+        assert!(!is_source_allowed(&svc, "auto-capture"));
+        assert!(is_source_allowed(&svc, "manual-observe"));
+
+        // Repairing the file takes effect on the next call: the unreadable
+        // state is not cached.
+        fs::remove_dir_all(&consent_path).unwrap();
+        fs::write(&consent_path, "auto_consolidation = \"deny\"\n").unwrap();
+        assert!(!is_source_allowed(&svc, "auto-consolidation"));
+        assert!(is_source_allowed(&svc, "manual-observe"));
+    }
+
+    #[test]
+    fn an_empty_consent_file_denies_instead_of_allowing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = service_in(tmp.path());
+        fs::create_dir_all(&svc.mount.meta_dir).unwrap();
+        // Zero bytes is what a truncating writer leaves behind, and
+        // `#[serde(default)]` reads that as allow through every path.
+        fs::write(svc.mount.meta_dir.join("consent.toml"), "").unwrap();
+
+        assert!(!is_source_allowed(&svc, "auto-consolidation"));
+        assert!(!is_source_allowed(&svc, "auto-capture"));
+        assert!(capture_allowed(&svc).is_err());
+        assert!(memory_consent(&svc, Some("query"), None).is_err());
+        // A mutation may still repair the file.
+        assert!(memory_consent(&svc, Some("deny"), Some("all")).is_ok());
+        assert!(!is_source_allowed(&svc, "auto-consolidation"));
+    }
+
+    #[test]
+    fn an_update_publishes_by_rename_not_truncation() {
+        use std::os::unix::fs::MetadataExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = service_in(tmp.path());
+        fs::create_dir_all(&svc.mount.meta_dir).unwrap();
+        let path = svc.mount.meta_dir.join("consent.toml");
+
+        assert!(memory_consent(&svc, Some("allow"), Some("all")).is_ok());
+        let before = fs::metadata(&path).unwrap().ino();
+
+        assert!(memory_consent(&svc, Some("deny"), Some("all")).is_ok());
+        let after = fs::metadata(&path).unwrap().ino();
+
+        // A truncating write reuses the inode and leaves a window in which the
+        // file is empty; a staged rename swaps in a different inode and never
+        // exposes a partial body. This is what keeps a torn write from reading
+        // as consent.
+        assert_ne!(
+            before, after,
+            "an update replaced the contents in place; a reader can observe an empty file"
+        );
+        assert!(!is_source_allowed(&svc, "auto-consolidation"));
+    }
+
+    #[test]
+    fn repairing_one_scope_does_not_grant_the_other() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = service_in(tmp.path());
+        fs::create_dir_all(&svc.mount.meta_dir).unwrap();
+        // Present but uninterpretable: both gates deny, and the repair path
+        // must start from that state rather than from default-allow.
+        fs::write(
+            svc.mount.meta_dir.join("consent.toml"),
+            "auto_consolidation = nope",
+        )
+        .unwrap();
+        assert!(!is_source_allowed(&svc, "auto-consolidation"));
+
+        assert!(memory_consent(&svc, Some("deny"), Some("capture")).is_ok());
+
+        // The caller asked to turn capture off; consolidation was already off
+        // and must stay off, not be written back as an affirmative allow.
+        assert!(!is_source_allowed(&svc, "auto-consolidation"));
+        assert!(!is_source_allowed(&svc, "auto-capture"));
+    }
+
+    #[test]
+    fn a_single_scope_repair_of_an_empty_file_keeps_the_other_denied() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = service_in(tmp.path());
+        fs::create_dir_all(&svc.mount.meta_dir).unwrap();
+        fs::write(svc.mount.meta_dir.join("consent.toml"), "").unwrap();
+
+        assert!(memory_consent(&svc, Some("allow"), Some("capture")).is_ok());
+
+        assert!(capture_allowed(&svc).is_ok());
+        assert!(!is_source_allowed(&svc, "auto-consolidation"));
+    }
+
+    #[test]
+    fn symlinked_consent_file_is_never_followed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = service_in(tmp.path());
+        fs::create_dir_all(&svc.mount.meta_dir).unwrap();
+        // Anyone able to plant a link in the store can point the consent file
+        // at a permissive file of their own; reading through it would grant
+        // automatic consolidation and capture without the user's decision.
+        let outside = tmp.path().join("outside-consent.toml");
+        fs::write(
+            &outside,
+            "auto_consolidation = \"allow\"\nauto_capture = \"allow\"\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside, svc.mount.meta_dir.join("consent.toml")).unwrap();
+
+        assert!(!is_source_allowed(&svc, "auto-consolidation"));
+        assert!(!is_source_allowed(&svc, "auto-capture"));
+        assert!(is_source_allowed(&svc, "manual-observe"));
+        assert!(matches!(
+            memory_consent(&svc, Some("query"), Some("consolidation")),
+            Err(MemoryError::PathOutsideMount(_))
+        ));
+        assert!(capture_allowed(&svc).is_err());
+    }
+
+    #[test]
+    fn invalid_consent_toml_denies_consolidation_until_repaired() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = service_in(tmp.path());
+        fs::create_dir_all(&svc.mount.meta_dir).unwrap();
+        let consent_path = svc.mount.meta_dir.join("consent.toml");
+        fs::write(&consent_path, "auto_consolidation = nope\n").unwrap();
+
+        assert!(!is_source_allowed(&svc, "auto-consolidation"));
+        assert!(is_source_allowed(&svc, "manual-observe"));
+
+        fs::write(&consent_path, "auto_consolidation = \"allow\"\n").unwrap();
+        assert!(is_source_allowed(&svc, "auto-consolidation"));
+    }
+
+    #[test]
+    fn healthy_consent_is_honoured() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = service_in(tmp.path());
+        fs::create_dir_all(&svc.mount.meta_dir).unwrap();
+        fs::write(
+            svc.mount.meta_dir.join("consent.toml"),
+            "auto_consolidation = \"deny\"\nauto_capture = \"allow\"\n",
+        )
+        .unwrap();
+
+        assert!(!is_source_allowed(&svc, "auto-consolidation"));
+        assert!(is_source_allowed(&svc, "auto-capture"));
+    }
+
+    #[test]
+    fn another_client_consent_change_is_honoured() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Two services over one store, as two clients of the same user would be.
+        let first = service_in(tmp.path());
+        let second = service_in(tmp.path());
+
+        // Healthy control: consent granted through one is visible to the other.
+        memory_consent(&first, Some("allow"), Some("consolidation")).unwrap();
+        assert!(is_source_allowed(&second, "auto-consolidation"));
+
+        // The reported defect: a revocation written by the second client stayed
+        // invisible to the first, which kept writing automatic facts.
+        memory_consent(&second, Some("deny"), Some("consolidation")).unwrap();
+        assert!(
+            !is_source_allowed(&first, "auto-consolidation"),
+            "a revocation written by another client must be honoured"
+        );
+
+        // The reverse transition used to leave consolidation disabled for good.
+        memory_consent(&second, Some("allow"), Some("consolidation")).unwrap();
+        assert!(is_source_allowed(&first, "auto-consolidation"));
+    }
+
     #[test]
     fn is_source_allowed_default() {
         // Without a consent file, everything is allowed
@@ -447,5 +813,134 @@ mod tests {
         assert!(is_source_allowed(&svc, "auto-consolidation"));
         assert!(is_source_allowed(&svc, "auto-capture"));
         assert!(is_source_allowed(&svc, "manual-observe"));
+    }
+
+    fn indexed_service_in(dir: &std::path::Path, agent_scope: &str) -> MemoryService {
+        let mut config = crate::config::AppConfig::default();
+        config.global.user_id = "tester".into();
+        config.memory.paths.base_dir = dir.to_string_lossy().to_string();
+        config.memory.session.base_dir = dir.join("sessions").to_string_lossy().to_string();
+        config.memory.mount.strategy = crate::mount::MountStrategyKind::Userland;
+        config.memory.git.enabled = false;
+        config.memory.index.enabled = true;
+        config.memory.agent_scope = agent_scope.to_string();
+        MemoryService::new(config).unwrap()
+    }
+
+    fn write_and_index(svc: &MemoryService, rel_path: &str, body: &str, agent_id: Option<&str>) {
+        let written = svc.write(rel_path, body, true).unwrap();
+        let mtime_ms = crate::safe_fs::metadata(svc.mount.root_fd.as_fd(), Path::new(rel_path))
+            .map(|m| crate::index::store::mtime_ms_of(&m))
+            .unwrap_or_else(|_| Utc::now().timestamp_millis());
+        svc.index
+            .as_ref()
+            .unwrap()
+            .reindex_file(rel_path, body, mtime_ms, written, agent_id)
+            .unwrap();
+    }
+
+    #[test]
+    fn memory_forget_isolated_blocks_cross_agent_preview_and_delete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = indexed_service_in(tmp.path(), "isolated");
+
+        write_and_index(
+            &svc,
+            "notes/alpha.md",
+            "alpha secret codename zephyr projectx",
+            Some("alpha"),
+        );
+        write_and_index(
+            &svc,
+            "notes/beta.md",
+            "beta secret codename quasar projectx",
+            Some("beta"),
+        );
+        write_and_index(
+            &svc,
+            "notes/shared.md",
+            "unscoped shared note quasar projectx",
+            None,
+        );
+
+        // Preview and confirm on another agent's unique topic must find nothing
+        // and leave beta's and unscoped files intact.
+        let preview = memory_forget_with_client(&svc, "quasar", false, Some("alpha")).unwrap();
+        assert!(
+            preview.contains("Nothing to forget"),
+            "unexpected preview: {preview}"
+        );
+        let deleted = memory_forget_with_client(&svc, "quasar", true, Some("alpha")).unwrap();
+        assert!(
+            deleted.contains("Nothing to forget"),
+            "unexpected delete: {deleted}"
+        );
+        assert!(svc.read("notes/beta.md").is_ok());
+        assert!(svc.read("notes/shared.md").is_ok());
+
+        // On a shared keyword, isolated alpha only previews/deletes alpha's own note.
+        let own_preview =
+            memory_forget_with_client(&svc, "projectx", false, Some("alpha")).unwrap();
+        assert!(own_preview.contains("notes/alpha.md"));
+        assert!(!own_preview.contains("notes/beta.md"));
+        assert!(!own_preview.contains("notes/shared.md"));
+
+        let own_deleted = memory_forget_with_client(&svc, "projectx", true, Some("alpha")).unwrap();
+        assert!(own_deleted.contains("notes/alpha.md"));
+        assert!(!own_deleted.contains("notes/beta.md"));
+        assert!(!own_deleted.contains("notes/shared.md"));
+        assert!(svc.read("notes/alpha.md").is_err());
+        assert!(svc.read("notes/beta.md").is_ok());
+        assert!(svc.read("notes/shared.md").is_ok());
+    }
+
+    #[test]
+    fn memory_forget_filter_keeps_other_agent_memories_intact() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = indexed_service_in(tmp.path(), "filter");
+
+        write_and_index(&svc, "notes/alpha.md", "filtertoken alpha", Some("alpha"));
+        write_and_index(&svc, "notes/beta.md", "filtertoken beta", Some("beta"));
+        write_and_index(&svc, "notes/unscoped.md", "filtertoken shared", None);
+
+        let res = memory_forget_with_client(&svc, "filtertoken", true, Some("alpha")).unwrap();
+        assert!(res.contains("notes/alpha.md"), "missing alpha: {res}");
+        assert!(res.contains("notes/unscoped.md"), "missing unscoped: {res}");
+        assert!(!res.contains("notes/beta.md"), "leaked/deleted beta: {res}");
+        assert!(svc.read("notes/alpha.md").is_err());
+        assert!(svc.read("notes/unscoped.md").is_err());
+        assert!(svc.read("notes/beta.md").is_ok());
+    }
+
+    #[test]
+    fn memory_forget_fails_closed_when_scoped_identity_or_config_invalid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc_iso = indexed_service_in(tmp.path(), "isolated");
+        write_and_index(&svc_iso, "notes/beta.md", "secret quasar", Some("beta"));
+
+        for bad_client in [None, Some(""), Some("   "), Some("alpha' OR 1=1--")] {
+            let err = memory_forget_with_client(&svc_iso, "quasar", true, bad_client).unwrap_err();
+            assert!(
+                matches!(err, MemoryError::InvalidArgument(_)),
+                "expected InvalidArgument for client={bad_client:?}, got {err:?}"
+            );
+            assert!(svc_iso.read("notes/beta.md").is_ok());
+        }
+
+        let svc_bad = indexed_service_in(tmp.path(), "strict");
+        let err = memory_forget_with_client(&svc_bad, "quasar", true, Some("alpha")).unwrap_err();
+        assert!(matches!(err, MemoryError::InvalidArgument(_)));
+        assert!(svc_iso.read("notes/beta.md").is_ok());
+    }
+
+    #[test]
+    fn memory_forget_shared_retains_unscoped_behavior() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = indexed_service_in(tmp.path(), "shared");
+        write_and_index(&svc, "notes/beta.md", "sharedtopic beta", Some("beta"));
+
+        let res = memory_forget_with_client(&svc, "sharedtopic", true, None).unwrap();
+        assert!(res.contains("notes/beta.md"));
+        assert!(svc.read("notes/beta.md").is_err());
     }
 }

@@ -2,12 +2,12 @@
 #![cfg(target_os = "linux")]
 
 use asc_daemon_protocol::authorization::{
-    AgentPrincipal, AuthorizationRequest, Decision, DecisionVerdict, ExecutionReceipt, LaunchSpec,
-    OsPermissionSet, ReceiptAck,
+    AgentPrincipal, Decision, DecisionVerdict, ExecutionReceipt, LaunchSpec,
+    OsAuthorizationRequest, OsPermissionSet, ReceiptAck,
 };
 use asc_pep_runtime::{
-    ApprovalHandler, AuthorizationClient, FixedPermissions, PepError, PepRuntime,
-    PreparedInvocation, SandboxBackend, prepare_launch,
+    ApprovalHandler, AuthorizationClient, FixedPermissions, LinuxSandboxBackend, PepError,
+    PepRuntime, PermissionInput, PermissionProvider, PreparedInvocation, prepare_launch,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -21,20 +21,21 @@ struct Client {
     fail_report: bool,
 }
 impl AuthorizationClient for Client {
-    fn evaluate(&self, request: &AuthorizationRequest) -> Result<Decision, PepError> {
+    fn evaluate(&self, request: &OsAuthorizationRequest) -> Result<Decision, PepError> {
         self.calls.set(self.calls.get() + 1);
         Ok(Decision {
             decision_id: "decision-1".into(),
             request_id: request.request_id.clone(),
-            execution_id: request.execution_id.clone(),
+            execution_id: request.context.execution_id.clone(),
             request_digest: request.digest()?,
             policy_version: "version-1".into(),
             expires_at: now() + 60,
-            principal: request.principal.clone(),
-            launch: request.launch.clone(),
+            principal: request.context.agent.clone(),
+            launch: request.context.launch.clone(),
             verdict: self.verdict,
-            effective_permissions: Some(request.requested_permissions.clone()),
+            effective_permissions: Some(request.context.requested_permissions.clone()),
             reason: "test".into(),
+            permission_removals: vec![],
             approval_requirements: vec![],
             warnings: vec![],
             require_files: vec![],
@@ -65,8 +66,7 @@ fn now() -> u64 {
 }
 fn principal() -> AgentPrincipal {
     AgentPrincipal {
-        agent_id: "test-agent".into(),
-        agent_type: "codex".into(),
+        agent_type: Some("codex".into()),
     }
 }
 fn permissions(path: &std::path::Path) -> OsPermissionSet {
@@ -79,6 +79,12 @@ fn permissions(path: &std::path::Path) -> OsPermissionSet {
     .unwrap()
 }
 fn fixture() -> (tempfile::TempDir, PepRuntime, LaunchSpec, FixedPermissions) {
+    fixture_with_options(asc_sandbox_types::LinuxSandboxOptions::default())
+}
+
+fn fixture_with_options(
+    options: asc_sandbox_types::LinuxSandboxOptions,
+) -> (tempfile::TempDir, PepRuntime, LaunchSpec, FixedPermissions) {
     let directory = tempfile::tempdir().unwrap();
     let helper = directory.path().join("helper");
     std::fs::write(&helper, r#"#!/bin/bash
@@ -94,7 +100,7 @@ fi
     let provider = FixedPermissions(permissions(directory.path()));
     (
         directory,
-        PepRuntime::new(SandboxBackend::new(helper)),
+        PepRuntime::new(LinuxSandboxBackend::new(helper).with_options(options)),
         launch,
         provider,
     )
@@ -141,6 +147,117 @@ fn absent_or_declined_approval_never_starts_target() {
         assert_eq!(client.receipts.borrow()[0].approval, approved);
     }
 }
+
+#[test]
+fn old_helper_cannot_accept_a_required_landlock_handoff() {
+    let (_directory, mut runtime, launch, permissions) =
+        fixture_with_options(asc_sandbox_types::LinuxSandboxOptions {
+            landlock: asc_sandbox_types::LandlockMode::Required,
+        });
+    let client = client(DecisionVerdict::StepUp);
+    let (request, decision) = runtime
+        .authorize(&principal(), launch, &permissions, &client)
+        .unwrap();
+    let outcome = runtime
+        .apply(&request, decision, &client, Some(&mut Approval(true)))
+        .unwrap();
+    assert!(!outcome.result.started);
+    assert!(
+        outcome
+            .result
+            .error
+            .unwrap()
+            .contains("Landlock required preflight failed")
+    );
+    assert_eq!(client.receipts.borrow()[0].approval, None);
+}
+
+#[test]
+fn required_preflight_accepts_only_a_successful_installation_only_handshake() {
+    use asc_sandbox_types::{LandlockMode, LinuxSandboxOptions};
+    let (directory, mut runtime, launch, permissions) = fixture_with_options(LinuxSandboxOptions {
+        landlock: LandlockMode::Required,
+    });
+    let helper = directory.path().join("helper");
+    std::fs::write(
+        &helper,
+        r#"#!/bin/sh
+case "$1" in
+    --capabilities) echo '{"strict_filesystem":true,"noexec":true,"network_off":true}' ;;
+    --check-landlock) echo landlock-write-v1 ;;
+    --preflight-landlock) cat "${0%/*}/frames" > "/proc/self/fd/$5"; exit "$(cat "${0%/*}/code")" ;;
+    *) exit 99 ;;
+esac
+"#,
+    )
+    .unwrap();
+    let client = client(DecisionVerdict::StepUp);
+    let (request, decision) = runtime
+        .authorize(&principal(), launch, &permissions, &client)
+        .unwrap();
+    let installed =
+        r#"{"stage":"installed_with_landlock","landlock":{"state":"enforced","abi":3}}"#;
+    for (frames, code, valid) in [
+        (format!("{installed}\n"), "0", true),
+        (String::new(), "0", false),
+        (format!("{installed}\n"), "2", false),
+        (
+            format!("{installed}\n{{\"stage\":\"started\"}}\n"),
+            "0",
+            false,
+        ),
+    ] {
+        std::fs::write(directory.path().join("frames"), frames).unwrap();
+        std::fs::write(directory.path().join("code"), code).unwrap();
+        let result = runtime.prepare_execution(&request, &decision);
+        if valid {
+            assert!(result.is_ok(), "{result:?}");
+        } else {
+            assert!(matches!(
+                result,
+                Err(PepError::Unsupported(message))
+                    if message.contains("missing successful installation-only handshake")
+            ));
+        }
+    }
+}
+
+#[test]
+fn required_installation_failure_precedes_step_up_approval() {
+    let (directory, mut runtime, launch, permissions) =
+        fixture_with_options(asc_sandbox_types::LinuxSandboxOptions {
+            landlock: asc_sandbox_types::LandlockMode::Required,
+        });
+    std::fs::write(
+        directory.path().join("helper"),
+        r#"#!/bin/sh
+case "$1" in
+  --capabilities) echo '{"strict_filesystem":true,"noexec":true,"network_off":true}' ;;
+  --check-landlock) echo landlock-write-v1 ;;
+  --preflight-landlock)
+    echo '{"stage":"failed","message":"[Landlock] Sandbox startup blocked: ruleset layer limit reached."}' > "/proc/self/fd/$5"
+    exit 125 ;;
+  *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    let client = client(DecisionVerdict::StepUp);
+    let (request, decision) = runtime
+        .authorize(&principal(), launch, &permissions, &client)
+        .unwrap();
+    let expected = "[Landlock] Sandbox startup blocked: ruleset layer limit reached.";
+    assert!(matches!(
+        runtime.prepare_execution(&request, &decision),
+        Err(PepError::BackendStartup(message)) if message == expected
+    ));
+    let outcome = runtime
+        .apply(&request, decision, &client, Some(&mut Approval(true)))
+        .unwrap();
+    assert_eq!(outcome.result.error.as_deref(), Some(expected));
+    assert!(!outcome.result.started);
+    assert_eq!(client.receipts.borrow()[0].approval, None);
+}
 #[test]
 fn receipt_failure_preserves_completed_execution_without_replay() {
     let (_directory, mut runtime, launch, permissions) = fixture();
@@ -165,7 +282,7 @@ fn pushed_decisions_reject_replay_changed_argv_and_expiry() {
     let request = request(launch, permissions.0);
     let decision = client.evaluate(&request.request).unwrap();
     let mut changed = request.clone();
-    changed.request.launch.args.push("changed".into());
+    changed.request.context.launch.args.push("changed".into());
     assert!(
         runtime
             .apply(&changed, decision.clone(), &client, None)
@@ -260,7 +377,7 @@ fn approval_cannot_refresh_changed_path_identity() {
 fn authorized_modify_and_approval_execute_without_a_second_evaluation() {
     struct TransformClient(Client);
     impl AuthorizationClient for TransformClient {
-        fn evaluate(&self, request: &AuthorizationRequest) -> Result<Decision, PepError> {
+        fn evaluate(&self, request: &OsAuthorizationRequest) -> Result<Decision, PepError> {
             let mut decision = self.0.evaluate(request)?;
             decision.launch.args = vec!["authorized".into()];
             Ok(decision)
@@ -277,21 +394,34 @@ fn authorized_modify_and_approval_execute_without_a_second_evaluation() {
         }
     }
     for verdict in [DecisionVerdict::Modify, DecisionVerdict::StepUp] {
-        let (_directory, mut runtime, launch, permissions) = fixture();
-        let client = TransformClient(client(verdict));
-        let result = runtime
-            .run(
-                &principal(),
-                launch,
-                &permissions,
-                &client,
-                Some(&mut FinalApproval),
-            )
+        for cedar_input in [false, true] {
+            let (_directory, mut runtime, launch, permissions) = fixture();
+            let cedar = PermissionInput::parse(&format!(
+                r#"permit(principal, action == SecCore::Action::"file.read", resource);
+permit(principal, action == SecCore::Action::"file.exec", resource)
+when {{ resource.path == {} && context.input.arg_count == 0 }};"#,
+                serde_json::json!(launch.resolved_program)
+            ))
             .unwrap();
-        assert!(result.result.started, "{:?}", result.result.error);
-        assert_eq!(result.decision.launch.args, vec!["authorized"]);
-        assert_eq!(client.0.calls.get(), 1);
-        assert_eq!(client.0.receipts.borrow().len(), 1);
+            let provider: &dyn PermissionProvider = if cedar_input { &cedar } else { &permissions };
+            let mut transformed = launch.clone();
+            transformed.args = vec!["authorized".into()];
+            assert!(cedar.resolve(&transformed).is_err());
+            let client = TransformClient(client(verdict));
+            let result = runtime
+                .run(
+                    &principal(),
+                    launch,
+                    provider,
+                    &client,
+                    Some(&mut FinalApproval),
+                )
+                .unwrap();
+            assert!(result.result.started, "{:?}", result.result.error);
+            assert_eq!(result.decision.launch.args, vec!["authorized"]);
+            assert_eq!(client.0.calls.get(), 1);
+            assert_eq!(client.0.receipts.borrow().len(), 1);
+        }
     }
 }
 
@@ -326,6 +456,30 @@ fn defer_is_terminal_and_reports_once() {
 }
 
 #[test]
+fn decision_cannot_add_an_unrequested_cwd_entry() {
+    let (_directory, mut runtime, launch, permissions) = fixture();
+    let client = client(DecisionVerdict::Allow);
+    let request = request(launch, permissions.0);
+    let mut decision = client.evaluate(&request.request).unwrap();
+    let cwd = decision.launch.cwd.clone();
+    decision
+        .effective_permissions
+        .as_mut()
+        .unwrap()
+        .execution
+        .cwd_entry = Some(cwd.clone());
+    let outcome = runtime.apply(&request, decision, &client, None).unwrap();
+    assert!(!outcome.result.started);
+    assert!(
+        outcome
+            .result
+            .error
+            .unwrap()
+            .contains(&format!("unrequested cwd entry: {cwd}"))
+    );
+}
+
+#[test]
 fn modified_decision_cannot_expand_the_requested_permissions() {
     let (_directory, mut runtime, launch, permissions) = fixture();
     let client = client(DecisionVerdict::Modify);
@@ -353,10 +507,11 @@ fn modified_decision_cannot_expand_the_requested_permissions() {
 fn prepared_alias_keeps_both_identities_for_direct_modified_launch() {
     struct AliasClient(Client, String);
     impl AuthorizationClient for AliasClient {
-        fn evaluate(&self, request: &AuthorizationRequest) -> Result<Decision, PepError> {
+        fn evaluate(&self, request: &OsAuthorizationRequest) -> Result<Decision, PepError> {
             let mut decision = self.0.evaluate(request)?;
             assert!(
                 request
+                    .context
                     .requested_permissions
                     .filesystem
                     .rules
@@ -451,4 +606,43 @@ fn impossible_point_grant_fails_before_approval_and_is_reported() {
     assert!(!outcome.result.started);
     assert!(outcome.result.error.unwrap().contains("point-only"));
     assert_eq!(client.receipts.borrow()[0].approval, None);
+}
+
+#[test]
+fn resume_rejects_a_different_backend_or_downgraded_options_before_approval() {
+    use asc_daemon_protocol::authorization::{
+        AcceptedAuthorization, BackendSelection, LandlockMode, LinuxSandboxOptions,
+    };
+    for backend in [
+        BackendSelection::Docker {},
+        BackendSelection::LinuxSandbox(LinuxSandboxOptions {
+            landlock: LandlockMode::Required,
+        }),
+    ] {
+        let (_directory, mut runtime, launch, permissions) = fixture();
+        let client = client(DecisionVerdict::StepUp);
+        let (request, decision) = runtime
+            .authorize(&principal(), launch, &permissions, &client)
+            .unwrap();
+        let mut execution = runtime.prepare_execution(&request, &decision).unwrap();
+        execution.backend = backend;
+        let accepted = AcceptedAuthorization {
+            request: request.request,
+            decision,
+            execution,
+            accepted_at: now(),
+        };
+        let outcome = runtime
+            .resume(accepted, &client, Some(&mut Approval(true)))
+            .unwrap();
+        assert!(
+            outcome
+                .result
+                .error
+                .unwrap()
+                .contains("backend or options do not match")
+        );
+        assert!(!outcome.result.started);
+        assert_eq!(client.receipts.borrow()[0].approval, None);
+    }
 }

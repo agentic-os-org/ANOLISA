@@ -69,13 +69,17 @@ pub struct ActivationWatcher {
     inner: Arc<WatcherInner>,
 }
 
+struct WatcherBaseline {
+    freshness: ActivationFreshness,
+    resolver_revision: u64,
+}
+
 struct WatcherInner {
     reload_controller: Arc<ActivationReloadController>,
     protocol_event_writer: Arc<dyn ProtocolEventWriter>,
     interval: Duration,
-    /// Per-skill freshness baselines. Updated after each successful
-    /// reload so only genuine freshness advances trigger re-reads.
-    baselines: Mutex<HashMap<String, ActivationFreshness>>,
+    /// Pair each pre-reload sample with the mapping the watcher published.
+    baselines: Mutex<HashMap<String, WatcherBaseline>>,
     /// Explicitly registered skill names (from startup bootstrap or
     /// `register_skill`). Merged with resolver keys on each tick.
     registered: Mutex<HashSet<String>>,
@@ -247,22 +251,28 @@ impl WatcherInner {
             return Vec::new();
         }
 
-        let source_root = self.reload_controller.source_root();
         let mut outcomes = Vec::new();
 
         for name in &skills {
-            let skill_dir = source_root.join(name);
+            let skill_dir = self.reload_controller.skill_dir(name);
             let current = ActivationFreshness::snapshot(&skill_dir);
+            let current_revision = self.reload_controller.resolver().revision(name);
             let needs_reload = {
                 let baselines = self.baselines.lock();
                 match baselines.get(name) {
                     None => true,
-                    Some(baseline) => baseline.has_advanced(&current),
+                    Some(baseline) => {
+                        baseline.resolver_revision != current_revision
+                            || baseline.freshness.skill_dir() != skill_dir
+                            || baseline.freshness.has_advanced(&current)
+                    }
                 }
             };
 
             if needs_reload {
-                let outcome = self.reload_controller.reload_skill_once(name);
+                let (outcome, published_revision) = self
+                    .reload_controller
+                    .reload_skill_once_in_dir_with_revision(name, &skill_dir);
                 debug!(
                     skill = %name,
                     outcome = outcome.as_protocol_label(),
@@ -276,11 +286,22 @@ impl WatcherInner {
                     outcome.as_protocol_label(),
                 );
                 self.protocol_event_writer.emit(&reload_event);
-
-                self.baselines
-                    .lock()
-                    .insert(name.clone(), ActivationFreshness::snapshot(&skill_dir));
                 outcomes.push((name.clone(), outcome));
+
+                // Another publisher can change the mapping during emit even if
+                // the file returns to its pre-reload state before the next tick.
+                let Some(resolver_revision) = published_revision else {
+                    continue;
+                };
+                if self.reload_controller.skill_dir(name) == skill_dir {
+                    self.baselines.lock().insert(
+                        name.clone(),
+                        WatcherBaseline {
+                            freshness: current,
+                            resolver_revision,
+                        },
+                    );
+                }
             }
         }
 
@@ -365,6 +386,77 @@ mod tests {
         let writer = Arc::new(InMemoryProtocolEventWriter::new());
         let watcher = ActivationWatcher::new(reload_ctrl, writer.clone(), interval);
         (watcher, resolver, writer)
+    }
+
+    #[test]
+    fn watcher_reloads_activation_written_after_the_previous_reload_read() {
+        struct WriteOnFirstReload(Mutex<Option<PathBuf>>);
+
+        impl ProtocolEventWriter for WriteOnFirstReload {
+            fn emit(&self, _event: &ProtocolEvent) {
+                let Some(path) = self.0.lock().take() else {
+                    return;
+                };
+                // The callback runs after reload has read activation and before
+                // the tick updates its baseline. Complete the concurrent write here.
+                std::thread::spawn(move || {
+                    let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+                    std::fs::write(
+                        &path,
+                        r#"{"schemaVersion": 1, "target": ".skill-meta/versions/v000002.snapshot"}"#,
+                    )
+                    .unwrap();
+                    std::fs::File::options()
+                        .write(true)
+                        .open(path)
+                        .unwrap()
+                        .set_modified(before + Duration::from_secs(2))
+                        .unwrap();
+                })
+                .join()
+                .unwrap();
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        for version in ["v000001", "v000002"] {
+            setup_skill_with_snapshot(dir.path(), "alpha", version);
+        }
+        setup_skill_with_activation(
+            dir.path(),
+            "alpha",
+            r#"{"schemaVersion": 1, "target": ".skill-meta/versions/v000001.snapshot"}"#,
+        );
+        let resolver = Arc::new(ActiveSkillResolver::new(dir.path()));
+        let reload = Arc::new(ActivationReloadController::new(
+            dir.path(),
+            resolver.clone(),
+            Duration::from_millis(50),
+            Duration::from_millis(500),
+        ));
+        let writer = Arc::new(WriteOnFirstReload(Mutex::new(Some(
+            dir.path().join("alpha/.skill-meta/activation.json"),
+        ))));
+        let watcher = ActivationWatcher::with_defaults(reload, writer);
+        watcher.register_skill("alpha");
+
+        assert_eq!(watcher.tick_for_testing().len(), 1);
+        assert!(matches!(
+            resolver.get("alpha"),
+            Some(ActiveTarget::Snapshot { version, .. }) if version == "v000001.snapshot"
+        ));
+
+        let next = watcher.tick_for_testing();
+        assert_eq!(
+            next.len(),
+            1,
+            "the next tick must reload the concurrent write"
+        );
+        assert!(matches!(
+            resolver.get("alpha"),
+            Some(ActiveTarget::Snapshot { version, .. }) if version == "v000002.snapshot"
+        ));
+        assert!(watcher.tick_for_testing().is_empty());
     }
 
     // ─────────────────────────────────────────────────────────────────
@@ -611,6 +703,158 @@ mod tests {
     // Missing then created
     // ─────────────────────────────────────────────────────────────────
 
+    fn assert_revoked_on_next_tick(watcher: &ActivationWatcher, resolver: &ActiveSkillResolver) {
+        assert!(matches!(
+            resolver.get("alpha"),
+            Some(ActiveTarget::Snapshot { .. })
+        ));
+        let outcomes = watcher.tick_for_testing();
+        assert!(
+            matches!(
+                outcomes.as_slice(),
+                [(_, ReloadOutcome::FailSafeHidden { .. })]
+            ),
+            "expected the watcher to hide the revoked snapshot, got {outcomes:?}"
+        );
+        assert!(matches!(
+            resolver.get("alpha"),
+            Some(ActiveTarget::Hidden { .. })
+        ));
+        assert!(watcher.tick_for_testing().is_empty());
+    }
+
+    #[test]
+    fn watcher_detects_removal_after_notify_poll_activation() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_skill_with_snapshot(dir.path(), "alpha", "v000001");
+        let (watcher, resolver, writer) = make_watcher(dir.path(), Duration::from_secs(60));
+        watcher.register_skill("alpha");
+        watcher.tick_for_testing();
+        assert!(matches!(
+            resolver.get("alpha"),
+            Some(ActiveTarget::Hidden { .. })
+        ));
+
+        let reload = &watcher.inner.reload_controller;
+        let baseline = reload.snapshot_freshness("alpha");
+        setup_skill_with_activation(
+            dir.path(),
+            "alpha",
+            r#"{"schemaVersion": 1, "target": ".skill-meta/versions/v000001.snapshot"}"#,
+        );
+        assert!(matches!(
+            reload.poll_reload_skill("alpha", baseline),
+            ReloadOutcome::Updated(ActiveTarget::Snapshot { .. })
+        ));
+        std::fs::remove_file(dir.path().join("alpha/.skill-meta/activation.json")).unwrap();
+
+        assert_revoked_on_next_tick(&watcher, &resolver);
+        assert_eq!(
+            writer.events()[1].reload_outcome.as_deref(),
+            Some("activation_invalid_hidden")
+        );
+    }
+
+    #[test]
+    fn watcher_rechecks_missing_activation_after_direct_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_skill_with_snapshot(dir.path(), "alpha", "v000001");
+        let (watcher, resolver, _) = make_watcher(dir.path(), Duration::from_secs(60));
+        watcher.register_skill("alpha");
+        watcher.tick_for_testing();
+
+        resolver.set(
+            "alpha",
+            ActiveTarget::Snapshot {
+                snapshot_dir: dir
+                    .path()
+                    .join("alpha/.skill-meta/versions/v000001.snapshot"),
+                version: "v000001.snapshot".into(),
+            },
+        );
+        assert_revoked_on_next_tick(&watcher, &resolver);
+    }
+
+    #[test]
+    fn watcher_rechecks_publication_during_event_emission() {
+        struct PublishOnce(Mutex<Option<Arc<ActivationReloadController>>>);
+
+        impl ProtocolEventWriter for PublishOnce {
+            fn emit(&self, _event: &ProtocolEvent) {
+                let Some(reload) = self.0.lock().take() else {
+                    return;
+                };
+                // Publish after the watcher hides the skill but before it saves its baseline.
+                setup_skill_with_activation(
+                    reload.source_root(),
+                    "alpha",
+                    r#"{"schemaVersion": 1, "target": ".skill-meta/versions/v000001.snapshot"}"#,
+                );
+                reload.reload_skill_once("alpha");
+                std::fs::remove_file(
+                    reload
+                        .source_root()
+                        .join("alpha/.skill-meta/activation.json"),
+                )
+                .unwrap();
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        setup_skill_with_snapshot(dir.path(), "alpha", "v000001");
+        let resolver = Arc::new(ActiveSkillResolver::new(dir.path()));
+        let reload = Arc::new(ActivationReloadController::with_defaults(
+            dir.path(),
+            resolver.clone(),
+        ));
+        let writer = Arc::new(PublishOnce(Mutex::new(Some(reload.clone()))));
+        let watcher = ActivationWatcher::with_defaults(reload, writer);
+        watcher.register_skill("alpha");
+        assert!(matches!(
+            watcher.tick_for_testing().as_slice(),
+            [(_, ReloadOutcome::FailSafeHidden { .. })]
+        ));
+        assert_revoked_on_next_tick(&watcher, &resolver);
+    }
+
+    #[test]
+    fn watcher_hides_once_on_activation_removal_and_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let json = r#"{"schemaVersion": 1, "target": ".skill-meta/versions/v000001.snapshot"}"#;
+        setup_skill_with_snapshot(dir.path(), "alpha", "v000001");
+        setup_skill_with_activation(dir.path(), "alpha", json);
+        let (watcher, resolver, writer) = make_watcher(dir.path(), Duration::from_secs(60));
+        watcher.register_skill("alpha");
+        watcher.tick_for_testing();
+        assert!(matches!(
+            resolver.get("alpha"),
+            Some(ActiveTarget::Snapshot { .. })
+        ));
+
+        std::fs::remove_file(dir.path().join("alpha/.skill-meta/activation.json")).unwrap();
+        assert!(matches!(
+            watcher.tick_for_testing().as_slice(),
+            [(_, ReloadOutcome::FailSafeHidden { .. })]
+        ));
+        assert!(matches!(
+            resolver.get("alpha"),
+            Some(ActiveTarget::Hidden { .. })
+        ));
+        assert_eq!(
+            writer.events()[1].reload_outcome.as_deref(),
+            Some("activation_invalid_hidden")
+        );
+        assert!(watcher.tick_for_testing().is_empty());
+        assert_eq!(writer.len(), 2);
+
+        setup_skill_with_activation(dir.path(), "alpha", json);
+        watcher.tick_for_testing();
+        assert!(matches!(
+            resolver.get("alpha"),
+            Some(ActiveTarget::Snapshot { .. })
+        ));
+    }
+
     #[test]
     fn watcher_missing_then_created() {
         let dir = tempfile::tempdir().unwrap();
@@ -745,6 +989,32 @@ mod tests {
             }
         }
         None
+    }
+
+    #[test]
+    fn watcher_keeps_valid_xattr_on_activation_removal() {
+        let Some(dir) = xattr_capable_tempdir() else {
+            eprintln!("SKIP: no xattr-capable filesystem");
+            return;
+        };
+        let json = r#"{"schemaVersion": 1, "target": ".skill-meta/versions/v000001.snapshot"}"#;
+        setup_skill_with_snapshot(dir.path(), "alpha", "v000001");
+        setup_skill_with_activation(dir.path(), "alpha", json);
+        set_activation_xattr(&dir.path().join("alpha"), json);
+        let (watcher, resolver, _) = make_watcher(dir.path(), Duration::from_secs(60));
+        watcher.register_skill("alpha");
+        watcher.tick_for_testing();
+
+        std::fs::remove_file(dir.path().join("alpha/.skill-meta/activation.json")).unwrap();
+        assert!(matches!(
+            watcher.tick_for_testing().as_slice(),
+            [(_, ReloadOutcome::Updated(ActiveTarget::Snapshot { .. }))]
+        ));
+        assert!(matches!(
+            resolver.get("alpha"),
+            Some(ActiveTarget::Snapshot { .. })
+        ));
+        assert!(watcher.tick_for_testing().is_empty());
     }
 
     #[test]

@@ -875,6 +875,23 @@ impl GenAISqliteStore {
         Vec<(String, Option<String>, Option<String>, Option<String>)>,
         Box<dyn std::error::Error>,
     > {
+        Ok(self
+            .list_pending_with_pids(pids)?
+            .into_iter()
+            .map(|(_, call_id, session_id, trace_id, conversation_id)| {
+                (call_id, session_id, trace_id, conversation_id)
+            })
+            .collect())
+    }
+
+    /// Return pending crash candidates with the PID that owns each call.
+    pub fn list_pending_with_pids(
+        &self,
+        pids: &[i32],
+    ) -> Result<
+        Vec<(i32, String, Option<String>, Option<String>, Option<String>)>,
+        Box<dyn std::error::Error>,
+    > {
         if pids.is_empty() {
             return Ok(vec![]);
         }
@@ -886,31 +903,25 @@ impl GenAISqliteStore {
             .collect::<Vec<_>>()
             .join(", ");
         let sql = format!(
-            "SELECT call_id, session_id, trace_id, conversation_id
+            "SELECT pid, call_id, session_id, trace_id, conversation_id
              FROM genai_events
              WHERE event_type = 'llm_call'
                AND status = 'pending'
                AND pending_origin != 'idle_drain'
                AND pid IN ({placeholders})"
         );
-        let params_vec: Vec<Box<dyn rusqlite::types::ToSql>> = pids
-            .iter()
-            .map(|p| Box::new(*p) as Box<dyn rusqlite::types::ToSql>)
-            .collect();
-        let params_refs: Vec<&dyn rusqlite::types::ToSql> =
-            params_vec.iter().map(|b| b.as_ref()).collect();
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
-            .query_map(params_refs.as_slice(), |row| {
+            .query_map(rusqlite::params_from_iter(pids), |row| {
                 Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, Option<String>>(3)?,
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
                 ))
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 

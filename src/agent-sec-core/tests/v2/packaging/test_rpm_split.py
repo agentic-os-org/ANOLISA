@@ -55,7 +55,7 @@ def patterns(text):
     for line in text.splitlines():
         if not line.strip() or line.startswith(("%defattr", "%dir", "%license", "#")):
             continue
-        line = re.sub(r"%(?:attr\([^)]*\)|config\([^)]*\))\s*", "", line)
+        line = re.sub(r"%(?:attr\([^)]*\)|config\([^)]*\)|ghost)\s*", "", line)
         for macro, path in (
             ("_unitdir", "/usr/lib/systemd/system"),
             ("_sysconfdir", "/etc"),
@@ -67,6 +67,13 @@ def patterns(text):
 
 
 class RpmSplitTests(unittest.TestCase):
+    def test_base_rpm_ships_skill_score_notices(self):
+        files = sections(SPEC.read_text())["files", "agent-sec-core"].splitlines()
+        for name in ("skill-score-NOTICE", "masb-LICENSE"):
+            path = f"v2/crates/asc-skill-score/assets/{name}"
+            self.assertIn(f"%license {path}", files)
+            self.assertTrue((ROOT / path).is_file())
+
     @unittest.skipUnless(shutil.which("rpmspec"), "rpmspec is required")
     def test_rpm_build_modes_select_matching_sources_and_commands(self):
         with tempfile.TemporaryDirectory(prefix="sec-rpm-spec-") as temporary:
@@ -106,8 +113,11 @@ class RpmSplitTests(unittest.TestCase):
             real - {"agent-sec-core"},
         )
         header = text.split("%description", 1)[0]
-        self.assertNotIn("Requires:       agent-sec-plugins", header)
-        self.assertNotIn("Requires:       agent-sec-skills", header)
+        for package in ("agent-sec-plugins", "agent-sec-skills"):
+            self.assertIn(
+                f"Recommends:     {package} = %{{version}}-%{{release}}", header
+            )
+            self.assertNotIn(f"Requires:       {package}", header)
         self.assertIn("Requires:       bubblewrap", header)
         self.assertIn("%define anolis_release 1", header)
         self.assertIn("Provides:       agent-sec-cli = %{version}-%{release}", header)
@@ -133,15 +143,18 @@ class RpmSplitTests(unittest.TestCase):
         parsed = sections(SPEC.read_text())
         inventory = {
             "/usr/bin/agent-sec-cli": "agent-sec-core",
+            "/usr/lib/agent-sec-core/skill-score/prepare.sh": "agent-sec-core",
             "/usr/bin/agent-sec-daemon": "agent-sec-core",
             "/usr/bin/agent-sec-daemon-health": "agent-sec-core",
+            "/usr/bin/asc-sandbox-docker-guard": "agent-sec-core",
             "/usr/bin/linux-sandbox": "agent-sec-core",
             "/etc/agent-sec/skillsec.json": "agent-sec-core",
+            "/usr/share/anolisa/sec-core/skillsec.json": "agent-sec-core",
             "/usr/lib/systemd/system/agent-sec-core.service": "agent-sec-core",
             "/usr/lib/systemd/system/agent-sec-gateway.service": "agent-sec-core",
             "/usr/lib/systemd/system/agent-sec-core.service.d/gateway.conf": "agent-sec-core",
             "/usr/share/anolisa/sec-core/gateway/asc_gateway_addon.py": "agent-sec-core",
-            "/usr/share/anolisa/sec-core/gateway/github-policy.json": "agent-sec-core",
+            "/usr/share/anolisa/sec-core/gateway/github.cedar": "agent-sec-core",
             "/usr/share/anolisa/sec-core/gateway/install-mitmproxy.sh": "agent-sec-core",
             "/usr/share/anolisa/extensions/agent-sec-core/hooks/code_scanner_hook.py": "agent-sec-plugins",
             "/opt/agent-sec/openclaw-plugin/dist/index.js": "agent-sec-plugins",
@@ -222,6 +235,7 @@ class RpmSplitTests(unittest.TestCase):
                 "v2/bin/agent-sec-cli",
                 "v2/bin/agent-sec-daemon",
                 "v2/bin/agent-sec-daemon-health",
+                "v2/bin/asc-sandbox-docker-guard",
                 "linux-sandbox",
                 "cosh-extension/cosh-extension.json",
                 "cosh-extension/hooks/fixture.py",
@@ -244,7 +258,7 @@ class RpmSplitTests(unittest.TestCase):
                 "gateway/asc_gateway_addon.py",
                 "gateway/asc_gateway_policy.py",
                 "gateway/mitmproxy.provenance",
-                "gateway/github-policy.json",
+                "gateway/github.cedar",
                 "gateway/install-mitmproxy.sh",
             )
             for name in artifacts:
@@ -252,6 +266,10 @@ class RpmSplitTests(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("fixture\n")
                 path.chmod(0o755)
+            shutil.copy2(
+                ROOT / "cosh-extension/hooks/sandbox_paths.py",
+                build / "cosh-extension/hooks/sandbox_paths.py",
+            )
             for name in ("agent-sec-gateway.service.in", "gateway.conf"):
                 shutil.copy2(
                     ROOT / "packaging/gateway" / name, build / "gateway" / name

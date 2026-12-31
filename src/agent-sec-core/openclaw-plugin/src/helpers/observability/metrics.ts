@@ -265,11 +265,22 @@ function extractToolCallSummaries(
   ];
 
   const summaries: UnknownRecord[] = [];
+  const seenToolCallIds = new Set<string>();
   for (const candidate of candidates) {
     const summary = toolCallSummary(candidate);
-    if (summary !== undefined) {
-      summaries.push(summary);
+    if (summary === undefined) {
+      continue;
     }
+    // The host may echo one logical call in several sources (for example
+    // event.tool_calls and lastAssistant.tool_calls). Count it once when it
+    // carries an id; id-less entries cannot be matched, so keep them all.
+    if (typeof summary.toolCallId === "string") {
+      if (seenToolCallIds.has(summary.toolCallId)) {
+        continue;
+      }
+      seenToolCallIds.add(summary.toolCallId);
+    }
+    summaries.push(summary);
   }
   return summaries;
 }

@@ -1,16 +1,16 @@
 """Deterministic loopback model for stock QwenPaw App tool turns."""
 
+import argparse
 import http.server
 import json
 import os
 from pathlib import Path
-import sys
 import time
 
-from runtime import save
+from runtime import DEFAULT_DEADLINE_SECONDS, save
 
 
-def model_server(case):
+def model_server(case: Path, deadline_seconds: int) -> None:
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
@@ -23,6 +23,12 @@ def model_server(case):
             call_id = identity.read_text() if identity.exists() else "call_aw_acceptance"
             seen = any(item["role"] == "tool" and item.get("tool_call_id") == call_id
                        for item in body["messages"])
+            request_path = case / "tool-call.json"
+            if seen and (case / "followup-tool.json").exists():
+                request_path = case / "followup-tool.json"
+                call_id += "-next"
+                seen = any(item["role"] == "tool" and item.get("tool_call_id") == call_id
+                           for item in body["messages"])
             with (case / "model-requests.jsonl").open("a") as output:
                 output.write(
                     json.dumps(
@@ -35,8 +41,13 @@ def model_server(case):
                     )
                     + "\n"
                 )
-            if not seen:
-                request_path = case / "tool-call.json"
+            delay = case / "model-delay-seconds"
+            if delay.exists() and not seen:
+                time.sleep(float(delay.read_text()))
+            if (case / "plain-reply.txt").exists():
+                delta = {"role": "assistant", "content": (case / "plain-reply.txt").read_text()}
+                finish = "stop"
+            elif not seen:
                 tool = json.loads(request_path.read_text()) if request_path.exists() else {
                     "name": "execute_shell_command",
                     "arguments": {"command": (case / "tool-command.txt").read_text(), "timeout": 5},
@@ -106,10 +117,14 @@ def model_server(case):
     with http.server.HTTPServer(("127.0.0.1", 0), Handler) as server:
         save(case / "model-server.json", {"pid": os.getpid(), "port": server.server_port})
         server.timeout = 0.5
-        deadline = time.monotonic() + 180
+        deadline = time.monotonic() + deadline_seconds
         while time.monotonic() < deadline:
             server.handle_request()
 
 
 if __name__ == "__main__":
-    model_server(Path(sys.argv[1]))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("case", type=Path)
+    parser.add_argument("--deadline-seconds", type=int, default=DEFAULT_DEADLINE_SECONDS)
+    args = parser.parse_args()
+    model_server(args.case, args.deadline_seconds)

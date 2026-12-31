@@ -5,6 +5,7 @@ use crate::config::{CoreConfig, ProviderConfig};
 use crate::protocol::{AuthField, AuthProvider};
 
 mod exchange;
+pub(crate) mod oauth;
 mod preflight;
 pub(crate) mod trial_policy;
 pub(crate) mod trial_preferences;
@@ -282,9 +283,15 @@ pub(crate) fn apply_auth_credentials(
 
     let (base_url, provider_type, default_model) = match template {
         Some(template) => (
+            // A blank base_url means "unset" — the same filter the validation
+            // arm applies. Without it Some("") short-circuits the builtin
+            // below, persisting an empty base_url that overrides the builtin
+            // all the way through resolve_provider (whose default only fires
+            // for None).
             response
                 .values
                 .get("base_url")
+                .filter(|url| !url.trim().is_empty())
                 .cloned()
                 .or(template.builtin_base_url)
                 .unwrap_or_default(),
@@ -328,12 +335,13 @@ pub(crate) fn apply_auth_credentials(
 
     // Preserve settings the auth response cannot carry, so a 401/403 re-auth
     // does not silently reset them to None (which persist_config_to_dir would
-    // then omit): the user's explicit cache preference, and any SysOM endpoint
-    // they configured -- losing the latter would quietly switch the client back
-    // to probing.
+    // then omit): the user's explicit cache preference, their `extra_params`,
+    // and any SysOM endpoint they configured -- losing the latter would quietly
+    // switch the client back to probing.
     let existing = config.ai.providers.get(&response.provider_id);
     let existing_explicit_cache = existing.and_then(|p| p.explicit_cache);
     let existing_sysom_endpoint = existing.and_then(|p| p.sysom_endpoint.clone());
+    let existing_extra_params = existing.and_then(|p| p.extra_params.clone());
 
     config.ai.active_provider = Some(response.provider_id.clone());
     config.ai.active_model = final_model.clone();
@@ -344,7 +352,7 @@ pub(crate) fn apply_auth_credentials(
         sysom_endpoint: existing_sysom_endpoint,
         api_key: Some(api_key),
         model: final_model.clone(),
-        extra_params: None,
+        extra_params: existing_extra_params,
         access_key_id,
         access_key_secret,
         security_token,
@@ -360,6 +368,11 @@ pub(crate) fn apply_auth_credentials(
         config
             .user_ai
             .providers
+            .insert(response.provider_id.clone(), provider);
+        config.session_providers.remove(&response.provider_id);
+    } else {
+        config
+            .session_providers
             .insert(response.provider_id.clone(), provider);
     }
     Ok(())
@@ -442,11 +455,11 @@ pub(crate) async fn prepare_and_persist_auth_candidate<F>(
     persist: F,
 ) -> Result<CoreConfig, AuthConfigureError>
 where
-    F: FnOnce(&CoreConfig) -> Result<(), String>,
+    F: FnOnce(&mut CoreConfig) -> Result<(), String>,
 {
-    let candidate = prepare_auth_candidate(current, response).await?;
+    let mut candidate = prepare_auth_candidate(current, response).await?;
     if response.persist {
-        persist(&candidate).map_err(|_| AuthConfigureError::Persistence)?;
+        persist(&mut candidate).map_err(|_| AuthConfigureError::Persistence)?;
     }
     Ok(candidate)
 }
@@ -485,6 +498,7 @@ pub(crate) fn remove_auth_provider(
 
     let was_active = config.ai.active_provider.as_deref() == Some(provider_id);
     config.user_ai.providers.remove(provider_id);
+    config.session_providers.remove(provider_id);
     if config.user_ai.active_provider.as_deref() == Some(provider_id) {
         config.user_ai.active_provider = None;
         config.user_ai.active_model = None;
@@ -801,6 +815,56 @@ mod tests {
     }
 
     #[test]
+    fn template_blank_base_url_applies_the_builtin() {
+        // Regression: validate_auth_response treats a blank base_url like an
+        // absent one and validates the template builtin instead, but the
+        // application arm kept Some(""), which short-circuits the builtin in
+        // `.or(template.builtin_base_url)` — the provider validation had just
+        // approved was persisted with an empty base_url, and resolve_provider
+        // then yields "" because its DashScope default only fires for None.
+        let mut config = CoreConfig::default();
+        for blank in ["", "   "] {
+            let response = AuthResponse {
+                provider_id: "dashscope".to_string(),
+                provider_type: None,
+                values: HashMap::from([
+                    ("api_key".to_string(), "sk-test123".to_string()),
+                    ("base_url".to_string(), blank.to_string()),
+                ]),
+                persist: true,
+            };
+            apply_auth_credentials(&mut config, &response).unwrap();
+
+            let p = config.ai.providers.get("dashscope").unwrap();
+            assert_eq!(
+                p.base_url.as_deref(),
+                Some("https://dashscope.aliyuncs.com/compatible-mode/v1"),
+                "a blank base_url must apply the builtin like validation reads it"
+            );
+        }
+    }
+
+    #[test]
+    fn template_blank_base_url_keeps_the_no_builtin_template_empty() {
+        // The aliyun template has no builtin, so a blank stays empty there —
+        // the documented steady state — and must not turn into an error.
+        let mut config = CoreConfig::default();
+        let response = AuthResponse {
+            provider_id: "aliyun".to_string(),
+            provider_type: None,
+            values: HashMap::from([
+                ("auth_source".to_string(), "ecs_ram_role".to_string()),
+                ("base_url".to_string(), "  ".to_string()),
+            ]),
+            persist: true,
+        };
+        apply_auth_credentials(&mut config, &response).unwrap();
+
+        let p = config.ai.providers.get("aliyun").unwrap();
+        assert_eq!(p.base_url.as_deref(), Some(""));
+    }
+
+    #[test]
     fn apply_openai_compat_credentials() {
         let mut config = CoreConfig::default();
         let response = AuthResponse {
@@ -1022,6 +1086,37 @@ mod tests {
             p.sysom_endpoint.as_deref(),
             Some("https://sysom.cn-shanghai.aliyuncs.com")
         );
+    }
+
+    #[test]
+    fn auth_refresh_preserves_extra_params() {
+        let extra_params = serde_json::json!({"enable_thinking": false, "top_p": 0.5});
+        let mut config = CoreConfig::default();
+        config.ai.providers.insert(
+            "dashscope".to_string(),
+            ProviderConfig {
+                provider_type: Some("dashscope".to_string()),
+                base_url: Some("https://dashscope.aliyuncs.com/compatible-mode/v1".to_string()),
+                api_key: Some("sk-old".to_string()),
+                model: Some("qwen3.7-plus".to_string()),
+                extra_params: Some(extra_params.clone()),
+                ..Default::default()
+            },
+        );
+
+        // Simulate 401/403 re-auth: same provider_id, new api_key
+        let response = AuthResponse {
+            provider_id: "dashscope".to_string(),
+            provider_type: None,
+            values: HashMap::from([("api_key".to_string(), "sk-new".to_string())]),
+            persist: true,
+        };
+        apply_auth_credentials(&mut config, &response).unwrap();
+
+        let p = config.ai.providers.get("dashscope").unwrap();
+        assert_eq!(p.api_key.as_deref(), Some("sk-new"));
+        // extra_params must survive the rebuild
+        assert_eq!(p.extra_params, Some(extra_params));
     }
 
     #[test]

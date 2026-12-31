@@ -199,7 +199,7 @@ impl ReportCommand {
         if !matches!(self.format.as_str(), "text" | "json") {
             return Err(io::Error::other("--format must be 'text' or 'json'"));
         }
-        if !self.last && self.session_id.as_deref().is_none_or(str::is_empty) {
+        if !self.last && self.session_id.is_none() {
             return Err(io::Error::other("specify --session-id or --last"));
         }
         let mut params = json!({});
@@ -223,7 +223,7 @@ impl ReportCommand {
                 totals.add(&event)
             })
         })?;
-        totals.tools.sort_by(|a, b| b.1.cmp(&a.1));
+        totals.tools.sort_by_key(|tool| std::cmp::Reverse(tool.1));
         let security = session["security_by_category_result"]
             .as_object()
             .ok_or_else(invalid_response)?;

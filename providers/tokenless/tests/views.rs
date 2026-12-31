@@ -13,6 +13,12 @@ use std::{
 
 const PRIVATE: &str = "private-statistics-body-and-stderr";
 
+const LIMITS: Limits = Limits {
+    input_bytes: MAX_MESSAGE_BYTES,
+    stdout_bytes: MAX_MESSAGE_BYTES,
+    stderr_bytes: 65536,
+};
+
 struct Fixture {
     root: tempfile::TempDir,
     cli: PathBuf,
@@ -99,11 +105,7 @@ print(json.dumps({{'schema_version':'2' if mode == 'version' else '1.1',
         let result = aw_exec::run_cooperative(
             &self.command(extra),
             &serde_json::to_vec(request).unwrap(),
-            Limits {
-                input_bytes: MAX_MESSAGE_BYTES,
-                stdout_bytes: MAX_MESSAGE_BYTES,
-                stderr_bytes: 65536,
-            },
+            LIMITS,
             Instant::now() + Duration::from_secs(4),
             &AtomicBool::new(false),
         )
@@ -232,11 +234,7 @@ fn cancelling_view_wrapper_reaps_its_separate_statistics_process_group() {
         let result = aw_exec::run_cooperative(
             &fixture.command(&[]),
             &serde_json::to_vec(&request).unwrap(),
-            Limits {
-                input_bytes: MAX_MESSAGE_BYTES,
-                stdout_bytes: MAX_MESSAGE_BYTES,
-                stderr_bytes: 65536,
-            },
+            LIMITS,
             Instant::now() + Duration::from_secs(3),
             &cancelled,
         );
@@ -280,11 +278,7 @@ fn bundled_cli_statistics_exclude_dry_runs_and_match_selected_candidate_totals()
         let output = aw_exec::run(
             &command,
             &serde_json::to_vec(&input).unwrap(),
-            Limits {
-                input_bytes: MAX_MESSAGE_BYTES,
-                stdout_bytes: MAX_MESSAGE_BYTES,
-                stderr_bytes: 65536,
-            },
+            LIMITS,
             Instant::now() + Duration::from_secs(10),
             &AtomicBool::new(false),
         )
@@ -324,8 +318,7 @@ fn bundled_cli_statistics_exclude_dry_runs_and_match_selected_candidate_totals()
                 &[],
                 Limits {
                     input_bytes: 0,
-                    stdout_bytes: MAX_MESSAGE_BYTES,
-                    stderr_bytes: 65536,
+                    ..LIMITS
                 },
                 Instant::now() + Duration::from_secs(5),
                 &AtomicBool::new(false),

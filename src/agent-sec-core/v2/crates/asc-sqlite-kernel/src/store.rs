@@ -12,6 +12,7 @@
 //! to move into `spawn_blocking` when the daemon is wired up.
 
 use std::fs;
+use std::num::NonZeroU16;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -46,6 +47,7 @@ struct Inner {
 pub struct SqliteStore {
     path: PathBuf,
     read_only: bool,
+    write_cache_kib: Option<NonZeroU16>,
     schema_version: u32,
     tables: &'static [TableSpec],
     migrator: Option<Arc<dyn SchemaMigrator>>,
@@ -58,6 +60,7 @@ impl std::fmt::Debug for SqliteStore {
         f.debug_struct("SqliteStore")
             .field("path", &self.path)
             .field("read_only", &self.read_only)
+            .field("write_cache_kib", &self.write_cache_kib)
             .field("schema_version", &self.schema_version)
             .field("tables", &self.tables.len())
             .field("has_migrator", &self.migrator.is_some())
@@ -89,12 +92,20 @@ impl SqliteStore {
         Ok(Self {
             path: normalize_sqlite_path(path),
             read_only,
+            write_cache_kib: None,
             schema_version,
             tables,
             migrator,
             log_prefix: log_prefix.into(),
             inner: Mutex::new(Inner::default()),
         })
+    }
+
+    /// Sets the suggested page cache budget for each new writable connection.
+    #[must_use]
+    pub fn with_write_cache_kib(mut self, kib: Option<NonZeroU16>) -> Self {
+        self.write_cache_kib = kib;
+        self
     }
 
     /// Returns the normalized database path.
@@ -304,6 +315,10 @@ impl SqliteStore {
                 &self.log_prefix,
             )
         } else {
+            if let Some(kib) = self.write_cache_kib {
+                // Negative values are KiB. SQLite forgets this setting on close.
+                conn.pragma_update(None, "cache_size", -i32::from(kib.get()))?;
+            }
             ensure_schema_if_needed(
                 &conn,
                 self.tables,
@@ -898,9 +913,11 @@ mod tests {
         let path = dir.path().join("widgets.db");
         fs::write(&path, b"this is definitely not a sqlite database").expect("seed");
 
-        let store = store_at(&path, false);
+        let store = store_at(&path, false).with_write_cache_kib(NonZeroU16::new(512));
         let opened = store
             .with_connection(false, |conn| {
+                let budget: i32 = conn.query_row("PRAGMA main.cache_size", [], |row| row.get(0))?;
+                assert_eq!(budget, -512);
                 conn.execute("INSERT INTO widgets (id, label) VALUES ('a', 'b')", [])?;
                 Ok(())
             })

@@ -9,6 +9,11 @@ use crate::service::MemoryService;
 
 const TOOL: &str = "mem_remove";
 
+fn audit_error(svc: &MemoryService, path: &str, err: MemoryError) -> MemoryError {
+    svc.audit_log(AuditEntry::new(TOOL).path(path).error(err.to_string()));
+    err
+}
+
 /// Delete a file or directory.
 /// - For directories, `recursive` MUST be true; otherwise `InvalidArgument`.
 /// - The mount root and `.anolisa` meta dir cannot be targets (path resolver
@@ -56,9 +61,12 @@ pub fn remove(svc: &MemoryService, path: &str, recursive: bool) -> Result<()> {
         // Use sandboxed recursive delete that refuses to follow symlinks
         // inside the directory — std::fs::remove_dir_all would follow them
         // and could destroy targets outside the mount.
-        safe_fs::remove_dir_all_safe(svc.mount.root_fd.as_fd(), rel_path, &resolved)?;
-    } else {
-        std::fs::remove_file(&resolved)?;
+        if let Err(e) = safe_fs::remove_dir_all_safe(svc.mount.root_fd.as_fd(), rel_path, &resolved)
+        {
+            return Err(audit_error(svc, &rel, e));
+        }
+    } else if let Err(e) = safe_fs::remove_file_safe(svc.mount.root_fd.as_fd(), rel_path) {
+        return Err(audit_error(svc, &rel, e));
     }
 
     svc.audit_log(AuditEntry::new(TOOL).path(rel));

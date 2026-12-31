@@ -82,7 +82,7 @@ make test
 
 **特性：**
 - `greeting` (string) - 问候语
-- `repeat_count` (int) - 重复次数
+- `repeat_count` (int) - 重复次数（范围 0-100，默认 1）
 
 **编译和测试：**
 ```bash
@@ -132,6 +132,7 @@ sudo make unload
 - 创建 `/proc/hello_proc` 文件
 - 使用 seq_file 接口简化读取
 - 每次读取计数器递增
+- 兼容 Linux < 5.6（`struct file_operations`）与 >= 5.6（`struct proc_ops`）的 `proc_create` 接口
 
 **编译和测试：**
 ```bash
@@ -176,6 +177,7 @@ Architecture: x86_64
 - 实现 open/read/write/release
 - 创建 `/dev/chardev` 设备节点
 - 支持读写操作
+- 兼容 Linux < 6.4（`class_create(THIS_MODULE, name)`）与 >= 6.4（`class_create(name)`）的设备类创建接口
 
 **编译和测试：**
 ```bash
@@ -225,6 +227,8 @@ Test message
 # 示例
 sudo ../scripts/test-module.sh hello_module
 sudo ../scripts/test-module.sh param_module greeting="Hi" repeat_count=5
+# 参数值含空格或通配符时用单引号包裹，脚本会原样逐个传给 insmod
+sudo ../scripts/test-module.sh param_module 'greeting=Hello World' 'pattern=*'
 ```
 
 **测试流程：**

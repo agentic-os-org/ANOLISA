@@ -93,10 +93,14 @@ pub(crate) fn run(
     failed: &AtomicBool,
     shutdown_grace: Duration,
     leader_signals: bool,
+    admit: Option<Box<dyn FnOnce(u32) -> bool + Send + '_>>,
     started: impl FnOnce(u32),
 ) -> Result<ExitStatus, Error> {
     let mut terminal = Terminal::capture().map_err(|e| io_error("terminal transfer", e))?;
-    let mut child = OwnedChild::spawn_foreground(spec)?;
+    let mut child = match admit {
+        Some(admit) => OwnedChild::spawn_gated(spec, admit)?,
+        None => OwnedChild::spawn_foreground(spec)?,
+    };
     if let Err(error) = terminal.transfer(child.id()) {
         child.cleanup().map_err(|source| Error::Cleanup {
             pid: child.id(),

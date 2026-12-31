@@ -1,0 +1,8 @@
+{
+  "rawInputJson": "{\"recordId\":9007199254740993,\"quantity\":1.0000000000000001,\"timeoutMs\":1000.5}",
+  "numberText": {
+    "recordId": "9007199254740993",
+    "quantity": "1.0000000000000001",
+    "timeoutMs": "1000.5"
+  }
+}

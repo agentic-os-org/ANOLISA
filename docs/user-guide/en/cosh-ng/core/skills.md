@@ -17,6 +17,9 @@ then let the Agent load it when the task matches.
 Use `detail` to check which source won when names collide. Disabled Skills are
 not offered to the Agent.
 
+For scripts, pass `--skill NAME` for each named Skill to the
+[public Headless command](headless-mode.md#with-skills).
+
 ## Where Skills are loaded
 
 The first matching name wins, in this order:

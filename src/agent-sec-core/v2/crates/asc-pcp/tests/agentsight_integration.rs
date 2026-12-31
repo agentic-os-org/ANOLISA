@@ -6,6 +6,8 @@ mod common;
 #[path = "support/http.rs"]
 mod http;
 
+#[path = "support/stage.rs"]
+mod stage;
 #[path = "support/store.rs"]
 mod store;
 use std::collections::BTreeMap;
@@ -61,7 +63,7 @@ fn initial() -> ReconcileRecord {
 }
 
 #[test]
-fn cedar_delete_and_write_flow_through_pap_sqlite_reconciler_and_http() {
+fn cedar_file_protections_flow_through_pap_sqlite_reconciler_and_http() {
     use asc_pap::{PapService, ScopeBindingSink};
     use asc_policy_types::scope::{PolicyReference, ScopeSelector};
     use asc_policy_types::target::TranslationOutcome;
@@ -77,18 +79,28 @@ fn cedar_delete_and_write_flow_through_pap_sqlite_reconciler_and_http() {
         }
     }
 
-    for (source, delete, write) in [
+    for (source, delete, write, read) in [
         (
             include_str!(
                 "../../../fixtures/adapters/agentsight/cedar-file-protection/prevent-delete.json"
             ),
             true,
             false,
+            false,
         ),
         (
             include_str!(
                 "../../../fixtures/adapters/agentsight/cedar-file-protection/prevent-write.json"
             ),
+            false,
+            true,
+            false,
+        ),
+        (
+            include_str!(
+                "../../../fixtures/adapters/agentsight/cedar-file-protection/prevent-read.json"
+            ),
+            false,
             false,
             true,
         ),
@@ -111,8 +123,11 @@ fn cedar_delete_and_write_flow_through_pap_sqlite_reconciler_and_http() {
                 None,
             )
             .unwrap();
-        pap.sync_instances(&scope.scope_id, &[spec(7).scope.process])
-            .unwrap();
+        pap.sync_instances(
+            &scope.scope_id,
+            &[spec(7).scope.instance.process().unwrap().clone()],
+        )
+        .unwrap();
         let binding = pap.list_bindings(10, 0).unwrap().items.remove(0);
         assert_eq!(binding.spec.policy, policy);
         let id = binding.spec.binding_id.clone();
@@ -127,8 +142,12 @@ fn cedar_delete_and_write_flow_through_pap_sqlite_reconciler_and_http() {
         let payload: Value = serde_json::from_slice(&prepared.content).unwrap();
         let bytes: Vec<u8> = serde_json::from_value(payload["request"].clone()).unwrap();
         let body: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(
-            body["file_protection_policy"],
+        let expected = if read {
+            json!({"version":1,"topology_mode":"static_at_apply","targets":[{
+                "path":"/workspace/secret","kind":"exact_file",
+                "protections":{"delete":false,"ordinary_write":false,"read":true},"exclusions":[]
+            }]})
+        } else {
             json!({
                 "version":1,"topology_mode":"static_at_apply","targets":[{
                     "path":"/workspace","kind":"directory_tree",
@@ -136,18 +155,20 @@ fn cedar_delete_and_write_flow_through_pap_sqlite_reconciler_and_http() {
                     "exclusions":[{"path":"/workspace/cache","kind":"directory_subtree"}]
                 }]
             })
-        );
+        };
+        assert_eq!(body["file_protection_policy"], expected);
         assert!(body.get("policy_dsl").is_none());
+        let mut health = structured_health();
+        if read {
+            health["capabilities"]["file_read_protection"] = json!(true);
+        }
         let inspect_repo = repo.clone();
         let inspect_id = id.clone();
         let server = MockHttp::start(
             vec![
                 Exchange {
                     request: request(AgentSightHttpMethod::Get, ENFORCEMENT_HEALTH_PATH, None),
-                    response: Some(response(
-                        200,
-                        &serde_json::to_vec(&structured_health()).unwrap(),
-                    )),
+                    response: Some(response(200, &serde_json::to_vec(&health).unwrap())),
                 },
                 Exchange {
                     request: request(
@@ -225,7 +246,10 @@ fn ready(revision: u32, attempts: u32, _is_update: bool) -> ReconcileRecord {
                 spec: spec(revision),
                 status: (BindingStatus::Ready).into(),
             };
-            binding.status.error = None;
+            binding.status.deployments = vec![stage::stage(
+                &prepared(revision).target.route,
+                Some(asc_policy_types::binding::DeployStatus::Succeeded),
+            )];
             binding
         },
 
@@ -437,6 +461,12 @@ fn real_http_partial_update_retry_cleans_old_once_and_reuses_new_request() {
                     FailureKind::Retryable,
                     "AGENTSIGHT_ENFORCER_UNAVAILABLE",
                 ));
+                binding.status.deployments = vec![stage::stage(
+                    &prepared(8).target.route,
+                    Some(asc_policy_types::binding::DeployStatus::Unknown {
+                        error: binding.status.error.clone(),
+                    }),
+                )];
                 binding
             },
 
@@ -561,6 +591,8 @@ fn result_storage_failure_retains_success_without_repeating_http() {
     );
     let mut expected = ready(7, 1, false);
     expected.binding.status.phase = BindingStatus::Applying;
+    expected.binding.status.deployments[0].deploy =
+        Some(asc_policy_types::binding::DeployStatus::Unknown { error: None });
     expected.status_version = 2;
     expected.deployments = vec![deployment(7, Presence::Unknown, None)];
     assert_eq!(repo.read(&id).unwrap(), Some(expected));

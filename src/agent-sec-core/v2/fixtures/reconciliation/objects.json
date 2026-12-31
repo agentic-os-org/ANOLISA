@@ -806,7 +806,18 @@
         "$ref": "binding.rev-7"
       },
       "status": {
-        "phase": "READY"
+        "phase": "READY",
+        "deployments": [
+          {
+            "route": "test",
+            "translate": {
+              "state": "SUCCEEDED"
+            },
+            "deploy": {
+              "state": "SUCCEEDED"
+            }
+          }
+        ]
       }
     },
     "deployments": [
@@ -827,7 +838,18 @@
         "$ref": "binding.rev-7"
       },
       "status": {
-        "phase": "READY"
+        "phase": "READY",
+        "deployments": [
+          {
+            "route": "test",
+            "translate": {
+              "state": "SUCCEEDED"
+            },
+            "deploy": {
+              "state": "SUCCEEDED"
+            }
+          }
+        ]
       }
     },
     "deployments": [
@@ -914,7 +936,15 @@
         "$ref": "binding.rev-7"
       },
       "status": {
-        "phase": "APPLYING"
+        "phase": "APPLYING",
+        "deployments": [
+          {
+            "route": "test",
+            "translate": {
+              "state": "SUCCEEDED"
+            }
+          }
+        ]
       }
     },
     "deployments": [],
@@ -926,7 +956,15 @@
         "$ref": "binding.rev-7"
       },
       "status": {
-        "phase": "APPLYING"
+        "phase": "APPLYING",
+        "deployments": [
+          {
+            "route": "test",
+            "translate": {
+              "state": "SUCCEEDED"
+            }
+          }
+        ]
       }
     },
     "deployments": [
@@ -947,7 +985,18 @@
         "$ref": "binding.rev-7"
       },
       "status": {
-        "phase": "APPLYING"
+        "phase": "APPLYING",
+        "deployments": [
+          {
+            "route": "test",
+            "translate": {
+              "state": "SUCCEEDED"
+            },
+            "deploy": {
+              "state": "UNKNOWN"
+            }
+          }
+        ]
       }
     },
     "deployments": [
@@ -972,7 +1021,19 @@
         "error": {
           "kind": "REJECTED",
           "code": "UNSUPPORTED_POLICY"
-        }
+        },
+        "deployments": [
+          {
+            "route": "test",
+            "translate": {
+              "state": "FAILED",
+              "error": {
+                "kind": "REJECTED",
+                "code": "UNSUPPORTED_POLICY"
+              }
+            }
+          }
+        ]
       }
     },
     "deployments": [
@@ -997,7 +1058,19 @@
         "error": {
           "kind": "RETRYABLE",
           "code": "ADAPTER_FAULT"
-        }
+        },
+        "deployments": [
+          {
+            "route": "test",
+            "translate": {
+              "state": "FAILED",
+              "error": {
+                "kind": "RETRYABLE",
+                "code": "ADAPTER_FAULT"
+              }
+            }
+          }
+        ]
       }
     },
     "deployments": [],
@@ -1013,7 +1086,19 @@
         "error": {
           "kind": "RETRYABLE",
           "code": "ADAPTER_FAULT"
-        }
+        },
+        "deployments": [
+          {
+            "route": "test",
+            "translate": {
+              "state": "FAILED",
+              "error": {
+                "kind": "RETRYABLE",
+                "code": "ADAPTER_FAULT"
+              }
+            }
+          }
+        ]
       }
     },
     "deployments": [],
@@ -1029,7 +1114,19 @@
         "error": {
           "kind": "RETRYABLE",
           "code": "ADAPTER_FAULT"
-        }
+        },
+        "deployments": [
+          {
+            "route": "test",
+            "translate": {
+              "state": "FAILED",
+              "error": {
+                "kind": "RETRYABLE",
+                "code": "ADAPTER_FAULT"
+              }
+            }
+          }
+        ]
       }
     },
     "deployments": [],
@@ -1045,7 +1142,22 @@
         "error": {
           "kind": "RETRYABLE",
           "code": "PREPARE_ERROR"
-        }
+        },
+        "deployments": [
+          {
+            "route": "test",
+            "translate": {
+              "state": "SUCCEEDED"
+            },
+            "deploy": {
+              "state": "FAILED",
+              "error": {
+                "kind": "RETRYABLE",
+                "code": "PREPARE_ERROR"
+              }
+            }
+          }
+        ]
       }
     },
     "deployments": [
@@ -1070,7 +1182,22 @@
         "error": {
           "kind": "REJECTED",
           "code": "PREPARE_ERROR"
-        }
+        },
+        "deployments": [
+          {
+            "route": "test",
+            "translate": {
+              "state": "SUCCEEDED"
+            },
+            "deploy": {
+              "state": "FAILED",
+              "error": {
+                "kind": "REJECTED",
+                "code": "PREPARE_ERROR"
+              }
+            }
+          }
+        ]
       }
     },
     "deployments": [
@@ -1095,7 +1222,22 @@
         "error": {
           "kind": "RETRYABLE",
           "code": "REMOTE_UNKNOWN"
-        }
+        },
+        "deployments": [
+          {
+            "route": "test",
+            "translate": {
+              "state": "SUCCEEDED"
+            },
+            "deploy": {
+              "state": "UNKNOWN",
+              "error": {
+                "kind": "RETRYABLE",
+                "code": "REMOTE_UNKNOWN"
+              }
+            }
+          }
+        ]
       }
     },
     "deployments": [
@@ -1116,7 +1258,18 @@
         "$ref": "binding.rev-7"
       },
       "status": {
-        "phase": "READY"
+        "phase": "READY",
+        "deployments": [
+          {
+            "route": "test",
+            "translate": {
+              "state": "SUCCEEDED"
+            },
+            "deploy": {
+              "state": "SUCCEEDED"
+            }
+          }
+        ]
       }
     },
     "deployments": [
@@ -1141,7 +1294,22 @@
         "error": {
           "kind": "RETRYABLE",
           "code": "UPDATE_ERROR"
-        }
+        },
+        "deployments": [
+          {
+            "route": "test",
+            "translate": {
+              "state": "SUCCEEDED"
+            },
+            "deploy": {
+              "state": "UNKNOWN",
+              "error": {
+                "kind": "RETRYABLE",
+                "code": "UPDATE_ERROR"
+              }
+            }
+          }
+        ]
       }
     },
     "deployments": [
@@ -1166,7 +1334,22 @@
         "error": {
           "kind": "REJECTED",
           "code": "UPDATE_ERROR"
-        }
+        },
+        "deployments": [
+          {
+            "route": "test",
+            "translate": {
+              "state": "SUCCEEDED"
+            },
+            "deploy": {
+              "state": "FAILED",
+              "error": {
+                "kind": "REJECTED",
+                "code": "UPDATE_ERROR"
+              }
+            }
+          }
+        ]
       }
     },
     "deployments": [
@@ -1291,7 +1474,22 @@
         "error": {
           "kind": "RETRYABLE",
           "code": "REMOTE_UNKNOWN"
-        }
+        },
+        "deployments": [
+          {
+            "route": "test",
+            "translate": {
+              "state": "SUCCEEDED"
+            },
+            "deploy": {
+              "state": "UNKNOWN",
+              "error": {
+                "kind": "RETRYABLE",
+                "code": "REMOTE_UNKNOWN"
+              }
+            }
+          }
+        ]
       }
     },
     "deployments": [
@@ -1316,7 +1514,22 @@
         "error": {
           "kind": "RETRYABLE",
           "code": "REMOTE_UNKNOWN"
-        }
+        },
+        "deployments": [
+          {
+            "route": "test",
+            "translate": {
+              "state": "SUCCEEDED"
+            },
+            "deploy": {
+              "state": "UNKNOWN",
+              "error": {
+                "kind": "RETRYABLE",
+                "code": "REMOTE_UNKNOWN"
+              }
+            }
+          }
+        ]
       }
     },
     "deployments": [
@@ -1473,7 +1686,18 @@
         "$ref": "binding.rev-8"
       },
       "status": {
-        "phase": "READY"
+        "phase": "READY",
+        "deployments": [
+          {
+            "route": "test",
+            "translate": {
+              "state": "SUCCEEDED"
+            },
+            "deploy": {
+              "state": "SUCCEEDED"
+            }
+          }
+        ]
       }
     },
     "deployments": [
@@ -1494,7 +1718,18 @@
         "$ref": "binding.rev-7"
       },
       "status": {
-        "phase": "READY"
+        "phase": "READY",
+        "deployments": [
+          {
+            "route": "test",
+            "translate": {
+              "state": "SUCCEEDED"
+            },
+            "deploy": {
+              "state": "SUCCEEDED"
+            }
+          }
+        ]
       }
     },
     "deployments": [
@@ -1515,7 +1750,18 @@
         "$ref": "binding.rev-7"
       },
       "status": {
-        "phase": "READY"
+        "phase": "READY",
+        "deployments": [
+          {
+            "route": "test",
+            "translate": {
+              "state": "SUCCEEDED"
+            },
+            "deploy": {
+              "state": "SUCCEEDED"
+            }
+          }
+        ]
       }
     },
     "deployments": [
@@ -1561,7 +1807,18 @@
         "$ref": "binding.fresh"
       },
       "status": {
-        "phase": "READY"
+        "phase": "READY",
+        "deployments": [
+          {
+            "route": "test",
+            "translate": {
+              "state": "SUCCEEDED"
+            },
+            "deploy": {
+              "state": "SUCCEEDED"
+            }
+          }
+        ]
       }
     },
     "deployments": [
@@ -1592,7 +1849,22 @@
         "error": {
           "kind": "RETRYABLE",
           "code": "RECONCILE_UNCONFIRMED"
-        }
+        },
+        "deployments": [
+          {
+            "route": "test",
+            "translate": {
+              "state": "SUCCEEDED"
+            },
+            "deploy": {
+              "state": "UNKNOWN",
+              "error": {
+                "kind": "RETRYABLE",
+                "code": "RECONCILE_UNCONFIRMED"
+              }
+            }
+          }
+        ]
       }
     },
     "deployments": [
@@ -1617,7 +1889,22 @@
         "error": {
           "kind": "RETRYABLE",
           "code": "RECONCILE_INVALID_REPORT"
-        }
+        },
+        "deployments": [
+          {
+            "route": "test",
+            "translate": {
+              "state": "SUCCEEDED"
+            },
+            "deploy": {
+              "state": "UNKNOWN",
+              "error": {
+                "kind": "RETRYABLE",
+                "code": "RECONCILE_INVALID_REPORT"
+              }
+            }
+          }
+        ]
       }
     },
     "deployments": [

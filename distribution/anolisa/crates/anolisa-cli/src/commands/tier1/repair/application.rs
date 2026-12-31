@@ -28,7 +28,7 @@ use crate::response::CliError;
 use super::{
     Recovery, continue_after_locked_repair, plan_action, plan_error_to_cli, quarantined_record,
     recover_journal, repair_delegated, repair_owned_replay, repair_restore_quarantined,
-    resolve_repair_package, rpm_tooling_missing_error,
+    resolve_repair_package, rpm_tooling_missing_error, unmanaged_kind_error, unmanaged_kind_record,
 };
 
 /// CLI input mapped to the lifecycle execution protocol.
@@ -378,6 +378,15 @@ fn repair_attempt(
             });
         }
     };
+
+    // A record of a kind this version no longer manages yields no component
+    // facts, so the planner would report it absent. Name it instead: the
+    // journal exit (R1) still outranks this refusal.
+    if !facts.pending_journal
+        && let Some(kind) = unmanaged_kind_record(&store, target)
+    {
+        return Err(unmanaged_kind_error(&command, target, kind));
+    }
 
     let lifecycle_plan = plan(&Intent::Repair, &facts)
         .map_err(|error| plan_error_to_cli(error, target, &command))?;

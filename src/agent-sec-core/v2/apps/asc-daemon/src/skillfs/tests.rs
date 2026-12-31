@@ -145,6 +145,7 @@ impl Fixture {
         Arc::new(
             SkillSecService::new(
                 SkillSecConfig {
+                    ownership_isolation: false,
                     default_skill_dirs: Vec::new(),
                     state_dir: state,
                     managed_skill_dirs: vec![
@@ -471,7 +472,7 @@ async fn public_socket_authenticates_notify_and_keeps_v2_requests_separate() {
     assert_eq!(scan["result"]["ok"], true);
     let protocol_error = ordinary(
         &socket,
-        json!({"id":"old-id","method":"action.code_scan","params":{}}),
+        json!({"id":"old-id","method":"action.code_scan","params":{"code":"echo safe","language":"bash","extra":true}}),
     )
     .await;
     assert!(protocol_error.get("error").is_some());

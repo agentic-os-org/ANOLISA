@@ -1,7 +1,6 @@
-//! Reclaim orphaned snapshot artefacts under `<mount>/.anolisa/snapshots/`.
+//! Reclaim orphaned snapshots and atomic-write staging files at mount open.
 //!
-//! Artefact shapes that can accumulate without any code path reclaiming
-//! them:
+//! Snapshot artefacts under `<mount>/.anolisa/snapshots/`:
 //!
 //! 1. `*.partial` — written by `create_tarball` before the atomic rename.
 //!    A snapshot aborted mid-stream leaves one behind, and because each
@@ -10,7 +9,7 @@
 //!    failed or the process died first. `list_tarballs` enumerates
 //!    `*.json` only, so the archive is invisible to every user-facing
 //!    operation while still occupying disk.
-//! 3. orphan `*.json` — a sidecar whose archive is gone. With no archive
+//! 3. orphan `*.json` — a sidecar without a regular archive file. With no archive
 //!    there is no restore path (`restore_tarball` checks the archive
 //!    first), so the sidecar is dead weight.
 //! 4. unparseable sidecar with an intact archive — a `write_sidecar`
@@ -28,23 +27,34 @@
 //!    on success (and clears a pre-existing one at entry), so only a
 //!    hard kill (SIGKILL or power loss) mid-restore leaves one behind;
 //!    `list_tarballs` never sees it, so it is the largest
-//!    orphaned-artefact class byte-for-byte. A restore holds no
-//!    reservation on the name (a re-run recreates staging from scratch),
-//!    so past the age guard the directory can be removed wholesale —
+//!    orphaned-artefact class byte-for-byte. Under the mount's restore
+//!    lock, a staging directory past the age guard can be removed wholesale —
 //!    via `remove_restore_staging`, since a crashed extraction
 //!    reproduces archived (possibly read-only) directory modes.
+//! 6. invalid archive with a parseable sidecar — metadata alone cannot
+//!    establish recoverability. The same archive validation as rule 4
+//!    applies, and a rejected archive leaves its sidecar for rule 3.
+//!
+//! `.memory-write-*.tmp` staging files can also be left behind by an
+//! interrupted atomic replacement, either beside the snapshots or in the
+//! mount's metadata directory itself.
 //!
 //! The sweeper is age-guarded: an artefact younger than
-//! `min_artifact_age_secs` is never touched, so an in-flight snapshot in
-//! another process (fresh `*.partial`, archive awaiting its sidecar) is
-//! always older than the guard when reclaimed. Within this process the
-//! sweep holds `restore_lock`, so it cannot race a live restore's staging
-//! directory; across processes the age guard is the only protection. The
-//! sweep runs once per mount open, not continuously.
+//! `min_artifact_age_secs` is never touched, protecting recent snapshot and
+//! atomic-write staging files from other processes. The sweep holds the same
+//! per-mount file lock as restore, so it cannot remove a live restore's
+//! staging directory even in another process. A busy or unavailable lock
+//! skips the sweep. The sweep runs once per mount open, not continuously.
 
-use std::os::fd::AsFd;
+use std::io::{self, Read};
+use std::os::fd::{AsFd, AsRawFd};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
+
+use nix::errno::Errno;
+use nix::fcntl::OFlag;
+use nix::sys::stat::Mode;
+use nix::unistd::{UnlinkatFlags, unlinkat};
 
 use super::snapshots_dir;
 use crate::error::MemoryError;
@@ -52,8 +62,8 @@ use crate::ns::MountPoint;
 
 /// What the anchored sidecar read found for one archive.
 enum SidecarState {
-    /// Parsed successfully — a healthy pair.
-    Healthy,
+    /// Parsed successfully; archive integrity is still unknown.
+    Parseable,
     /// Readable but unparseable — repairable.
     Corrupt,
     /// Resolvable but unreadable, or not there at all — not repairable.
@@ -66,18 +76,14 @@ enum SidecarState {
     Tampered,
 }
 
-/// Default age guard: 24 h. Any snapshot write — even of a multi-gigabyte
-/// mount on slow storage — finishes far inside this window, so a younger
-/// artefact may belong to a live `create_tarball` call in this or another
-/// process. `SnapshotReclaimConfig`'s default defers to this constant so
-/// the documented default cannot drift from the enforced one.
+/// Default age guard: 24 h. A younger artefact may belong to a live
+/// snapshot or atomic write in this or another process.
+/// `SnapshotReclaimConfig`'s default defers to this constant so the
+/// documented default cannot drift from the enforced one.
 ///
 /// The floor itself — the smallest value any operator may configure — is
-/// `config::MIN_ARTIFACT_AGE_FLOOR` (60 s): the age guard is the only
-/// protection an in-flight snapshot in another process has, so values
-/// below it are rejected at startup via TOML and ignored with a warning
-/// via env. This constant is the default *above* that floor, not the
-/// floor.
+/// `config::MIN_ARTIFACT_AGE_FLOOR` (60 s). TOML rejects values below it
+/// at startup and the environment override ignores them with a warning.
 pub const DEFAULT_MIN_ARTIFACT_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// What the sweeper did.
@@ -85,9 +91,13 @@ pub const DEFAULT_MIN_ARTIFACT_AGE: Duration = Duration::from_secs(24 * 60 * 60)
 pub struct ReclaimReport {
     /// `*.partial` files and atomic-write staging tempfiles removed.
     pub partials_removed: usize,
-    /// `*.tar.gz` archives removed for having no sidecar.
+    /// `*.tar.gz` archives removed as orphaned, invalid, or tampered.
     pub archives_removed: usize,
-    /// `*.json` sidecars removed for having no archive.
+    /// Invalid archives discarded, included in `archives_removed`.
+    pub invalid_archives_removed: usize,
+    /// Archives retained because opening or reading them failed.
+    pub validation_failures: usize,
+    /// `*.json` sidecars removed for having no regular archive file.
     pub sidecars_removed: usize,
     /// Truncated sidecars whose archive was valid — repaired by
     /// regenerating the sidecar from the archive's metadata.
@@ -126,41 +136,85 @@ fn older_than_anchored(
     root: std::os::fd::BorrowedFd<'_>,
     rel: &Path,
     min_age: Duration,
-    now: std::time::SystemTime,
+    now: SystemTime,
 ) -> bool {
-    match crate::safe_fs::metadata(root, rel).and_then(|m| m.modified().map_err(MemoryError::Io)) {
-        Ok(modified) => match now.duration_since(modified) {
-            Ok(age) => age >= min_age,
-            // Future mtime: treat as young rather than ancient.
-            Err(_) => false,
-        },
-        // Unreadable or unresolvable mtime: leave the file alone.
-        Err(_) => false,
+    crate::safe_fs::metadata(root, rel).is_ok_and(|meta| old_enough(&meta, min_age, now))
+}
+
+fn old_enough(meta: &std::fs::Metadata, min_age: Duration, now: SystemTime) -> bool {
+    meta.modified()
+        .ok()
+        .and_then(|modified| now.duration_since(modified).ok())
+        .is_some_and(|age| age >= min_age)
+}
+
+fn is_atomic_write_tempfile(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|name| name.starts_with(".memory-write-") && name.ends_with(".tmp"))
+}
+
+fn reclaim_meta_write_tempfiles(
+    mount: &MountPoint,
+    min_age: Duration,
+    now: SystemTime,
+    report: &mut ReclaimReport,
+) -> crate::error::Result<()> {
+    let dir = crate::safe_fs::open_in_root(
+        mount.root_fd.as_fd(),
+        Path::new(mount.meta_dir_name()),
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY,
+        Mode::empty(),
+    )?;
+    // Keep the same directory open for enumeration, probing and unlinking.
+    let anchored_dir = Path::new("/proc/self/fd").join(dir.as_raw_fd().to_string());
+    for entry in std::fs::read_dir(anchored_dir)?.flatten() {
+        let name = entry.file_name();
+        if !is_atomic_write_tempfile(&name) {
+            continue;
+        }
+        let Ok(meta) = crate::safe_fs::metadata(dir.as_fd(), Path::new(&name)) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        if !old_enough(&meta, min_age, now) {
+            report.kept_young += 1;
+            continue;
+        }
+        match unlinkat(
+            Some(dir.as_raw_fd()),
+            name.as_os_str(),
+            UnlinkatFlags::NoRemoveDir,
+        ) {
+            Ok(()) => report.partials_removed += 1,
+            Err(Errno::ENOENT) => {} // The staging file was already published or removed.
+            Err(error) => {
+                tracing::warn!(
+                    "snapshot reclaim: could not remove {}: {error}",
+                    mount.meta_dir.join(&name).display()
+                );
+                report.removal_failures += 1;
+            }
+        }
     }
+    Ok(())
 }
 
 /// Whether `archive` is a structurally valid snapshot: a full gzip stream
 /// (headers, CRC, length) whose entries all pass the shared
 /// `EntryGate` — the archive-intrinsic refusals `restore_tarball` applies
 /// before extraction (entry type, `..` traversal, duplicate names,
-/// file/dir prefix collisions). Runtime failures (I/O errors, ENOSPC,
-/// staging permissions) are not visible to any pre-extraction check and
-/// are not claimed. Because the gate is the same code restore runs, the
-/// two sides cannot drift. A zero-entry archive is valid on purpose:
+/// file/dir prefix collisions). Filesystem read errors are propagated so
+/// a temporarily unreadable backup is retained. Runtime restore failures
+/// (ENOSPC, staging permissions) are outside this check. Sharing the gate
+/// with restore keeps both checks aligned. A zero-entry archive is valid:
 /// `create_tarball` legitimately produces one for an empty mount, and
-/// its truncated sidecar is worth repairing. Fails closed: an unreadable
-/// archive is treated as invalid. The fd is opened through the mount
-/// root (`safe_fs::open_read`), both to honor the anchored-path rule and
-/// because `File::open` on a FIFO blocks until a writer appears —
-/// `open_read` refuses the traversal before that can matter.
-fn archive_is_valid(root: std::os::fd::BorrowedFd<'_>, archive_rel: &Path) -> bool {
+/// its truncated sidecar is worth repairing.
+fn archive_is_valid(reader: impl Read) -> io::Result<bool> {
     use flate2::read::GzDecoder;
 
-    let file = match crate::safe_fs::open_read(root, archive_rel) {
-        Ok(file) => file,
-        Err(_) => return false,
-    };
-    let mut gz = GzDecoder::new(file);
+    let mut gz = GzDecoder::new(reader);
     let mut tar = ::tar::Archive::new(&mut gz);
     let mut gate = super::tar::EntryGate::new();
     match tar.entries() {
@@ -168,43 +222,74 @@ fn archive_is_valid(root: std::os::fd::BorrowedFd<'_>, archive_rel: &Path) -> bo
             for entry in entries {
                 let entry = match entry {
                     Ok(entry) => entry,
-                    Err(_) => return false,
+                    Err(error) => return archive_decode_error(error),
                 };
                 let ty = entry.header().entry_type();
                 let path = match entry.path() {
                     Ok(path) => path.to_path_buf(),
-                    Err(_) => return false,
+                    Err(_) => return Ok(false),
                 };
                 if gate.admit(ty, &path).is_err() {
-                    return false;
+                    return Ok(false);
                 }
             }
         }
-        Err(_) => return false,
+        Err(error) => return archive_decode_error(error),
     }
     // Drain the rest so gzip's CRC/length check actually runs — tar stops
     // at its end marker before gzip validates the trailer.
-    std::io::copy(&mut tar.into_inner(), &mut std::io::sink()).is_ok()
+    match io::copy(&mut tar.into_inner(), &mut io::sink()) {
+        Ok(_) => Ok(true),
+        Err(error) => archive_decode_error(error),
+    }
 }
 
-/// One bounded sweep over the snapshots directory. Best-effort: individual
-/// removal failures are logged and counted, never propagated — reclaim
-/// must not turn a mount open into a hard failure.
+fn archive_decode_error(error: io::Error) -> io::Result<bool> {
+    // File read failures retain errno through gzip/tar iteration. Parser
+    // failures use io::Error too, but have no OS code (including bad CRCs
+    // and truncated streams). Only those confirm corrupt archive bytes.
+    if error.raw_os_error().is_some() {
+        Err(error)
+    } else {
+        Ok(false)
+    }
+}
+
+/// One bounded sweep over the metadata and snapshots directories.
+/// Individual removal failures are logged and counted so reclaim does not
+/// turn a mount open into a hard failure.
 ///
-/// Holds `restore_lock` for the whole sweep: the staging-class removals
-/// (rule 5) must not race an in-process `restore_tarball` that is between
-/// creating its `.<id>.staging` and publishing it. The age guard remains
-/// the only cross-process protection — this lock is per-process.
+/// Holds the mount's restore lock for the whole sweep, including across
+/// processes. If the lock is busy or unavailable, leaves all artefacts alone.
 pub fn reclaim_artifacts(mount: &MountPoint, min_age: Duration) -> ReclaimReport {
-    let _restore_guard = super::tar::restore_lock();
     let mut report = ReclaimReport::default();
-    let dir = snapshots_dir(mount);
-    let entries = match std::fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        // No snapshots directory (or unreadable): nothing to reclaim.
-        Err(_) => return report,
+    let _restore_guard = match super::tar::restore_lock(mount) {
+        Ok(Some(guard)) => guard,
+        Ok(None) => {
+            tracing::debug!(
+                "snapshot reclaim: mount {} is busy, skipping",
+                mount.root.display()
+            );
+            return report;
+        }
+        Err(error) => {
+            tracing::warn!(
+                "snapshot reclaim: cannot lock {}: {error}; skipping",
+                mount.root.display()
+            );
+            return report;
+        }
     };
-    let now = std::time::SystemTime::now();
+    let now = SystemTime::now();
+    if let Err(error) = reclaim_meta_write_tempfiles(mount, min_age, now, &mut report) {
+        tracing::warn!(
+            "snapshot reclaim: could not scan {}: {error}",
+            mount.meta_dir.display()
+        );
+    }
+    let dir = snapshots_dir(mount);
+    // A missing or unreadable snapshots directory does not undo the metadata sweep.
+    let entries = std::fs::read_dir(&dir).into_iter().flatten();
 
     // Collect file paths first; the archive/sidecar cross-checks below then
     // call `.exists()` against the live filesystem rather than the collected
@@ -243,18 +328,8 @@ pub fn reclaim_artifacts(mount: &MountPoint, min_age: Duration) -> ReclaimReport
         }
         match path.extension().and_then(|s| s.to_str()) {
             Some("partial") => partials.push(path),
-            // Atomic-write staging (`safe_fs::write_atomic`'s tempfiles,
-            // created under the meta directory) — a hard kill between
-            // staging and publication leaves one behind; no listing ever
-            // shows it, so it is reclaimed purely on age like `*.partial`.
-            Some("tmp") => {
-                if path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|n| n.starts_with(".memory-write-"))
-                {
-                    partials.push(path);
-                }
+            Some("tmp") if path.file_name().is_some_and(is_atomic_write_tempfile) => {
+                partials.push(path);
             }
             Some("gz") => {
                 if path
@@ -356,8 +431,8 @@ pub fn reclaim_artifacts(mount: &MountPoint, min_age: Duration) -> ReclaimReport
         // listing filter keeps symlinks out of `archives`, but between
         // `read_dir` and these calls the name can be swapped, and a plain
         // `File::open` on a swapped-in FIFO blocks until a writer appears
-        // — while the sweep holds `restore_lock`, hanging every restore in
-        // the process. `open_read`/`metadata` resolve through openat2 with
+        // — while the sweep holds `restore_lock`, preventing restores on
+        // this mount. `open_read`/`metadata` resolve through openat2 with
         // NO_SYMLINKS, so a swap is refused instead of followed.
         let archive_rel = match anchored(archive) {
             Some(rel) => rel,
@@ -378,8 +453,7 @@ pub fn reclaim_artifacts(mount: &MountPoint, min_age: Duration) -> ReclaimReport
         let sidecar_state =
             match crate::safe_fs::read_to_string(mount.root_fd.as_fd(), &sidecar_rel) {
                 Ok(body) => match serde_json::from_str::<super::SnapshotInfo>(&body) {
-                    // Parseable sidecar: a healthy pair, nothing to do.
-                    Ok(_) => SidecarState::Healthy,
+                    Ok(_) => SidecarState::Parseable,
                     Err(_) => SidecarState::Corrupt,
                 },
                 // A symlink or mount crossing on the resolution path is
@@ -394,26 +468,32 @@ pub fn reclaim_artifacts(mount: &MountPoint, min_age: Duration) -> ReclaimReport
                 Err(_) => SidecarState::Absent,
             };
         match sidecar_state {
-            SidecarState::Healthy => continue,
-            // Truncated/corrupt sidecar on an intact archive: regenerate.
-            // Only the id must match the filename for list/restore to work;
-            // the remaining fields mirror what `create_tarball` writes.
-            SidecarState::Corrupt => {
+            SidecarState::Parseable | SidecarState::Corrupt => {
                 if !older_than_anchored(mount.root_fd.as_fd(), &archive_rel, min_age, now) {
                     report.kept_young += 1;
                     continue;
                 }
-                // Only repair when the archive passes the pre-extraction
-                // gate — an archive whose entries restore would refuse
-                // must not gain a fabricated sidecar advertising it
-                // forever (list shows it, restore fails, and neither sweep
-                // rule ever fires again). Runtime restore failures (I/O,
-                // ENOSPC) are outside any pre-extraction check and out of
-                // scope here. An invalid archive is deleted under the
-                // sidecar-less rule semantics below instead.
-                if !archive_is_valid(mount.root_fd.as_fd(), &archive_rel) {
+                // A parseable sidecar cannot establish archive integrity.
+                // Validate before keeping or repairing either kind of pair.
+                let valid = crate::safe_fs::open_read(mount.root_fd.as_fd(), &archive_rel)
+                    .and_then(|file| archive_is_valid(file).map_err(MemoryError::Io));
+                let valid = match valid {
+                    Ok(valid) => valid,
+                    Err(error) => {
+                        report.validation_failures += 1;
+                        tracing::warn!(
+                            "snapshot reclaim: cannot validate {}; retaining archive and sidecar: {error}",
+                            archive.display()
+                        );
+                        continue;
+                    }
+                };
+                if !valid {
                     match std::fs::remove_file(archive) {
-                        Ok(()) => report.archives_removed += 1,
+                        Ok(()) => {
+                            report.archives_removed += 1;
+                            report.invalid_archives_removed += 1;
+                        }
                         Err(e) => {
                             tracing::warn!(
                                 "snapshot reclaim: could not remove {}: {e}",
@@ -424,6 +504,10 @@ pub fn reclaim_artifacts(mount: &MountPoint, min_age: Duration) -> ReclaimReport
                     }
                     continue;
                 }
+                if matches!(sidecar_state, SidecarState::Parseable) {
+                    continue;
+                }
+                // Regenerate corrupt metadata only after validating its archive.
                 let id = archive
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -545,7 +629,7 @@ pub fn reclaim_artifacts(mount: &MountPoint, min_age: Duration) -> ReclaimReport
     }
 
     for sidecar in &sidecars {
-        // Anchored existence probe, same reasoning as the archive loop: the
+        // Anchored type probe, same reasoning as the archive loop: the
         // sidecar's name comes from a directory listing, so the archive
         // path must never be probed through the absolute path.
         let archive_rel = snapshots_rel.join(format!(
@@ -556,9 +640,10 @@ pub fn reclaim_artifacts(mount: &MountPoint, min_age: Duration) -> ReclaimReport
                 .map(|n| n.strip_suffix(".json").unwrap_or(n))
                 .unwrap_or_default()
         ));
-        if crate::safe_fs::exists(mount.root_fd.as_fd(), &archive_rel) {
-            // An archive is present; this sidecar was either healthy (skipped
-            // above) or repaired by the archive loop. Either way, done.
+        if crate::safe_fs::metadata(mount.root_fd.as_fd(), &archive_rel)
+            .is_ok_and(|metadata| metadata.is_file())
+        {
+            // A regular archive is present; directories cannot back snapshots.
             continue;
         }
         // The sidecar's own age check is anchored too: its name is just as
@@ -647,7 +732,7 @@ pub fn reclaim_artifacts(mount: &MountPoint, min_age: Duration) -> ReclaimReport
 
     if report.total_removed() > 0
         || report.sidecars_repaired > 0
-        || report.removal_failures + report.tampered_pairs > 0
+        || report.removal_failures + report.validation_failures + report.tampered_pairs > 0
     {
         // Failures and tampering escalate to warn: neither resolves on its
         // own (a read-only staging dir, an unremovable orphan, planted
@@ -658,26 +743,57 @@ pub fn reclaim_artifacts(mount: &MountPoint, min_age: Duration) -> ReclaimReport
         macro_rules! summary {
             ($level:ident) => {
                 tracing::$level!(
-                    "snapshot reclaim: removed {} partial, {} orphaned archive, {} orphaned sidecar \
+                    "snapshot reclaim: removed {} partial, {} archive, {} orphaned sidecar \
                      file(s), repaired {} truncated sidecar(s), removed {} stale staging dir(s) \
-                     under {} ({} below the age guard, {} removal failures, {} tampered pair(s))",
+                     under {} ({} invalid archive(s) discarded, {} below the age guard, \
+                     {} removal failures, {} validation failures, {} tampered pair(s))",
                     report.partials_removed,
                     report.archives_removed,
                     report.sidecars_removed,
                     report.sidecars_repaired,
                     report.staging_dirs_removed,
-                    dir.display(),
+                    mount.meta_dir.display(),
+                    report.invalid_archives_removed,
                     report.kept_young,
                     report.removal_failures,
+                    report.validation_failures,
                     report.tampered_pairs
                 );
             };
         }
-        if report.removal_failures + report.tampered_pairs > 0 {
+        if report.removal_failures + report.validation_failures + report.tampered_pairs > 0 {
             summary!(warn);
         } else {
             summary!(info);
         }
     }
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archive_validation_propagates_filesystem_read_errors() {
+        let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut tar = ::tar::Builder::new(gz);
+        let mut header = ::tar::Header::new_gnu();
+        header.set_size(7);
+        header.set_mode(0o600);
+        tar.append_data(&mut header, "notes.md", &b"backup\n"[..])
+            .unwrap();
+        let bytes = tar.into_inner().unwrap().finish().unwrap();
+        assert!(archive_is_valid(io::Cursor::new(&bytes)).unwrap());
+
+        let dir = tempfile::tempdir().unwrap();
+        for offset in [0, bytes.len() / 2, bytes.len() - 8] {
+            // Reading a directory fails with EISDIR. Chain it after a valid
+            // prefix to exercise failures at open-stream, payload and trailer.
+            let reader =
+                io::Cursor::new(&bytes[..offset]).chain(std::fs::File::open(dir.path()).unwrap());
+            let error = archive_is_valid(reader).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(nix::libc::EISDIR), "{offset}");
+        }
+    }
 }

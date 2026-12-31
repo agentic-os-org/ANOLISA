@@ -76,15 +76,15 @@ resource.path == "/a//b"      // 重复分隔符
 resource.path == "/a\\b"    // 反斜杠
 ```
 
-## 能解析但会被拒
+## 常见问题
 
-这些写法语法合法，但会被子集检查或 schema 校验拒绝：
+下面列出本 Skill 的写作约束和入口校验要求。
 
-| 写法 | 拒绝原因 |
+| 写法 | 处理方式 |
 |---|---|
-| `permit(principal == SecCore::Subject::"A", ...)` | 主体由 Scope/Binding 选择，策略不绑定身份 |
-| `when { principal == ... }` | 条件中不允许引用 `principal` |
-| `@id("x")` / `@advice("x")` | 任何注解都不写 |
+| `permit(principal == SecCore::Subject::"A", ...)` | 本 Skill 生成手工文件规则，进程由 Scope 选择 |
+| `when { principal == ... }` | 本 Skill 生成裸 principal 文件规则；自动部署支持明确的 `principal.agentType` 条件 |
+| `@id("x")` / `@advice("x")` | 本 Skill 省略注解 |
 | 模板与 `?principal` | 不支持模板链接 |
 | 空策略集 | 至少要有一条静态策略 |
 | `context.input.nonexistent` | 未在 schema 声明的字段 |
@@ -103,14 +103,17 @@ resource.path == "/a\\b"    // 反斜杠
 
 ## 下游提交格式（仅供参考）
 
-本 Skill 只交付 Cedar 源码，不负责包装或提交。下游提交时将源码放入 JSON 策略模板的
-`content.text`，声明语言与固定 schema 引用，不直接提交裸 `.cedar` 文件。例如：
+本 Skill 只交付 Cedar 源码，不负责提交。下游可直接把源码保存为 UTF-8 的 `.cedar` 文件，
+用 `agent-sec-cli policy create --name <名称> --file <文件>.cedar` 导入；schema 引用缺省为
+`seccore.system` revision 3，也可用 `--schema-id`、`--schema-revision` 显式指定。
+`SecCore::Cgroup` 仅用于文件读写防护部署。只有使用
+`--language json` 或直接调用 RPC 时，才需要把源码放入 JSON 封装的 `content.text`，例如：
 
 ```json
 {
   "language": "cedar",
   "content": {
-    "schema": { "schemaId": "seccore.system", "revision": 1 },
+    "schema": { "schemaId": "seccore.system", "revision": 3 },
     "text": "forbid(principal, action == SecCore::Action::\"network.use\", resource == SecCore::Network::\"all\");"
   }
 }
@@ -118,5 +121,5 @@ resource.path == "/a\\b"    // 反斜杠
 
 区分三个阶段：
 1. Cedar 源码：实际解析语法、检查支持的写法与字段类型才算源码校验；离线自检不算。
-2. 策略模板：JSON 包装与源码校验通过后可保存，不表示已经批准、绑定或下发。
+2. 策略模板：源码校验通过后可保存，不表示已经批准、绑定或下发。
 3. 执行目标：是否支持 Cedar 执行须另行确认，模板保存成功不代表策略已经生效或实际拦截。

@@ -34,6 +34,7 @@ fn run(executor: &SkillSecExecutor, command: Value) -> asc_action_types::ActionO
         &SkillSecRequest {
             command: serde_json::from_value(command).unwrap(),
             caller_uid: 1001,
+            caller_gid: 0,
         },
     )
 }
@@ -51,6 +52,7 @@ fn service(state: &Path, pattern: &Path) -> Arc<SkillSecService> {
     Arc::new(
         SkillSecService::new(
             SkillSecConfig {
+                ownership_isolation: false,
                 default_skill_dirs: Vec::new(),
                 state_dir: state.to_owned(),
                 managed_skill_dirs: vec![ManagedSkillDir::new(pattern).unwrap()],
@@ -185,6 +187,7 @@ fn readonly_system_batches_skip_without_weakening_explicit_writes() {
                 skill_dir: SkillIdentity::new(&readonly).unwrap(),
             },
             caller_uid: 0,
+            caller_gid: 0,
         },
     );
     assert!(startup.success, "{startup:?}");

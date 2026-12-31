@@ -10,7 +10,7 @@ This workspace slice contains the dependency-light contracts, Policy
 Administration Point, first-version PAP daemon protocol, Policy-template
 validation, protocol-independent Unix-domain-socket service framework, and runnable
 foreground process bootstrap, together with a PEP Translator for native JSON
-file-deletion rules and Cedar deletion/ordinary-write restrictions, and an
+file-deletion rules and Cedar deletion, ordinary-write and file read restrictions, and an
 independent Deployment Client. `asc-pcp` provides synchronous attempts and
 `asc-policy-runtime/src/reconciliation/` provides the bounded Binding queue,
 workers, retry timers and compensation scanning. The daemon stores Policy, Scope
@@ -28,15 +28,31 @@ Start the daemon with background Binding delivery:
 sudo agent-sec-daemon serve --socket /run/agent-sec-core/daemon.sock
 ```
 
+Gateway management is disabled by default. Add `--enable-gateway` to the daemon
+command before using credential Policy/Scope or Gateway methods; existing Gateway
+state also requires this option. It restores the original synchronous startup
+recovery path and saved proxy enablement. The runtime `agent-sec-cli gateway enable`
+command still controls activation of a disabled proxy. For systemd configuration,
+see the [deployment contract](../docs/design/DAEMON_PROCESS_DEPLOYMENT_CONTRACT_zh.md).
+
 Create the root-owned runtime directory first (0755 for local clients). The daemon entrypoint
 starts the reconciliation service. Its `reconciliation.rs`
 composition module registers `AgentSightClientFactory::default()` without reading
 credentials or contacting the PEP. Each due attempt opens its own Client and reuses
 it through preparation and create/update, or through deletion for a saved route.
-Environment-based PEP selection is deferred. The Client owns endpoint/token-file
-defaults; daemon and CLI expose no AgentSight configuration options. Missing or
+Only Linux test builds with the `lua-lsm-testing` feature accept
+`AGENT_SEC_FILE_BACKEND=lua-lsm`. The packaged daemon rejects that setting at startup.
+The default remains AgentSight and saved deployment routes remain stable.
+See the [Lua-LSM implementation and validation boundaries](crates/asc-lua-lsm/README.md).
+Its production crates separate `asc-policy-translator-lua-lsm`,
+`asc-lua-lsm-protocol` and `asc-lua-lsm-client`; the original `asc-lua-lsm` entry
+retains compatibility exports and integration tests.
+The process-tree AgentSight Client owns its HTTP endpoint and token-file
+defaults. Missing or
 invalid credentials are retryable Binding failures; each retry reads the token
 file again. Network failures also follow the Binding retry contract.
+The [Kubernetes container route](#kubernetes-whole-container-file-policies)
+connects directly to the enforcer over a private Unix socket.
 Individual reconcile panics are caught per attempt; core bookkeeping preserves
 completed results and cleanup responsibility, and the worker continues other Bindings.
 Storage failures pause target I/O and retry the retained write without consuming the
@@ -48,12 +64,17 @@ Individual Binding errors are rescheduled without closing PAP admission; exhaust
 CAS contention is distinct from storage unavailability. There is no automatic restart of a failed reconciliation runtime.
 Scope responses confirm intent admission, and GET/LIST expose subsequent completion.
 Startup restores discovery and pending or interrupted reconciliation from SQLite.
-Ready Bindings and terminal failures are not automatically reapplied.
+A same-boot daemon restart preserves Ready Bindings, their deployment receipts
+and terminal failures. Interrupted apply/delete operations follow the existing retry budget.
 
-The Rust `agent-sec-cli` exposes 12 Policy, Scope and Binding administration commands through
+The Rust `agent-sec-cli` exposes nine Policy, Scope and Binding administration commands through
 an explicit daemon socket. Its Cargo package and source directory remain `asc-cli`;
 the executable target is `agent-sec-cli`. See the [CLI reference](../../../docs/user-guide/en/agent-sec-core/policy-cli.md)
 and [lifecycle acceptance criteria](../docs/design/POLICY_SCOPE_BINDING_CONTRACT_zh.md#6-可执行验收).
+
+`agent-sec-cli inject-credential --builtin github` adds an unreleased root-only
+shortcut for publishing a credential Policy for the selected Agent type and owner UID. See the
+[credential injection reference](../../../docs/user-guide/en/agent-sec-core/policy-cli.md#built-in-credential-injection-unreleased-v2).
 
 The Rust CLI also provides local sandbox execution:
 
@@ -69,11 +90,18 @@ permission format and the [execution design](../docs/design/LINUX_SANDBOX_PEP_DE
 for preparation, installation and process-lifetime boundaries.
 
 `asc-pep-runtime::PepRuntime` adds authorization for embedding applications through
-`DaemonAuthorizationClient`. The daemon reads current PAP-selected Cedar policies,
+`DaemonAuthorizationClient`. The daemon reads PAP's current effective Cedar policy set,
 returns ALLOW/DENY/MODIFY/STEP_UP/DEFER, and records owner-bound execution receipts
 through `authorization.evaluate` and `authorization.report`. Approval remains in
-the application, and execution uses the same local backend. `--authorization-config`
-selects Policy IDs and an OS-permission ceiling; it does not load policy snapshot files.
+the application, and execution uses the same local backend. PAP includes Cedar sources
+whose statements all have explicit principal headers; Cedar matches the request against
+the combined set independently of Scope/Binding assignments. Authorization is always
+enabled; an empty set denies requests. There is no separate authorization configuration
+or environment-permission ceiling. A decision must be accepted within 60 seconds.
+Remove the old `--authorization-config` argument when upgrading and express shared
+restrictions in PAP-managed Cedar. Review the old baseline/task intersection semantics
+before adapting request policies to the combined set; see the
+[sandbox guide](../../../docs/user-guide/en/agent-sec-core/sandbox.md) for migration.
 
 The current crates are:
 
@@ -84,27 +112,37 @@ The current crates are:
 - `asc-os-permission-types`: the versioned OS permission set.
 - `asc-sandbox-types`: local invocation, path identities, mount plan and backend results.
 - Runtime requests, decisions and receipts live in `asc-daemon-protocol::authorization`.
+  `AuthorizationRequest<C>` carries principal/action/resource entity references and
+  a consumer-specific context. `OsAuthorizationRequest` binds the OS context to
+  `process.spawn`; the current daemon evaluates only this specialization.
 - `asc-pep-runtime`: command and path preparation, strict sandbox execution and
   installation-handshake supervision, plus upper-PEP authorization, approval and
   receipt handling for embedding applications.
-- `asc-pdp-runtime`: OS request evaluation using Cedar, policy-range intersection,
-  advice handling and five-state decisions under the requested and environment limits.
+- `asc-landlock`: apply static Cedar file policies before a Linux command starts.
+  The standalone CLI can probe the kernel and rehearse policy installation.
+  See the [standalone Landlock user guide](../../../docs/user-guide/en/agent-sec-core/landlock.md)
+  for commands, report fields and execution policy behavior.
+- `asc-pdp-runtime`: OS request evaluation over a combined Cedar policy set, advice
+  handling and five-state decisions within the requested permissions.
+  PAP supplies revision-pinned Sandbox statement selections to the daemon.
 - `asc-policy-cedar`: library-only Cedar frontend with a pinned file/process and
   whole-network permission schema, strict SDK validation, common-subset checks
   through `validate` and official typed PST output through `pst`. Agent Hook
   actions can add separate typed contexts.
-  PAP/RPC and SQLite retain validated source and exact schema references. Revision 1
-  supports logical subjects, program calls and permit advice for sandbox authorization.
-  The AgentSight adapter translates and deploys supported deletion and write rules. See the
+  CLI, PAP, Intent and the runtime share `seccore.system` revision 3. Bare file rules
+  can be pinned to manual Scopes. Exact agent predicates select automatic process
+  assignments and explicit subjects can authorize Sandbox requests.
+  The AgentSight adapter translates and deploys supported deletion, write and file read rules. See the
   [frontend contract and tests](../docs/design/POLICY_FRONTEND_AST_AND_TRANSLATION.md#86-cedar-frontend-library).
 - `asc-policy-translator-agentsight`: translates immutable Binding snapshots into
   target plans. Native JSON supports block + file/write + operation=delete without
-  history and produces DSL; Cedar supports a bounded `forbid` subset for deletion
-  and ordinary writes and produces structured file-protection JSON. Unsupported
+  history and produces DSL for processes or structured JSON for Kubernetes
+  containers. Cedar supports a bounded `forbid` subset for deletion
+  and ordinary writes plus exact-file and directory-tree read denial, producing structured file-protection JSON. Unsupported
   rules reject the entire translation. Backend validation occurs at deployment.
-- `asc-agentsight-client`: health-gated AgentSight apply/delete transport for
-  one configured endpoint, with process identity resolution and complete HTTP
-  fixtures. It does not depend on a reconciliation framework.
+- `asc-agentsight-client`: deploys process trees through the server HTTP API
+  and verified Kubernetes containers through the enforcer cgroup API. Each
+  route checks the applicable capabilities and owns its cleanup references.
 - `asc-policy-target-contracts`: shared, PEP-neutral `TargetBindingAdapter` and
   `TargetDeploymentClientFactory` and `TargetDeploymentClient` ports; data lives in `asc-policy-types::target`.
 - `asc-policy-repository`: shared Binding aggregate data, consistent reads and
@@ -120,7 +158,7 @@ The current crates are:
   atomic lifecycle writes, status CAS, durable write receipts and recovery scans.
   Tests use its `test-support` feature for isolated temporary on-disk databases.
 - `asc-daemon-protocol`: strict request/response contracts and an explicit
-  allowlist for 12 Policy, Scope, and Binding administration methods.
+  allowlist for nine Policy, Scope, and Binding administration methods.
 - `asc-daemon-handler`: inbound protocol adapter that decodes daemon requests,
   applies server-owned authorization, routes PAP methods, and projects protocol
   responses through the application port.
@@ -146,7 +184,7 @@ The current crates are:
   injects concrete adapters into the daemon service.
 - `asc-model-client`: shared loopback client for local inference (Ollama),
   plus an explicitly configured HTTPS OpenAI-compatible provider for Intent.
-- `asc-intent`: task-to-Cedar generation against the unified schema with official
+- `asc-intent`: task/command-to-Cedar generation against the unified schema with official
   parsing, canonical absolute-path checks and Strict validation. It does not
   approve, persist, deploy or enforce candidates.
 - `asc-capability-prompt-scan`: prompt injection/jailbreak scanner combining
@@ -168,6 +206,14 @@ The workspace now exposes `action.code_scan`, `action.pii_scan` and `action.prom
 through the common Action Runtime. PII migration and its future policy boundary are described in the
 [two-stage PII design](../docs/design/PII_V2_MIGRATION.md).
 
+## Guided authoring and verification
+
+`intent init --interactive` and `intent init --requirements` compile reviewed requirements locally.
+`intent propose --interactive` uses `intent.extract` once for untrusted suggestions. Local review
+and `intent verify` share the finite interpreter. The optional `--active` view uses the administrator-only
+`intent.authorization_snapshot` method. Only `--symcc` starts a local solver.
+See [the guided CLI reference](../../../docs/user-guide/en/agent-sec-core/policy-cli.md#guided-intent-and-verification-unreleased-v2).
+
 ## Intent candidates
 
 `agent-sec-cli intent propose` sends only the task text to the configured model,
@@ -175,11 +221,10 @@ which directly returns Cedar against the unified schema. The response
 is exactly `{"policy":"...","unresolved":[]}`. The unconfirmed draft preserves
 that response and task provenance; it does not grant authorization.
 
-There are no path inputs: the request carries only the task text and a TTL.
-No file contents, directory listings or Git changes are read, and the daemon does
-not open caller paths. The model resolves absolute paths from the task itself; a
-relative or ambiguous target goes into `unresolved`. Nothing is appended to the
-model output, so a permit written by the model is the whole grant.
+The task proposal has no path inputs: its request carries only the task text and a TTL.
+The daemon builds the candidate without reading host files, inspecting path metadata or resolving symlinks. The model resolves absolute paths from the
+task itself and reports ambiguous targets in `unresolved`. The artifact preserves the validated draft. A command-mode sandbox hook supplies its
+runtime permissions through its deployment preset. The prompt groups explicit write grants and restrictions by requirement.
 
 Enable `ASC_INTENT_ENABLED=true` and supply `DASHSCOPE_API_KEY` in the daemon startup
 environment. Cloud calls may incur charges. `deepseek-v4.1-flash` remains the default;
@@ -192,13 +237,15 @@ Rust parses the original Cedar with the official parser, checks inspectable abso
 path expressions, rejects unbound templates, model-supplied Subject/File identities
 and unsupported annotations, then runs official Strict validation against
 `asc-policy-cedar/schema/seccore.cedarschema`. It does not rewrite
-model semantics or prove task completeness. The prompt requires unresolved identities,
+model semantics or prove task completeness. Compatibility findings preserve the validated draft. OS network approval occurs at command launch; individual connections cannot be gated by that approval. The prompt requires unresolved identities,
 necessary conditions, approvals and obligations to be reported rather than silently
 removed. `unresolved` is model-reported, not a complete gap or conflict detector.
 
 Requests use `asc.intent.request.v1`, drafts `asc.intent.draft.v1` with
 `cedar-policy@1`, and candidates `asc.intent.candidate.v1`. Candidates contain the
-original `draft`, final `artifact`, TTL, hashes and `notes`.
+original `draft`, final `artifact`, TTL, hashes and `notes`, including a per-statement review
+derived from the validated Cedar. The Cedar export includes
+coverage by requirement and review notes for confirmation gates and compatibility findings.
 CLI rechecks provenance, versions, TTL and hashes, and rebuilds the expected artifact
 from `draft.policy` with its embedded schema. Upgrade CLI and daemon together;
 version mismatches fail instead of adapting.
@@ -213,14 +260,58 @@ downstream; this path does not connect to PAP.
 See [the Intent reference](../../../docs/user-guide/en/agent-sec-core/policy-cli.md#intent-propose-a-candidate-from-a-task)
 for configuration, constraints and output semantics.
 
+### Command Cedar API
+
+For hook integrations, `intent.propose_command` accepts existing command/cwd values
+and returns unapproved Cedar, without requiring a base policy or changing the hook.
+This is a V2 API addition in the source tree, not an integrated sandbox workflow.
+
+```json
+{"method":"intent.propose_command","params":{"format_version":"asc.intent.command.request.v1","command":"read -r line < report.csv","cwd":"/work"}}
+```
+
+The result is `{"outcome":"candidate","policy":"Cedar text"}` or
+`{"outcome":"needs_clarification","reasons":["missing information"]}`. Any
+model-reported ambiguity discards the partial policy. Empty Cedar requests no permissions.
+The API validates Cedar syntax, paths and types, but cannot prove that the model
+identified every required operation or chose minimal permissions. The API itself emits no
+`requested_permissions`, reads or rewrites no base policy, and calculates no effective
+permissions. It publishes no policy and executes no command either, so PDP mapping, approval
+and hook/sandbox integration remain separate work.
+
+The Rust entry point is `asc_intent::propose_command` with `CommandInput { command, cwd }`.
+The RPC uses the existing Intent model configuration and requires authenticated
+`LocalUser` access. Requests from the same UID can run concurrently, subject to
+daemon connection limits and a 35-second dispatch budget. The command and working
+directory are sent to the configured model service and can contain sensitive data
+or incur charges.
+`agent-sec-cli intent propose-command --command <text> [--cwd <dir>]` wraps the RPC for
+hook callers, defaults to JSON output and keeps `--format text|cedar`; `--format text`
+groups permissions as read/write/exec/spawn/network and falls back to the exact Cedar
+when a condition cannot be summarized. `--format cedar` prints the unapproved candidate with
+its caveats as comments, and that text is the artifact a later approval step consumes. The
+candidate covers only the command's own demand, so the program, cwd and loader paths are still
+not included; the CLI adds none of them.
+The PDP restricts every request to the PAP-managed Cedar policy set.
+A candidate returns determinable permissions plus `caveats` for gaps such as an
+unresolved PATH lookup or unknown script behavior. When a required file target depends
+on shell parameter expansion, the result asks for a literal path. A command with no
+file, process or network action can return an empty candidate and keeps its caveats.
+There is no TTL.
+See the
+[command contract (Chinese)](../docs/design/DAEMON_PROTOCOL_V1_zh.md#191-target-v2已实现-单次命令-cedar-api)
+for field budgets and errors, plus the offline `command_api_*` daemon and `command_*`
+CLI tests.
+
 ### Intent source layout
 
-`asc-intent/src/` contains four Rust files:
+`asc-intent/src/` contains five Rust files:
 
 - `lib.rs`: public entry points and module declarations.
-- `intent_extraction.rs`: task-only model input, response parsing and traceable Cedar draft.
+- `intent_extraction.rs`: task or command/cwd model input, command prompt, response parsing and task drafts.
 - `policy_validation.rs`: native Cedar/path checks, escaping and Strict validation.
-- `policy_generator.rs`: orchestration, candidate TTL, complete hashes and safety notes.
+- `policy_summary.rs`: read/write/exec/spawn/network summary for `--format text`; presentation only, never an authorization result.
+- `policy_generator.rs`: command outcomes and task candidate orchestration, TTL, hashes and safety notes.
 
 The generation instructions in `asc-intent/prompts/policy-generation.md` are
 embedded at build time. Entity, action and field semantics come from the embedded
@@ -244,6 +335,20 @@ paths, program/argument/attribute conditions, operation-specific complements,
 composition and immutable protection. Strict typing is not a substitute for
 producer invariants such as complete argument indices, normalized paths or rename
 endpoints. No task-to-policy semantic equivalence checker is implemented.
+
+From this workspace on Linux, run `cargo test --locked -p asc-intent` to
+exercise task generation with scripted model responses. To exercise the same
+proposal API with DashScope, export `DASHSCOPE_API_KEY` and run:
+
+```bash
+cargo test --locked -p asc-intent --test policy_prompt \
+  dashscope_exact_file_protection_fixture -- --ignored --exact --nocapture
+```
+
+This opt-in test prints the candidate or clarification as JSON. Set
+`ASC_INTENT_TEST_TASK` to test your own task text. The test sends that text to
+DashScope and can incur charges for generation and repair. Both test commands
+run directly against the Rust library without starting a daemon.
 
 Current-version candidates can be checked offline through the ignored
 `real_model_candidate_case` using `ASC_INTENT_CANDIDATE`, `ASC_INTENT_WORKSPACE`
@@ -309,10 +414,10 @@ object.
 Policy create/update accepts native JSON templates and Cedar source envelopes.
 PAP validates Cedar against its exact schema before saving source; the shared
 source decoder reads historical native Policy, Scope and Binding snapshots.
-Native serialization and SQLite storage version 1 are retained. Saved Cedar
+Native serialization is unchanged. SQLite schema version 4 stores cgroup identities. Saved Cedar
 source can be passed to the existing `asc-policy-cedar::pst` entrypoint to
 regenerate the official PST under its saved schema. The PEP Translator supports
-Cedar `forbid` deletion/ordinary-write restrictions; unsupported semantics reject
+Cedar `forbid` deletion, ordinary-write and file read restrictions. Unsupported semantics reject
 the entire translation. The Deployment Client checks capabilities and applies the plan.
 
 The current bootstrap bounds frame read, application dispatch, rejection
@@ -324,14 +429,14 @@ locks; that remains a required direct-consumer concurrency test at integration.
 
 The current `asc-daemon` executable composes and registers the PAP dispatcher and
 protocol rejection encoder from `asc-daemon-handler`. It composes `PapService`
-with a root-managed Principal policy and the SQLite Repository. Policy state lives
-in `policy-state.db` under `AGENT_SEC_DATA_DIR`
-(default `/var/log/agent-sec`). Owned leaf permissions are repaired to 0700 after
-ancestor validation. Without an explicit data root, unsafe default ancestors
-select `/var/lib/agent-sec/policy` for Policy storage only. Startup
-checks both locations before creating anything and rejects two existing databases
-or a directory selection that would bypass the other location's database.
-An explicit `AGENT_SEC_DATA_DIR` stays fixed without default discovery or fallback.
+with a root-managed Principal policy and the SQLite Repository. New Policy databases use
+`/var/lib/agent-sec/policy/policy-state.db`. The system unit provisions the
+Policy and SkillSec state directories with mode 0700. The daemon checks both
+database locations and continues to use a sole, safe legacy database at
+`/var/log/agent-sec/policy-state.db`. Unsafe legacy state or databases at
+both paths block startup. A nonempty `AGENT_SEC_DATA_DIR` selects only
+`$AGENT_SEC_DATA_DIR/policy-state.db`. After validating ancestors, the daemon
+repairs the selected directory's permissions to 0700 if it owns the directory.
 The data directory must be private (0700), with
 database and lock files restricted to 0600. Unrepairable permissions, incompatible
 schema and corruption fail startup; the daemon never deletes or rebuilds this state.
@@ -377,22 +482,19 @@ rejection path remain independent of PAP and its repository.
 
 ## PAP RPC contract
 
-The closed inventory has 12 methods: Policy create/update/get/list/delete; Scope
-create/get/list/delete/retry; Binding get/list. Scope update and Binding mutation
-methods return `unknown_method`. Scope requests no longer accept a revision.
-Success uses `{requestId,result}` and failure uses `{requestId,error}`. Results
-are `PreparedPolicy`, `PreparedScope`, `BindingView`, `{items,total}` lists, or
-`ScopeDeletion {scopeId,completed}` for deletion.
+The daemon exposes five Policy operations (create, update, get, list and delete)
+and two queries (get and list) each for Scopes and Bindings. Scope and Binding
+write methods return `unknown_method`. Success uses `{requestId,result}` and
+failure uses `{requestId,error}`.
 
 Exact inputs/results are frozen in `asc-daemon-protocol/tests/fixtures/pap-methods.json`.
-The stateful `pap-crud-e2e.json` fixture covers assignment admission, template
-changes, saved snapshots, queries and deletion. Rust CLI/UDS/bootstrap tests and
+The stateful `pap-crud-e2e.json` fixture covers Policy creation, updates, queries and deletion. Rust CLI/UDS/bootstrap tests and
 `tests/v2/e2e/test_policy_cli_e2e.py` exercise the public surface. Real procfs to
 PAP/runtime/Adapter component tests use a scripted Client.
 `tests/v2/e2e/test_policy_delivery_e2e.py` additionally runs real CLI and daemon
 processes through SQLite, discovery, the Adapter and the production Client to an
 HTTP mock at `127.0.0.1:7396`. It reuses the Binding/template and AgentSight wire
-fixtures, checks delivery of the Scope's saved revision after a template update,
+fixtures, checks automatic deployment of the published revision,
 then verifies remote deletion and local Scope/Binding cleanup. Run it in the root
 E2E environment with that port available; an existing token file is preserved,
 and only a token created by the test is removed. The existing
@@ -412,20 +514,188 @@ with SQLite storage. Policies retain a stable ID and only their current
 complete record. Changed content advances a never-reused revision; identical content
 is idempotent. Deletion retains the allocation head. Old revisions are not queryable.
 
-Scope creation receives `policyTemplates: [{policyId,policyRevision}]` and stores
-full server-resolved `policySnapshots`. The repository verifies all snapshots under
-the same transaction as Policy mutation. Concurrent update/deletion either follows successful
-admission or causes it to fail; it never substitutes a newer revision. Existing
-Scopes and future matching instances keep their saved snapshots after Policy changes.
-A Scope has no revision, and its selector/policies cannot be updated.
+The daemon derives Scopes from deployable Cedar statements using process or cgroup selectors. Each Scope stores the admitted Policy snapshots. Source Policy updates
+and withdrawals drive reconciliation.
 
-Name/path selectors continuously match processes; PID selection pins its first
-observed instance. Cgroup assignment is unsupported. Discovery submits complete
+Discovery submits complete
 known instance sets to PAP, which deduplicates and writes real Binding intents.
 Unreadable processes remain selected; only confirmed exit or mismatch retires them.
-Each Binding contains one Policy snapshot plus Scope provenance and a process
-identity, not a copy of all the Scope's policies. Boot ID, PID namespace, PID and
-start time remain fixed through retries; the Client rechecks them before target I/O.
+Each Binding contains one Policy snapshot, its Scope and its concrete subject.
+Process Bindings pin the boot ID, PID namespace, PID and start time through retries.
+
+### Cgroup file policies
+
+Use the ordinary Policy API or CLI with `seccore.system` revision 3.
+Only `file.read` and `file.write` accept an explicit `principal is SecCore::Cgroup` header. Each statement selects one target through positive
+equalities in `when`. The selector leaves the file policy body unchanged.
+The daemon derives a Scope and discovers instances asynchronously. Check the
+Binding for the intended revision and instance. Saving a Policy alone does
+not establish enforcement. See the [CLI examples](../../../docs/user-guide/en/agent-sec-core/policy-cli.md#cedar-policy-source).
+
+On a standalone host, use `principal has cgroupId && principal.cgroupId == "5690"`.
+Use the live non-root cgroup's canonical decimal ID as a string. Discovery
+requires the full memory v1 hierarchy at `/sys/fs/cgroup/memory` or a unified
+v2 hierarchy at `/sys/fs/cgroup`. The worker walks directories from the
+hierarchy root, verifies the kernel ID and depth and pins the boot and
+hierarchy. A complete scan finding no such object or a changed identity retires
+the selector. Remove the stale assignment before targeting a new object.
+The Host registration sends only boot ID, hierarchy, cgroup ID and root level.
+Sight b3175f5 accepts this wire shape but lacks a standalone Host provider.
+Host discovery and registration tests do not demonstrate Host enforcement.
+
+### Kubernetes whole-container file policies
+
+```cedar
+forbid(principal is SecCore::Cgroup,
+       action == SecCore::Action::"file.read", resource is SecCore::File)
+when { principal has kubernetes && principal.kubernetes.containerName == "agent"
+       && resource.path == "/workspace/secret" };
+```
+
+Inject `POD_UID`, `POD_NAME` and `POD_NAMESPACE` from the Downward API in
+osharness. Set `AGENT_CONTAINER_NAME` to the regular business container.
+`OSHARNESS_CONTAINER_NAME` defaults to `osharness`. A selector may also require
+`principal.kubernetes has podUid && principal.kubernetes.podUid == "<pod-uuid>"`.
+Both the name and any supplied UID must agree with deployment configuration.
+Keep the service account token and CA in the standard projection in osharness.
+Its Role needs `get` and `watch` on `pods` with `resourceNames` limited to
+the actual Pod name. The containers can use separate PID namespaces.
+
+Submit built-in and dynamic policies through `policy.templates.create` and
+use normal updates and deletions. The daemon no longer imports an image policy
+at startup. Reissue old bootstrap policies with an explicit principal before
+switching deployments. Keep the database private to this deployment.
+Without an explicit Pod UID predicate, a new configured Pod UID selects a new
+Scope. Multiple Policies for one container share discovery and keep independent
+Bindings. Sight b3175f5 admits one active Binding per registration. A second
+Binding reports `AGENTSIGHT_CGROUP_BINDING_CONFLICT` and can retry after
+the active one is removed.
+
+The default Kubernetes discovery path (`AGENT_SEC_POD_CGROUP_DIR` unset)
+requires the snapshot helper at runtime. For Linux x86-64 `osharness` images,
+build it from the repository root in the image builder.
+
+```sh
+make -C src/agent-sec-core stage-kubernetes-cgroup-probe BUILD_DIR=/out
+```
+
+The builder needs a C compiler, Clang with the BPF target, libbpf development
+files, pkg-config and `src/agentsight/src/bpf/vmlinux_x86.h`. Copy the contents
+of `/out/v2/cgroup-probe/rootfs/` into the runtime image at `/` and include
+the matching libbpf shared library. The daemon starts the helper on demand.
+The default host build, RPM and raw packages omit the probe. Kubernetes
+deployments using the read-only cgroup v2 directory can also skip this step.
+
+Discovery with the probe requires kernel BTF, raw tracepoints and mmap-able
+BPF array maps. A separate legacy memory controller selects `v1_memory`.
+Otherwise the probe uses the task's unified cgroup (`v2_unified`), even when
+the memory controller points to an ancestor. The observer and target must
+be direct containerd children of the same Pod. The probe matches full
+container IDs or `cri-containerd-<id>.scope`
+under a corresponding Kubernetes Pod slice. Ambiguous, incomplete and
+over-capacity snapshots (more than 64 direct children) cannot admit a target.
+Load with `BPF` and `PERFMON`. On Lifsea with a low locked-memory limit, also
+grant `SYS_RESOURCE` to raise it. The helper drops its capabilities after attach.
+
+A running target can be discovered before Pod readiness. GET and watch wake the
+worker, and periodic reads retry incomplete kernel observations. In `policy get`,
+`automaticDiagnostics` reports `waitingForCgroup` while the target starts and
+`failed` with a reason on discovery errors. An inconclusive observation preserves
+the existing assignment and deployment for an unchanged policy. Query the Binding
+for the current container ID and policy revision. Only `READY` records an
+acknowledged deployment. AgentSight must interpret the cgroup ID in the same
+kernel hierarchy and enforce file rules in the workload's mount view. Verify
+BPF-LSM hook execution on the running kernel separately from discovery.
+
+The `agentsight-cgroup` route uses `AGENTSIGHT_ENFORCER_SOCKET` (default
+`/run/agentsight/enforcer.sock`). Keep the socket private to SecCore and the
+enforcer. Use a matching trusted client UID and an enforcer running as root
+or the daemon UID. This route needs no dashboard token or HTTP server.
+Build the AgentSight enforcer with `cgroup-file-guard` and choose one
+[registration mode](../../agentsight/docs/design/cgroup-file-protection-interface_zh.md)
+for the deployment.
+
+- Leave `AGENT_SEC_POD_CGROUP_DIR` unset to use the eBPF probe. SecCore calls
+  `register_observed_cgroup_target` with the kernel boot ID, hierarchy,
+  cgroup ID and absolute root level, plus `pod_uid` and the full `container_id`
+  under `additional_attributes.kubernetes`. The probe reads ID and depth together.
+  Registration and Binding receipts must echo the nested instance identity.
+  The generic `target_registration` flag alone cannot establish support.
+  A rejected command never selects another route.
+
+  AgentSight supports observed registration on `v1_memory` only, with
+  `pod<UUID>/<64-hex-container-ID>` siblings. It checks the target with its
+  own BPF probe and requires readable `/sys/kernel/security/lsm` and an actual
+  BPF-LSM `file_open` callback. Configure an owner-only `AGENTSIGHT_CGROUP_CONFIG`
+  file with `version: 1`, `trusted_uid` and `observed_kubernetes` containing
+  `pod_uid`, `view` (absolute workload root in the enforcer) and a positive
+  `file_view_generation`. Omit `targets` and `pin_directory`. Container turnover
+  within the same Pod and file view needs no edit to that file.
+  SecCore rejects a v2 snapshot when Sight advertises only v1.
+- Set `AGENT_SEC_POD_CGROUP_DIR` to a read-only cgroup v2 Pod or QoS directory
+  with its original basename to use `register_cgroup_target`. In the file
+  named by `AGENTSIGHT_CGROUP_CONFIG`, each `targets` entry must specify the
+  target identity (`target`), cgroup directory (`directory`) and trusted file
+  view (`view`).
+
+Both paths require a trusted workload file view at the enforcer. On container
+replacement, the Scope admits the verified new instance in the same transaction
+that schedules the old Binding for cleanup. Each Binding reconciles independently.
+If a backend reports a registration or Binding conflict, the next verified
+observation retries the affected Binding. Protection on the new instance remains
+unconfirmed until `READY`. After a missed watch or daemon restart the worker
+rechecks existing deployments only after verifying the current instance.
+
+Every deployment attempt, including replay, sends a complete registration.
+SecCore verifies the returned identity and uses that response's registration ID
+and file view generation for Apply. It never stores or reuses registration
+responses. A rejected first Apply can leave a registration without a Binding.
+After turnover, v5 Binding queries cannot recover that ID. SecCore reports
+`AGENTSIGHT_REGISTRATION_CONFLICT` if Sight still reserves the old root.
+Sight b3175f5 counts retired roots toward its eight-root lifetime limit.
+
+During a same-instance update, SecCore confirms the replacement before retiring
+earlier deployments by saved Binding UUID. Independently, recovery can retire
+a Binding after a recoverable Apply failure if all its deployments are older
+than the desired revision. Protection may lapse until the new installation is
+ready. Withdrawal checks every remaining deployment, including
+failed attempts and `UNKNOWN` entries that may never have reached Apply.
+On the v5 socket, a matching `get_binding` or `detach_cgroup_file_policy`
+returning `not_found` confirms absence for that UUID. Otherwise SecCore checks
+the target and policy and requires a matching detach receipt for the original
+registration, UUID and generation. Unconfirmed entries remain for retry.
+
+Registration release is separate. A `not_found` reply to `release_cgroup_target`
+confirms that the specified registration no longer exists. If the instance
+check or release fails, confirmed withdrawals stand. SecCore checks that the
+old instance has retired and no committed policy remains before releasing a
+registration found through the old Binding. A conflict alone cannot authorize release.
+Without a successor generation, v5 cannot rule out a delayed Apply arriving
+after an absence confirmation while the registration is still valid.
+
+SecCore preserves the version-1 file policy, registers the verified kernel
+identity, then uses the returned registration and current generation for a
+complete replacement. Sight b3175f5 supports one active Binding per registration. Put
+multiple targets in that policy. Protocol v5 carries `command.params.operation`
+without an inner version. Check `get_capabilities` on this socket for the
+target hierarchy, registration, file resolution, enforcement, descendant
+coverage and worker recovery. PID health has a separate capability set.
+
+| Requested protection | Required cgroup capabilities | Apply mode |
+|---|---|---|
+| Cedar read or ordinary write, exact file or same-mount tree | Corresponding `cgroup.read` or `cgroup.write`, plus `file_syscalls` in `cgroup.coverage_modes` | Explicit `coverage_mode=file_syscalls` for the whole revision |
+| Delete, including native JSON | `cgroup.delete` plus `exact_file_delete_protection` or `directory_tree_delete_protection` as applicable | Default `full` for deletion alone. Mixed policies also require the read/write checks above. |
+
+Missing capabilities reject the revision before registration. A matching
+`enforced` receipt must confirm the selected mode, `policy_committed` and
+`coverage_ready`. Check the current Binding after every change. In
+`file_syscalls` mode, `READY` covers ordinary file calls. Existing mappings,
+asynchronous I/O and previously authorized in-flight requests remain outside
+that guarantee. Audit and continuity across a full sidecar exit are separate.
+Before downgrading, withdraw these policies and confirm detachment while
+the client and enforcer still understand the stored coverage mode.
+Restore a consistent pre-upgrade database backup before starting a daemon
+that supports only schema version 3. It cannot open a version 4 database.
 
 ## Scope deletion and Binding lifecycle
 
@@ -438,12 +708,7 @@ Binding after confirmed cleanup also removes the Scope and its snapshots. A dele
 Scope with no Bindings is removed when discovery stops. Active Scopes remain when
 process exit leaves them without Bindings.
 
-`scope delete` returns `completed:false` while cleanup remains; `completed:true`
-means the Scope was removed. Repeating it does not reset retry budgets. Completed
-deletion succeeds even after restart; deleting an absent Scope also reports completion. Other Scopes
-and the source Policy are unaffected. `scope retry` resets only failed
-owned Bindings (`APPLY_FAILED`/`DELETE_FAILED`) to pending, preserving deployment
-responsibility. Queries remain successful even when status reports failure.
+The daemon retries recoverable deployment and cleanup failures. Scope and Binding queries remain available while cleanup is pending.
 
 Bindings start at internal `bindingRevision:1`. Scope/instance lifecycle drives
 `PENDING_APPLY` -> `APPLYING` -> `READY` and `PENDING_DELETE` -> `DELETING` -> removal.

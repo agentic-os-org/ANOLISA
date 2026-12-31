@@ -90,7 +90,11 @@ impl GatewayDaemon {
             return Err(GatewayDaemonError::Unauthorized);
         }
         let actor = actor_ref_for_uid(&self.coordinator.installation_id, peer_uid)?;
-        let request = match read_frame::<GatewayRequest>(&mut stream) {
+        let mut reader = AdmissionReader {
+            stream: &stream,
+            deadline: std::time::Instant::now() + CONNECTION_ADMISSION_QUANTUM,
+        };
+        let request = match read_frame::<GatewayRequest>(&mut reader) {
             Ok(request) => request,
             Err(error) => {
                 let response = error_response(None, &error);
@@ -131,10 +135,7 @@ impl GatewayDaemon {
 }
 
 #[cfg(test)]
-fn supported_daemon_runtime(
-    profile: GatewayCapabilityProfile,
-    runtime: &RuntimeSelector,
-) -> bool {
+fn supported_daemon_runtime(profile: GatewayCapabilityProfile, runtime: &RuntimeSelector) -> bool {
     runtime_matches_capability_profile(profile, runtime)
 }
 

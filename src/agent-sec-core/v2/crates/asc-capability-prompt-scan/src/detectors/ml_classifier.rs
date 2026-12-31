@@ -32,17 +32,23 @@ const DEFAULT_THREAT_CATEGORY: &str = "unsafe";
 ///
 /// Returns [`ScannerError::Config`] for a model name no backend claims, so a
 /// typo fails fast instead of silently disabling L2.
-fn build_classifier(model_name: &str) -> Result<Box<dyn Classifier>, ScannerError> {
+pub(crate) fn build_classifier(
+    model_name: &str,
+    base_url: Option<&str>,
+) -> Result<Box<dyn Classifier>, ScannerError> {
     if !is_supported_l2_model(model_name) {
         return Err(ScannerError::Config(format!(
             "Unsupported L2 model: {model_name:?}. Supported: {}",
             SUPPORTED_L2_MODELS.join(", ")
         )));
     }
+    let client = asc_model_client::create_client_with_base_url(base_url)?;
     if is_qwen3_guard_model(model_name) {
-        Ok(Box::new(Qwen3GuardClassifier::new(model_name)?))
+        let classifier = Qwen3GuardClassifier::with_client(model_name, client);
+        Ok(Box::new(classifier))
     } else {
-        Ok(Box::new(WardenGenClassifier::new(model_name)?))
+        let classifier = WardenGenClassifier::with_client(model_name, client);
+        Ok(Box::new(classifier))
     }
 }
 
@@ -59,7 +65,7 @@ impl MlClassifier {
     /// Returns [`ScannerError::Config`] for a model name no backend claims.
     pub fn new(model_name: &str) -> Result<Self, ScannerError> {
         Ok(MlClassifier {
-            classifier: build_classifier(model_name)?,
+            classifier: build_classifier(model_name, None)?,
         })
     }
 

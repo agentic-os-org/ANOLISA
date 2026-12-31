@@ -97,6 +97,36 @@ def file_patterns(spec: str, *, builddir: Path | None = None) -> dict[str, list[
     return inventories
 
 
+def anolisa_cli_binary() -> Path:
+    """Build the real anolisa CLI so installer tests exercise actual behavior.
+
+    The installer's repair path shells out to the CLI, so a stubbed binary
+    hides every systemctl call the CLI itself issues; only the real binary
+    can prove the repair enables nothing.
+    """
+    if shutil.which("cargo") is None:
+        raise unittest.SkipTest("cargo unavailable to build the anolisa CLI")
+    target = Path(os.environ.get("CARGO_TARGET_DIR") or (ROOT / "target"))
+    subprocess.run(
+        ["cargo", "build", "-p", "anolisa-cli", "--bin", "anolisa", "--locked"],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    binary = target / "debug" / "anolisa"
+    if not binary.exists():
+        raise unittest.SkipTest("anolisa CLI binary not produced by cargo build")
+    return binary
+
+
+def mount_namespace_command() -> list[str] | None:
+    """Return an unshare wrapper able to isolate system paths, if available."""
+    namespace = ["unshare", "-m"] if os.geteuid() == 0 else ["unshare", "-Ur", "-m"]
+    probe = subprocess.run([*namespace, "true"], capture_output=True)
+    return namespace if probe.returncode == 0 else None
+
+
 class ComponentContracts(unittest.TestCase):
     def test_registry_components_match_delivery_and_ownership_exclusion(self) -> None:
         sources = {
@@ -153,6 +183,35 @@ class ComponentContracts(unittest.TestCase):
                     )
 
     def test_prebuilt_archive_stage_has_executable_sibling_data(self) -> None:
+        script = (ROOT / "packaging/prebuilt/package.sh").read_text()
+        body = script.split('STAGE="$WORK/stage"\n', 1)[1].split("ARTIFACT=", 1)[0]
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            binaries = workspace / "binaries"
+            binaries.mkdir()
+            for name in ("anolisa", "anolisa-telemetry"):
+                binary = binaries / name
+                binary.write_text("#!/bin/sh\nexit 0\n")
+                binary.chmod(0o755)
+            stage = workspace / "stage"
+            env = {
+                **os.environ,
+                "STAGE": str(stage),
+                "OUTPUT_DIR": str(workspace / "output"),
+                "BIN_DIR": str(binaries),
+                "SOURCE_ROOT": str(ROOT),
+            }
+            run("bash", "-eu", "-c", body, env=env)
+            self.assertEqual(
+                {str(path.relative_to(stage)) for path in stage.rglob("*") if path.is_file()},
+                {"bin/anolisa", "bin/anolisa-telemetry"}
+                | {f"share/anolisa/components/{name}/component.toml" for name in COMPONENTS},
+            )
+            self.assertTrue(os.access(stage / "bin/anolisa", os.X_OK))
+
+    def test_prebuilt_archive_stage_allows_cli_only_bins(self) -> None:
+        # A bin dir without the telemetry worker stages a CLI-only tree:
+        # the worker is optional packaging input, not a staging requirement.
         script = (ROOT / "packaging/prebuilt/package.sh").read_text()
         body = script.split('STAGE="$WORK/stage"\n', 1)[1].split("ARTIFACT=", 1)[0]
         with tempfile.TemporaryDirectory() as temporary:
@@ -274,6 +333,556 @@ class ComponentContracts(unittest.TestCase):
                 'preflight_component_contract_owners "$FINAL_DATADIR" /usr/share/anolisa', installer
             )
 
+    def test_installer_worker_delivery_retirement_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            source = workspace / "source"
+            shutil.copytree(ROOT / "manifests", source / "manifests")
+            (source / "templates").mkdir()
+            binaries = source / "target/release"
+            binaries.mkdir(parents=True)
+            for name in ("anolisa", "anolisa-telemetry"):
+                (binaries / name).write_text(f"#!/bin/sh\n# {name}\nexit 0\n")
+                (binaries / name).chmod(0o755)
+            commands = workspace / "commands"
+            commands.mkdir()
+            (commands / "rpm").write_text("#!/bin/sh\nexit 1\n")
+            (commands / "rpm").chmod(0o755)
+            prefix = workspace / "prefix"
+            env = {
+                **os.environ,
+                "PATH": f"{commands}:{os.environ['PATH']}",
+                "ANOLISA_PREFIX": str(prefix),
+                "ANOLISA_INSTALL_MODE": "user",
+            }
+            installer = str(ROOT / "scripts/install-anolisa.sh")
+            run("bash", installer, "--from-local", str(source), env=env)
+            worker = prefix / "bin/anolisa-telemetry"
+            self.assertEqual(worker.read_bytes(), (binaries / worker.name).read_bytes())
+            self.assertEqual(worker.stat().st_mode & 0o777, 0o755)
+            original_worker = worker.read_bytes()
+            (binaries / worker.name).unlink()
+            run("bash", installer, "--from-local", str(source), "--dry-run", env=env)
+            self.assertEqual(worker.read_bytes(), original_worker)
+            run("bash", installer, "--from-local", str(source), env=env)
+            self.assertFalse(worker.exists(), "CLI-only install must retire a stale worker")
+
+            bundle = workspace / "manifests.tar.gz"
+            run("bash", str(ROOT / "scripts/package-manifests.sh"), str(bundle))
+            detached = workspace / "detached/install-anolisa.sh"
+            detached.parent.mkdir()
+            shutil.copyfile(installer, detached)
+            worker_payload = workspace / "worker"
+            worker_payload.write_bytes(original_worker)
+            cli_archive = workspace / "cli.tar.gz"
+            with tarfile.open(cli_archive, "w:gz") as archive:
+                archive.add(binaries / "anolisa", arcname="bin/anolisa")
+                archive.add(worker_payload, arcname="bin/anolisa-telemetry")
+            env.update({
+                "ANOLISA_BIN_URL": cli_archive.as_uri(),
+                "ANOLISA_BIN_SHA256": hashlib.sha256(cli_archive.read_bytes()).hexdigest(),
+                "ANOLISA_MANIFEST_BUNDLE_URL": bundle.as_uri(),
+                "ANOLISA_MANIFEST_BUNDLE_SHA256": hashlib.sha256(bundle.read_bytes()).hexdigest(),
+            })
+            run("bash", str(detached), "--strict", env=env)
+            self.assertEqual(worker.read_bytes(), original_worker)
+            env.update({
+                "ANOLISA_BIN_URL": (binaries / "anolisa").as_uri(),
+                "ANOLISA_BIN_SHA256": hashlib.sha256((binaries / "anolisa").read_bytes()).hexdigest(),
+                "ANOLISA_TELEMETRY_BIN_URL": worker_payload.as_uri(),
+                "ANOLISA_TELEMETRY_BIN_SHA256": "0" * 64,
+            })
+            old_cli = (prefix / "bin/anolisa").read_bytes()
+            with self.assertRaises(subprocess.CalledProcessError) as failure:
+                run("bash", str(detached), "--strict", env=env)
+            self.assertIn("telemetry worker sha256 mismatch", failure.exception.stderr)
+            self.assertEqual(worker.read_bytes(), original_worker)
+            self.assertEqual((prefix / "bin/anolisa").read_bytes(), old_cli)
+            env["ANOLISA_TELEMETRY_BIN_SHA256"] = hashlib.sha256(original_worker).hexdigest()
+            run("bash", str(detached), "--strict", env=env)
+            self.assertEqual(worker.read_bytes(), original_worker)
+            del env["ANOLISA_TELEMETRY_BIN_SHA256"]
+            with self.assertRaises(subprocess.CalledProcessError) as failure:
+                run("bash", str(detached), env=env)
+            self.assertIn("requires ANOLISA_TELEMETRY_BIN_SHA256", failure.exception.stderr)
+            del env["ANOLISA_TELEMETRY_BIN_URL"]
+            run("bash", str(detached), "--strict", env=env)
+            self.assertFalse(worker.exists())
+            # Promotion renames binaries through hidden mktemp siblings
+            # (.name.XXXXXX) in bin/; none may survive a completed run,
+            # including the worker-retirement path above.
+            self.assertEqual(
+                [p.name for p in (prefix / "bin").iterdir() if p.name.startswith(".")],
+                [],
+                "promotion left dot-file debris in bin/",
+            )
+
+            for unsafe in (False, True):
+                with tarfile.open(cli_archive, "w:gz") as archive:
+                    archive.add(binaries / "anolisa", arcname="bin/anolisa")
+                    if unsafe:
+                        link = tarfile.TarInfo("bin/anolisa-telemetry")
+                        link.type = tarfile.SYMTYPE
+                        link.linkname = "/etc/passwd"
+                        archive.addfile(link)
+                    else:
+                        archive.add(binaries / "anolisa", arcname="other/anolisa")
+                env["ANOLISA_BIN_URL"] = cli_archive.as_uri()
+                env["ANOLISA_BIN_SHA256"] = hashlib.sha256(cli_archive.read_bytes()).hexdigest()
+                with self.assertRaises(subprocess.CalledProcessError) as failure:
+                    run("bash", str(detached), "--strict", env=env)
+                # Assert the label, not just "unsafe": a hardcoded
+                # manifest-bundle message would misattribute a CLI archive
+                # failure to the manifest bundle URL.
+                self.assertIn(
+                    "CLI archive has unsafe entry types" if unsafe else "duplicate",
+                    failure.exception.stderr,
+                )
+                self.assertEqual((prefix / "bin/anolisa").read_bytes(), old_cli)
+
+    def test_installer_refresh_only_targets_its_active_service(self) -> None:
+        installer = (ROOT / "scripts/install-anolisa.sh").read_text()
+        body = installer.split("refresh_running_telemetry() {", 1)[1].split("\n}\n", 1)[0]
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            cli = workspace / "anolisa"
+            cli.write_text('#!/bin/sh\nprintf "%s\\n" "$*" > "$CALLS"\n')
+            cli.chmod(0o755)
+            calls = workspace / "calls"
+            script = '''
+warn() { printf '%s\\n' "$*" >&2; }
+id() { printf '0\\n'; }
+realpath_of() { printf '%s\\n' "$1"; }
+systemctl() {
+  if [ "$1" = is-active ]; then return "$ACTIVE_CODE"; fi
+  printf '{ path=%s ; argv[]=... }\\n' "$UNIT_PATH"
+}
+refresh_running_telemetry() {''' + body + "\n}\nrefresh_running_telemetry\n"
+            env = {
+                **os.environ,
+                "FINAL_BIN_DEST": str(cli),
+                "ANOLISA_INSTALL_MODE": "system",
+                "CALLS": str(calls),
+                "ACTIVE_CODE": "0",
+                "UNIT_PATH": str(cli),
+            }
+            run("bash", "-eu", "-c", script, env=env)
+            self.assertIn("telemetry enable", calls.read_text())
+            calls.unlink()
+            for updates in ({"ACTIVE_CODE": "3"}, {"UNIT_PATH": "/other/anolisa"}, {"ANOLISA_INSTALL_MODE": "user"}):
+                run("bash", "-eu", "-c", script, env={**env, **updates})
+                self.assertFalse(calls.exists())
+
+    def test_installer_repair_branch_is_write_only_by_construction(self) -> None:
+        # Binary-free floor for environments without cargo or mount
+        # namespaces: the stopped-service branch must rewrite the unit through
+        # the write-only form and may not enable, start, or restart anything.
+        installer = (ROOT / "scripts/install-anolisa.sh").read_text()
+        body = installer.split("refresh_running_telemetry() {", 1)[1].split("\n}\n", 1)[0]
+        stopped = body.split("Service stopped or failed", 1)[1]
+        self.assertIn("telemetry prepare --no-enable", stopped)
+        self.assertIn("systemctl daemon-reload", stopped)
+        for forbidden in (
+            "systemctl enable",
+            "systemctl start",
+            "systemctl restart",
+            "--install-mode system telemetry enable",
+        ):
+            self.assertNotIn(forbidden, stopped)
+
+    def test_installer_retargets_a_dangling_worker_unit_when_inactive(self) -> None:
+        # A CLI-only upgrade retires the sibling worker while the service is
+        # stopped: the unit's ExecStart is repointed at the CLI through the
+        # write-only repair (`prepare --no-enable` + daemon-reload) instead of
+        # being left naming a deleted binary. The repair must never enable
+        # the unit, so the real CLI drives the test — a stubbed binary would
+        # hide the systemctl calls the CLI itself issues.
+        namespace = mount_namespace_command()
+        if namespace is None:
+            self.skipTest("mount namespace isolation unavailable")
+        real_cli = anolisa_cli_binary()
+        installer = (ROOT / "scripts/install-anolisa.sh").read_text()
+        body = installer.split("refresh_running_telemetry() {", 1)[1].split("\n}\n", 1)[0]
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            # The CLI runs from its own copy without a sibling worker, exactly
+            # like a CLI-only upgrade that retired the worker.
+            real = workspace / "bin" / "anolisa"
+            real.parent.mkdir()
+            shutil.copy2(real_cli, real)
+            real.chmod(0o755)
+            # The wrapper records the installer's invocation, then hands the
+            # arguments to the real CLI; after the exec the CLI's current_exe
+            # resolves to the copied binary.
+            wrapper = workspace / "final-bin"
+            wrapper.write_text(
+                '#!/bin/sh\nprintf "%s\\n" "$*" > "$CALLS"\nexec "$REAL_CLI" "$@"\n'
+            )
+            wrapper.chmod(0o755)
+            worker = workspace / "anolisa-telemetry"
+            calls = workspace / "calls"
+            systemctl_calls = workspace / "systemctl-calls"
+            unit_out = workspace / "unit-out"
+            fake_bin = workspace / "fake-bin"
+            fake_bin.mkdir()
+            # Every systemctl invocation is recorded, from the installer body
+            # and from the real CLI alike, so an enable cannot pass unnoticed.
+            fake_systemctl = fake_bin / "systemctl"
+            fake_systemctl.write_text(
+                '#!/bin/sh\n'
+                'printf "%s\\n" "$*" >> "$SYSTEMCTL_CALLS"\n'
+                'case "$1" in\n'
+                '  is-active) exit "$ACTIVE_CODE";;\n'
+                '  show) printf "{ path=%s ; argv[]=... }\\n" "$UNIT_PATH";;\n'
+                'esac\n'
+                'exit 0\n'
+            )
+            fake_systemctl.chmod(0o755)
+            script = (
+                '# tmpfs over every path a prepare form can touch, so the real '
+                'CLI writes nowhere the host cares about.\n'
+                'for d in /etc/anolisa /var/log/anolisa /var/lib/anolisa '
+                '/usr/local/lib/systemd/system /etc/logrotate.d; do\n'
+                '  mkdir -p "$d" 2>/dev/null || true\n'
+                '  mount -t tmpfs tmpfs "$d" || exit 77\n'
+                'done\n'
+                'export PATH="' + str(fake_bin) + ':$PATH"\n'
+                'warn() { printf \'%s\\n\' "$*" >&2; }\n'
+                'realpath_of() { printf \'%s\\n\' "$1"; }\n'
+                'refresh_running_telemetry() {'
+                + body
+                + "\n}\n"
+                  "refresh_running_telemetry\n"
+                  "cat /usr/local/lib/systemd/system/anolisa-telemetry.service "
+                  "> \"$UNIT_OUT\" 2>/dev/null || true\n"
+            )
+            env = {
+                **os.environ,
+                "FINAL_BIN_DEST": str(wrapper),
+                "REAL_CLI": str(real),
+                "ANOLISA_INSTALL_MODE": "system",
+                "CALLS": str(calls),
+                "SYSTEMCTL_CALLS": str(systemctl_calls),
+                "UNIT_OUT": str(unit_out),
+                "ACTIVE_CODE": "3",
+                "UNIT_PATH": str(worker),
+            }
+            result = subprocess.run(
+                [*namespace, "bash", "-eu", "-c", script],
+                text=True,
+                capture_output=True,
+                env=env,
+            )
+            if result.returncode == 77:
+                self.skipTest("system paths not mountable in this environment")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                calls.read_text(),
+                "--install-mode system telemetry prepare --no-enable\n",
+            )
+            # The full sequence across the repair: an activity probe, an
+            # ownership probe, and the manager reload — no enable, no start,
+            # no restart, from either the installer or the real CLI.
+            self.assertEqual(
+                systemctl_calls.read_text().splitlines(),
+                [
+                    "is-active --quiet anolisa-telemetry.service",
+                    "show anolisa-telemetry.service --property=ExecStart --value",
+                    "daemon-reload",
+                ],
+            )
+            # The rewritten unit routes the resident verbs through the CLI's
+            # hidden telemetry subcommand, since the worker is gone.
+            self.assertIn(f'ExecStart="{real}" telemetry upload --loop', unit_out.read_text())
+            # The unit names the CLI rather than the retired worker, the
+            # install is user-mode, or the worker is still present (a normal
+            # stopped dual-binary install): nothing to repair, and the real
+            # CLI is never invoked.
+            for updates in (
+                {"UNIT_PATH": str(wrapper)},
+                {"ANOLISA_INSTALL_MODE": "user"},
+            ):
+                calls.unlink(missing_ok=True)
+                systemctl_calls.unlink(missing_ok=True)
+                result = subprocess.run(
+                    [*namespace, "bash", "-eu", "-c", script],
+                    text=True,
+                    capture_output=True,
+                    env={**env, **updates},
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse(calls.exists())
+                self.assertNotIn(
+                    "daemon-reload",
+                    systemctl_calls.read_text() if systemctl_calls.exists() else "",
+                )
+            systemctl_calls.unlink(missing_ok=True)
+            worker.write_text("#!/bin/sh\n")
+            result = subprocess.run(
+                [*namespace, "bash", "-eu", "-c", script],
+                text=True,
+                capture_output=True,
+                env=env,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(calls.exists())
+            self.assertNotIn(
+                "daemon-reload",
+                systemctl_calls.read_text() if systemctl_calls.exists() else "",
+            )
+
+    def test_installer_repairs_a_stopped_unit_before_retiring_the_worker_by_construction(self) -> None:
+        # Binary-free floor: a CLI-only promotion must repoint a stopped
+        # service's unit with the outgoing CLI before the worker is retired,
+        # through the write-only form only.
+        installer = (ROOT / "scripts/install-anolisa.sh").read_text()
+        self.assertIn("retire_worker_unit_reference() {", installer)
+        retire = installer.split("retire_worker_unit_reference() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("telemetry prepare --no-enable", retire)
+        self.assertIn("systemctl daemon-reload", retire)
+        for forbidden in (
+            "systemctl enable",
+            "systemctl start",
+            "systemctl restart",
+            "--install-mode system telemetry enable",
+        ):
+            self.assertNotIn(forbidden, retire)
+        # The repair runs inside promotion, before any staged binary replaces
+        # the installed CLI: it is the outgoing CLI that must be asked.
+        promote = installer.split("promote_to_prefix() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertLess(
+            promote.index("retire_worker_unit_reference\n"),
+            promote.index("for entry in bin share"),
+        )
+        # A failed repair puts the worker back; the retirement branch must
+        # then leave it in place instead of recreating the dangling unit.
+        self.assertIn('[ -n "$KEEP_INSTALLED_WORKER" ]', promote)
+
+    def test_installer_promotion_honours_the_keep_worker_flag(self) -> None:
+        # Drives the bin/ branch of promote_to_prefix itself, not a helper: a
+        # failed pre-promotion repair puts the worker back and sets
+        # KEEP_INSTALLED_WORKER, and the branch must then leave it installed
+        # instead of moving it into the staging tree that cleanup deletes.
+        installer = (ROOT / "scripts/install-anolisa.sh").read_text()
+        promote = installer.split("promote_to_prefix() {", 1)[1].split("\n}\n", 1)[0]
+        # The bin/ branch of the chmod/retirement section (the last of the
+        # two `entry = bin` tests) ends at the `else` introducing share/.
+        branch_start = promote.rindex('if [ "$entry" = "bin" ]; then\n')
+        branch_end = promote.rfind("else", 0, promote.index("# Component resources can share"))
+        branch = promote[branch_start:branch_end]
+        script = (
+            "warn() { printf '%s\\n' \"$*\" >&2; }\n"
+            "err() { printf '%s\\n' \"$*\" >&2; return 1; }\n"
+            "promote_bin_branch() {\n"
+            "entry=bin\n"
+            + branch
+            + "\nfi\n}\n"
+            "promote_bin_branch\n"
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            staging = workspace / "staging"
+            (staging / "bin").mkdir(parents=True)
+            bin_dir = workspace / "prefix/bin"
+            bin_dir.mkdir(parents=True)
+            (bin_dir / "anolisa").write_text("#!/bin/sh\n")
+            worker = bin_dir / "anolisa-telemetry"
+            env = {
+                **os.environ,
+                "FINAL_BIN_DIR": str(bin_dir),
+                "FINAL_BIN_DEST": str(bin_dir / "anolisa"),
+                "BIN_DIR": str(staging / "bin"),
+                "STAGING_ROOT": str(staging),
+            }
+            worker.write_text("#!/bin/sh\n")
+            result = subprocess.run(
+                ["bash", "-eu", "-c", script],
+                text=True,
+                capture_output=True,
+                env={**env, "KEEP_INSTALLED_WORKER": "1"},
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(worker.exists(), "keep flag did not stop the retirement move")
+            self.assertFalse((staging / ".old-telemetry").exists())
+
+            result = subprocess.run(
+                ["bash", "-eu", "-c", script],
+                text=True,
+                capture_output=True,
+                env={**env, "KEEP_INSTALLED_WORKER": ""},
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(worker.exists())
+            self.assertEqual((staging / ".old-telemetry").read_text(), "#!/bin/sh\n")
+
+            worker.mkdir()
+            result = subprocess.run(
+                ["bash", "-eu", "-c", script],
+                text=True,
+                capture_output=True,
+                env={**env, "KEEP_INSTALLED_WORKER": ""},
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertTrue(worker.is_dir())
+
+    def test_installer_repoints_a_stopped_unit_before_retiring_the_worker(self) -> None:
+        # Rollback: a CLI-only payload replaces a PR-era CLI (which wrote a
+        # worker unit) with a build that rejects `--no-enable`. The unit is
+        # repointed by the OUTGOING CLI before the worker leaves bin/, so the
+        # post-install repair never needs the replacement's flags. When the
+        # repair fails the worker is restored instead of left dangling.
+        namespace = mount_namespace_command()
+        if namespace is None:
+            self.skipTest("mount namespace isolation unavailable")
+        real_cli = anolisa_cli_binary()
+        installer = (ROOT / "scripts/install-anolisa.sh").read_text()
+        retire_body = installer.split("retire_worker_unit_reference() {", 1)[1].split("\n}\n", 1)[0]
+        refresh_body = installer.split("refresh_running_telemetry() {", 1)[1].split("\n}\n", 1)[0]
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            # The installed layout before promotion: a PR-era CLI with its
+            # sibling worker, which the unit's ExecStart names.
+            bin_dir = workspace / "bin"
+            bin_dir.mkdir()
+            real = bin_dir / "anolisa"
+            shutil.copy2(real_cli, real)
+            real.chmod(0o755)
+            worker = bin_dir / "anolisa-telemetry"
+            worker.write_text("#!/bin/sh\nexit 0\n")
+            worker.chmod(0o755)
+            staging = workspace / "staging"
+            (staging / "bin").mkdir(parents=True)
+            # The outgoing CLI wrapper records the installer's invocation
+            # and then hands over to the real PR-era CLI copy in bin/. It sits
+            # in bin/ too: the worker path is derived from the CLI's directory.
+            wrapper = bin_dir / "outgoing-cli"
+            wrapper.write_text(
+                '#!/bin/sh\nprintf "%s\\n" "$*" > "$CALLS"\nexec "$REAL_CLI" "$@"\n'
+            )
+            wrapper.chmod(0o755)
+            # A pre-PR replacement build: rejects the write-only flag.
+            rollback_cli = workspace / "rollback-cli"
+            rollback_cli.write_text(
+                '#!/bin/sh\nprintf "%s\\n" "$*" >> "$ROLLBACK_CALLS"\n'
+                'echo "unexpected argument \'--no-enable\' found" >&2\nexit 2\n'
+            )
+            rollback_cli.chmod(0o755)
+            calls = workspace / "calls"
+            systemctl_calls = workspace / "systemctl-calls"
+            unit_out = workspace / "unit-out"
+            keep_out = workspace / "keep-out"
+            rollback_calls = workspace / "rollback-calls"
+            fake_bin = workspace / "fake-bin"
+            fake_bin.mkdir()
+            fake_systemctl = fake_bin / "systemctl"
+            fake_systemctl.write_text(
+                '#!/bin/sh\n'
+                'printf "%s\\n" "$*" >> "$SYSTEMCTL_CALLS"\n'
+                'case "$1" in\n'
+                '  is-active) exit "$ACTIVE_CODE";;\n'
+                '  show) printf "{ path=%s ; argv[]=... }\\n" "$UNIT_PATH";;\n'
+                'esac\n'
+                'exit 0\n'
+            )
+            fake_systemctl.chmod(0o755)
+            script = (
+                '# tmpfs over every path a prepare form can touch, so the real '
+                'CLI writes nowhere the host cares about.\n'
+                'for d in /etc/anolisa /var/log/anolisa /var/lib/anolisa '
+                '/usr/local/lib/systemd/system /etc/logrotate.d; do\n'
+                '  mkdir -p "$d" 2>/dev/null || true\n'
+                '  mount -t tmpfs tmpfs "$d" || exit 77\n'
+                'done\n'
+                'export PATH="' + str(fake_bin) + ':$PATH"\n'
+                'warn() { printf \'%s\\n\' "$*" >&2; }\n'
+                'realpath_of() { printf \'%s\\n\' "$1"; }\n'
+                'retire_worker_unit_reference() {' + retire_body + '\n}\n'
+                'refresh_running_telemetry() {' + refresh_body + '\n}\n'
+                'STAGING_ROOT="$STAGING" FINAL_BIN_DIR="$BIN_DIR" '
+                'KEEP_INSTALLED_WORKER=""\n'
+                'retire_worker_unit_reference\n'
+                'printf \'%s\' "$KEEP_INSTALLED_WORKER" > "$KEEP_OUT"\n'
+                'cat /usr/local/lib/systemd/system/anolisa-telemetry.service '
+                '> "$UNIT_OUT" 2>/dev/null || true\n'
+                # The post-install repair then runs against whatever CLI the
+                # promotion installed — here the flag-rejecting rollback build.
+                'FINAL_BIN_DEST="$ROLLBACK_CLI" refresh_running_telemetry\n'
+            )
+            env = {
+                **os.environ,
+                "STAGING": str(staging),
+                "BIN_DIR": str(bin_dir),
+                "FINAL_BIN_DEST": str(wrapper),
+                "REAL_CLI": str(real),
+                "ROLLBACK_CLI": str(rollback_cli),
+                "ANOLISA_INSTALL_MODE": "system",
+                "CALLS": str(calls),
+                "SYSTEMCTL_CALLS": str(systemctl_calls),
+                "UNIT_OUT": str(unit_out),
+                "KEEP_OUT": str(keep_out),
+                "ROLLBACK_CALLS": str(rollback_calls),
+                "ACTIVE_CODE": "3",
+                "UNIT_PATH": str(worker),
+            }
+            result = subprocess.run(
+                [*namespace, "bash", "-eu", "-c", script],
+                text=True,
+                capture_output=True,
+                env=env,
+            )
+            if result.returncode == 77:
+                self.skipTest("system paths not mountable in this environment")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            # The outgoing CLI performed the write-only repair; the worker is
+            # retired and the unit routes through the CLI's hidden subcommand.
+            self.assertEqual(
+                calls.read_text(),
+                "--install-mode system telemetry prepare --no-enable\n",
+            )
+            self.assertFalse(worker.exists())
+            self.assertTrue((staging / ".old-telemetry").exists())
+            self.assertEqual(keep_out.read_text(), "")
+            self.assertEqual(
+                systemctl_calls.read_text().splitlines(),
+                [
+                    "is-active --quiet anolisa-telemetry.service",
+                    "show anolisa-telemetry.service --property=ExecStart --value",
+                    "daemon-reload",
+                    "is-active --quiet anolisa-telemetry.service",
+                    "show anolisa-telemetry.service --property=ExecStart --value",
+                ],
+            )
+            self.assertIn(f'ExecStart="{real}" telemetry upload --loop', unit_out.read_text())
+            # The rollback build is never asked for a flag it does not have.
+            self.assertFalse(rollback_calls.exists())
+
+            # Repair failure: the outgoing CLI rejects the flag, so the worker
+            # goes back and promotion keeps it instead of leaving a dangling
+            # unit; the manager is not reloaded onto a stale reference.
+            worker.write_text("#!/bin/sh\nexit 0\n")
+            worker.chmod(0o755)
+            (staging / ".old-telemetry").unlink()
+            calls.unlink()
+            systemctl_calls.unlink()
+            failing_cli = bin_dir / "failing-cli"
+            failing_cli.write_text(
+                '#!/bin/sh\nprintf "%s\\n" "$*" > "$CALLS"\n'
+                'echo "unexpected argument \'--no-enable\' found" >&2\nexit 2\n'
+            )
+            failing_cli.chmod(0o755)
+            result = subprocess.run(
+                [*namespace, "bash", "-eu", "-c", script],
+                text=True,
+                capture_output=True,
+                env={**env, "FINAL_BIN_DEST": str(failing_cli), "CALLS": str(calls)},
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(worker.exists(), "failed repair must restore the worker")
+            self.assertFalse((staging / ".old-telemetry").exists())
+            self.assertEqual(keep_out.read_text(), "1")
+            self.assertIn("kept because its unit could not be repointed", result.stderr)
+            self.assertNotIn("daemon-reload", systemctl_calls.read_text())
+
     def test_contracts_keep_complete_layout_and_current_adapter_roles(self) -> None:
         for component in COMPONENTS:
             with self.subTest(component=component):
@@ -357,6 +966,8 @@ class ComponentContracts(unittest.TestCase):
             (source / "target/release").mkdir(parents=True)
             binary = source / "target/release/anolisa"
             binary.write_text("#!/bin/sh\nexit 0\n")
+            worker = source / "target/release/anolisa-telemetry"
+            worker.write_text("#!/bin/sh\nexit 0\n")
             body = spec.split("%install\n", 1)[1].split("\n%files", 1)[0]
             for macro, value in {
                 "buildroot": str(buildroot),
@@ -372,7 +983,11 @@ class ComponentContracts(unittest.TestCase):
             expected = {
                 f"usr/share/anolisa/components/{name}/component.toml" for name in COMPONENTS
             }
-            self.assertEqual(files, expected | {"usr/bin/anolisa", "etc/anolisa/repo.toml"})
+            self.assertEqual(
+                files,
+                expected
+                | {"usr/bin/anolisa", "usr/bin/anolisa-telemetry", "etc/anolisa/repo.toml"},
+            )
             for name in COMPONENTS:
                 self.assertEqual(
                     (
@@ -392,7 +1007,13 @@ class ComponentContracts(unittest.TestCase):
             binary.write_text("#!/bin/sh\nexit 0\n")
             binary.chmod(0o755)
             local = workspace / "local"
-            env = {**os.environ, "ANOLISA_PREFIX": str(local)}
+            commands = workspace / "commands"
+            commands.mkdir()
+            (commands / "rpm").write_text("#!/bin/sh\nexit 1\n")
+            (commands / "rpm").chmod(0o755)
+            env = {**os.environ, "ANOLISA_PREFIX": str(local),
+                   "ANOLISA_INSTALL_MODE": "user",
+                   "PATH": f"{commands}:{os.environ['PATH']}"}
             run(
                 "bash",
                 str(ROOT / "scripts/install-anolisa.sh"),

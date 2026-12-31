@@ -97,6 +97,17 @@ class SecurityEvidenceTests(unittest.TestCase):
             with self.subTest(mode=mode), self.assertRaises(AssertionError):
                 NATIVE.verify_outcome(report)
 
+    def test_qwenpaw_changed_input_observes_rejection_and_both_scan_verdicts(self):
+        report = self.evidence("allow")
+        report.update(agent="qwenpaw", case="shell_changed_after_check",
+                      tools=["execute_shell_command"], marker_exists=False, rule_hits=1)
+        for verdicts in (["warn", "pass"], ["pass", "warn"]):
+            report["sec_verdicts"] = verdicts
+            NATIVE.verify_outcome(report)
+        for override in ({"after": 0}, {"rule_hits": 0}, {"sec_verdicts": ["pass", "pass"]}):
+            with self.assertRaises(AssertionError):
+                NATIVE.verify_outcome({**report, **override})
+
     def test_qwenpaw_blocked_calls_require_native_after(self):
         for mode in NATIVE.CASES:
             report = self.evidence(mode)
@@ -108,6 +119,22 @@ class SecurityEvidenceTests(unittest.TestCase):
 
 
 class SecurityInventoryTests(GateFixture):
+    def test_qoder_rewrite_uses_case_files_without_inherited_variables(self) -> None:
+        hook = self.root / "native_rewrite.py"
+        hook.write_bytes((FIXTURE / hook.name).read_bytes())
+        hook.chmod(0o700)
+        command = "echo 'changed input'"
+        (self.root / "rewrite-command.txt").write_text(command)
+        payload = {"tool_use_id": "call-1", "tool_input": {"command": "echo original", "timeout": 5}}
+        result = subprocess.run(
+            [hook], input=json.dumps(payload), text=True, capture_output=True,
+            env={"PATH": os.defpath}, check=True, timeout=5,
+        )
+        self.assertEqual(json.loads(result.stdout)["hookSpecificOutput"], {
+            "hookEventName": "PreToolUse", "updatedInput": {"command": command, "timeout": 5},
+        })
+        self.assertEqual(json.loads((self.root / "rewrite.jsonl").read_text()), {"tool_use_id": "call-1"})
+
     def test_socket_lookup_survives_container_ownership_handoff(self) -> None:
         for mask in (0o077, 0o027):
             with self.subTest(umask=oct(mask)):
@@ -369,7 +396,7 @@ class SecurityInventoryTests(GateFixture):
 
     def test_qoder_download_requires_reviewed_version_and_checksum(self):
         pins = load(AW)["agents"]["qoder"]
-        for key in ("qoder_cli", "qoder_reload_cli"):
+        for key in ("qoder_cli", "qoder_reload_cli", "qoder_compact_cli"):
             pin = pins[key]
             validate_pin(pin)
             for malformed in ([], {**pin, "downloads": {"x86_64": [], "aarch64": {}}}):

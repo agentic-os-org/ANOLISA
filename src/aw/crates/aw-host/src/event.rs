@@ -1,18 +1,33 @@
 //! One shared event budget and once-only step claims; scheduling belongs to the Adapter.
 
 use crate::{
-    check, identifier, positive, Error, Exchange, Failure, FailureAction, Host, Invocation, Method,
-    StepOutput,
+    check, decision::step_configuration, identifier, positive, BindingContext, Error, Exchange,
+    Failure, FailureAction, Host, Invocation, Method, ObligationUpdate, StepOutput, StepTrace,
 };
 use aw_core::admission::{AdmittedStep, StepExecution};
-use aw_provider::{Reply, MAX_DEPTH, MAX_MESSAGE_BYTES, VERSION};
+use aw_provider::{
+    EventGate, GateKind, IdentityContext, MutationSlot, Reply, MAX_DEPTH, MAX_MESSAGE_BYTES,
+    VERSION,
+};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
-    sync::{atomic::AtomicBool, Mutex},
+    sync::{atomic::AtomicBool, Mutex, OnceLock},
     time::{Duration, Instant},
 };
+
+mod budget;
+mod identity;
+mod result;
+pub use result::ResultState;
+
+type ResultProjection = fn(&mut Value) -> Result<(), aw_provider::Error>;
+
+struct BoundContext<'a> {
+    identity: BindingContext,
+    active: &'a (dyn Fn() -> bool + Sync),
+}
 
 /// A local event tied to one prepared Host and one absolute deadline.
 ///
@@ -20,15 +35,23 @@ use std::{
 /// semantics. Every step may be claimed once; failed attempts are not retried.
 /// The caller must collect all required results before admitting a native submission or dispatching a tool.
 pub struct Event<'a> {
-    host: &'a Host,
+    pub(super) host: &'a Host,
+    binding: Option<BoundContext<'a>>,
+    identity: Option<IdentityContext>,
+    process: Option<&'a (dyn Fn() -> Option<aw_provider::LinuxProcess> + Sync)>,
+    pub(super) obligation_audit: Option<&'a (dyn Fn(ObligationUpdate<'_>) -> bool + Sync)>,
     value: Value,
     native_input: Option<Vec<u8>>,
-    name: String,
-    id: String,
+    incomplete_result: bool,
+    results: result::Chain,
+    pub(super) gate: EventGate,
+    pub(super) id: String,
     deadline: Instant,
-    cancelled: &'a AtomicBool,
+    approval_wait_ns: std::sync::atomic::AtomicU64,
+    pub(super) cancelled: &'a AtomicBool,
     claimed: Mutex<BTreeSet<String>>,
     callback: Mutex<Option<(Value, Vec<u8>)>>,
+    validated: OnceLock<()>,
 }
 
 impl Host {
@@ -91,13 +114,13 @@ impl Host {
         }
         let name = value["name"]
             .as_str()
-            .ok_or(Error::Invalid("missing event name"))?
-            .to_owned();
+            .ok_or(Error::Invalid("missing event name"))?;
         let spec = &self.configuration().as_value()["spec"];
-        let configured = &spec["events"][&name];
-        if configured["enabled"] != true
-            || !matches!(name.as_str(), "input.submit" | "tool.before" | "tool.after")
-        {
+        let configured = &spec["events"][name];
+        let Some(gate) = EventGate::for_event(name) else {
+            return Err(Error::Invalid("event was not enabled and admitted"));
+        };
+        if configured["enabled"] != true {
             return Err(Error::Invalid("event was not enabled and admitted"));
         }
         if native_input.is_none()
@@ -136,19 +159,148 @@ impl Host {
         check(deadline, cancelled)?;
         Ok(Event {
             host: self,
+            binding: None,
+            identity: None,
+            process: None,
+            obligation_audit: None,
             value,
             native_input,
-            name,
+            incomplete_result: false,
+            results: result::Chain::default(),
+            gate,
             id: identifier()?,
             deadline,
+            approval_wait_ns: Default::default(),
             cancelled,
             claimed: Mutex::new(BTreeSet::new()),
             callback: Mutex::new(None),
+            validated: OnceLock::new(),
         })
     }
 }
 
-impl Event<'_> {
+impl<'a> Event<'a> {
+    /// Attaches authority from the runtime that admitted the event and its owner.
+    ///
+    /// Local embedders must authenticate session, instance and task ownership
+    /// before minting the context. The authority callback rechecks that
+    /// admission before each action and before an enforcing decision returns.
+    /// Native payloads never populate this field.
+    ///
+    /// # Errors
+    /// Rejects a context for another instance and a repeated bind attempt.
+    pub fn with_binding(
+        mut self,
+        binding: BindingContext,
+        active: &'a (dyn Fn() -> bool + Sync),
+    ) -> Result<Self, Error> {
+        if self.binding.is_some() || self.value["agent"]["instance_id"] != binding.instance_id {
+            return Err(Error::Invalid("authoritative binding does not match event"));
+        }
+        self.binding = Some(BoundContext {
+            identity: binding,
+            active,
+        });
+        Ok(self)
+    }
+
+    /// Mark a partial native result so only selected replacement checks fail.
+    pub fn with_incomplete_result(mut self, incomplete: bool) -> Self {
+        self.incomplete_result = incomplete;
+        self
+    }
+
+    /// Attach the durable action journal owned by the caller.
+    ///
+    /// A true result acknowledges a completed persistent write. The Host
+    /// refuses to start an obligation until its pending record is acknowledged.
+    pub fn with_obligation_audit(
+        mut self,
+        audit: &'a (dyn Fn(ObligationUpdate<'_>) -> bool + Sync),
+    ) -> Self {
+        self.obligation_audit = Some(audit);
+        self
+    }
+
+    /// Adopt an admitted first-step input before any policy or native Hook runs.
+    ///
+    /// The Adapter supplies native bytes with the same identity and revised arguments.
+    /// Claims and the event deadline are retained; the input can change only once.
+    ///
+    /// # Errors
+    /// Rejects out-of-order claims, unsupported events, invalid bounds or replay.
+    pub fn input_view(&self, input: Value, native_input: Vec<u8>) -> Result<(), Error> {
+        let raw = self.value["tool"]
+            .get("raw_input_json")
+            .map(|_| input.to_string());
+        self.input_view_json(input, native_input, raw.as_deref())
+    }
+
+    /// Installs a checked rewrite with its exact Provider argument text.
+    ///
+    /// # Errors
+    /// Rejects mismatched text and invalid or repeated rewrite claims.
+    pub fn input_view_json(
+        &self,
+        input: Value,
+        native_input: Vec<u8>,
+        raw: Option<&str>,
+    ) -> Result<(), Error> {
+        let callbacks = self.callback_steps();
+        let claimed = self
+            .claimed
+            .lock()
+            .map_err(|_| Error::Invalid("step claim poisoned"))?;
+        let replaces_input = |step: &&AdmittedStep| {
+            claimed.contains(&step.step_id) && step.execution.replaces_input()
+        };
+        let initial = claimed.len() == 1 && callbacks.first().is_some_and(replaces_input);
+        let terminal = callbacks.last().is_some_and(replaces_input)
+            && callbacks.iter().all(|step| claimed.contains(&step.step_id));
+        if self.gate.mutation_slot() != Some(MutationSlot::PreToolInput)
+            || self.native_input.is_none()
+            || !(initial || terminal)
+            || self.value["tool"]["input"]
+                .as_object()
+                .zip(input.as_object())
+                .is_none_or(|(original, candidate)| {
+                    original.keys().any(|key| !candidate.contains_key(key))
+                })
+        {
+            return Err(Error::Invalid(
+                "invalid input replacement claim or arguments",
+            ));
+        }
+        let mut callback = self
+            .callback
+            .lock()
+            .map_err(|_| Error::Invalid("callback view poisoned"))?;
+        if callback.is_some() {
+            return Err(Error::Invalid("input was already replaced"));
+        }
+        let mut value = self.value.clone();
+        if let Some(text) = raw {
+            if serde_json::from_str::<Value>(text).ok().as_ref() != Some(&input) {
+                return Err(Error::Invalid("invalid revised input snapshot"));
+            }
+            value["tool"]["raw_input_json"] = Value::String(text.into());
+        }
+        value["tool"]["input"] = input;
+        value["native"] = serde_json::from_slice(&native_input)
+            .map_err(|_| Error::Invalid("invalid revised native input"))?;
+        let candidate =
+            self.host
+                .hook_event(value, native_input, self.deadline(), self.cancelled)?;
+        self.host.protocol.validate_event(&candidate.value)?;
+        *callback = Some((
+            candidate.value,
+            candidate
+                .native_input
+                .ok_or(Error::Invalid("missing revised native input"))?,
+        ));
+        Ok(())
+    }
+
     /// Select a later native completion view without renewing claims or budget.
     ///
     /// The Adapter must bind both views to the same original result. Only native
@@ -158,14 +310,16 @@ impl Event<'_> {
     /// Rejects non-native/after events, changed identity or input, invalid bounds,
     /// an expired budget or a poisoned callback lock.
     pub fn completion_view(&self, value: Value, input: Vec<u8>) -> Result<(), Error> {
-        if self.name != "tool.after" || self.native_input.is_none() {
+        if self.gate.mutation_slot() != Some(MutationSlot::PostToolResult)
+            || self.native_input.is_none()
+        {
             return Err(Error::Invalid(
                 "completion view requires a native after event",
             ));
         }
         let candidate = self
             .host
-            .hook_event(value, input, self.deadline, self.cancelled)?;
+            .hook_event(value, input, self.deadline(), self.cancelled)?;
         let mut bound = candidate.value.clone();
         bound["native"] = self.value["native"].clone();
         for field in ["result", "result_projection"] {
@@ -192,6 +346,17 @@ impl Event<'_> {
         Ok(())
     }
 
+    pub(super) fn check_binding(&self) -> Result<(), Failure> {
+        let binding = self
+            .binding
+            .as_ref()
+            .ok_or(Failure::Decision("authoritative_binding_unavailable"))?;
+        if !(binding.active)() {
+            return Err(Failure::Decision("authoritative_binding_expired"));
+        }
+        Ok(())
+    }
+
     /// Process-local correlation ID shared by all attempts within this event.
     pub fn id(&self) -> &str {
         &self.id
@@ -200,14 +365,32 @@ impl Event<'_> {
     /// Absolute event deadline shared by serial and parallel calls.
     pub fn deadline(&self) -> Instant {
         self.deadline
+            + Duration::from_nanos(
+                self.approval_wait_ns
+                    .load(std::sync::atomic::Ordering::Acquire),
+            )
+    }
+
+    /// Exclude a completed human approval wait from the retained evaluation budget.
+    pub fn resume_after_approval(&self, elapsed: Duration) {
+        self.approval_wait_ns.fetch_add(
+            elapsed.as_nanos() as u64,
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+
+    /// Execution gate contract bound to this event.
+    pub fn gate(&self) -> EventGate {
+        self.gate
     }
 
     /// Steps admitted for this event, retaining their configured order.
     pub fn steps(&self) -> impl Iterator<Item = &AdmittedStep> {
+        let name = self.gate.event();
         self.host
             .steps()
             .iter()
-            .filter(|step| step.event == self.name)
+            .filter(move |step| step.event == name)
     }
 
     /// Execute one retained step, preserving failure details and its `on_error` action.
@@ -221,7 +404,7 @@ impl Event<'_> {
     /// Returns a selection error for unknown/already claimed steps. All call failures,
     /// including pre-spawn cancellation/deadline, are recorded inside the invocation.
     pub fn invoke(&self, step_id: &str) -> Result<Invocation, Error> {
-        self.invoke_with_environment(step_id, None)
+        self.invoke_with_environment(step_id, None, self.deadline(), None)
     }
 
     /// Execute a step with the complete environment observed by its native callback.
@@ -240,18 +423,33 @@ impl Event<'_> {
         step_id: &str,
         environment: &BTreeMap<OsString, OsString>,
     ) -> Result<Invocation, Error> {
-        self.invoke_with_environment(step_id, Some(environment))
+        self.invoke_with_environment(step_id, Some(environment), self.deadline(), None)
     }
 
     fn invoke_with_environment(
         &self,
         step_id: &str,
         environment: Option<&BTreeMap<OsString, OsString>>,
+        mut deadline: Instant,
+        project_result: Option<ResultProjection>,
     ) -> Result<Invocation, Error> {
         let step = self
             .steps()
             .find(|step| step.step_id == step_id)
             .ok_or(Error::Invalid("step was not admitted for this event"))?;
+        let configured = step_configuration(self.host.configuration().as_value(), step)?;
+        let shadow = configured["mode"] == "shadow";
+        let best_effort = configured["assurance"] == "best_effort";
+        let replaces_result = step.execution.replaces_result()
+            || shadow
+                && configured["effects"]
+                    .as_array()
+                    .is_some_and(|effects| effects.iter().any(|effect| effect == "replace_result"));
+        let decision = configured["decision"] == true;
+        let mut trace = (shadow || decision).then(|| StepTrace {
+            shadow,
+            ..Default::default()
+        });
         let provider = self
             .host
             .providers
@@ -275,98 +473,194 @@ impl Event<'_> {
         {
             return Err(Error::Invalid("step was already claimed for this event"));
         }
-        let transport = self.host.transport(provider, self.deadline, self.cancelled);
         let callback = self
             .callback
             .lock()
             .map_err(|_| Error::Invalid("callback view poisoned"))?
             .clone();
-        let value = callback
-            .as_ref()
-            .map(|(value, _)| value)
-            .unwrap_or(&self.value);
+        let value = callback.as_ref().map_or(&self.value, |(v, _)| v);
         // Missing identity is an invocation failure, never evidence of non-coverage.
         // Native hooks need the same normalized contract as structured Providers.
         let started = Instant::now();
-        let validation = (|| -> Result<(), Failure> {
-            check(self.deadline, self.cancelled)?;
-            self.host.protocol.validate_event(value)?;
-            check(self.deadline, self.cancelled)?;
-            Ok(())
+        let withheld = replaces_result && self.results.withheld()?;
+        let mut selection = (|| -> Result<bool, Failure> {
+            check(deadline, self.cancelled)?;
+            if callback.is_some() {
+                self.host.protocol.validate_event(value)?;
+            } else if self.validated.get().is_none() {
+                self.host.protocol.validate_event(value)?;
+                let _ = self.validated.set(());
+            }
+            let selected = step.matches_tool(value);
+            if withheld {
+                return Ok(false);
+            }
+            if selected && replaces_result && self.incomplete_result {
+                return Err(Failure::IncompleteInput);
+            }
+            if selected && decision && !shadow {
+                self.check_binding()?;
+            }
+            check(deadline, self.cancelled)?;
+            Ok(selected)
         })();
+        if best_effort && !shadow && matches!(selection, Ok(true)) {
+            deadline = self.best_effort_deadline(value, deadline)?;
+            if let Err(error) = check(deadline, self.cancelled) {
+                selection = Err(error.into());
+            }
+        }
         record.elapsed = started.elapsed();
-        let (record, result) = if let Err(error) = validation {
-            (record, Err(error))
-        } else if !step.matches_tool(value) {
-            (record, Ok(StepOutput::Skipped))
-        } else {
-            match &step.execution {
-                StepExecution::Native => {
-                    let input = callback
-                        .as_ref()
-                        .map(|(_, input)| input)
-                        .or(self.native_input.as_ref())
-                        .ok_or(Error::Invalid("native callback input is missing"))?;
-                    transport.native(record, input, environment)
-                }
-                StepExecution::Provider { effects, .. } | StepExecution::Hook { effects, .. } => {
-                    let request_id = record.request_id.clone();
-                    let operation =
-                        if let StepExecution::Provider { operation, .. } = &step.execution {
-                            operation.as_str()
-                        } else {
-                            "invoke"
-                        };
-                    // Bind one immutable event across callbacks; projections belong
-                    // only to the final replacement Provider, not earlier observers.
-                    let mut event = callback
-                        .as_ref()
-                        .map(|(value, _)| value)
-                        .unwrap_or(&self.value)
-                        .clone();
-                    if !step.execution.replaces_result() {
-                        if let Some(tool) = event.get_mut("tool").and_then(Value::as_object_mut) {
-                            tool.remove("result_projection");
-                        }
+        let (record, result) = match selection {
+            Err(error) => (record, Err(error)),
+            Ok(false) => (record, Ok(StepOutput::Skipped)),
+            Ok(true) => {
+                let transport = self.host.transport(provider, deadline, self.cancelled);
+                match &step.execution {
+                    StepExecution::Native => {
+                        let input = callback
+                            .as_ref()
+                            .map(|(_, input)| input)
+                            .or(self.native_input.as_ref())
+                            .ok_or(Error::Invalid("native callback input is missing"))?;
+                        transport.native(record, input, environment)
                     }
-                    let build = |budget_ms| {
-                        let value = json!({
-                            "api_version": VERSION, "method": "invoke", "request_id": request_id,
-                            "operation": operation, "config_revision": self.host.revision(),
-                            "budget_ms": budget_ms, "allowed_effects": effects,
-                            "config": provider.config, "event": event,
-                        });
-                        if matches!(step.execution, StepExecution::Hook { .. }) {
-                            self.host.protocol.bind_hook_invocation(value)
-                        } else {
-                            self.host.protocol.bind_invocation(value)
-                        }
-                    };
-                    let Exchange { record, result } =
-                        if let StepExecution::Hook { reason_code, .. } = &step.execution {
-                            transport.hook(record, build, reason_code.as_deref())
-                        } else {
-                            transport.exchange(record, build)
+                    StepExecution::Provider { effects, .. }
+                    | StepExecution::Hook { effects, .. } => {
+                        let request_id = record.request_id.clone();
+                        let operation = match &step.execution {
+                            StepExecution::Provider { operation, .. } => operation.as_str(),
+                            _ => "invoke",
                         };
-                    let result = result.and_then(|reply| match reply {
-                        Reply::Invocation(outcome) => Ok(StepOutput::Provider(outcome)),
-                        _ => Err(Failure::Protocol(aw_provider::Error::Invalid(
-                            "unexpected invocation reply type",
-                        ))),
-                    });
-                    (record, result)
+                        let mut event = self.host.provider_event(value)?;
+                        if replaces_result || shadow {
+                            self.results.project(&mut event)?;
+                        }
+                        if self.gate.event() == "compact.before"
+                            && !aw_config::requirements::includes_compaction_context(
+                                self.host.configuration().as_value(),
+                                &step.provider,
+                            )
+                        {
+                            if let Some(obj) = event.as_object_mut() {
+                                obj.remove("compaction_context");
+                            }
+                        }
+                        if !replaces_result {
+                            if let Some(tool) = event.get_mut("tool").and_then(Value::as_object_mut)
+                            {
+                                tool.remove("result_projection");
+                            }
+                        }
+                        let binding = self
+                            .binding
+                            .as_ref()
+                            .filter(|_| self.host.sends_binding(step))
+                            .map_or(Value::Null, |b| {
+                                b.identity.envelope(&self.id, &event, self.host.revision())
+                            });
+                        let mut request_identity = Value::Null;
+                        let build = |budget_ms| {
+                            if shadow && replaces_result {
+                                if let Some(project) = project_result {
+                                    project(&mut event)?;
+                                }
+                            }
+                            let mut value = json!({
+                                "api_version": VERSION, "method": "invoke", "request_id": request_id,
+                                "operation": operation, "config_revision": self.host.revision(),
+                                "budget_ms": budget_ms, "allowed_effects": effects,
+                                "config": provider.config, "event": event,
+                            });
+                            if shadow {
+                                value["allowed_effects"] = configured["effects"].clone();
+                            }
+                            if decision {
+                                value["decision"] = Value::Bool(true);
+                            }
+                            if !binding.is_null() {
+                                value["binding"] = binding.clone();
+                            }
+                            if matches!(step.execution, StepExecution::Hook { .. }) {
+                                self.host.protocol.bind_hook_invocation(value)
+                            } else {
+                                let cwd = provider.command.cwd.to_str().ok_or(
+                                    aw_provider::Error::Invalid("bound cwd requires UTF-8"),
+                                )?;
+                                value["event"]["cwd"] = Value::from(cwd);
+                                let request = self.bind_provider(value, provider)?;
+                                if decision {
+                                    request_identity = request.as_value()["identity"].clone();
+                                }
+                                Ok(request)
+                            }
+                        };
+                        let reason_code = match &step.execution {
+                            StepExecution::Hook { reason_code, .. } => reason_code.as_deref(),
+                            _ => None,
+                        };
+                        let Exchange { record, result } =
+                            transport.exchange_with_reason(record, build, reason_code);
+                        let result = result.and_then(|reply| match reply {
+                            Reply::Invocation(mut outcome) => {
+                                if let Some(trace) = &mut trace {
+                                    trace.effect_types = outcome.as_value()["effects"]
+                                        .as_array()
+                                        .into_iter()
+                                        .flatten()
+                                        .filter_map(|effect| {
+                                            effect["type"].as_str().map(str::to_owned)
+                                        })
+                                        .collect();
+                                    if decision {
+                                        self.settle_decision(
+                                            step,
+                                            configured,
+                                            &mut outcome,
+                                            &binding,
+                                            &request_identity,
+                                            trace,
+                                        )?;
+                                    } else {
+                                        outcome.observe_only();
+                                    }
+                                }
+                                Ok(StepOutput::Provider(outcome))
+                            }
+                            _ => Err(Failure::Protocol(aw_provider::Error::Invalid(
+                                "unexpected invocation reply type",
+                            ))),
+                        });
+                        (record, result)
+                    }
                 }
             }
         };
-        let failure_action = result.is_err().then_some(match step.on_error.as_str() {
-            "block" => FailureAction::Block,
-            "withhold_result" => FailureAction::WithholdResult,
-            _ => FailureAction::Report,
-        });
+        let failure_action =
+            result
+                .is_err()
+                .then_some(match (self.gate.kind(), step.on_error.as_str()) {
+                    (GateKind::Lifecycle, _) => FailureAction::Report,
+                    (_, "block") => FailureAction::Block,
+                    (_, "withhold_result") => FailureAction::WithholdResult,
+                    _ => FailureAction::Report,
+                });
+        if replaces_result && !shadow {
+            let projected = value["tool"].get("result_projection").is_some();
+            self.results.settle(
+                best_effort,
+                projected,
+                &step.on_error,
+                &result,
+                failure_action,
+            )?;
+        }
         Ok(Invocation {
+            best_effort,
             record,
             result,
             failure_action,
+            trace,
         })
     }
 }

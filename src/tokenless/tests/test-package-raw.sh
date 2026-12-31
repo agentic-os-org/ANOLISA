@@ -400,7 +400,8 @@ import sys
 
 manifest_path, contract_path, seed_path = sys.argv[1:]
 with open(manifest_path, encoding="utf-8") as handle:
-    targets = set(json.load(handle).get("targets", {}))
+    adapters = json.load(handle)["targets"]
+    targets = set(adapters)
 assert "qwenwork" in targets
 with open(contract_path, encoding="utf-8") as handle:
     contract_text = handle.read()
@@ -420,6 +421,9 @@ expected = {
 for path in (contract_path, seed_path):
     with open(path, encoding="utf-8") as handle:
         blocks = handle.read().split("[[adapters]]")[1:]
+    matches = [b for b in blocks if re.search(r'^framework\s*=\s*"dsh"$', b, re.M)]
+    assert len(matches) == 1, f"{path}: expected one DSH adapter, found {len(matches)}"
+    assert f'framework_version = "{adapters["dsh"]["compatibleVersions"]}"' in matches[0], path
     matches = [b for b in blocks if re.search(r'^framework\s*=\s*"qwenwork"$', b, re.M)]
     assert len(matches) == 1, path
     for key, value in expected.items():

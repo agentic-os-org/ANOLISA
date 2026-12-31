@@ -130,9 +130,8 @@ pub struct LogFilter {
     pub operation_id: Option<String>,
     /// Match records whose severity is `>=` this value.
     pub severity_at_least: Option<Severity>,
-    /// Match if the value is in `objects[]`, or — for backward
-    /// compatibility with records that only carry `component` — if
-    /// `component == Some(value)`.
+    /// Match an object name, component name, operation id, or log source.
+    /// Older records that carry only `component` remain selectable.
     pub object: Option<String>,
     /// Inclusive RFC3339 lower bound on `started_at`, compared as an instant.
     /// Records with invalid timestamps do not match this filter.
@@ -415,13 +414,16 @@ impl CentralLog {
         if filter.limit == Some(0) {
             return Ok(Vec::new());
         }
-        if !self.path.exists() {
-            return Ok(Vec::new());
-        }
-        let mut file = File::open(&self.path).map_err(|source| CentralLogError::Io {
-            path: self.path.clone(),
-            source,
-        })?;
+        let mut file = match File::open(&self.path) {
+            Ok(file) => file,
+            Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(source) => {
+                return Err(CentralLogError::Io {
+                    path: self.path.clone(),
+                    source,
+                });
+            }
+        };
         FileExt::lock_shared(&file).map_err(|source| CentralLogError::Io {
             path: self.path.clone(),
             source,
@@ -575,8 +577,11 @@ fn record_matches(
     }
     if let Some(obj) = &filter.object {
         let in_objects = record.objects.iter().any(|candidate| candidate == obj);
-        let legacy_component_match = record.component.as_deref() == Some(obj.as_str());
-        if !in_objects && !legacy_component_match {
+        let selector = obj.as_str();
+        let component_match = record.component.as_deref() == Some(selector);
+        let operation_match = record.operation_id.as_deref() == Some(selector);
+        let source_match = record.source == selector;
+        if !in_objects && !component_match && !operation_match && !source_match {
             return false;
         }
     }
@@ -1601,6 +1606,50 @@ mod tests {
         let log = CentralLog::open(dir.path().join("blocked"));
         std::fs::create_dir(log.path()).expect("directory in the way");
         assert!(log.query(&LogFilter::default()).is_err());
+    }
+
+    #[test]
+    fn query_reports_ancestor_lookup_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let parent = dir.path().join("blocked");
+        fs::write(&parent, b"keep this file").expect("blocking ancestor");
+        let log = CentralLog::open(parent.join("audit.jsonl"));
+
+        let error = log
+            .query(&LogFilter::default())
+            .expect_err("an inaccessible path is not a missing log");
+
+        match error {
+            CentralLogError::Io { path, source } => {
+                assert_eq!(path, log.path());
+                assert_eq!(source.kind(), io::ErrorKind::NotADirectory);
+            }
+            other => panic!("expected a path lookup error, got {other:?}"),
+        }
+        assert_eq!(
+            fs::read(parent).expect("unchanged ancestor"),
+            b"keep this file"
+        );
+    }
+
+    #[test]
+    fn query_missing_paths_leave_directories_unchanged() {
+        for name in ["audit.jsonl", "missing/audit.jsonl"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let log = CentralLog::open(dir.path().join(name));
+
+            assert!(
+                log.query(&LogFilter::default())
+                    .expect("missing log")
+                    .is_empty()
+            );
+            assert!(
+                fs::read_dir(dir.path())
+                    .expect("unchanged prefix")
+                    .next()
+                    .is_none()
+            );
+        }
     }
 
     #[test]

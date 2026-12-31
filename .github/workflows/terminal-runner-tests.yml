@@ -1,0 +1,36 @@
+name: CI / Terminal Runner
+
+on:
+  pull_request:
+    branches: [main, 'release/**']
+    paths:
+      - 'benchmark/terminal-runner/**/*.py'
+      - 'benchmark/terminal-runner/tests/**'
+      - 'benchmark/terminal-runner/scripts/setup.sh'
+      - '.github/workflows/terminal-runner-tests.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Terminal Runner offline tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: /benchmark/terminal-runner/
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pytest
+        run: python -m pip install pytest==8.4.2
+      - name: Test the OpenClaw adapter and setup script
+        run: python -m pytest -q benchmark/terminal-runner/tests

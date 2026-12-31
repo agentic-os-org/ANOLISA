@@ -2,21 +2,26 @@
 
 use std::fmt::Write as _;
 
+use asc_agentsight_protocol::{
+    FILE_PROTECTION_POLICY_VERSION, FileProtectionPolicy, FileProtectionTarget,
+    FileProtectionTargetKind, FileProtectionTopologyMode, FileProtections,
+};
+use asc_policy_cedar::file_protection::FileRule;
 use asc_policy_types::Validate;
 use asc_policy_types::authoring::{
     Action, Category, Comparison, Condition, Effect, PolicySource, Resource, Scalar, Value,
 };
 use asc_policy_types::binding::BindingScope;
 use asc_policy_types::binding::PreparedBinding;
-use asc_policy_types::scope::ScopeSelector;
 use asc_policy_types::target::{
     AdapterFault, TargetBindingPlan, TranslationOutcome, TranslationRejection,
 };
 
 use crate::plan::{
     ACTPLANE_POLICY_MEDIA_TYPE, AGENTSIGHT_BINDING_PLAN_FORMAT,
-    AGENTSIGHT_BINDING_PLAN_SCHEMA_VERSION, AgentSightBindingPlan, AgentSightPolicyPlan,
-    AgentSightScopePlan, AgentSightSourceBinding, FILE_PROTECTION_POLICY_MEDIA_TYPE,
+    AGENTSIGHT_BINDING_PLAN_SCHEMA_VERSION, AGENTSIGHT_CGROUP_BINDING_PLAN_SCHEMA_VERSION,
+    AgentSightBindingPlan, AgentSightPolicyPlan, AgentSightScopePlan, AgentSightSourceBinding,
+    FILE_PROTECTION_POLICY_MEDIA_TYPE,
 };
 
 // ActPlane's PAT=64 kernel ABI reserves one byte for the trailing NUL.
@@ -24,7 +29,7 @@ const ACTPLANE_MAX_LOWERED_PATTERN_BYTES: usize = 63;
 const ACTPLANE_MAX_RULES: usize = 128;
 const DSL_REASON: &str = "AgentSecCore file deletion policy";
 
-/// Pure `AgentSight` Translator for native deletion and Cedar deletion/write constraints.
+/// Pure `AgentSight` Translator for native deletion and Cedar deletion/write/read constraints.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct AgentSightTranslator;
 
@@ -35,6 +40,28 @@ impl AgentSightTranslator {
     /// Returns an internal translation fault. A deterministic semantic mismatch is
     /// represented by [`TranslationOutcome::Rejected`].
     pub fn translate(&self, binding: &PreparedBinding) -> Result<TranslationOutcome, AdapterFault> {
+        Self::translate_binding(binding, None)
+    }
+
+    /// Translates a file PST view already validated and projected from this Binding's source.
+    ///
+    /// The composition caller must supply the view of this exact immutable snapshot.
+    /// This trusted in-process path does not parse or schema-validate source again.
+    ///
+    /// # Errors
+    /// Returns an internal fault; unsupported target semantics return a rejected outcome.
+    pub fn translate_cedar_pst(
+        &self,
+        binding: &PreparedBinding,
+        syntax: &cedar_policy::pst::PolicySet,
+    ) -> Result<TranslationOutcome, AdapterFault> {
+        Self::translate_binding(binding, Some(syntax))
+    }
+
+    fn translate_binding(
+        binding: &PreparedBinding,
+        syntax: Option<&cedar_policy::pst::PolicySet>,
+    ) -> Result<TranslationOutcome, AdapterFault> {
         if binding.validate().is_err() {
             return Ok(rejected("INVALID_BINDING"));
         }
@@ -43,13 +70,23 @@ impl AgentSightTranslator {
             Ok(scope) => scope,
             Err(rejection) => return Ok(TranslationOutcome::Rejected(rejection)),
         };
-        let policy = match compile_policy(binding) {
+        let mut skipped = binding
+            .policy
+            .deployment
+            .as_ref()
+            .map(|selection| selection.skipped.clone())
+            .unwrap_or_default();
+        let policy = match compile_policy(binding, syntax, &mut skipped) {
             Ok(policy_dsl) => policy_dsl,
             Err(rejection) => return Ok(TranslationOutcome::Rejected(rejection)),
         };
 
         let target_plan = AgentSightBindingPlan {
-            schema_version: AGENTSIGHT_BINDING_PLAN_SCHEMA_VERSION,
+            schema_version: if matches!(scope, AgentSightScopePlan::Cgroup { .. }) {
+                AGENTSIGHT_CGROUP_BINDING_PLAN_SCHEMA_VERSION
+            } else {
+                AGENTSIGHT_BINDING_PLAN_SCHEMA_VERSION
+            },
             source: AgentSightSourceBinding {
                 binding_id: binding.binding_id.clone(),
                 binding_revision: binding.binding_revision,
@@ -66,38 +103,173 @@ impl AgentSightTranslator {
             format: AGENTSIGHT_BINDING_PLAN_FORMAT.to_owned(),
             content,
         };
-        Ok(TranslationOutcome::Translated(plan))
+        Ok(if skipped.is_empty() {
+            TranslationOutcome::Translated(plan)
+        } else {
+            TranslationOutcome::Partial(plan, skipped)
+        })
     }
 }
 
 fn translate_scope(scope: &BindingScope) -> Result<AgentSightScopePlan, TranslationRejection> {
-    if matches!(scope.selector, ScopeSelector::CgroupId { .. }) {
-        return Err(rejection("UNSUPPORTED_SCOPE_SELECTOR"));
-    }
-    let pid = scope.process.pid;
+    let process = match &scope.instance {
+        asc_policy_types::binding::BindingInstance::Cgroup(instance) => {
+            return Ok(AgentSightScopePlan::Cgroup {
+                instance: instance.clone(),
+            });
+        }
+        asc_policy_types::binding::BindingInstance::Process(process) => process,
+    };
+    let pid = process.pid;
     let root_pid = i32::try_from(pid).map_err(|_| rejection("UNSUPPORTED_SCOPE_PID_RANGE"))?;
     Ok(AgentSightScopePlan::ProcessTree {
         root_pid,
-        process: scope.process.clone(),
+        process: process.clone(),
     })
 }
 
-fn compile_policy(binding: &PreparedBinding) -> Result<AgentSightPolicyPlan, TranslationRejection> {
+fn compile_policy(
+    binding: &PreparedBinding,
+    syntax: Option<&cedar_policy::pst::PolicySet>,
+    skipped: &mut Vec<asc_policy_types::binding::SkippedStatement>,
+) -> Result<AgentSightPolicyPlan, TranslationRejection> {
     match &binding.policy.template {
         PolicySource::Cedar(source) => {
-            let policy = crate::cedar::translate(source)?;
-            let content = serde_json::to_string(&policy)
-                .map_err(|_| rejection("POLICY_SERIALIZATION_FAILED"))?;
+            let mut files = if let Some(syntax) = syntax {
+                syntax.clone()
+            } else if let Some(selected) = &binding.policy.deployment {
+                if selected.backend != asc_policy_types::policy::DeploymentBackend::ActPlane {
+                    return Err(rejection("INVALID_DEPLOYMENT_BACKEND"));
+                }
+                asc_policy_cedar::deployment::selected_pst(source, selected)
+                    .map_err(|_| rejection("INVALID_CEDAR_POLICY"))?
+            } else {
+                let syntax =
+                    asc_policy_cedar::pst(source).map_err(|_| rejection("INVALID_CEDAR_POLICY"))?;
+                asc_policy_cedar::project_pst(&syntax, asc_policy_cedar::PolicyDomain::File)
+                    .ok_or_else(|| rejection("CEDAR_EMPTY_EFFECTIVE_POLICY"))?
+            };
+            files.policies = files
+                .policies
+                .into_iter()
+                .filter(|(id, policy)| {
+                    if policy.body().effect == cedar_policy::pst::Effect::Permit {
+                        skipped.push(asc_policy_types::binding::SkippedStatement {
+                            statement_id: id.to_string(),
+                            code: crate::selection::UNSUPPORTED_EFFECT.into(),
+                        });
+                        false
+                    } else {
+                        true
+                    }
+                })
+                .collect();
+            let (policy, _) =
+                asc_policy_cedar::file_protection::translate_pst(&files, cedar_target)?;
+            structured_plan(&policy)
+        }
+        PolicySource::SecCore(template) => {
+            if syntax.is_some() {
+                return Err(rejection("INVALID_CEDAR_POLICY"));
+            }
+            if binding.scope.selector.is_cgroup() {
+                return container_deletion_plan(template);
+            }
             Ok(AgentSightPolicyPlan {
-                media_type: FILE_PROTECTION_POLICY_MEDIA_TYPE.into(),
-                content,
+                media_type: ACTPLANE_POLICY_MEDIA_TYPE.into(),
+                content: compile_native(template)?,
             })
         }
-        PolicySource::SecCore(template) => Ok(AgentSightPolicyPlan {
-            media_type: ACTPLANE_POLICY_MEDIA_TYPE.into(),
-            content: compile_native(template)?,
-        }),
     }
+}
+
+pub(super) fn cedar_target(rule: &FileRule) -> Result<Option<FileProtectionTarget>, &'static str> {
+    if !rule.patterns.is_empty() {
+        return Err("UNSUPPORTED_CONDITION");
+    }
+    let range = rule.range.as_ref().ok_or("UNBOUNDED_PATH_SCOPE")?;
+    let target = rule.target(range)?;
+    if let Some(target) = &target
+        && std::iter::once(&target.path)
+            .chain(target.exclusions.iter().map(|e| &e.path))
+            .any(|path| path.contains(['*', '?', '[', ']', '{', '}', '\\']))
+    {
+        return Err("UNSUPPORTED_PATH");
+    }
+    Ok(target)
+}
+
+fn structured_plan(
+    policy: &FileProtectionPolicy,
+) -> Result<AgentSightPolicyPlan, TranslationRejection> {
+    Ok(AgentSightPolicyPlan {
+        media_type: FILE_PROTECTION_POLICY_MEDIA_TYPE.into(),
+        content: serde_json::to_string(policy)
+            .map_err(|_| rejection("POLICY_SERIALIZATION_FAILED"))?,
+    })
+}
+
+fn deletion_pattern(
+    index: usize,
+    rule: &asc_policy_types::authoring::Rule,
+) -> Result<&str, TranslationRejection> {
+    let reject = |code| rejection(&format!("RULE_{index}_{code}"));
+    if rule.effect != Effect::Block {
+        return Err(reject("UNSUPPORTED_EFFECT"));
+    }
+    if rule.category != Category::File || rule.action != Action::Write {
+        return Err(reject("UNSUPPORTED_ACTION"));
+    }
+    if rule.previous.is_some() {
+        return Err(reject("UNSUPPORTED_HISTORY"));
+    }
+    if !matches!(&rule.condition, Some(Condition::Operation(Comparison::Eq(Value::Scalar(Scalar::String(operation))))) if operation == "delete")
+    {
+        return Err(reject("UNSUPPORTED_CONDITION"));
+    }
+    let Resource::File { path: pattern } = &rule.target else {
+        return Err(rejection(&format!("RULE_{index}_UNSUPPORTED_TARGET")));
+    };
+    if !actplane_can_represent_glob(pattern) {
+        return Err(reject("UNSUPPORTED_ACTPLANE_GLOB"));
+    }
+    Ok(pattern)
+}
+
+// The cgroup endpoint accepts structured targets only. Preserve the native
+// deletion subset without putting a PID-based DSL program on that route.
+fn container_deletion_plan(
+    template: &asc_policy_types::authoring::PolicyTemplate,
+) -> Result<AgentSightPolicyPlan, TranslationRejection> {
+    if template.rules.len() > 64 {
+        return Err(rejection("AGENTSIGHT_FILE_TARGET_LIMIT_EXCEEDED"));
+    }
+    let mut targets = Vec::with_capacity(template.rules.len());
+    for (index, rule) in template.rules.iter().enumerate() {
+        let pattern = deletion_pattern(index, rule)?;
+        let (path, kind) = match pattern.strip_suffix("/**") {
+            Some(root) => (root, FileProtectionTargetKind::DirectoryTree),
+            None => (pattern, FileProtectionTargetKind::ExactFile),
+        };
+        if path.is_empty() || path.chars().any(char::is_control) {
+            return Err(rejection(&format!("RULE_{index}_UNSUPPORTED_PATH")));
+        }
+        targets.push(FileProtectionTarget {
+            path: path.into(),
+            kind,
+            protections: FileProtections {
+                read: false,
+                ordinary_write: false,
+                delete: true,
+            },
+            exclusions: Vec::new(),
+        });
+    }
+    structured_plan(&FileProtectionPolicy {
+        version: FILE_PROTECTION_POLICY_VERSION,
+        topology_mode: FileProtectionTopologyMode::StaticAtApply,
+        targets,
+    })
 }
 
 fn compile_native(
@@ -110,25 +282,7 @@ fn compile_native(
     // Validate the whole policy before returning a plan; never apply a subset.
     for (index, rule) in rules.iter().enumerate() {
         let reject = |code| rejection(&format!("RULE_{index}_{code}"));
-        if rule.effect != Effect::Block {
-            return Err(reject("UNSUPPORTED_EFFECT"));
-        }
-        if rule.category != Category::File || rule.action != Action::Write {
-            return Err(reject("UNSUPPORTED_ACTION"));
-        }
-        if rule.previous.is_some() {
-            return Err(reject("UNSUPPORTED_HISTORY"));
-        }
-        if !matches!(&rule.condition, Some(Condition::Operation(Comparison::Eq(Value::Scalar(Scalar::String(operation))))) if operation == "delete")
-        {
-            return Err(reject("UNSUPPORTED_CONDITION"));
-        }
-        let Resource::File { path: pattern } = &rule.target else {
-            return Err(rejection(&format!("RULE_{index}_UNSUPPORTED_TARGET")));
-        };
-        if !actplane_can_represent_glob(pattern) {
-            return Err(reject("UNSUPPORTED_ACTPLANE_GLOB"));
-        }
+        let pattern = deletion_pattern(index, rule)?;
         if actplane_lowered_literal_len(pattern) > ACTPLANE_MAX_LOWERED_PATTERN_BYTES {
             return Err(reject("ACTPLANE_PATTERN_LIMIT_EXCEEDED"));
         }

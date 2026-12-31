@@ -60,10 +60,9 @@ stderr 保留为本地诊断。原生命令退出码 2 按其合同将 stderr �
 拒绝工具，既有 allow 不能覆盖 AW deny。SDK 传入的原 pre callbacks 取得独立输入副本；
 其 `updatedInput` 响应改为明确 deny。包装后的 `can_use_tool` callback 保留 allow/deny，
 但发生 `updated_input` 修改时改为 deny。这些检查覆盖 Python SDK callbacks。
-CLI 从 settings、项目配置或插件加载的 Hook 在包装范围之外执行，可以在 AW 检查公共
-Hook 输入后改写普通 Bash 命令；改写后的命令可能执行，期间没有第二次 AW 检查。
-此 Adapter 提供公共 Hook 覆盖，缺少最终参数的执行前检查接点。需要该保证的应用必须
-另行采用经过验收的执行边界。AW 自身不返回批准。
+CLI 并发调度 settings 和 SDK Hook。显式启用强制前置检查时，AW 在初始化阶段读取有效
+settings。原生 Hook 匹配受管工具时，AW 在 Provider 检查后拒绝执行，包括只记日志的
+匹配 Hook。仅配置输出策略时允许原生改参。插件独立加载的 Hook 沿用公共 Hook 检查范围。AW 自身不返回批准。
 启用 `tool.before` 路由时，工厂在 client 初始化前拒绝非空
 `PermissionRequest` matchers：AW 无法检查其嵌套 `decision.updatedInput`，且
 CLI 2.1.161 在 SDK control-protocol fixture 中没有落实其返回的权限决定。

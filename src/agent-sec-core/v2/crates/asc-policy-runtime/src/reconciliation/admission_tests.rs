@@ -288,7 +288,14 @@ fn admission_create_reports_saved_identity_and_policy_scope_remain_available() {
     asc_pap::ScopeBindingSink::sync_instances(
         &pap,
         &scope.scope_id,
-        &[record(1).binding.spec.scope.process],
+        &[record(1)
+            .binding
+            .spec
+            .scope
+            .instance
+            .process()
+            .unwrap()
+            .clone()],
     )
     .unwrap();
     let saved = pap.list_bindings(10, 0).unwrap().items.remove(0);
@@ -305,22 +312,42 @@ fn admission_create_reports_saved_identity_and_policy_scope_remain_available() {
 
 #[test]
 fn admission_error_projection_sanitizes_untrusted_status_codes() {
+    use asc_policy_types::binding::{
+        BindingLifecycle, DeployStatus, DeploymentStatus, TranslateStatus,
+    };
+
+    let failed_status = |code: &str| {
+        let failure = |kind| Failure {
+            kind,
+            code: code.into(),
+        };
+        BindingLifecycle {
+            phase: BindingStatus::ApplyFailed,
+            error: Some(failure(FailureKind::Rejected)),
+            deployments: vec![
+                DeploymentStatus {
+                    route: "agentsight".into(),
+                    translate: Some(TranslateStatus::Failed {
+                        error: failure(FailureKind::Rejected),
+                    }),
+                    deploy: None,
+                },
+                DeploymentStatus {
+                    route: "gateway".into(),
+                    translate: Some(TranslateStatus::Succeeded),
+                    deploy: Some(DeployStatus::Unknown {
+                        error: Some(failure(FailureKind::Retryable)),
+                    }),
+                },
+            ],
+        }
+    };
     let mut initial = record(1);
-    initial.binding.status.phase = BindingStatus::ApplyFailed;
-    initial.binding.status.error = Some(Failure {
-        kind: FailureKind::Rejected,
-        code: "secret remote body".into(),
-    });
+    initial.binding.status = failed_status("secret remote body");
     let repo = SqlitePolicyRepository::with_binding_states(vec![initial]).unwrap();
-    let expected = Some(Failure::new(
-        FailureKind::Rejected,
-        "RECONCILE_INTERNAL_ERROR",
-    ));
-    assert_eq!(repo.get_binding(&id(1)).unwrap().status.error, expected);
-    assert_eq!(
-        repo.list_bindings(1, 0).unwrap().items[0].status.error,
-        expected
-    );
+    let expected = failed_status("RECONCILE_INTERNAL_ERROR");
+    assert_eq!(repo.get_binding(&id(1)).unwrap().status, expected);
+    assert_eq!(repo.list_bindings(1, 0).unwrap().items[0].status, expected);
 }
 
 #[test]
@@ -386,7 +413,9 @@ fn queue_retains_retry_progress_across_scan_and_duplicate_wakeup_but_restart_res
     assert!(state.get("runtime").is_none());
     assert_eq!(
         state["binding"]["status"],
-        serde_json::json!({"phase":"PENDING_APPLY", "error":{"kind":"RETRYABLE", "code":"RETRY"}})
+        serde_json::json!({"phase":"PENDING_APPLY", "error":{"kind":"RETRYABLE", "code":"RETRY"},
+            "deployments":[{"route":"test","translate":{"state":"SUCCEEDED"},
+                "deploy":{"state":"UNKNOWN","error":{"kind":"RETRYABLE","code":"RETRY"}}}]})
     );
 }
 

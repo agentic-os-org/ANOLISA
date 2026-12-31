@@ -1,4 +1,52 @@
 use super::*;
+
+#[test]
+fn shared_activation_guidance_describes_both_account_sources() {
+    let mut state = InlineState::default();
+    let mut progress = EcsTrialProgress {
+        run_id: "run".into(),
+        flow_id: "flow".into(),
+        revision: 1,
+        phase: "waiting_activation".into(),
+        code: Some("Sysom.Identity.SysomNotActivated".into()),
+        dispatch_state: "not_dispatched".into(),
+        local_terminated: false,
+        resume_allowed: false,
+    };
+    state.auth.ecs_trial.flow = Some(TrialFlow::new(progress.clone()));
+    let mut output = Vec::new();
+    super::super::trial_terminal::redraw(&mut state, &mut output).unwrap();
+    let output = String::from_utf8(output).unwrap();
+    assert!(output.contains("ECS"), "{output}");
+    assert!(
+        output.contains("browser") || output.contains("浏览器"),
+        "{output}"
+    );
+    assert!(output.contains("console.aliyun.com"), "{output}");
+    progress.code = None;
+    state.auth.ecs_trial.flow = Some(TrialFlow::new(progress));
+    state.auth.ecs_trial.signature.clear();
+    let mut output = Vec::new();
+    super::super::trial_terminal::redraw(&mut state, &mut output).unwrap();
+    assert!(String::from_utf8(output).unwrap().contains("ECS"));
+}
+
+#[test]
+fn ecs_shared_activation_error_keeps_the_instance_owner_instruction() {
+    let mut state = InlineState::default();
+    let mut event = progress(1, "waiting_activation");
+    event.code = Some("Sysom.Identity.SysomNotActivated".into());
+    state.auth.ecs_trial.flow = Some(TrialFlow::new(event));
+    let mut output = Vec::new();
+    super::super::trial_terminal::redraw(&mut state, &mut output).unwrap();
+    let output = String::from_utf8(output).unwrap();
+    assert!(output.contains("ECS"), "{output}");
+    assert!(
+        output.contains("owns") || output.contains("所属"),
+        "{output}"
+    );
+    assert!(output.contains("console.aliyun.com"), "{output}");
+}
 use crate::agent::run::test_support::test_active_run_with_id;
 
 #[test]
@@ -333,6 +381,38 @@ fn kongche_only_waiting_capture_allows_opening_settings() {
         assert!(
             matches!(pending_capture(&state), Some(RawInputCapture::TrialWaiting { allow_settings, .. }) if allow_settings == (phase == TrialPhase::Waiting))
         );
+    }
+}
+
+#[test]
+fn trial_i18n_session_suppression_is_distinct_from_cancellation() {
+    for language in [crate::Language::EnUs, crate::Language::ZhCn] {
+        let mut notices = Vec::new();
+        for allowed in [true, false] {
+            let mut state = InlineState {
+                language,
+                ..InlineState::default()
+            };
+            state.auth.ecs_trial.auto_use_allowed = allowed;
+            let mut flow = TrialFlow::new(progress(1, "waiting_activation"));
+            flow.phase = TrialPhase::Cancelling;
+            state.auth.ecs_trial.flow = Some(flow);
+            let adapter = AdapterInstance::CoshCore(CoshCoreAdapter::new("/not-used", false));
+            let mut output = Vec::new();
+            poll(&adapter, &mut state, &mut output).unwrap();
+            notices.push(String::from_utf8(output).unwrap());
+            assert_eq!(state.auth.ecs_trial.auto_use_allowed, allowed);
+            assert!(state.auth.ecs_trial.cancelled_question);
+            assert!(state.auth.ecs_trial.flow.is_none());
+        }
+        assert_ne!(notices[0], notices[1]);
+        let confirmation = match language {
+            crate::Language::EnUs => "Automatic access is disabled for this session.",
+            crate::Language::ZhCn => "✓ 本次会话不再提示免配置接入。",
+        };
+        assert!(notices[1].contains(confirmation), "{}", notices[1]);
+        assert!(!notices[0].contains(confirmation));
+        assert!(notices[1].contains("/auth"));
     }
 }
 

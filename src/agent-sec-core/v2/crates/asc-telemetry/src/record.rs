@@ -72,16 +72,17 @@ impl TelemetryRecord {
     }
 }
 
-fn agent_name(value: Option<&str>) -> &str {
-    value
-        .map(str::trim)
-        .filter(|name| {
-            matches!(
-                *name,
-                "codex" | "cosh" | "hermes" | "openclaw" | "qoder" | "qwencode"
-            )
-        })
-        .unwrap_or_default()
+fn agent_name(value: Option<&str>) -> &'static str {
+    // Qwen Code hooks self-report "qwen-code"; telemetry keeps the V1 name.
+    match value.map(str::trim) {
+        Some("codex") => "codex",
+        Some("cosh") => "cosh",
+        Some("hermes") => "hermes",
+        Some("openclaw") => "openclaw",
+        Some("qoder") => "qoder",
+        Some("qwen-code" | "qwencode") => "qwencode",
+        _ => "",
+    }
 }
 
 fn valid_error_type(value: &str) -> bool {

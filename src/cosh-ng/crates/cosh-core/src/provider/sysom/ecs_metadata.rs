@@ -470,6 +470,7 @@ fn transport_error(error: reqwest::Error) -> ProbeError {
 }
 
 #[cfg(test)]
+library_tests! {
 mod retry_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -500,4 +501,5 @@ mod retry_tests {
         assert!(matches!(result, Err(ProbeError::Unreachable)));
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
+}
 }

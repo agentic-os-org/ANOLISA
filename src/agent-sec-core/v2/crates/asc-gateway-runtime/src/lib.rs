@@ -16,8 +16,8 @@ pub use error::{GatewayError, GatewayErrorKind};
 pub use host::{GatewayAccount, Host, SystemHost};
 pub use processes::{MAX_PROCESS_TREE, ProcessIdentity};
 pub use service::{
-    CredentialGrant, GatewayConfig, GatewayService, GatewayStatus, KeyList, KeyOutcome, KeyRequest,
-    ScopeStatusView,
+    AutomaticPublication, CaBundle, GatewayConfig, GatewayService, GatewayStatus, KeyList,
+    KeyOutcome, ScopeStatusView,
 };
 
 #[cfg(test)]

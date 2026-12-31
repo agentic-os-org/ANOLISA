@@ -3,43 +3,12 @@
 //! shared store.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::os::fd::AsRawFd;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use skillfs_core::{SharedSkillStore, parser, store::adopt_directory_name};
 use tracing::{info, warn};
-
-/// The in-place mount's source-address alias pair: re-parse I/O goes
-/// through the `/proc/self/fd/{n}` dirfd (bypassing the FUSE over-mount)
-/// while the store's `source_path` identity and ordering use the
-/// canonical source-root spelling the initial scan recorded.
-///
-/// Without the rewrite one manifest would look like two different
-/// sources — `insert_discovered` compares spellings — and the
-/// duplicate-name rule would drop or steal the post-write refresh by
-/// alias ordering, diverging the live store from a fresh scan.
-#[derive(Clone)]
-pub(crate) struct SourceAlias {
-    alias_root: PathBuf,
-    canonical_root: PathBuf,
-}
-
-impl SourceAlias {
-    pub(crate) fn new(alias_root: PathBuf, canonical_root: PathBuf) -> Self {
-        Self {
-            alias_root,
-            canonical_root,
-        }
-    }
-
-    /// Canonical spelling of a physical path: the fd-alias prefix is
-    /// rewritten to the source root; every other spelling passes through.
-    fn canonicalize(&self, physical: &Path) -> PathBuf {
-        match physical.strip_prefix(&self.alias_root) {
-            Ok(rest) => self.canonical_root.join(rest),
-            Err(_) => physical.to_path_buf(),
-        }
-    }
-}
 
 /// Events sent from FUSE write callbacks to the background sync task.
 #[derive(Debug)]
@@ -62,10 +31,16 @@ pub(crate) enum SyncEvent {
 pub(crate) fn spawn_sync_worker(
     rx: std::sync::mpsc::Receiver<SyncEvent>,
     store: SharedSkillStore,
-    alias: Option<SourceAlias>,
+    source: PathBuf,
+    source_dirfd: Option<Arc<std::fs::File>>,
     staging_matcher: Option<std::sync::Arc<crate::security::StagingMatcher>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
+        // Keep the mount's original fd alive through the last queued reparse.
+        let primary = source_dirfd.as_ref().map_or_else(
+            || source.clone(),
+            |fd| PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd())),
+        );
         // I2: a staging-private incumbent never legitimately owns its
         // leaf name — see `upsert_checked_replacing_staging`.
         let is_staging_root = |name: &str| {
@@ -110,7 +85,13 @@ pub(crate) fn spawn_sync_worker(
                         max_skill_size,
                     } => {
                         let limit = usize::try_from(max_skill_size).unwrap_or(usize::MAX);
-                        match parser::parse_skill_file_with_limit(source_path, limit) {
+                        let Some(root) =
+                            crate::fs::source_root_for_path(primary.clone(), &store, source_path)
+                        else {
+                            warn!(path = %source_path.display(), "sync: manifest outside configured sources");
+                            continue;
+                        };
+                        match parser::parse_managed_manifest(&root, source_path, limit) {
                             Ok(mut entry) => {
                                 // The directory name is the authoritative store
                                 // key, and adopting it goes through the same
@@ -127,8 +108,8 @@ pub(crate) fn spawn_sync_worker(
                                 // the store entry carries the canonical
                                 // source-root spelling so identity and
                                 // ordering match the initial scan.
-                                if let Some(alias) = &alias {
-                                    entry.source_path = alias.canonicalize(&entry.source_path);
+                                if let Ok(relative) = entry.source_path.strip_prefix(&primary) {
+                                    entry.source_path = source.join(relative);
                                 }
                                 info!(
                                     name = %skill_name,
@@ -185,7 +166,7 @@ mod tests {
 
         let store = Arc::new(RwLock::new(SkillStore::new()));
         let (tx, rx) = std::sync::mpsc::channel();
-        let worker = spawn_sync_worker(rx, store.clone(), None, None);
+        let worker = spawn_sync_worker(rx, store.clone(), source.path().into(), None, None);
         tx.send(SyncEvent::Reparse {
             skill_name: "demo".to_string(),
             source_path: md_path.clone(),
@@ -200,6 +181,28 @@ mod tests {
         assert_eq!(entry.metadata.name, "demo");
         assert_eq!(entry.source_path, md_path);
         assert!(entry.body.contains("updated body"));
+    }
+
+    #[test]
+    fn reparse_skips_a_linked_manifest() {
+        let source = tempfile::tempdir().unwrap();
+        let dir = source.path().join("notes");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("draft.md"), "A local draft").unwrap();
+        std::os::unix::fs::symlink("draft.md", dir.join("SKILL.md")).unwrap();
+
+        let store = Arc::new(RwLock::new(SkillStore::new()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = spawn_sync_worker(rx, store.clone(), source.path().into(), None, None);
+        tx.send(SyncEvent::Reparse {
+            skill_name: "notes".into(),
+            source_path: dir.join("SKILL.md"),
+            max_skill_size: 1024,
+        })
+        .unwrap();
+        drop(tx);
+        worker.join().unwrap();
+        assert!(store.read().get("notes").is_none());
     }
 
     #[test]
@@ -228,10 +231,15 @@ mod tests {
         let dirfd = std::fs::File::open(source.path()).expect("source dirfd");
         use std::os::unix::io::AsRawFd;
         let alias_root = PathBuf::from(format!("/proc/self/fd/{}", dirfd.as_raw_fd()));
-        let alias = SourceAlias::new(alias_root.clone(), source.path().to_path_buf());
 
         let (tx, rx) = std::sync::mpsc::channel();
-        let worker = spawn_sync_worker(rx, store.clone(), Some(alias), None);
+        let worker = spawn_sync_worker(
+            rx,
+            store.clone(),
+            source.path().into(),
+            Some(Arc::new(dirfd)),
+            None,
+        );
         tx.send(SyncEvent::Reparse {
             skill_name: "notes".to_string(),
             source_path: alias_root.join("notes/SKILL.md"),
@@ -287,7 +295,7 @@ mod tests {
 
         let shared = Arc::new(RwLock::new(store));
         let (tx, rx) = std::sync::mpsc::channel();
-        let worker = spawn_sync_worker(rx, shared.clone(), None, None);
+        let worker = spawn_sync_worker(rx, shared.clone(), source.path().into(), None, None);
         tx.send(SyncEvent::Reparse {
             skill_name: "notes".to_string(),
             source_path: loser_md,
@@ -326,7 +334,7 @@ mod tests {
 
         let shared = Arc::new(RwLock::new(SkillStore::new()));
         let (tx, rx) = std::sync::mpsc::channel();
-        let worker = spawn_sync_worker(rx, shared.clone(), None, None);
+        let worker = spawn_sync_worker(rx, shared.clone(), source.path().into(), None, None);
         tx.send(SyncEvent::Reparse {
             skill_name: "newbie".to_string(),
             source_path: source.path().join("alpha/newbie/SKILL.md"),
@@ -387,7 +395,7 @@ mod tests {
 
         let shared = Arc::new(RwLock::new(store));
         let (tx, rx) = std::sync::mpsc::channel();
-        let worker = spawn_sync_worker(rx, shared.clone(), None, None);
+        let worker = spawn_sync_worker(rx, shared.clone(), source.path().into(), None, None);
         // The winner's manifest gained a line on disk...
         std::fs::write(
             &winner_md,
@@ -448,7 +456,7 @@ mod tests {
 
         let shared = Arc::new(RwLock::new(SkillStore::new()));
         let (tx, rx) = std::sync::mpsc::channel();
-        let worker = spawn_sync_worker(rx, shared.clone(), None, None);
+        let worker = spawn_sync_worker(rx, shared.clone(), source.path().into(), None, None);
         tx.send(SyncEvent::Reparse {
             skill_name: "foo_bar".to_string(),
             source_path: md_path,
@@ -499,7 +507,7 @@ mod tests {
         ] {
             let store = Arc::new(RwLock::new(SkillStore::new()));
             let (tx, rx) = std::sync::mpsc::channel();
-            let worker = spawn_sync_worker(rx, store.clone(), None, None);
+            let worker = spawn_sync_worker(rx, store.clone(), tmp.path().into(), None, None);
             tx.send(SyncEvent::Reparse {
                 skill_name: "big".to_string(),
                 source_path: md_path.clone(),

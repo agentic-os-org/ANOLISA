@@ -66,6 +66,7 @@ fn canonical_identity_is_lexical_and_validated_after_json_decode() {
     assert_eq!(left.name(), right.name());
     assert_ne!(left, right);
     let config = SkillSecConfig {
+        ownership_isolation: false,
         default_skill_dirs: Vec::new(),
         state_dir: "/var/lib/agent-sec/skillsec".into(),
         managed_skill_dirs: vec![
@@ -293,7 +294,7 @@ fn special_files_never_block_source_or_snapshot_hashing() {
     let (_dir, path) = state();
     let fifo = path.join("fifo");
     nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRUSR).unwrap();
-    let _socket = std::os::unix::net::UnixListener::bind(path.join("socket")).unwrap();
+    let _socket = std::os::unix::net::UnixListener::bind(path.join("s")).unwrap();
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let source = hash_tree(&path, false);
@@ -342,6 +343,7 @@ fn service_construction_reclaims_crashed_key_temporaries() {
 
     let service = SkillSecService::new(
         asc_capability_skill_sec::SkillSecConfig {
+            ownership_isolation: false,
             default_skill_dirs: Vec::new(),
             state_dir: state.clone(),
             managed_skill_dirs: vec![

@@ -109,8 +109,8 @@ impl AcpAgentRuntime {
             .prompt(prompt_text(input)?)
             .map_err(map_driver_error)?;
         if Instant::now() >= deadline {
-            self.backend.cancel().map_err(map_driver_error)?;
-            self.await_terminal(deadline, "prompt")?;
+            // No time budget is left to await the backend terminal.
+            let cancelled = self.backend.cancel().map_err(map_driver_error);
             self.settle(AgentRuntimeEvent::TransportFailed {
                 error: safe_error(
                     "acp_prompt_deadline",
@@ -119,6 +119,7 @@ impl AcpAgentRuntime {
                     "The ACP runtime transport failed",
                 ),
             });
+            cancelled?;
             return Err(AgentRuntimePortError::Deadline {
                 operation: "prompt",
             });
@@ -369,6 +370,9 @@ impl AcpAgentRuntime {
                     .active_turn
                     .take()
                     .ok_or(AgentRuntimePortError::Protocol)?;
+                if let Some(session_id) = self.provider_session.as_deref() {
+                    self.tools.release_turn(session_id, &turn_id);
+                }
                 self.permissions.clear();
                 self.state = PortState::SessionOpen;
                 Ok(Some(self.event(AgentRuntimeEvent::Completed {

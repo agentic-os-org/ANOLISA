@@ -2,7 +2,7 @@
 
 [中文版](README_zh.md)
 
-Unified CLI gateway for ANOLISA — manages component lifecycle, framework adapters, OS base layer, and system services. anolisa is the primary user entry point of the [ANOLISA](../../README.md) project, providing a single command to install, update, diagnose, and orchestrate all components.
+Unified CLI gateway for ANOLISA — manages component lifecycle, framework adapters, and telemetry. anolisa is the primary user entry point of the [ANOLISA](../../README.md) project, providing a single command to install, update, diagnose, and orchestrate all components.
 
 ## Quick Start
 
@@ -51,13 +51,10 @@ only when `--since` is set.
 | Command | Description |
 |---------|-------------|
 | `adapter` | Manage component-to-framework adapters (scan / enable / disable / status) |
-| `osbase kernel` | Kernel modules and eBPF management |
-| `osbase sandbox` | Sandbox runtime management (runc, gvisor, firecracker, etc.) |
-| `osbase security` | Security overlay management (loongshield, seccomp-profiles) |
-| `system` | System helper daemon lifecycle (setup / serve / teardown / status) |
 | `register` | Join / leave Agentic OS Co-Build Program |
 | `env` | Show environment detection results |
 | `bug` | Generate a bug report (`--component cosh-ng` also summarizes the cosh-shell diagnostic bundle; `COSH_SHELL_BIN` overrides the binary) |
+| `telemetry` | Manage telemetry collection and reporting |
 
 By default, `anolisa adapter enable <component> openclaw` accepts the plugin's
 declared capabilities when each host command supports capability consent.
@@ -123,10 +120,10 @@ Five-crate Cargo workspace:
 | Crate | Responsibility |
 |-------|---------------|
 | `anolisa-cli` | Command parsing, dispatch, terminal UI |
-| `anolisa-core` | Component resolution, adapter management, osbase install logic |
+| `anolisa-core` | Component resolution, lifecycle planning, adapter management |
 | `anolisa-env` | Environment detection (distro, arch, capabilities) |
 | `anolisa-build` | Build-time codegen and asset embedding |
-| `anolisa-platform` | Filesystem layout, native package queries/transactions, systemd, IPC, privilege helpers |
+| `anolisa-platform` | Filesystem layout, native package queries/transactions, systemd, privilege helpers |
 
 Supports dual backends: **raw** (OSS tar.gz) and **RPM** (yum/dnf transactions).
 The lifecycle planner separates ANOLISA-owned files from native-package
@@ -140,7 +137,23 @@ contract as a state snapshot for adapter management, while raw artifacts keep
 their own release-specific contract. `bash scripts/package-manifests.sh /absolute/manifests.tar.gz`
 assembles the data bundle consumed by `scripts/install-anolisa.sh`.
 Prebuilt archives and native npm packages include the same registry beside
-`bin/anolisa`; keep their `bin/` and `share/` trees together. A manually copied
+`bin/anolisa`; keep their `bin/` and `share/` trees together. Builds containing
+`bin/anolisa-telemetry` also deliver that resident worker alongside the CLI.
+It links only the telemetry core to reduce resident code pages; installs without
+it retain the CLI upload loop. On upgrade, the RPM install/upgrade scriptlet
+and `anolisa update self` re-run `telemetry enable`, which rewrites the unit
+and restarts only a service this installation owns — one whose `ExecStart`
+points at this install's CLI or worker; a host that opted out of collection is
+never restarted. An upgrade that no longer ships the worker retires the old
+binary and repoints the unit at the CLI fallback: a running service is
+restarted through the rewritten unit, while a stopped one is rewritten with
+a manager reload — never started, and its enablement state left unchanged,
+so the next start cannot reference the
+deleted binary and a deliberately disabled service stays disabled. The offline
+`telemetry prepare --no-service` path writes and enables the unit for the
+target system's first boot without reloading or starting anything in the
+build environment. See the [telemetry command reference](../../docs/user-guide/en/getting-started/anolisa-cli.md#telemetry)
+for the user-facing commands. A manually copied
 single binary needs the installer data bundle for RPM adapter management.
 The installer refuses to overwrite registry contracts still owned by older
 component RPMs; upgrade those packages first.

@@ -64,8 +64,11 @@ impl Case {
         }
         repo.put_scope(&scope).unwrap();
         if bindings {
-            repo.sync_scope_instances(&scope.scope_id, &[fixture().scope.process])
-                .unwrap();
+            repo.sync_scope_instances(
+                &scope.scope_id,
+                &[fixture().scope.instance.process().unwrap().clone()],
+            )
+            .unwrap();
         }
     }
     fn run_at(&self, stage: &str) {
@@ -106,6 +109,7 @@ fn scope(policy_count: usize) -> PreparedScope {
     let mut policies = vec![input.policy.clone()];
     if policy_count == 2 {
         policies.push(PreparedPolicy {
+            deployment: None,
             policy_id: ResourceId::new("00000000-0000-4000-8000-000000000003").unwrap(),
             policy_name: "second policy".into(),
             ..input.policy
@@ -200,8 +204,11 @@ pub(super) fn run_child(repo: &Arc<SqlitePolicyRepository>, remote: &str) -> boo
             repo.put_scope(&scope(1)).unwrap();
         }
         "sql_instances_pinned" | "sql_instances_binding_inserted" => {
-            repo.sync_scope_instances(&fixture().scope.scope_id, &[fixture().scope.process])
-                .unwrap();
+            repo.sync_scope_instances(
+                &fixture().scope.scope_id,
+                &[fixture().scope.instance.process().unwrap().clone()],
+            )
+            .unwrap();
         }
         "sql_discovery_stopped" | "sql_discovery_binding_retired" => {
             repo.finish_scope_discovery(&fixture().scope.scope_id)
@@ -295,7 +302,7 @@ fn pin_and_multi_policy_expansion(crash: bool) {
         } else {
             assert_eq!(
                 seed.pinned_process,
-                Some(fixture().scope.process),
+                Some(fixture().scope.instance.process().unwrap().clone()),
                 "{stage}"
             );
             assert_eq!(seed.instances.len(), 1, "{stage}");
@@ -342,7 +349,7 @@ fn pin_and_multi_policy_expansion(crash: bool) {
             repo.scope_discovery_seed(&fixture().scope.scope_id)
                 .unwrap()
                 .pinned_process,
-            Some(fixture().scope.process)
+            fixture().scope.instance.process().cloned()
         );
         assert_eq!(case.mock.present().len(), 2);
         drop(repo);

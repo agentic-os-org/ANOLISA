@@ -18,6 +18,8 @@ pub struct PromptScanRequest {
     pub source: Option<String>,
     /// Optional L2 backend override; only consumed by `standard`/`strict`.
     pub model: Option<String>,
+    /// Request-local loopback model service for L2/L4. Omit to use daemon settings.
+    pub model_service_base_url: Option<String>,
     /// Prior assistant response of the conversation triple (`multi_turn` only).
     pub assistant_response: Option<String>,
     /// Conversation history of the triple (`multi_turn` only).
@@ -35,4 +37,6 @@ pub struct PromptScanWarmupRequest {
     pub mode: Option<String>,
     /// Optional L2 backend override; only consumed by `standard`/`strict`.
     pub model: Option<String>,
+    /// Request-local loopback model service for L2/L4. Omit to use daemon settings.
+    pub model_service_base_url: Option<String>,
 }

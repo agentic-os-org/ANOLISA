@@ -2,14 +2,24 @@
 
 use std::sync::mpsc::Receiver;
 
+#[cfg(any(feature = "actplane", feature = "mock-backend", test))]
+use agentsight_enforcement_protocol::ReplaceFailureCode;
 use agentsight_enforcement_protocol::{
-    ApplyCredentialPolicy, ApplyPolicy, Binding, HealthStatus, ReplaceFailureCode, ReplaceOutcome,
-    ReplacePolicy, SecurityEvent, ViolationEvent,
+    ApplyCredentialPolicy, ApplyPolicy, Binding, CgroupCapabilities, CgroupOperation,
+    CgroupRequest, CgroupResponse, HealthStatus, RemoteError, ReplaceOutcome, ReplacePolicy,
+    SecurityEvent, ViolationEvent,
 };
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::SubscriberClass;
+/// Delivery role assigned to a violation subscriber.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubscriberClass {
+    /// Evidence stream required before policy application is allowed.
+    Required,
+    /// Diagnostic observer that must not affect enforcement readiness.
+    BestEffort,
+}
 
 #[cfg(feature = "mock-backend")]
 pub(crate) const STRUCTURED_FILE_PROTECTION_UNSUPPORTED: &str =
@@ -64,6 +74,7 @@ pub enum BackendError {
     UnsupportedEnvironment(String),
 }
 
+#[cfg(any(feature = "actplane", feature = "mock-backend"))]
 pub(crate) fn validate_apply_policy_payload(request: &ApplyPolicy) -> Result<(), BackendError> {
     request
         .validate_payload()
@@ -72,6 +83,7 @@ pub(crate) fn validate_apply_policy_payload(request: &ApplyPolicy) -> Result<(),
 
 /// Maps backend failures onto the replacement protocol's failure codes; both
 /// backends share it so new variants need one covered mapping site.
+#[cfg(any(feature = "actplane", feature = "mock-backend", test))]
 pub(crate) fn backend_failure_code(error: &BackendError) -> ReplaceFailureCode {
     match error {
         BackendError::BindingConflict(_) | BackendError::MissingBinding(_) => {
@@ -93,14 +105,45 @@ pub(crate) fn structured_file_protection_unsupported() -> BackendError {
     BackendError::CompileFailure(STRUCTURED_FILE_PROTECTION_UNSUPPORTED.into())
 }
 
+pub(crate) fn observed_target_unavailable() -> RemoteError {
+    RemoteError {
+        code: "target_identity_unavailable".into(),
+        message: "no verified mount-free cgroup identity source; no registration was created"
+            .into(),
+    }
+}
+
 /// Privileged policy lifecycle and violation source.
 pub trait EnforcementBackend: Send + Sync + 'static {
+    /// Reject PID operations before creating leases or acknowledging subscriptions.
+    fn supports_pid_commands(&self) -> bool {
+        true
+    }
+
     /// Reports whether the backend can accept policy operations.
     ///
     /// # Errors
     ///
     /// Returns a backend error when readiness cannot be determined.
     fn health(&self) -> Result<HealthStatus, BackendError>;
+
+    /// cgroup 控制入口；未接入对象传递和内核执行时明确拒绝，不创建假绑定。
+    ///
+    /// 不使用旧订阅断连回滚来撤销 cgroup 保护；后续实现须独立维持有效策略。
+    fn cgroup(&self, request: CgroupRequest) -> Result<CgroupResponse, RemoteError> {
+        match request.operation {
+            CgroupOperation::GetCapabilities => Ok(CgroupResponse::Capabilities(CgroupCapabilities {
+                gaps: vec!["trusted_target_transport_unavailable".into(), "file_resolution_unavailable".into(),
+                    "cgroup_backend_not_integrated".into(), "restart_recovery_unavailable".into()],
+                ..CgroupCapabilities::default()
+            })),
+            CgroupOperation::RegisterObservedCgroupTarget(_) => Err(observed_target_unavailable()),
+            _ => Err(RemoteError {
+                code: "unsupported_environment".into(),
+                message: "cgroup control interface is available, but trusted target/file-object transport and persistent enforcement are not integrated; no binding was changed".into(),
+            }),
+        }
+    }
 
     /// Applies desired policy state idempotently.
     ///

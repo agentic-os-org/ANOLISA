@@ -133,17 +133,52 @@ fn recursive_predicates_have_a_depth_and_total_node_budget() {
     assert!(policy(&value).validate().is_err());
 }
 
+#[test]
+fn operand_arrays_share_the_total_node_budget() {
+    let mut value = rule();
+    let programs: Vec<Json> = (0..4096)
+        .map(|index| json!(format!("/opt/tool-{index}")))
+        .collect();
+    value["where"] = json!({"program":{"in":programs}});
+    assert!(policy(&value).validate().is_err());
+
+    let mut value = rule();
+    value["action"] = json!("exec");
+    let tokens: Vec<Json> = (0..4096).map(|_| json!("")).collect();
+    value["where"] = json!({"argsPrefix":{"eq":tokens}});
+    assert!(policy(&value).validate().is_err());
+
+    let mut value = rule();
+    let programs: Vec<Json> = (0..4095)
+        .map(|index| json!(format!("/opt/tool-{index}")))
+        .collect();
+    value["where"] = json!({"program":{"in":programs}});
+    policy(&value).validate().unwrap();
+
+    let mut value = rule();
+    value["action"] = json!("exec");
+    value["where"] = json!({"and":[
+        {"argsPrefix":{"eq":["push","--force"]}},
+        {"not":{"cwd":{"in":["/tmp","/workspace"]}}},
+    ]});
+    policy(&value).validate().unwrap();
+
+    let mut value = rule();
+    value["where"] = json!({"or":vec![json!({"operation":{"eq":"delete"}});4000]});
+    policy(&value).validate().unwrap();
+}
+
 fn credential_rule() -> Json {
     json!({"effect":"allow","category":"network","action":"use_credential","target":{
         "type":"http_request","credentialId":"github","scheme":"https",
         "host":"api.github.com","path":"/**","methods":["GET","HEAD","POST","PUT","PATCH","DELETE"],
-        "responseRewrite":"buffered"
+        "responseRewrite":true
     }})
 }
 
 #[test]
 fn credential_rules_round_trip_and_preserve_optional_explanations() {
-    for rewrite in ["buffered", "none"] {
+    for rewrite in [true, false] {
         let mut value = credential_rule();
         value["target"]["responseRewrite"] = json!(rewrite);
         let template = policy(&value);
@@ -158,13 +193,47 @@ fn credential_rules_round_trip_and_preserve_optional_explanations() {
 }
 
 #[test]
+fn response_rewrite_requires_a_json_boolean_without_legacy_modes_or_coercion() {
+    for invalid in [
+        json!("buffered"),
+        json!("none"),
+        json!("passthrough"),
+        json!("true"),
+        json!("false"),
+        json!(0),
+        json!(1),
+        json!(null),
+        json!([]),
+        json!({}),
+    ] {
+        let mut value = credential_rule();
+        value["target"]["responseRewrite"] = invalid.clone();
+        assert!(
+            serde_json::from_value::<PolicyTemplate>(json!({"specVersion":"0.1","rules":[value]}))
+                .is_err(),
+            "responseRewrite must reject {invalid}"
+        );
+    }
+    let mut value = credential_rule();
+    value["target"]
+        .as_object_mut()
+        .unwrap()
+        .remove("responseRewrite");
+    assert!(
+        serde_json::from_value::<PolicyTemplate>(json!({"specVersion":"0.1","rules":[value]}))
+            .is_err(),
+        "responseRewrite must be required"
+    );
+}
+
+#[test]
 fn only_native_policy_sources_classify_managed_credentials() {
     assert!(PolicySource::SecCore(policy(&credential_rule())).uses_credentials());
 
     let cedar: PolicySource = serde_json::from_value(json!({
         "language": "cedar",
         "content": {
-            "schema": {"schemaId": "seccore.system", "revision": 1},
+            "schema": {"schemaId": "seccore.system", "revision": 3},
             "text": "permit(principal, action, resource);"
         }
     }))
@@ -294,7 +363,6 @@ fn credential_targets_enforce_store_identifiers_and_gateway_matching_bounds() {
         ("scheme", json!("http")),
         ("methods", json!(["OPTIONS"])),
         ("methods", json!(["get"])),
-        ("responseRewrite", json!("passthrough")),
         ("extra", json!(true)),
     ] {
         let mut value = credential_rule();

@@ -47,6 +47,57 @@ class ScopeTests(MiddlewareFixture):
         LEDGER._unclosed_scopes.update(unclosed)
         super().tearDown()
 
+    async def test_optional_failure_preserves_native_result_error_and_cancellation(self):
+        for phase in ("register", "finish"):
+            for error in (None, RuntimeError("native"), asyncio.CancelledError()):
+                with self.subTest(phase=phase, error=error):
+                    scope = LEDGER.AwTaskScope({"native_fallback": True, "hooks": [{
+                        "event": "tool.after", "step": "optional", "on_error": "report",
+                        "budget_ms": 1000, "replace_result": True,
+                    }]})
+                    scope.handle = {"id": "child"}
+                    scope.invocation_limit = 4
+                    calls, commands = [], []
+
+                    async def command(action, *args):
+                        commands.append(action)
+                        return int(action == phase), b"", b""
+
+                    async def tool(tool_call):
+                        calls.append(tool_call.id)
+                        if error is not None and tool_call.id == "first":
+                            raise error
+                        yield ToolResponse(content=[TextBlock(text=tool_call.id)])
+
+                    scope._command = command
+                    agent = SimpleNamespace(
+                        _acting_middlewares=[MODULE.AwPolicyMiddleware()],
+                        _acting_impl=tool, state=SimpleNamespace(session_id="session"),
+                    )
+
+                    async def consume(name):
+                        items = [item async for item in Agent._acting(
+                            agent, ToolCallBlock(id=name, name="tool", input="{}"),
+                        )]
+                        self.assertEqual(items[-1].content[0].text, name)
+
+                    token = LEDGER.turn_scope.set(scope)
+                    try:
+                        if error is None:
+                            await consume("first")
+                        else:
+                            with self.assertRaises(type(error)) as caught:
+                                await consume("first")
+                            self.assertIs(caught.exception, error)
+                        self.assertTrue(scope.failed)
+                        previous = commands.copy()
+                        await consume("second")
+                        self.assertEqual(commands, previous)
+                        self.assertEqual(calls, ["first", "second"])
+                        self.assertEqual(commands.count(phase), 1)
+                    finally:
+                        LEDGER.turn_scope.reset(token)
+
     async def test_abandoned_child_drains_tools_before_releasing_reservation(self) -> None:
         for drain_timeout in [False, True]:
             with self.subTest(drain_timeout=drain_timeout):

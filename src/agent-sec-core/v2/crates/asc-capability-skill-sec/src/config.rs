@@ -15,13 +15,14 @@ pub struct SkillSecConfig {
     /// Private service-owned directory containing the current signing identity.
     pub state_dir: PathBuf,
     /// Administrator-authorized exact roots, direct-child `/*`, or recursive `/**` patterns.
-    // TODO(SkillSec maintainers): add per-user isolation before restricting the phase-one
-    // contract that allows every local caller to operate every managed Skill.
     pub managed_skill_dirs: Vec<ManagedSkillDir>,
     /// Standard directories derived by the daemon from trusted local account records.
     /// Only discovery in this additional scope uses the default-discovery budget.
     #[serde(default)]
     pub default_skill_dirs: Vec<ManagedSkillDir>,
+    /// Opt-in per-Skill ownership isolation; absent stays disabled for installed systems.
+    #[serde(default)]
+    pub ownership_isolation: bool,
 }
 
 impl SkillSecConfig {
@@ -138,5 +139,23 @@ impl From<ManagedSkillDir> for PathBuf {
             Scope::Children => pattern.root.path().join("*"),
             Scope::Recursive => pattern.root.path().join("**"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SkillSecConfig;
+
+    #[test]
+    fn ownership_isolation_is_absent_by_default_and_strict_when_present() {
+        let base = r#""stateDir":"/var/lib/agent-sec/skillsec","managedSkillDirs":[]"#;
+        let absent: SkillSecConfig = serde_json::from_str(&format!("{{{base}}}")).unwrap();
+        assert!(!absent.ownership_isolation);
+        let enabled: SkillSecConfig =
+            serde_json::from_str(&format!("{{{base},\"ownershipIsolation\":true}}")).unwrap();
+        assert!(enabled.ownership_isolation);
+        assert!(
+            serde_json::from_str::<SkillSecConfig>(&format!("{{{base},\"unknown\":1}}")).is_err()
+        );
     }
 }

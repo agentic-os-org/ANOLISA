@@ -32,7 +32,7 @@ fn extension(fixture: &Fixture) -> PathBuf {
             "sha256": aw_package::digest(&path).unwrap(), "mode": 0o755
         }},
         "dependencies": [{"package_id": "external.provider", "version": "1.0.0"}],
-        "provider": {"protocol": "aw-provider/v1alpha1"}
+        "provider": {"protocol": "aw-provider/v1alpha2"}
     });
     fs::write(
         bundle.join("package.json"),

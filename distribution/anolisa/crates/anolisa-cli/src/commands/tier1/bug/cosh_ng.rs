@@ -551,18 +551,10 @@ pub(super) fn shell_quote(arg: &str) -> String {
     if !rest.is_empty() && rest.bytes().all(is_shell_safe) {
         return arg.to_string();
     }
-    let mut out = String::with_capacity(rest.len() + 2);
-    out.push_str(prefix);
-    out.push('\'');
-    for ch in rest.chars() {
-        if ch == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('\'');
-    out
+    format!(
+        "{prefix}{}",
+        crate::commands::common::shell_quote_literal(rest)
+    )
 }
 
 /// Characters POSIX leaves unquoted without ambiguity (tilde is only

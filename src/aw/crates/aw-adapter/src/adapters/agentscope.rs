@@ -9,12 +9,15 @@ use crate::{
 };
 use aw_core::admission::{AdapterCapabilities as Capabilities, AdmittedStep};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, fs, time::Duration};
+use std::collections::BTreeMap;
+
+const MODEL_VERSIONS: &str = include_str!("../../native/agentscope/aw_model_versions.py");
 
 pub(crate) struct AgentScope;
 struct Prepared {
     input: LaunchInput,
     version: String,
+    model_stack: bool,
 }
 
 /// The bridge withholds an unchecked final result only when `ToolResponse`
@@ -70,15 +73,18 @@ impl Adapter for AgentScope {
         } else if first.starts_with('-') || !first.ends_with(".py") {
             return Err("AgentScope requires a Python script or -m module entrypoint; interpreter override flags are unsupported".into());
         }
-        let probe = adapter::Probe(cancelled).version_output(
+        let probe = adapter::Probe(cancelled).python_output(
             &input.command,
-            &[
-                "-c".into(),
-                "from importlib.metadata import version; print(version('agentscope'))".into(),
-            ],
+            &["-c".into(), MODEL_VERSIONS.into()],
+            adapter::PYTHON_PROBE_TIMEOUT,
         )?;
-        let version = crate::version::reported(&probe, "AgentScope")?;
-        Ok(Box::new(Prepared { input, version }))
+        let (version, model_stack): (String, bool) = serde_json::from_str(&probe)?;
+        let version = crate::version::reported(&version, "AgentScope")?;
+        Ok(Box::new(Prepared {
+            input,
+            version,
+            model_stack,
+        }))
     }
     fn normalize(&self, binding: &NativeContext, event: &str, native: &Value) -> Result<Value> {
         normalize(binding, event, native)
@@ -88,7 +94,7 @@ impl Adapter for AgentScope {
             exit: Exit::Code(if blocked { 2 } else { 0 }),
             stdout: Vec::new(),
             stderr: if blocked {
-                b"Input or tool blocked by AW policy\n".to_vec()
+                b"Request blocked by AW policy\n".to_vec()
             } else {
                 Vec::new()
             },
@@ -99,6 +105,12 @@ impl PreparedLaunch for Prepared {
     fn capabilities(&self) -> Capabilities {
         let mut capabilities =
             super::super::adapter::catalog::AGENTSCOPE.capabilities(&self.version, "factory");
+        if self.version != "2.0.6" {
+            capabilities.events.remove("compact.before");
+        }
+        if !self.model_stack {
+            capabilities.events.remove("model.before_request");
+        }
         if withholding_supported(&self.version) {
             capabilities
                 .failure_actions
@@ -111,10 +123,11 @@ impl PreparedLaunch for Prepared {
     }
     fn configure(&mut self, context: &LaunchContext<'_>) -> Result<LaunchPlan> {
         let (events, hooks) = event_routes(&self.input.document, context.steps)?;
-        let token = fs::read_to_string("/proc/sys/kernel/random/uuid")?
-            .trim()
-            .to_owned();
-        let ready = context.files.directory().join("agentscope-ready.json");
+        let readiness = Readiness::for_hooks(
+            context.files.directory().join("agentscope-ready.json"),
+            "agentscope",
+            hooks.len(),
+        )?;
         // Providers spawned by the task scope inherit this environment; the
         // bridge process itself runs with bridge import paths appended, which
         // must not leak into Provider processes.
@@ -134,7 +147,7 @@ impl PreparedLaunch for Prepared {
             "agentscope-hooks.json",
             &serde_json::to_vec(&json!({
                 "executable": context.executable, "binding": context.binding_path,
-                "ready_path": ready, "ready_token": token, "hooks": hooks,
+                "ready_path": readiness.path, "ready_token": readiness.token, "hooks": hooks,
                 "provider_environment": provider_environment,
                 "resident_policy_reload": true,
             }))?,
@@ -163,6 +176,13 @@ impl PreparedLaunch for Prepared {
             "aw_submission.py",
             include_bytes!("../../native/agentscope/aw_submission.py"),
         )?;
+        context
+            .files
+            .write("aw_model_versions.py", MODEL_VERSIONS.as_bytes())?;
+        context.files.write(
+            "aw_model.py",
+            include_bytes!("../../native/agentscope/aw_model.py"),
+        )?;
         let mut command = self.input.command.clone();
         let inherited = command.environment.get(std::ffi::OsStr::new("PYTHONPATH"));
         let mut paths = vec![context.files.directory().to_path_buf()];
@@ -184,14 +204,34 @@ impl PreparedLaunch for Prepared {
             command,
             provider_environment,
             events,
-            readiness: Some(Readiness {
-                path: ready,
-                token,
-                adapter: "agentscope".into(),
-                hooks: hooks.len(),
-                timeout: Duration::from_secs(30),
-            }),
+            readiness: Some(readiness),
         })
+    }
+}
+
+pub(crate) const fn route_options(_: &str) -> aw_core::routes::RouteOptions<'static> {
+    // After wrappers are outermost, so they also observe an inner before denial.
+    aw_core::routes::RouteOptions {
+        events: &[
+            "session.start",
+            "input.submit",
+            "model.before_request",
+            "tool.after",
+            "tool.before",
+            "turn.stop",
+            "compact.before",
+        ],
+        observe_events: &[],
+        event_filter: aw_core::routes::EventFilter::All,
+        max_budget_ms: aw_core::routes::DEFAULT_MAX_BUDGET_MS,
+        reverse_on_result_replacement: true,
+        include_replace_result: true,
+        include_replace_input: false,
+        include_tool_selectors: false,
+        skill_check: aw_core::routes::SkillCheck::Tool {
+            source_id: "agentscope",
+            tool_name: "Skill",
+        },
     }
 }
 
@@ -199,51 +239,45 @@ pub(crate) fn event_routes(
     document: &Value,
     steps: &[AdmittedStep],
 ) -> Result<(BTreeMap<String, HookEvent>, Vec<Value>)> {
-    let mut events = BTreeMap::new();
-    let mut hooks = Vec::new();
-    // After wrappers are outermost, so they also observe an inner before denial.
-    for event in ["input.submit", "tool.after", "tool.before"] {
-        let selected: Vec<_> = steps.iter().filter(|step| step.event == event).collect();
-        if selected.is_empty() {
-            continue;
-        }
-        let budget = document["spec"]["events"][event]
-            .get("budget_ms")
-            .unwrap_or(&document["spec"]["execution"]["default_event_budget_ms"])
-            .as_f64()
-            .map(|value| value as u64)
-            .ok_or("invalid native event budget")?;
-        if !(1..=55000).contains(&budget) {
-            return Err("AgentScope native event budgets must be 1..55000 ms".into());
-        }
-        let mut registration = selected.clone();
-        if selected.iter().any(|step| step.execution.replaces_result()) {
-            // After handlers unwind the native middleware stack inside out.
-            registration.reverse();
-        }
-        for step in registration {
-            let mut hook = json!({"event": event, "step": step.step_id, "on_error": step.on_error, "budget_ms": budget, "replace_result": step.execution.replaces_result()});
-            if super::sdk_tools::checks_skill(step, "agentscope") {
-                hook["skill_check"] = json!(true);
-            }
-            hooks.push(hook);
-        }
-        events.insert(
-            event.into(),
-            HookEvent {
-                budget_ms: budget,
-                replacement_step: selected
-                    .iter()
-                    .find(|step| step.execution.replaces_result())
-                    .map(|step| step.step_id.clone()),
-                steps: selected
-                    .into_iter()
-                    .map(|step| (step.step_id.clone(), step.on_error.clone()))
-                    .collect(),
-            },
-        );
+    let prepared = aw_core::routes::compile(document, steps, &route_options("agentscope"))
+        .map_err(|error| {
+            super::sdk_tools::format_route_error(
+                error,
+                "invalid native event budget",
+                "AgentScope native event budgets must be 1..55000 ms",
+                "AgentScope native event budgets must be integer milliseconds in 1..55000 ms",
+            )
+        })?;
+    Ok(super::sdk_tools::convert_routes(&prepared))
+}
+
+pub(super) fn approval_factory(caps: &Capabilities) -> bool {
+    caps.adapter == "agentscope" && caps.version == crate::deployment::AGENTSCOPE_APPROVAL_VERSION
+}
+
+pub(super) fn validate_sdk(caps: &Capabilities) -> Result<()> {
+    if caps.events.contains_key("model.before_request") && caps.version != "2.0.6" {
+        return Err("AgentScope model checks require the 2.0.6 factory".into());
     }
-    Ok((events, hooks))
+    if approval_factory(caps) {
+        let ceiling = crate::deployment::agentscope_approvals().capabilities;
+        if caps.post_permission
+            || !caps.failure_actions.is_empty()
+            || caps.events.iter().any(|(event, effects)| {
+                ceiling
+                    .events
+                    .get(event)
+                    .is_none_or(|allowed| effects.iter().any(|effect| !allowed.contains(effect)))
+            })
+        {
+            return Err("unsupported AgentScope approval profile".into());
+        }
+    } else if caps.events.contains_key("permission.request")
+        || caps.events.values().flatten().any(|effect| effect == "ask")
+    {
+        return Err("AgentScope approval presenter profile required".into());
+    }
+    Ok(())
 }
 
 fn identifier<'a>(value: &'a Value, label: &str) -> Result<&'a str> {
@@ -253,11 +287,38 @@ fn identifier<'a>(value: &'a Value, label: &str) -> Result<&'a str> {
         .ok_or_else(|| format!("AgentScope requires nonempty {label} (up to 512 bytes)").into())
 }
 
+/// Both AgentScope transports use the SDK metadata schema with a native binding.
+pub(super) fn model_request(
+    binding: &NativeContext,
+    adapter: &str,
+    native: &Value,
+) -> Result<Value> {
+    if native.get("api_version").is_some() || native["model_request"]["api"] != "chat-completions" {
+        return Err("invalid native Chat Completions request".into());
+    }
+    let mut envelope = native.clone();
+    envelope["api_version"] = json!(aw_contracts::deployment::SDK_PROTOCOL);
+    let mut event = super::sdk::Sdk.normalize(binding, "model.before_request", &envelope)?;
+    event["agent"]["adapter"] = json!(adapter);
+    Ok(event)
+}
+
 fn normalize(binding: &NativeContext, event: &str, native: &Value) -> Result<Value> {
+    if native["event"] == event
+        && (matches!(event, "turn.stop" | "compact.before")
+            || (event == "session.start" && native["seam"] == "on_reply"))
+    {
+        return super::lifecycle::normalize(binding, "agentscope", event, native);
+    }
+    if event == "model.before_request" {
+        return model_request(binding, "agentscope", native);
+    }
     if event == "input.submit" && native["event"] == event {
         return super::submission::normalize(binding, native, "agentscope", "input_text");
     }
-    if !matches!(event, "tool.before" | "tool.after") || native["event"] != event {
+    if !matches!(event, "tool.before" | "tool.after" | "permission.request")
+        || native["event"] != event
+    {
         return Err("AgentScope callback event does not match the binding".into());
     }
     let session = identifier(&native["session_id"], "session_id")?;
@@ -274,14 +335,32 @@ fn normalize(binding: &NativeContext, event: &str, native: &Value) -> Result<Val
     if event == "tool.after" && !native["tool_response"].is_object() {
         return Err("AgentScope tool.after requires a native tool_response object".into());
     }
-    Ok(json!({
+    let mut normalized = json!({
         "name": event,
         "agent": {"adapter": "agentscope", "binding_id": binding.target, "instance_id": binding.instance_id},
         "session_id": session,
         "tool": {"name": tool, "native_name": tool, "call_id": call, "input": input,
             "result": native.get("tool_response").cloned().unwrap_or(Value::Null)},
         "native": native,
-    }))
+    });
+    if event == "permission.request" || native.get("raw_input_json").is_some() {
+        let raw = native["raw_input_json"]
+            .as_str()
+            .ok_or("missing approval arguments")?;
+        let cwd = native.get("cwd").ok_or("missing tool working directory")?;
+        if (!cwd.is_null()
+            && !cwd
+                .as_str()
+                .is_some_and(|s| std::path::Path::new(s).is_absolute()))
+            || native["tool_call"]["input"] != raw
+            || !crate::input::approval_input_matches(raw, input)
+        {
+            return Err("invalid AgentScope approval snapshot".into());
+        }
+        normalized["tool"]["raw_input_json"] = json!(raw);
+        normalized["tool"]["cwd"] = cwd.clone();
+    }
+    Ok(normalized)
 }
 
 #[cfg(test)]
@@ -289,6 +368,98 @@ mod tests {
     use super::*;
     use aw_core::admission::StepExecution;
     use std::path::PathBuf;
+
+    #[test]
+    fn single_use_approvals_bind_the_pinned_factory_and_native_call() {
+        let mut caps = crate::deployment::agentscope_approvals().capabilities;
+        assert!(validate_sdk(&caps).is_ok());
+        assert!(!caps.post_permission);
+        caps.version = "2.0.6".into();
+        assert!(validate_sdk(&caps).is_err());
+        let default = adapter::catalog::AGENTSCOPE.capabilities("2.0.6", "factory");
+        assert!(validate_sdk(&default).is_ok());
+        assert!(!default.events.contains_key("permission.request"));
+
+        let raw = r#"{"n":9007199254740993,"f":1000.5}"#;
+        let mut payload = json!({"event":"permission.request", "session_id":"session",
+            "invocation_id":"invocation", "tool_call":{"id":"native-id", "name":"local", "input":raw},
+            "effective_input":serde_json::from_str::<Value>(raw).unwrap(), "raw_input_json":raw, "cwd":null});
+        let tool = normalize(&binding(), "permission.request", &payload).unwrap()["tool"].clone();
+        assert_eq!(tool["raw_input_json"], raw);
+        assert_eq!(tool["call_id"], "invocation");
+        assert_eq!(tool.get("cwd"), Some(&Value::Null));
+        payload["cwd"] = json!("relative");
+        assert!(normalize(&binding(), "permission.request", &payload).is_err());
+        payload.as_object_mut().unwrap().remove("cwd");
+        assert!(normalize(&binding(), "permission.request", &payload).is_err());
+    }
+
+    #[test]
+    fn session_start_uses_first_native_reply_identity() {
+        let native = json!({"event":"session.start","seam":"on_reply","session_id":"native"});
+        let event = normalize(&binding(), "session.start", &native).unwrap();
+        assert_eq!(event["session_id"], "native");
+        assert!(event.get("turn_id").is_none());
+        assert!(normalize(
+            &binding(),
+            "session.start",
+            &json!({"event":"session.start","session_id":"native"})
+        )
+        .is_err());
+        assert!(normalize(&binding(), "session.end", &native).is_err());
+    }
+
+    #[test]
+    fn compact_keeps_attempt_identity_without_history() {
+        let native = json!({"event":"compact.before","session_id":"session",
+            "compaction":{"id":"attempt","trigger":"unknown"}});
+        let event = normalize(&binding(), "compact.before", &native).unwrap();
+        assert_eq!(event["compaction"], native["compaction"]);
+        assert_eq!(event["native"], json!({}));
+        assert!(event.get("turn_id").is_none());
+        assert!(normalize(&binding(), "turn.stop", &native).is_err());
+        let mut selected = native;
+        selected["compaction_context"] = json!({"scope":"selected","messages":[{"role":"user"}]});
+        let event = normalize(&binding(), "compact.before", &selected).unwrap();
+        assert_eq!(event["compaction_context"], selected["compaction_context"]);
+        assert_eq!(event["native"], json!({}));
+    }
+
+    #[test]
+    fn turn_stop_retains_native_reply_identity_and_reason() {
+        let binding = NativeContext {
+            target: "agentscope".into(),
+            instance_id: "instance".into(),
+            cwd: "/work".into(),
+        };
+        let native = json!({"event":"turn.stop","session_id":"session","turn_id":"reply","reason":"interrupted"});
+        let normalized = normalize(&binding, "turn.stop", &native).unwrap();
+        assert_eq!(normalized["turn_id"], "reply");
+        assert_eq!(normalized["native"]["reason"], "interrupted");
+        assert!(normalized.get("tool").is_none());
+    }
+
+    #[test]
+    fn factory_checks_only_model_metadata_on_supported_versions() -> Result<()> {
+        let mut caps = adapter::catalog::AGENTSCOPE.capabilities("2.0.6", "factory");
+        assert_eq!(caps.events["model.before_request"], ["observe", "block"]);
+        assert!(validate_sdk(&caps).is_ok());
+        caps.version = "2.0.5".into();
+        assert!(validate_sdk(&caps).is_err());
+        let native = json!({"event":"model.before_request","session_id":"native","turn_id":"turn",
+            "model_request":{"api":"chat-completions","model":"primary","request_id":"call",
+                             "attempt":2,"body_sha256":"a".repeat(64)}});
+        let event = normalize(&binding(), "model.before_request", &native)?;
+        assert_eq!(event["model_request"], native["model_request"]);
+        assert_eq!(event["agent"]["adapter"], "agentscope");
+        assert_eq!(event["turn_id"], "turn");
+        assert_eq!(event["native"], json!({}));
+        assert!(event.get("tool").is_none());
+        let mut leaked = native;
+        leaked["messages"] = json!([]);
+        assert!(normalize(&binding(), "model.before_request", &leaked).is_err());
+        Ok(())
+    }
 
     #[test]
     fn withholding_requires_a_bridge_capable_sdk_version() {
@@ -305,18 +476,7 @@ mod tests {
 
     #[test]
     fn skill_routes_select_only_the_admitted_native_operation() {
-        let mut step = AdmittedStep {
-            event: "tool.before".into(),
-            step_id: "skill".into(),
-            provider: "security".into(),
-            event_tools: vec!["*".into()],
-            step_tools: vec!["native:agentscope:Skill".into()],
-            on_error: "block".into(),
-            execution: StepExecution::Provider {
-                operation: "check_skill".into(),
-                effects: vec!["observe".into(), "block".into()],
-            },
-        };
+        let mut step = crate::test_support::skill_step("agentscope");
         let document = json!({"spec":{"events":{},"execution":{"default_event_budget_ms":5000}}});
         assert_eq!(
             event_routes(&document, &[step.clone()]).unwrap().1[0]["skill_check"],
@@ -330,30 +490,7 @@ mod tests {
 
     #[test]
     fn replacement_registers_outermost_so_observers_unwind_first() {
-        let steps: Vec<_> = ["observe", "user", "compress"]
-            .into_iter()
-            .map(|id| AdmittedStep {
-                event: "tool.after".into(),
-                step_id: id.into(),
-                provider: id.into(),
-                event_tools: vec!["*".into()],
-                step_tools: vec!["*".into()],
-                on_error: "report".into(),
-                execution: if id == "user" {
-                    StepExecution::Native
-                } else {
-                    StepExecution::Provider {
-                        operation: "record".into(),
-                        effects: vec![if id == "compress" {
-                            "replace_result"
-                        } else {
-                            "observe"
-                        }
-                        .into()],
-                    }
-                },
-            })
-            .collect();
+        let steps = crate::test_support::replacement_steps_with_native();
         let (events, hooks) = event_routes(
             &json!({"spec":{"events":{},"execution":{"default_event_budget_ms":5000}}}),
             &steps,
@@ -399,6 +536,8 @@ mod tests {
         let steps: Vec<_> = ["prompt", "pii"]
             .into_iter()
             .map(|id| AdmittedStep {
+                assurance: None,
+                post_permission: false,
                 event: "input.submit".into(),
                 step_id: id.into(),
                 provider: "security".into(),

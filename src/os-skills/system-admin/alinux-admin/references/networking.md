@@ -38,27 +38,47 @@ nmcli device show eth0
 
 ### 配置 IP 地址
 
+下面用连接名 `System eth0`、设备名 `eth0` 举例。先核对实际连接和原有设置。
+重新激活连接可能中断 SSH，远程操作前请确认有控制台或其他恢复途径。
+
 ```bash
-# 修改为静态 IP
+nmcli -f NAME,UUID,DEVICE connection show --active
+nmcli -f ipv4.method,ipv4.addresses,ipv4.gateway connection show "System eth0"
+```
+
+**设置静态 IPv4 地址**。下例会替换该连接的 IPv4 地址列表和网关。
+
+```bash
 sudo nmcli connection modify "System eth0" \
     ipv4.addresses 192.168.1.100/24 \
     ipv4.gateway 192.168.1.1 \
     ipv4.method manual
+```
 
-# 设置为 DHCP
-sudo nmcli connection modify "System eth0" ipv4.method auto
+**从上例切回 DHCP**。单独设置 `ipv4.method auto` 会保留手动地址和网关。
+确认网关仍是上例的 `192.168.1.1` 且不再需要后，移除指定地址并清空网关。
+其他附加地址、手动 DNS 和静态路由保持不变。
 
-# 设置 DNS
+```bash
+sudo nmcli connection modify "System eth0" \
+    ipv4.method auto \
+    -ipv4.addresses 192.168.1.100/24 \
+    ipv4.gateway ""
+```
+
+如需手动指定 DNS 和搜索域，可单独设置。
+
+```bash
 sudo nmcli connection modify "System eth0" ipv4.dns "8.8.8.8 8.8.4.4"
-
-# 添加搜索域
 sudo nmcli connection modify "System eth0" ipv4.dns-search "example.com"
+```
 
-# 启用连接
-sudo nmcli connection up "System eth0"
+**应用并核对**。完成所需修改后，重新激活连接并检查设备的实际地址和网关。
+`nmcli connection reload` 只从磁盘重读连接文件，不能代替激活操作。
 
-# 重新加载所有连接
-sudo nmcli connection reload
+```bash
+sudo nmcli connection up "System eth0" ifname eth0
+nmcli -f GENERAL.CONNECTION,IP4.ADDRESS,IP4.GATEWAY,DHCP4.OPTION device show eth0
 ```
 
 ### 创建新连接
@@ -116,12 +136,17 @@ ssh-keygen -t rsa -b 4096 -C "admin@example.com"
 ssh-copy-id admin@server
 
 # 手动部署（如果 ssh-copy-id 不可用）
-cat ~/.ssh/id_ed25519.pub | ssh admin@server "mkdir -p ~/.ssh && cat >> ~/.ssh/authorized_keys"
+cat ~/.ssh/id_ed25519.pub | ssh admin@server \
+    'umask 077; mkdir -p ~/.ssh && cat >> ~/.ssh/authorized_keys && chmod go-w ~/.ssh ~/.ssh/authorized_keys'
 ```
+
+`~/.ssh` 或 `authorized_keys` 允许同组或其他用户写入时，sshd 会忽略其中的公钥。部分系统的默认 umask 是 `002`，所以上面的命令同时设置了权限。
 
 ### sshd_config 基本设置
 
-编辑 `/etc/ssh/sshd_config`：
+ALinux 4 的 `/etc/ssh/sshd_config` 开头就加载 `sshd_config.d/*.conf`。下面这些单值选项以先读到的为准，写在主配置后面的值会被已有的 drop-in 覆盖，且不会报错。例如系统自带的 `50-redhat.conf` 开启了 X11 转发，云镜像也可能用其他文件开启密码登录。
+
+drop-in 按文件名顺序加载。用 `sudoedit /etc/ssh/sshd_config.d/00-hardening.conf` 新建一个排在最前的文件，只写需要的设置。启用 `AllowGroups` 前，先确认当前登录账号属于其中的组。
 
 ```
 # 禁止 root 登录
@@ -152,6 +177,13 @@ ClientAliveCountMax 3
 # 重启前验证配置语法
 sudo sshd -t
 
+# 查看合并后实际生效的值
+sudo sshd -T | grep -E '^(permitrootlogin|passwordauthentication|pubkeyauthentication|x11forwarding|logingracetime|maxauthtries|allowgroups|clientalive[a-z]+) '
+```
+
+`sshd -t` 只检查语法。逐项对照 `sshd -T` 的输出和刚写入的值，不一致时先查找更早加载的配置，不要重启。主配置没有 `Include` 时 drop-in 不会加载，需要直接修改主配置中的对应选项。`Match` 块可能对部分用户使用其他值，可用 `sudo sshd -T -C user=用户名,host=客户端主机名,addr=客户端地址` 核对。
+
+```bash
 # 重启 sshd（保持当前会话打开直到验证通过）
 sudo systemctl restart sshd
 
@@ -184,8 +216,10 @@ ip route show
 ### 3. 测试网关可达性
 
 ```bash
-ping -c 4 $(ip route | awk '/default/ {print $3}')
+bash scripts/network_gateway.sh
 ```
+
+> 脚本只选取第一条使用 `via` 形式的 IPv4 默认网关再执行 `ping`，避免多默认路由时把多个网关地址展开成额外参数；可通过正整数环境变量 `PING_COUNT` 调整发包次数（默认 `4`，非法值在查询路由前以状态 2 退出）；找不到有效 IPv4 默认网关时以状态 1 退出。详见 `references/network-gateway-check.md`。
 
 ### 4. 测试 DNS 解析
 

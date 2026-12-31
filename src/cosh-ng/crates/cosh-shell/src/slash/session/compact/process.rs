@@ -71,6 +71,7 @@ pub(super) enum CompactionKind {
     Auto {
         generation: u64,
         projection_revision: u64,
+        allow_ecs_auto_compaction: bool,
     },
 }
 
@@ -201,7 +202,9 @@ pub(super) fn spawn_compactor(
     session_id: &str,
     kind: CompactionKind,
 ) -> std::io::Result<ActiveCompaction> {
+    const ECS_AUTO_PERMISSION: &str = "COSH_INTERNAL_ALLOW_ECS_AUTO_COMPACTION";
     let mut command = crate::adapter::command_with_trusted_startup_path(program);
+    command.env_remove(ECS_AUTO_PERMISSION);
     command.args([
         "--headless",
         "--workspace",
@@ -215,6 +218,7 @@ pub(super) fn spawn_compactor(
         CompactionKind::Auto {
             generation,
             projection_revision,
+            allow_ecs_auto_compaction,
         } => {
             let generation_arg = generation.to_string();
             let revision_arg = projection_revision.to_string();
@@ -225,6 +229,9 @@ pub(super) fn spawn_compactor(
                 "--expect-revision",
                 &revision_arg,
             ]);
+            if allow_ecs_auto_compaction {
+                command.env(ECS_AUTO_PERMISSION, "1");
+            }
             (
                 CompactionOrigin::Auto,
                 Some(SuppressionMarker {

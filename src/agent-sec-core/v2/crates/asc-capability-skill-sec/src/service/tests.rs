@@ -10,12 +10,18 @@ pub(crate) fn fixture() -> (tempfile::TempDir, Arc<SkillSecService>, SkillRoot) 
 }
 
 pub(crate) fn uninitialized_fixture() -> (tempfile::TempDir, Arc<SkillSecService>, SkillRoot) {
-    let temporary = tempfile::tempdir().unwrap();
+    uninitialized_fixture_in(tempfile::tempdir().unwrap(), "skill")
+}
+
+fn uninitialized_fixture_in(
+    temporary: tempfile::TempDir,
+    skill_dir: &str,
+) -> (tempfile::TempDir, Arc<SkillSecService>, SkillRoot) {
     let base = temporary.path().canonicalize().unwrap();
     let state = base.join("state");
     fs::create_dir(&state).unwrap();
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
-    let path = base.join("skill");
+    let path = base.join(skill_dir);
     fs::create_dir(&path).unwrap();
     fs::write(
         path.join("SKILL.md"),
@@ -26,6 +32,7 @@ pub(crate) fn uninitialized_fixture() -> (tempfile::TempDir, Arc<SkillSecService
     let service = Arc::new(
         SkillSecService::new(
             SkillSecConfig {
+                ownership_isolation: false,
                 default_skill_dirs: Vec::new(),
                 state_dir: state,
                 managed_skill_dirs: vec![crate::ManagedSkillDir::new(base.join("*")).unwrap()],
@@ -442,6 +449,84 @@ fn waiting_same_skill_expires_while_other_skills_can_proceed() {
 }
 
 #[test]
+fn queued_shared_reader_is_denied_when_access_is_revoked() {
+    use std::os::unix::fs::MetadataExt as _;
+    let (_temporary, service, mut root) = uninitialized_fixture();
+    let metadata = fs::metadata(&root.io_dir).unwrap();
+    let original = metadata.mode() & 0o777;
+    fs::set_permissions(&root.io_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let reader = (
+        if metadata.uid() == 4242 { 4243 } else { 4242 },
+        metadata.gid().wrapping_add(1),
+    );
+    root.authorize(RootAccess::Shared(crate::access::Caller::new(
+        reader.0, reader.1, false,
+    )));
+
+    let lock = service.skill_lock(&root.identity).unwrap();
+    let guard = lock.lock().unwrap();
+    let worker_service = Arc::clone(&service);
+    let worker_root = root.clone();
+    let worker = std::thread::spawn(move || worker_service.check(&worker_root, deadline()));
+    // The queued reader cannot pass the held lock; revoke read/search while it waits.
+    fs::set_permissions(&root.io_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!worker.is_finished());
+    drop(guard);
+    let denied = worker.join().unwrap();
+    assert!(
+        matches!(denied, Err(SkillSecError::OwnershipDenied(_))),
+        "{denied:?}"
+    );
+    assert!(!root.io_dir.join(".skill-meta").exists());
+
+    fs::set_permissions(&root.io_dir, fs::Permissions::from_mode(original)).unwrap();
+}
+
+#[test]
+fn queued_owner_is_denied_when_the_verified_directory_changes_owner() {
+    let (_temporary, service, mut root) = uninitialized_fixture();
+    let owner = fs::metadata(&root.io_dir).unwrap().uid();
+    let transferred = if owner == 4242 { 4243 } else { 4242 };
+    let root_transfer = rustix::process::geteuid().as_raw() == 0;
+    if root_transfer {
+        root.authorize(RootAccess::Owner(owner));
+    } else {
+        // Non-root CI cannot chown; carry the authority a queued operation would
+        // observe after an external transfer and pin the same rejection.
+        root.authorize(RootAccess::Owner(transferred));
+    }
+    let lock = service.skill_lock(&root.identity).unwrap();
+    let guard = lock.lock().unwrap();
+    let worker_service = Arc::clone(&service);
+    let worker_root = root.clone();
+    let worker = std::thread::spawn(move || worker_service.check(&worker_root, deadline()));
+    if root_transfer {
+        // Only the owner changes; the pinned device and inode stay identical.
+        rustix::fs::chown(
+            &root.io_dir,
+            Some(rustix::process::Uid::from_raw(transferred)),
+            None,
+        )
+        .unwrap();
+    }
+    drop(guard);
+    let denied = worker.join().unwrap();
+    assert!(
+        matches!(denied, Err(SkillSecError::OwnershipDenied(_))),
+        "{denied:?}"
+    );
+    assert!(!root.io_dir.join(".skill-meta").exists());
+    if root_transfer {
+        rustix::fs::chown(
+            &root.io_dir,
+            Some(rustix::process::Uid::from_raw(owner)),
+            None,
+        )
+        .unwrap();
+    }
+}
+
+#[test]
 fn public_commands_share_existing_keys_but_still_serialize_the_same_skill() {
     use crate::executor::SkillSecExecutor;
     use asc_action_runtime::{CapabilityExecutor as _, ExecutionControl};
@@ -474,6 +559,7 @@ fn public_commands_share_existing_keys_but_still_serialize_the_same_skill() {
     let request = |command, _root: &SkillRoot| SkillSecRequest {
         command,
         caller_uid: 1001,
+        caller_gid: 0,
     };
     let control = ExecutionControl {
         deadline: Instant::now() + Duration::from_secs(5),
@@ -615,8 +701,11 @@ fn scan_reports_special_files_instead_of_skipping_them() {
             .flat_map(|scan| scan["findings"].as_array().cloned().unwrap_or_default())
             .collect::<Vec<_>>()
     };
-    let (_temporary, service, root) = fixture();
-    let listener = std::os::unix::net::UnixListener::bind(root.io_dir.join("agent.sock")).unwrap();
+    // Keep the socket pathname within sun_path even with a deep TMPDIR.
+    let temporary = tempfile::Builder::new().prefix("").tempdir().unwrap();
+    let (_temporary, service, root) = uninitialized_fixture_in(temporary, "s");
+    service.initialize().unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(root.io_dir.join("u")).unwrap();
     service
         .scan(&root, &ScanOptions::default(), deadline())
         .unwrap();
@@ -877,6 +966,7 @@ fn configuration_writeback_preserves_private_mode_and_restart_discovery() {
         let restarted = Arc::new(
             SkillSecService::new(
                 SkillSecConfig {
+                    ownership_isolation: false,
                     default_skill_dirs: Vec::new(),
                     state_dir: service.config().unwrap().state_dir,
                     managed_skill_dirs: serde_json::from_value(saved["managedSkillDirs"].clone())
@@ -1081,6 +1171,7 @@ fn configuration_writeback_remembers_only_the_processed_default_skill() {
             &SkillSecRequest {
                 command: serde_json::from_value(command).unwrap(),
                 caller_uid: 1001,
+                caller_gid: 0,
             },
         )
     };

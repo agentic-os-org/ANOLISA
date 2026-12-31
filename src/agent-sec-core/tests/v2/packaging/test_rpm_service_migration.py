@@ -74,9 +74,17 @@ class MigrationFixture:
         self.base = base
         self.bin = base / "bin"
         self.bin.mkdir()
+        # The RPM scriptlet needs GNU mv -nT, which macOS mv lacks.
+        if sys.platform == "darwin" and (gmv := shutil.which("gmv")):
+            (self.bin / "mv").symlink_to(gmv)
         self.manager = base / "manager"
         self.manager.mkdir()
         self.marker = base / "migration"
+        self.skillsec = base / "etc/agent-sec/skillsec.json"
+        self.skillsec.parent.mkdir(parents=True)
+        self.template = base / "share/anolisa/sec-core/skillsec.json"
+        self.template.parent.mkdir(parents=True)
+        shutil.copyfile(SPEC.parents[1] / "systemd/skillsec.json", self.template)
         self.legacy_unit = base / "legacy-user-unit"
         self.system_unit = base / "system-unit"
         self.system_unit.touch()
@@ -119,6 +127,8 @@ class MigrationFixture:
         body = self.parsed[phase, "agent-sec-core"]
         for old, new in (
             ("/run/agent-sec-core-rpm", str(self.marker)),
+            ("%{_sysconfdir}", str(self.base / "etc")),
+            ("%{_datadir}", str(self.base / "share")),
             ("/run/systemd/system", str(self.manager)),
             ("/usr/lib/systemd/user/agent-sec-core.service", str(self.legacy_unit)),
             ("%{_unitdir}/agent-sec-core.service", str(self.system_unit)),
@@ -263,6 +273,38 @@ class ServiceMigrationTests(unittest.TestCase):
         self.phase("posttrans", 1)
         self.assertEqual(self.fixture.state()["active"], "active")
         self.assertEqual(self.fixture.state()["enabled"], "enabled")
+        self.assertFalse(
+            json.loads(self.fixture.skillsec.read_text())["enableDefaultSkillDirs"]
+        )
+        self.assertEqual(self.fixture.skillsec.stat().st_mode & 0o777, 0o600)
+
+    def test_skillsec_config_is_preserved_on_install_or_upgrade(self):
+        self.fixture.reset(old=False)
+        config = self.fixture.skillsec
+        for count in (1, 2):
+            for original in (
+                '{"enableDefaultSkillDirs":true}',
+                '{"enableDefaultSkillDirs":false}',
+                '{"managedSkillDirs":["/srv/skills/*"]}',
+            ):
+                with self.subTest(count=count, original=original):
+                    config.write_text(original)
+                    self.phase("post", count)
+                    self.assertEqual(config.read_text(), original)
+
+    def test_missing_skillsec_config_stays_implicit_on_upgrade_or_transfer(self):
+        self.phase("post", 2)
+        self.assertFalse(self.fixture.skillsec.exists())
+        self.phase("pre", 1)
+        self.phase("post", 1)
+        self.assertFalse(self.fixture.skillsec.exists())
+
+    def test_skillsec_seed_failure_prevents_initial_activation(self):
+        self.fixture.reset("disabled", "inactive", old=False)
+        self.fixture.template.unlink()
+        self.assertNotEqual(self.fixture.run("post", 1).returncode, 0)
+        self.assertEqual(list(self.fixture.skillsec.parent.iterdir()), [])
+        self.assertEqual(self.fixture.state()["calls"], [])
 
     def test_second_upgrade_clears_stale_marker_without_replaying_state(self):
         self.fixture.reset("disabled", "inactive", old=False)
@@ -338,6 +380,9 @@ class ServiceMigrationTests(unittest.TestCase):
         self.phase("post", 1)
         self.phase("posttrans", 1)
         self.assertEqual(self.fixture.state()["calls"], [])
+        self.assertEqual(
+            self.fixture.skillsec.read_bytes(), self.fixture.template.read_bytes()
+        )
 
     def test_rpm_query_failure_is_not_mistaken_for_fresh_install(self):
         self.fixture.rpm_data.write_text(json.dumps({"old": True, "fail": True}))
@@ -482,6 +527,63 @@ class ServiceMigrationTests(unittest.TestCase):
     "Linux root with rpm and rpmbuild is required",
 )
 class RealRpmTransactionTests(unittest.TestCase):
+    def test_upgrade_retains_unmodified_skillsec_config(self):
+        # A normal config(noreplace) file can still replace the old factory
+        # default. Exercise the actual file disposition in a private rpmdb.
+        with tempfile.TemporaryDirectory(prefix="asc-rpm-skillsec-") as temporary:
+            base = Path(temporary).resolve()
+            fixture = MigrationFixture(base)
+            original = fixture.template.read_text().replace(
+                '"enableDefaultSkillDirs": false', '"enableDefaultSkillDirs": true'
+            )
+            self.assertTrue(json.loads(original)["enableDefaultSkillDirs"])
+            fixture.template.with_name("old.json").write_text(original)
+            target = fixture.skillsec
+            declaration = next(
+                line
+                for line in fixture.parsed["files", "agent-sec-core"].splitlines()
+                if line.endswith("%{_sysconfdir}/agent-sec/skillsec.json")
+            ).replace("%{_sysconfdir}", str(base / "etc"))
+            database = base / "rpmdb"
+            database.mkdir()
+            options = ["--define", f"_tmppath {base}", "--define", f"_topdir {base}"]
+            command = ["rpm", *options, "--dbpath", str(database)]
+            subprocess.run([*command, "--initdb"], check=True, capture_output=True)
+            for version in (1, 2):
+                spec = base / "skillsec.spec"
+                if version == 1:
+                    payload = f"install -m 0600 {fixture.template.parent}/old.json %{{buildroot}}{target}"
+                    files = f"%config(noreplace) %attr(0600,root,root) {target}"
+                else:
+                    payload = "%post\n" + fixture.render("post", for_rpm=True)
+                    files = declaration
+                spec.write_text(f"""Name: skillsec-fixture
+Version: {version}
+Release: 1
+Summary: SkillSec configuration fixture
+License: MIT
+%description
+Configuration upgrade fixture.
+%install
+mkdir -p %{{buildroot}}{target.parent}
+{payload}
+%files
+{files}
+""")
+                subprocess.run(
+                    ["rpmbuild", "-bb", *options, str(spec)],
+                    check=True,
+                    capture_output=True,
+                )
+                rpm = next((base / "RPMS").rglob(f"skillsec-fixture-{version}-*.rpm"))
+                subprocess.run(
+                    [*command, "--nodeps", "-U", str(rpm)],
+                    check=True,
+                    capture_output=True,
+                )
+                self.assertEqual(target.read_text(), original)
+                self.assertEqual(list(target.parent.iterdir()), [target])
+
     def test_renamed_cli_final_erase_and_three_real_packages(self):
         # This isolated rpmdb and all fixture payloads live below one temp dir.
         # No host service or system rpmdb is touched; no Rust build is performed.

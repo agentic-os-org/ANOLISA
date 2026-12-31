@@ -143,7 +143,21 @@ impl TaskCoordinator {
         error: ContractError,
         now_ms: u64,
     ) -> Result<TaskView, GatewayDaemonError> {
-        self.require_current_lease(claim, now_ms)?;
+        self.settle_failed_with_lease_time_check(claim, error, now_ms, true)
+    }
+
+    fn settle_failed_with_lease_time_check(
+        &mut self,
+        claim: &LeaseClaim,
+        error: ContractError,
+        now_ms: u64,
+        require_unexpired: bool,
+    ) -> Result<TaskView, GatewayDaemonError> {
+        if require_unexpired {
+            self.require_current_lease(claim, now_ms)?;
+        } else {
+            self.require_current_lease_identity(claim)?;
+        }
         let task = self.store.load_task(&claim.task_id)?;
         let revision = task
             .revision()
@@ -254,18 +268,32 @@ impl TaskCoordinator {
         Ok(TaskView::from(&self.store.load_task(&claim.task_id)?))
     }
 
-    fn require_current_lease(
+    fn require_current_lease_identity(
         &self,
         claim: &LeaseClaim,
-        now_ms: u64,
-    ) -> Result<(), GatewayDaemonError> {
+    ) -> Result<RunLeaseRecord, GatewayDaemonError> {
         let lease = self.store.load_run_lease(&claim.run_id)?;
         if lease.task_id != claim.task_id
             || lease.lease_owner != claim.lease_owner
             || lease.generation != claim.generation
             || lease.revision != claim.revision
-            || lease.expires_at_ms <= now_ms
         {
+            return Err(StoreError::GenerationFenced {
+                expected: claim.generation,
+                actual: lease.generation,
+            }
+            .into());
+        }
+        Ok(lease)
+    }
+
+    fn require_current_lease(
+        &self,
+        claim: &LeaseClaim,
+        now_ms: u64,
+    ) -> Result<(), GatewayDaemonError> {
+        let lease = self.require_current_lease_identity(claim)?;
+        if lease.expires_at_ms <= now_ms {
             return Err(StoreError::GenerationFenced {
                 expected: claim.generation,
                 actual: lease.generation,

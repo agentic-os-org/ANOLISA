@@ -1,6 +1,12 @@
 //! Retry suggestions and executed RTK ownership share the public lifecycle wire.
 
-use aw_provider::{Protocol, VERSION};
+#[path = "pretool/negotiation.rs"]
+mod negotiation;
+
+#[path = "support/tool.rs"]
+mod tool;
+
+use aw_provider::Protocol;
 use serde_json::{json, Value};
 use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
 
@@ -10,12 +16,8 @@ struct Fixture {
 
 impl Fixture {
     fn new(mode: &str) -> Self {
-        let build =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tokenless-validation");
-        fs::create_dir_all(&build).unwrap();
-        let root = tempfile::tempdir_in(fs::canonicalize(build).unwrap()).unwrap();
-        let cli = root.path().join("tokenless");
-        fs::write(&cli, format!(r#"#!/usr/bin/python3
+        Self::with_script(&format!(
+            r#"#!/usr/bin/python3
 import json, os, pathlib, sys, time
 r = json.load(sys.stdin)
 pathlib.Path(__file__).with_suffix('.request').write_text(json.dumps(r))
@@ -24,12 +26,13 @@ mode = {mode:?}
 if mode == 'failed': sys.exit(1)
 if mode == 'slow': time.sleep(2)
 if r['operation'] == 'pre_tool':
-    assert r['input']['capabilities'] == {{'replace_arguments': False, 'block_and_suggest': True}}
+    replace = r['input']['capabilities']['replace_arguments']
+    assert r['input']['capabilities'] == {{'replace_arguments': replace, 'block_and_suggest': not replace, 'post_tool_replacement': 'lossless_only'}}
     args = r['input']['arguments'].copy()
     args['command'] = ('env TOKENLESS_AGENT_ID=' + r['attribution']['agent_id']
         + ' TOKENLESS_SESSION_ID=session TOKENLESS_TOOL_USE_ID=blocked-call TOKENLESS_DATA_DIR='
         + os.environ['TOKENLESS_DATA_DIR'] + ' ' + __file__ + ' rtk git status')
-    action, optimization = 'block_and_suggest', 'rtk'
+    action, optimization = ('replace_arguments' if replace else 'block_and_suggest'), 'rtk'
     if mode == 'direct': action = 'replace_arguments'
     if mode == 'other_field': args['cwd'] = '/changed'
     if mode == 'empty': args['command'] = ''
@@ -43,7 +46,17 @@ else:
     result = {{'disposition':'passthrough','output':r['input']['content']}}
 if mode == 'wrong_identity': r['attribution']['agent_id'] = 'other'
 print(json.dumps({{'protocol_version':2,'operation':r['operation'], 'attribution':r['attribution'], 'result':result}}))
-"#)).unwrap();
+"#
+        ))
+    }
+
+    fn with_script(script: &str) -> Self {
+        let build =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tokenless-validation");
+        fs::create_dir_all(&build).unwrap();
+        let root = tempfile::tempdir_in(fs::canonicalize(build).unwrap()).unwrap();
+        let cli = root.path().join("tokenless");
+        fs::write(&cli, script).unwrap();
         fs::set_permissions(cli, fs::Permissions::from_mode(0o700)).unwrap();
         Self { root }
     }
@@ -55,18 +68,33 @@ print(json.dumps({{'protocol_version':2,'operation':r['operation'], 'attribution
             "pi" => "bash",
             _ => "exec",
         };
-        json!({"api_version":VERSION,"method":"invoke","request_id":"request","operation":"pre_tool","config":{"version":1},"config_revision":"b".repeat(64),"budget_ms":1000,"allowed_effects":["block"],"event":{"name":"tool.before","agent":{"adapter":adapter,"binding_id":"target","instance_id":"instance"},"session_id":"session","tool":{"name":tool,"native_name":tool,"call_id":"blocked-call","input":{"command":"git status","cwd":"/original"},"result":null},"native":{}}})
+        tool::before(
+            adapter,
+            tool,
+            "blocked-call",
+            json!({"command":"git status","cwd":"/original"}),
+            1000,
+        )
+    }
+
+    fn wire(&self) -> Value {
+        serde_json::from_slice(&fs::read(self.root.path().join("tokenless.request")).unwrap())
+            .unwrap()
     }
 
     fn run(&self, value: Value) -> Value {
+        self.run_with(value, self.root.path(), Duration::from_millis(500))
+    }
+
+    fn run_with(&self, value: Value, data: &std::path::Path, timeout: Duration) -> Value {
         let request = Protocol::new().unwrap().bind_invocation(value).unwrap();
         let mut out = Vec::new();
         aw_provider_tokenless::run(
             &mut serde_json::to_vec(request.as_value()).unwrap().as_slice(),
             &mut out,
             &self.root.path().join("tokenless"),
-            self.root.path(),
-            Duration::from_millis(500),
+            data,
+            timeout,
         )
         .unwrap();
         serde_json::from_slice(&out).unwrap()
@@ -85,21 +113,13 @@ fn adapters_block_original_and_carry_retry_ownership_into_after() {
         let reply = f.run(before.clone());
         let effect = &reply["effects"][0];
         assert_eq!(effect["type"], "block");
-        assert_eq!(effect["reason_code"], "tokenless_retry");
-        let text = effect["text"].as_str().unwrap();
-        let retry: Value = serde_json::from_str(
-            text.strip_prefix("[tokenless:rewrite] Retry this tool with arguments: ")
-                .unwrap(),
-        )
-        .unwrap();
+        let retry = tool::retry_arguments(&reply);
         assert_eq!(retry["cwd"], "/original");
         assert!(retry["command"]
             .as_str()
             .unwrap()
             .contains(&format!("TOKENLESS_AGENT_ID={binding} ")));
-        let wire: Value =
-            serde_json::from_slice(&fs::read(f.root.path().join("tokenless.request")).unwrap())
-                .unwrap();
+        let wire = f.wire();
         assert_eq!(
             wire["attribution"],
             json!({
@@ -150,16 +170,9 @@ print(json.dumps({'ok':True,'verdict':'deny'}))
             fs::read_to_string(scanner.with_extension("seen")).unwrap(),
             next["event"]["tool"]["input"]["command"].as_str().unwrap()
         );
-        next["operation"] = json!("post_tool");
-        next["allowed_effects"] = json!(["replace_result"]);
-        next["event"]["name"] = json!("tool.after");
-        next["event"]["tool"]["result"] = json!("rtk output");
-        next["event"]["tool"]["result_projection"] =
-            json!({"text":"rtk output","status":"success","content_origin":"command_output"});
+        tool::after(&mut next, "rtk output", "command_output");
         assert_eq!(f.run(next)["effects"], json!([]));
-        let wire: Value =
-            serde_json::from_slice(&fs::read(f.root.path().join("tokenless.request")).unwrap())
-                .unwrap();
+        let wire = f.wire();
         assert_eq!(
             wire["attribution"],
             json!({
@@ -175,29 +188,15 @@ fn executed_wrapper_cannot_borrow_another_binding_identity() {
     let mut before = f.request("qoder");
     before["event"]["agent"]["binding_id"] = json!("target-a");
     let reply = f.run(before.clone());
-    let retry: Value = serde_json::from_str(
-        reply["effects"][0]["text"]
-            .as_str()
-            .unwrap()
-            .strip_prefix("[tokenless:rewrite] Retry this tool with arguments: ")
-            .unwrap(),
-    )
-    .unwrap();
+    let retry = tool::retry_arguments(&reply);
     before["event"]["agent"]["binding_id"] = json!("target-b");
     before["event"]["tool"]["call_id"] = json!("retry-call");
     before["event"]["tool"]["input"] = retry;
     assert_eq!(f.run(before.clone())["effects"][0]["type"], "block");
-    before["operation"] = json!("post_tool");
-    before["allowed_effects"] = json!(["replace_result"]);
-    before["event"]["name"] = json!("tool.after");
-    before["event"]["tool"]["result"] = json!("rtk output");
-    before["event"]["tool"]["result_projection"] =
-        json!({"text":"rtk output","status":"success","content_origin":"command_output"});
+    tool::after(&mut before, "rtk output", "command_output");
     let reply = f.run(before);
     assert_eq!(reply["status"], "ok", "{reply}");
-    let wire: Value =
-        serde_json::from_slice(&fs::read(f.root.path().join("tokenless.request")).unwrap())
-            .unwrap();
+    let wire = f.wire();
     assert_eq!(wire["input"]["output_optimization"], "none");
     assert_eq!(wire["attribution"]["agent_id"], "target-b");
 }
@@ -333,18 +332,7 @@ fn public_cli_pretool_and_posttool_share_the_executed_wrapper() {
         command.args[3] = state.into_os_string();
         let invoke = |value: Value| -> Value {
             let request = Protocol::new().unwrap().bind_invocation(value).unwrap();
-            let output = aw_exec::run(
-                &command,
-                &serde_json::to_vec(request.as_value()).unwrap(),
-                Limits {
-                    input_bytes: 1024 * 1024,
-                    stdout_bytes: 1024 * 1024,
-                    stderr_bytes: 65536,
-                },
-                Instant::now() + Duration::from_secs(10),
-                &AtomicBool::new(false),
-            )
-            .unwrap();
+            let output = tool::execute(&command, &request);
             assert!(
                 output.status.success(),
                 "{}",
@@ -369,14 +357,7 @@ fn public_cli_pretool_and_posttool_share_the_executed_wrapper() {
         before["budget_ms"] = json!(5000);
         let reply = invoke(before.clone());
         assert_eq!(reply["effects"][0]["type"], "block", "{reply}");
-        let retry: Value = serde_json::from_str(
-            reply["effects"][0]["text"]
-                .as_str()
-                .unwrap()
-                .strip_prefix("[tokenless:rewrite] Retry this tool with arguments: ")
-                .unwrap(),
-        )
-        .unwrap();
+        let retry = tool::retry_arguments(&reply);
         let words = shlex::split(retry["command"].as_str().unwrap()).unwrap();
         assert!(
             words
@@ -387,14 +368,9 @@ fn public_cli_pretool_and_posttool_share_the_executed_wrapper() {
         before["event"]["tool"]["input"] = retry;
         before["event"]["tool"]["call_id"] = json!("fresh-retry");
         assert_eq!(invoke(before.clone())["effects"], json!([]));
-        before["operation"] = json!("post_tool");
-        before["allowed_effects"] = json!(["replace_result"]);
-        before["event"]["name"] = json!("tool.after");
         let text =
             serde_json::to_string_pretty(&json!({"values":(0..100).collect::<Vec<_>>()})).unwrap();
-        before["event"]["tool"]["result"] = json!(text);
-        before["event"]["tool"]["result_projection"] =
-            json!({"text":text,"status":"success","content_origin":"api_response"});
+        tool::after(&mut before, &text, "api_response");
         assert_eq!(invoke(before.clone())["effects"], json!([]));
         let wire: Value = serde_json::from_slice(&fs::read(&captured).unwrap()).unwrap();
         assert_eq!(wire["input"]["output_optimization"], "rtk");
@@ -411,15 +387,12 @@ fn public_cli_pretool_and_posttool_share_the_executed_wrapper() {
             let wire: Value = serde_json::from_slice(&fs::read(&captured).unwrap()).unwrap();
             assert_eq!(wire["input"]["arguments"], before["event"]["tool"]["input"]);
 
-            before["operation"] = json!("post_tool");
-            before["allowed_effects"] = json!(["replace_result"]);
-            before["event"]["name"] = json!("tool.after");
             let path = "src/customer_service/handlers/deployment_status.rs";
             let text = (1..=30)
                 .map(|line| format!("{path}:{line}:needle foo bar\n"))
                 .collect::<String>();
-            before["event"]["tool"]["result"] = json!(text);
-            before["event"]["tool"]["result_projection"] = json!({"text":text,"status":"success","content_origin":"command_output","command":original});
+            tool::after(&mut before, &text, "command_output");
+            before["event"]["tool"]["result_projection"]["command"] = json!(original);
             let reply = invoke(before);
             assert_eq!(reply["effects"].as_array().unwrap().len(), 1, "{reply}");
             assert_eq!(reply["effects"][0]["type"], "replace_result", "{reply}");
@@ -446,5 +419,33 @@ fn public_cli_pretool_and_posttool_share_the_executed_wrapper() {
         assert!(state.join("rtk-outcomes.db").is_file());
         assert!(!state.join("stats.db").exists());
         assert!(!state.join("stash.db").exists());
+    }
+}
+
+#[test]
+fn admitted_input_replacement_reuses_cli_rewrite_and_preserves_other_arguments() {
+    for adapter in [
+        "qoder",
+        "qoder-sdk",
+        "claude-sdk",
+        "openclaw",
+        "hermes",
+        "pi",
+        "agentscope",
+        "qwenpaw",
+    ] {
+        let f = Fixture::new("suggest");
+        let mut before = f.request(adapter);
+        before["allowed_effects"] = json!(["replace_input"]);
+        let reply = f.run(before.clone());
+        assert_eq!(
+            reply["effects"][0]["type"], "replace_input",
+            "{adapter}: {reply}"
+        );
+        assert_eq!(reply["effects"][0]["input"]["cwd"], "/original");
+        assert!(reply["effects"][0].get("text").is_none());
+        let rewritten = reply["effects"][0]["input"].clone();
+        before["event"]["tool"]["input"] = rewritten;
+        assert_eq!(f.run(before)["effects"], json!([]));
     }
 }

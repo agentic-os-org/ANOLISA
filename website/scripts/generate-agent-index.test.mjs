@@ -97,6 +97,53 @@ function generate(root, env = {}) {
   return result;
 }
 
+test('assigns every registered component to exactly one architecture layer', async (t) => {
+  const {root} = await createFixture(t, true);
+  // Small fixtures miss registry additions, so check the current component table.
+  await copyFile(path.resolve(scriptsDir, '../../AGENTS.md'), path.join(root, 'AGENTS.md'));
+  await copyFile(path.resolve(scriptsDir, '../agent-index/overrides.json'),
+    path.join(root, 'website/agent-index/overrides.json'));
+  const result = generate(root);
+  assert.equal(result.status, 0, result.stderr);
+  const index = JSON.parse(await readFile(
+    path.join(root, 'website/.generated/static/agents/repo-index.json'), 'utf8',
+  ));
+  const layeredIds = index.project.layers.flatMap((layer) => layer.components);
+  assert.deepEqual(
+    [...layeredIds].sort(),
+    index.components.map((component) => component.id).sort(),
+  );
+  assert.equal(new Set(layeredIds).size, layeredIds.length);
+  assert.deepEqual(
+    index.project.layers.filter((layer) => layer.components.includes('omarchy'))
+      .map((layer) => layer.id),
+    ['user-entrypoint'],
+  );
+  const omarchy = index.components.find((component) => component.id === 'omarchy');
+  assert.deepEqual(omarchy.platform_support,
+    {linux: true, macos: false, windows: false, architectures: ['x86_64']});
+  assert.deepEqual(omarchy.install_variants.find((variant) => variant.preferred).platforms,
+    [{os: 'linux', architectures: ['x86_64']}]);
+});
+
+test('routes Intel Macs to the standalone Tokenless npm install', async (t) => {
+  const {root} = await createFixture(t, true);
+  await copyFile(path.resolve(scriptsDir, '../agent-index/overrides.json'),
+    path.join(root, 'website/agent-index/overrides.json'));
+  const result = generate(root);
+  assert.equal(result.status, 0, result.stderr);
+  const index = JSON.parse(await readFile(
+    path.join(root, 'website/.generated/static/agents/repo-index.json'), 'utf8',
+  ));
+  const {install_variants: variants} = index.components.find(({id}) => id === 'tokenless');
+  const matches = (os, arch) => variants.filter(({platforms}) =>
+    platforms.some((target) => target.os === os && target.architectures.includes(arch)));
+  assert.deepEqual(matches('macos', 'x86_64').map(({command}) => command), ['npm install -g anolisa-tokenless']);
+  for (const [os, arch] of [['macos', 'aarch64'], ['linux', 'x86_64'], ['linux', 'aarch64']]) {
+    assert.deepEqual(matches(os, arch).map(({command}) => command), ['anolisa install tokenless']);
+  }
+});
+
 for (const migrated of [false, true]) {
   test(`generates complete endpoints with ${migrated ? 'migrated' : 'legacy'} component paths`, async (t) => {
     const {root, paths, files} = await createFixture(t, migrated);
@@ -111,8 +158,14 @@ for (const migrated of [false, true]) {
       assert.equal(components[id].source_path, sourcePath);
       assert.equal(components[id].documentation_path, `https://github.com/agentic-os-org/ANOLISA/tree/main/${sourcePath}`);
     }
-    assert.equal(index.schema_version, '1.3.0');
+    assert.equal(index.schema_version, '1.5.0');
+    assert.equal(index.project.full_name, 'Agentic Nexus Operating Layer & Interface System Architecture');
+    assert.ok(index.project.not_a.length >= 3);
+    assert.equal(index.project.layers.length, 4);
     assert.equal(index.install.cli, installCommand);
+    assert.equal(index.contribution.guide_url, 'https://example.com/docs/contribute/');
+    assert.equal(index.contribution.governance_url, 'https://example.com/docs/contribute/governance/');
+    assert.equal(index.contribution.claim_command, '/claim');
     assert.equal(components.anolisa.install, installCommand);
     assert.equal(components.anolisa.install_method, 'bootstrap');
     if (!migrated) {
@@ -136,6 +189,10 @@ for (const migrated of [false, true]) {
       'https://example.com/docs/user-guide/getting-started/quickstart/',
     );
     const llmsIndex = await readFile(path.join(root, 'website/.generated/static/llms.txt'), 'utf8');
+    assert.ok(llmsIndex.includes('## 1. What is ANOLISA?\n'));
+    assert.ok(llmsIndex.includes('## 2. How to use ANOLISA\n'));
+    assert.ok(llmsIndex.includes('## 3. How to contribute to ANOLISA\n'));
+    assert.ok(llmsIndex.includes(`\`${installCommand}\``));
     assert.ok(llmsIndex.includes('- Quickstart: https://example.com/docs/user-guide/getting-started/quickstart/\n'));
     assert.ok(!llmsIndex.includes('/docs/quickstart/'));
     const fullDocumentation = await readFile(path.join(root, 'website/.generated/static/llms-full.txt'), 'utf8');
@@ -161,6 +218,8 @@ for (const migrated of [false, true]) {
     assert.ok(!cli.includes('Copilot Shell'));
     assert.ok(!cli.includes('copilot-shell'));
     const textIndex = await readFile(path.join(output, 'repo-index.txt'), 'utf8');
+    assert.ok(textIndex.includes('## Overview\n'));
+    assert.ok(textIndex.includes('Positioning: '));
     for (const sourcePath of Object.values(currentPaths)) assert.ok(textIndex.includes(`  source: ${sourcePath}\n`));
     if (migrated) assert.ok(!textIndex.includes('copilot-shell'));
     const changelog = await readFile(path.join(output, 'changelog.txt'), 'utf8');
@@ -179,12 +238,16 @@ for (const migrated of [false, true]) {
       'contribute/en/aw/building.md': '# Build AW\n\nAW build instructions.\n',
       'contribute/en/cosh-ng/testing.md': '# Test cosh-ng\n\nShell test instructions.\n',
       'CONTRIBUTING.md': '# Contribute\n\nRepository contribution requirements.\n',
+      'GOVERNANCE.md': '# Governance\n\nCommunity governance rules.\n',
+      'specs/issue-claim-and-pr-lifecycle.md': '# Claim & PR Lifecycle\n\nNormative claim and Draft PR rules.\n',
       [`${paths.anolisa}/CONTRIBUTING.md`]: '# Distribution contributor instructions\n',
       [`${paths.tokenless}/CONTRIBUTING.md`]: '# Contribute to Tokenless\n',
       [`${paths['copilot-shell']}/CONTRIBUTING.md`]: '# Shell contributor instructions\n',
     };
     const excludedFiles = {
       'CONTRIBUTING_zh.md': '# Chinese repository contribution requirements\n',
+      'GOVERNANCE_zh.md': '# Chinese governance rules\n',
+      'specs/issue-claim-and-pr-lifecycle_zh.md': '# Chinese claim lifecycle companion\n',
       'contribute/zh/aw/building.md': '# Chinese AW build instructions\n',
       [`${paths.tokenless}/CONTRIBUTING_zh.md`]: '# Chinese Tokenless contribution requirements\n',
       'src/unlisted/CONTRIBUTING.md': '# Unlisted component contribution requirements\n',
@@ -220,6 +283,12 @@ for (const migrated of [false, true]) {
     }
     const llmsIndex = await readFile(path.join(output, 'llms.txt'), 'utf8');
     assert.ok(llmsIndex.includes(`- Contribute: https://example.com${baseUrl}docs/contribute/\n`));
+    assert.ok(llmsIndex.includes(`- Ways to contribute: https://example.com${baseUrl}docs/contribute/tracks/\n`));
+    assert.ok(llmsIndex.includes(`- Governance: https://example.com${baseUrl}docs/contribute/governance/\n`));
+    assert.ok(llmsIndex.includes(`- Community roadmap: ${index.repository}/discussions/categories/community-roadmap\n`));
+    const textIndex = await readFile(path.join(output, 'agents/repo-index.txt'), 'utf8');
+    assert.ok(textIndex.includes('## Contribution & governance\n'));
+    assert.ok(textIndex.includes(`Governance: https://example.com${baseUrl}docs/contribute/governance/\n`));
   });
 }
 

@@ -39,6 +39,11 @@ SQLite 为唯一活跃输出时会立即保存已经完成的调用。默认 Log
 的 session ID 与完整事件 JSON。FFI callback 和活跃的外部 exporter 仍在投递前等待 session 解析。
 每次调用都会检查输出门控，因此启用或恢复 Logtail 后，后续调用会恢复该等待。
 
+可选的 [AW 审计导入](integrations.md#aw-执行审计)将公共执行对象和链游标保存在
+`aw-audit/audit.db`。数据库文件由导入用户私有，主文件上限为 64 MiB，随库保留
+SQLite WAL 文件。达到上限时保留已有游标并报告写入失败，常规保留策略不会清理
+该投影。
+
 ## 保留与容量上限
 
 `trajectories.db` 通过 `source_session_states` 保存 Hermes 扫描指纹，按采集会话 ID、来源和
@@ -95,8 +100,12 @@ GenAI 维护使用独立于采集投递与查询的连接。删除分成小批�
 采集写入或排队重试需要写锁时，维护不会再启动下一批删除，而是延后到后续调度轮次。
 
 开启定时维护时，trace 进程将 primary 和 GenAI 的 WAL checkpoint 交给该维护线程，避免在采集提交时触发。
-保留与容量检查之间约每秒执行一次 passive checkpoint；清理周期仍由 `check_interval_secs` 控制。
-SQLite 的同步持久性设置保持原值。关闭定时维护时，采集连接保留自动 WAL checkpoint。
+`runtime_limits.cpu_budget_percent=0` 时，保留与容量检查之间约每秒执行一次 passive checkpoint。
+启用非零 CPU 预算时，worker 每 20 ms 检查一次，并在 WAL 增长达到 1 MiB 或距上次 checkpoint 达到
+50 ms 时请求 passive checkpoint；清理轮次在有界操作之间让出执行权时也遵循该节奏。
+`check_interval_secs` 仍控制清理周期。容量清理只在一轮结束时尝试截断 WAL：达到 live page 目标，
+或已没有可淘汰记录时执行。SQLite 的同步持久性设置保持原值。关闭定时维护时，采集连接保留自动
+WAL checkpoint。
 
 开启 `runtime_limits.cpu_budget_percent` 后，primary 与 GenAI 清理会在有界操作之间让出执行权，
 并在后续调度继续。维护与采集投递共用 CPU 准入，既有保留和容量目标继续生效，但清理一轮可能耗时更长。
@@ -112,6 +121,9 @@ over_budget、failed 区分排队、锁冲突、写入成功、预算拒绝和�
 2. 如果按时间删除改变了数据库，必须成功完成 WAL checkpoint 后才能继续。
 3. 仅在物理占用（database、WAL 与 SHM）超过上限时触发容量淘汰。
 4. 按最旧且允许淘汰的记录清理，每轮 checkpoint，直到逻辑占用降至上限的 90%。
+
+90% 目标只统计 live page，不计 WAL 与 SHM，因此在下一次边界 checkpoint 截断 WAL 之前，物理占用
+可能超出 `max_db_size_mb` 约 WAL+SHM 的大小。
 
 总量分配排序同样计入 WAL 与 SHM，因此 WAL 较大的数据库可能在一轮中优先治理。该数据库会在淘汰前执行
 checkpoint，后续轮次再按新的物理占用重新分配。
@@ -165,6 +177,60 @@ sudo systemctl start agentsight.service
 删掉目录也会删掉 Dashboard 令牌，下次启动会重新生成。如果想保留历史，先把目录拷到别处，之后用
 `agentsight serve --db /path/to/genai_events.db` 浏览。
 
+## 资源异常
+
+在 Linux 和 macOS 上，将[配置](configuration.md)中的 `features.resource_sampling` 和
+`features.sqlite_storage.enabled` 设为 `true`，重启采集器。Linux 沿用原有 eBPF 权限，macOS 通过系统接口采样当前用户可访问的进程。资源采样默认关闭。
+先确认 Agent 自动发现覆盖了写入进程。以 Antigravity CLI 为例，根据命令行第一个参数，在现有
+`cmdline.allow` 数组中补充 `{"rule":["agy"],"agent_name":"Antigravity"}` 或
+`{"rule":["*/agy"],"agent_name":"Antigravity"}`，保留其他规则。桌面版需另行确认实际写入的服务进程。
+关闭采样后重启即可停止检测。
+
+检测器每秒采样。首次发现进程后，普通样本按进程和 UTC 自然分钟保存 CPU、RSS、写入速率的采样均值。趋势 API 用 `window_start_ms` 和 `sample_count` 标记聚合范围；窗口内缺少写入计数时，平均写速率留空。触发、恢复或手动诊断时立即提交事件和之前 30 秒的明细，并保留后续 30 秒的逐秒样本。重叠窗口共用明细。采样中断、进程退出或正常停机时提交不足一分钟的汇总。强制退出可能丢失内存中的明细和未提交的分钟汇总，已有历史可继续查询。
+
+macOS 按需采样目标进程的可写普通文件描述符 15 秒，诊断窗口内每隔几毫秒检查新打开的描述符，遍历描述符耗时较长时自动降低频率，窗口结束即停止。页面显示候选路径和观测到的修改时间变化次数。其他进程也可能修改同一文件，短暂打开的文件可能漏采。Linux 使用 VFS 探针统计成功写入的字节数和次数。
+
+`GET /api/metrics/resource-anomalies` 按时间倒序返回 `observations`，包含最后一次模型调用之后的后台活动。
+可选参数包括 Unix 纳秒时间 `start_ns`、`end_ns`（含两端，默认最近 24 小时）、正整数 `pid`、精确匹配的
+`agent_name` 和 `limit`（1–500，默认 100）。每条记录包含时间戳、PID、进程启动时钟计数、Agent 名和
+`events` 数组，随 GenAI 资源采样记录一起保留和清理。
+
+[资源异常页面](dashboard.md#资源异常)通过 `GET /api/metrics/resource-trend` 查询趋势。传入记录中的
+`pid` 和 `process_start_ticks`，以及 `start_ns`、`end_ns`（含两端，最长 10 分钟）。返回的 `points`
+包含 Unix 毫秒时间 `time_ms`、`cpu_percent` 和每秒写入字节数 `write_bps`，速率为空表示缺少有效采样。
+
+| 事件 | 触发条件 |
+| --- | --- |
+| `sustained_disk_write` | 连续三个 10 秒窗口内，平均写入速率均达到 1 MiB/s |
+| `disk_write_budget` | 最近一小时内累计写入达到 1 GiB，按完整窗口边界计算 |
+| `sustained_cpu` | 连续三个 10 秒窗口内，平均 CPU 用量均达到单核的 95% |
+
+首次触发记录 `triggered`，完整窗口低于阈值后记录 `recovered`。进程退出、计数器不可读或采样缺口
+可能使观测结束而没有恢复记录。写入事件包含存储层记账量 `write_bytes`、取消回写量、逻辑写入量和
+写调用次数的增量，可能包括已回收的子进程。正常构建也可能超过阈值。进程计数无法证明 SSD 磨损。
+
+启用 `features.auto_file_diagnosis` 且磁盘写入规则触发后，原记录的 `file_diagnosis.status` 初始为 `pending`。约 15 秒后重新查询，
+Linux 上查看 `file_diagnosis.top_files`，按成功写入的逻辑字节数 `written_bytes` 降序列出最多 10 个普通文件。
+用设备号和 inode 区分同名文件。`basename` 是首次观察到的文件名（最多 95 字节），`path_suffix`
+还包含同一文件系统内最多四级父目录（每级最多 63 字节），仅作定位线索。文件名和目录名可能含有
+敏感信息，随资源记录一起保留。对照 `write_calls` 查看 `empty_starts`。如果多次从空文件的零偏移
+开始写入，可能存在反复截断重写，可用 [check-writes](cli-reference.md#agentsight-check-writes) 核查。
+
+手动诊断时，可从 `GET /api/metrics/resource-targets` 选择近期采样的进程，再携带认证凭据向
+`POST /api/metrics/file-diagnosis` 提交 JSON 格式的 `pid` 和 `process_start_ticks`。
+202 响应中的字符串 `request_id` 对应结果里的 `manual_file_diagnosis` 事件。409 表示样本已过期、请求重复或仍在冷却期。采集器在十秒内未领取的请求会过期。
+
+手动请求或已开启自动诊断的磁盘异常会加载临时 eBPF 探针，按进程过滤，在内核中聚合，不采集文件正文。
+诊断覆盖触发后 15 秒内的 `vfs_write` 和可用时的 `vfs_writev`。若写入已停止、来自子进程或绕过
+这些挂点（如内存映射），即使状态为 `complete` 也可能没有结果。`partial` 表示未覆盖向量写入或
+记录到丢失（`map_drops`）。每次最多跟踪 256 个文件和 256 个并发线程，同时最多运行两个任务，
+超出时返回 `busy`。同一进程 60 秒内再次触发会返回 `cooldown` 和上次触发时间 `trigger_ns`。
+权限不足、内核不支持或进程已退出时可能返回 `unavailable`，采集器关闭时可能返回 `cancelled`。
+
+VFS 挂点作用于整个系统。诊断期间，只有目标进程的写入计入文件统计，其他高频写入进程也可能增加
+CPU 消耗。AgentSight 优先使用 `fentry`/`fexit` 降低开销。若向量写入不支持这组挂点，会尝试仅对
+向量写入使用 `kprobe`/`kretprobe`。若普通写入不支持 `fentry`/`fexit`，则尝试让两条路径都回退。
+
 ## HTTP API
 
 服务自己会给出路由清单，不用猜：
@@ -187,12 +253,13 @@ curl -s -H "Authorization: Bearer $TOKEN" http://<host>:7396/api/sessions
 | 服务 | `GET /health`、`GET /metrics`、`GET /api/docs` | 存活探测、Prometheus 指标、路由清单（`/health` 与 `/metrics` 仅本机可访问） |
 | 认证 | `GET /api/auth/status`、`GET /api/auth/verify`、`POST /api/auth/login` | 认证状态、能力列表、令牌换 cookie |
 | 会话与调用 | `GET /api/sessions`、`GET /api/sessions/{id}/traces`、`GET /api/sessions/{id}/resources`、`GET /api/traces/{id}`、`GET /api/conversations/{id}`、`POST /api/sessions/search` | 会话列表、会话内对话摘要（以 `conversation_id` 为键）与进程资源、按 response_id 的单次调用详情、语义搜索 |
-| 指标 | `GET /api/timeseries`、`GET /api/metrics/latency`、`GET /api/agent-names` | Token 时序、延迟分位、Agent 过滤项 |
+| 指标 | `GET /api/timeseries`、`GET /api/metrics/latency`、`GET /api/metrics/cache`、`GET /api/agent-names` | Token 时序、延迟分位、提示词缓存命中率与低命中原因（字段同 `agentsight cache --json`）、Agent 过滤项 |
 | 中断 | `GET /api/interruptions`、`/count`、`/stats`、`/session-counts`、`/conversation-counts`、`POST /api/interruptions/{id}/resolve` | 排查与关闭 |
 | Agent 健康 | `GET /api/agent-health`、`DELETE /api/agent-health/{pid}`、`POST /api/agent-health/{pid}/restart` | 实时状态与恢复动作 |
 | Tokenless 记录 | `POST /api/tokenless/refresh`、`GET /api/tokenless/records`、`GET /api/tokenless/records/{cache_id}` | 刷新已保存统计、列出元数据和读取详情；内容需显式指定 `include_content=true`。三条路由即使来自 loopback 也需要 Dashboard 凭据 |
 | Token 节省 | `GET /api/token-savings`、`GET /api/token-savings/session/{id}` | Tokenless 节省量 |
 | ATIF 导出 | `GET /api/export/atif/session/{id}`（还有 `trace`、`conversation`） | 轨迹导出 |
+| 工作区快照 | `GET /api/ws-ckpt/{kind}/{id}/snapshots`、`POST /api/ws-ckpt/diff`、`POST /api/ws-ckpt/restore/{prepare,execute,result}` | 本机 ws-ckpt 查询与显式确认的文件恢复；包括回环地址在内均要求认证 |
 | 轨迹 | `GET /api/trajectories`、`/filters`、`/steps`、`/{session_id}` | 已采集轨迹。列表支持可选的 `label`、`exclude_label`、`human_backed` 过滤；`label` 是逗号分隔的有效标签，例如 `good,bad` |
 | 复用标签 | `POST /api/reuse/triage`、`GET /api/reuse/sessions`、`POST /api/reuse/sessions/{session_id}/label`、`POST /api/reuse/sessions/labels:batch-confirm`、`GET /api/reuse/label-stats`、`POST /api/reuse/judge` | 规则分诊与人工标签决定。judge 需要 `features.reuse_llm_judge=true` 与已配置的 LLM 凭据，并会产生付费模型调用 |
 | 偏好 | `GET /api/preferences`、`/export`、`/turns` | 用户偏好分析、Markdown 导出，以及供 Agent 侧推理使用的用户原始轮次 |
@@ -286,6 +353,47 @@ sudo systemctl start agentsight.service
 ```
 
 先停服务可以确保 WAL 已 checkpoint，归档内容才是一致的。
+
+## 工作区快照 API
+
+以下接口使用 Linux 本机 ws-ckpt 存储。读取快照数据和恢复文件均要求 Dashboard 凭据，
+包括回环地址。
+
+- `HEAD /api/ws-ckpt/{kind}/{id}/snapshots`：对 `session` 或 `conversation` 查询
+  是否有可用工作区。注册工作区通过 ws-ckpt 兼容性检查时返回空的 `204`，不可用时返回 `404`。
+  沿用普通轨迹的访问规则，供 Dashboard 决定是否提示登录。
+- `GET /api/ws-ckpt/{kind}/{id}/snapshots`：`kind` 为 `session`、`conversation` 或
+  `trajectory`（已采集 ATIF）。session 优先读取捕获事件，再回退到已采集轨迹。
+  由已确认成功的 ws-ckpt 操作确定工作区；省略参数时仅使用已明确绑定的插件配置。
+  返回 `trajectory`、`scope`、`step_snapshots`、`unassigned`、`association` 与
+  `completeness`；未解析工作区时 `scope: null`。兼容性检查失败时保留 `trajectory`，
+  返回 `scope: null`、`restore_enabled: false` 和空的 `step_snapshots`。把 `completeness.next_cursor` 作为
+  `cursor` 继续读取，各页共享 Step 边界和 `as_of`。游标对应的快照页已变化时返回 `409`，
+  需重新查询。不支持的 `kind` 或格式无效的 `cursor` 返回 `400`。轨迹不存在时返回 `404`。
+  首 Step 之前或截止时刻及之后的快照仅保留在 `unassigned` 诊断中，不生成 Step 按钮。
+- `POST /api/ws-ckpt/diff`：请求体为
+  `{"workspace":"<WS_ID>","snapshot_id":"<FULL_ID>"}`。返回文件级 `changes`、权威
+  `scope`、快照 ID 和比较时间。只读查询先在列表中核对完整快照 ID，再调用 CLI diff。
+  开启回滚时，Sight 调用 guarded CLI 预览，并在 `restore_preview` 中返回该预览的
+  `generation` 和 `diff_digest`。
+  不返回逐行文件内容。
+- `POST /api/ws-ckpt/restore/prepare`：请求体包含上述目标 `target`、
+  `writers_stopped: true`，以及从 `restore_preview` 复制的 `expected_preview`。
+  操作者必须确保回滚期间没有其他写入。Sight 获取同一目标的新 guarded 预览，核对代际
+  和差异摘要是否均与已显示的预览一致，通过后返回密封的 `confirmation_token` 和操作 ID。
+  任一字段变化时返回 `409`，需刷新预览后重新确认。
+- `POST /api/ws-ckpt/restore/execute`：请求体为 `{"confirmation_token":"<TOKEN>"}`。
+  守护进程在工作区锁内核对完整目标、工作区代际和差异，然后执行回滚，无需创建保护快照。
+  返回 `status: "succeeded"` 或 `"unknown"`。拒绝若带有 `effect: "known_no_effect"`，
+  操作者可在刷新后重新准备确认。CLI 超时且未返回完整结果等情况，保留原 token，
+  使用结果接口查询。
+- `POST /api/ws-ckpt/restore/result`：使用同一 token 查询守护进程记录的持久化 `evidence`。
+  快照兼容性检查失败时仍可查询。evidence 缺失不能证明恢复未发生。
+
+关联区间为 `[当前 Agent Step 开始, 下一个 Agent Step 开始)`，最后一段截至
+`as_of`。这不证明创建者；同工作区的自动 hook、独立 CLI 和其他会话快照也会包含在内。
+恢复另需启用
+[配置开关](configuration.md#工作区快照后端linux)。
 
 ## 相关页面
 

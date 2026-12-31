@@ -92,7 +92,7 @@ Qoder、Qwen Code、Codex 和 Cosh 未设置时默认启用。Hermes 和 OpenCla
 
 ### 5.1 Qoder、Qwen Code、Codex、Cosh
 
-这四类独立 hook 通过启动环境变量配置：
+这四类独立 hook 从自身的进程环境读取配置。Codex TUI 连接到已运行的 app-server 时，参见 [Codex 配置](../../../../docs/user-guide/zh/agent-sec-core/index.md#codex)。
 
 ```bash
 # Qoder / Qwen Code：请求审批

@@ -46,6 +46,33 @@ by integrating their own system software optimized for Agent workloads into ANOL
 > approach to exploring this direction; ANOLISA is the core system software
 > stack in the Agentic OS architecture we design.
 
+```text
+Your Agent Apps & Frameworks   (Claude Code, Qoder, OpenClaw, Codex, custom harnesses...)
+          │
+          ▼
+┌─ ANOLISA System Software Stack ───────────────────────────────────────────────────
+│  User Entrypoint Layer   · cosh-ng (AI-native shell) · OS Skills (OS handbook)
+│  AW Unified Stack Layer  · AW + Provider protocol (open bus for Agents & backends)
+│  Agent Semantic Layer    · Context: tokenless, agent-memory
+│                          · Skills:  skillfs          · Recovery: ws-ckpt
+│                          · Security: agent-sec-core  · Observability: agentsight
+│  Install & Host Tooling  · anolisa CLI (install/lifecycle) · ktuner (kernel tuning)
+└───────────────────────────────────────────────────────────────────────────────────
+          │
+          ▼
+Existing OS Kernel & Infrastructure   (Linux-first: eBPF, FUSE, btrfs, seccomp · partial macOS)
+```
+
+- **Not an Agent framework** — enhances the Agents you already use without replacing their UI, models, or accounts.
+- **Not a new OS kernel or distro** — builds on existing Linux (and partially macOS) kernels and distributions.
+- **Not an all-or-nothing bundle** — enable individual components on demand, or compose them through `AW` and its open Provider protocol.
+
+> [!TIP]
+> **Want to contribute? Let your AI coding agent onboard you.**
+> Open this repository in your coding agent (Claude Code, Codex, Qoder, Cursor, Antigravity, etc.) and ask:
+> *"I'm a `<systems / SRE / security / framework>` engineer — how can I join and collaborate on ANOLISA?"*
+> It will read [`AGENTS.md`](AGENTS.md) / [`CLAUDE.md`](CLAUDE.md), match your OS and background to a [contribution track](contribute/en/tracks.md), surface open unlocked issues, and walk you through [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`GOVERNANCE.md`](GOVERNANCE.md).
+
 <a id="get-started"></a>
 
 ## 1. Get started
@@ -199,6 +226,7 @@ layer's role.
 |---|---|
 | [cosh (cosh-ng)](https://agentic-os.sh/docs/user-guide/cosh-ng/) | An AI-native terminal that preserves a familiar Shell experience, letting users call tools and Skills through natural language to complete tasks. |
 | [OS Skills](https://agentic-os.sh/docs/user-guide/os-skills/) | An OS handbook for AI Agents, covering system administration, monitoring, security, DevOps automation, and more. |
+| [Omarchy integration](distribution/omarchy/README.md) | Preview desktop entry points for cosh and Qoder, with local safety and tool-content views. |
 
 <a id="32-unified-integration-layer"></a>
 
@@ -275,7 +303,7 @@ aw config init --prefix "$AW_PREFIX" \
   --config "$AW_HOME/anolisa.yaml" --state-dir "$AW_HOME/anolisa-state" \
   --qoder "$(command -v qodercli)" \
   --provider sec-core+tokenless --socket "$AW_SEC_SOCKET"
-aw validate --config "$AW_HOME/anolisa.yaml"
+aw config validate --config "$AW_HOME/anolisa.yaml"
 cd "$AW_HOME/workspace"
 aw run --config "$AW_HOME/anolisa.yaml" --agent qoder
 ```
@@ -287,11 +315,11 @@ set the same `PATH` and `AW_HOME` as the terminal used to start the Agent, and r
 the following commands to inspect execution records:
 
 ```bash
-aw status --config "$AW_HOME/anolisa.yaml"
+aw service status --config "$AW_HOME/anolisa.yaml"
 aw inspect --config "$AW_HOME/anolisa.yaml" --json
 ```
 
-After exiting the Agent, run `aw stop --config "$AW_HOME/anolisa.yaml"` to stop
+After exiting the Agent, run `aw service stop --config "$AW_HOME/anolisa.yaml"` to stop
 the local AW service. Then stop the security backend with the command appropriate
 to how you started it. See the [AW user guide](https://agentic-os.sh/docs/user-guide/aw/)
 for other Agent integrations, rule configuration, and observability integration.
@@ -318,7 +346,7 @@ Choose a guide for the integration you want to build:
 | Embed a component capability in an application | [SDK guide](https://agentic-os.sh/docs/developer-guide/sdk/) |
 | Connect an Agent or framework to AW | [AW integration](https://agentic-os.sh/docs/developer-guide/aw/) |
 | Develop and distribute an AW Provider | [Provider development and protocol](https://agentic-os.sh/docs/developer-guide/aw/providers/) · [Provider implementations](providers/README.md) |
-| Contribute to ANOLISA | [Contribution guide](CONTRIBUTING.md) · [Component chapters](https://agentic-os.sh/docs/contribute/) |
+| Contribute to ANOLISA | [Contribution guide](CONTRIBUTING.md) · [Ways to contribute](contribute/en/tracks.md) · [Governance](GOVERNANCE.md) · [Agent onboarding](specs/contributor-onboarding-guide.md) · [Component chapters](https://agentic-os.sh/docs/contribute/) |
 
 <a id="repository-layout"></a>
 
@@ -381,7 +409,8 @@ ANOLISA is released under the [Apache License 2.0](LICENSE).
 [Troubleshooting](https://agentic-os.sh/docs/user-guide/getting-started/troubleshooting/) ·
 [Build from Source](https://agentic-os.sh/docs/user-guide/getting-started/building/) ·
 [Changelog](https://agentic-os.sh/changelog/) ·
-[For Agents](https://agentic-os.sh/agents/)
+[For Agents](https://agentic-os.sh/agents/) ·
+[llms.txt](https://agentic-os.sh/llms.txt)
 
 The unified source build requires Bash 4.4 or newer. For restricted networks,
 configure `NODE_DIST_MIRROR` and `RUSTUP_INIT_SCRIPT_URL` as described in

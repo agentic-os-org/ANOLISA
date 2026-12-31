@@ -28,7 +28,10 @@ mod sys;
 mod xattr;
 
 pub use fs::SkillFs;
-pub use mount::{MountConfig, mount_background_configured, mount_configured};
+pub use mount::{
+    MountConfig, MountedListingObserver, cleanup_stale_mount, mount_background_configured,
+    mount_configured, mount_configured_observed,
+};
 pub use path::{SkillLayout, detect_skill_layout};
 
 #[allow(deprecated)]
@@ -50,6 +53,14 @@ pub use mount::{
 pub enum FuseError {
     #[error("mount failed: {0}")]
     MountFailed(String),
+    /// The background mount did not become ready within its readiness
+    /// budget: distinct from `MountFailed` so callers can tell a failed
+    /// mount from a still-pending one. The mounting thread keeps running; a
+    /// session that comes up within the cleanup window is torn down again,
+    /// and the thread is then cancelled so it cannot create an unmanaged
+    /// mount after that window.
+    #[error("background mount pending: {0}")]
+    MountPending(String),
     #[error("unmount failed: {0}")]
     UnmountFailed(String),
     #[error("invalid mount point: {0}")]
@@ -69,6 +80,8 @@ pub enum FuseError {
 /// Mount options for the FUSE filesystem.
 #[derive(Debug, Clone)]
 pub struct MountOptions {
+    /// Validated, read-only package namespaces for this mount.
+    pub packages: std::sync::Arc<skillfs_core::plugin::PackageStore>,
     /// Allow other users to access the mount (requires allow_other in fuse.conf)
     pub allow_other: bool,
     /// Reject mutations through the FUSE mount at the kernel boundary.
@@ -82,6 +95,7 @@ pub struct MountOptions {
 impl Default for MountOptions {
     fn default() -> Self {
         Self {
+            packages: Default::default(),
             allow_other: false,
             read_only: false,
             foreground: false,
@@ -163,6 +177,21 @@ impl MountHandle {
     }
 
     /// Check if the mount is still active.
+    ///
+    /// On Linux this is authoritative: the mountpoint must currently appear
+    /// in `/proc/mounts`. `std::fs::metadata` succeeds for *any* existing
+    /// directory — and even for a dead FUSE endpoint — so it cannot
+    /// distinguish a live mount from the plain underlying directory.
+    #[cfg(target_os = "linux")]
+    pub fn is_mounted(&self) -> bool {
+        Self::path_is_mounted(&self.mountpoint)
+    }
+
+    /// Check if the mount is still active.
+    ///
+    /// Without `/proc/mounts` there is no authoritative mount-table probe,
+    /// so this keeps the historical metadata check.
+    #[cfg(not(target_os = "linux"))]
     pub fn is_mounted(&self) -> bool {
         std::fs::metadata(&self.mountpoint).is_ok()
     }
@@ -180,6 +209,16 @@ impl MountHandle {
             return false;
         };
         crate::proc_mounts::mounts_contain_target(&mounts, path.as_os_str().as_bytes())
+    }
+
+    /// The mount ID currently mounted at `path`, from the authoritative
+    /// mount table. Identifies one mount instance, so a caller can tell its
+    /// own mount from a later mount placed on the same path.
+    #[cfg(target_os = "linux")]
+    fn path_mount_id(path: &std::path::Path) -> Option<u64> {
+        use std::os::unix::ffi::OsStrExt;
+        let mountinfo = std::fs::read("/proc/self/mountinfo").ok()?;
+        crate::proc_mounts::mountinfo_id_for_target(&mountinfo, path.as_os_str().as_bytes())
     }
 
     /// The unmount invocations for `mountpoint`, in escalation order: plain
@@ -204,14 +243,80 @@ impl MountHandle {
         ]
     }
 
-    /// One best-effort unmount pass: plain `fusermount3 -u`, then lazy
-    /// `fusermount3 -u -z`, then `umount -l`. All failures are ignored; the
-    /// caller re-checks `/proc/mounts` to decide whether to retry.
     #[cfg(target_os = "linux")]
-    fn try_unmount_once(path: &std::path::Path) {
-        for (program, args) in Self::unmount_commands(path) {
-            let _ = std::process::Command::new(program).args(&args).output();
+    fn unmanaged_fuse_at(path: &std::path::Path) -> std::io::Result<bool> {
+        let mounts = std::fs::read("/proc/mounts")?;
+        let mut layers = proc_mounts::sources_at(&mounts, path.as_os_str().as_encoded_bytes());
+        Ok(layers.next() == Some((b"/dev/fuse", b"fuse")) && layers.next().is_none())
+    }
+
+    /// Unmount a foreground session at its absolute mountpoint. The caller
+    /// must verify managed ownership. Managed stop retains busy mounts for
+    /// retry, so only a single unmanaged FUSE layer permits lazy detach.
+    #[cfg(target_os = "linux")]
+    pub fn unmount_foreground(path: &std::path::Path, managed: bool) -> Result<(), FuseError> {
+        let Some(id) = Self::path_mount_id(path) else {
+            return Ok(());
+        };
+        if !managed && !Self::unmanaged_fuse_at(path)? {
+            return Err(FuseError::UnmountFailed(format!(
+                "cannot identify a single unmanaged FUSE mount at '{}'",
+                path.display()
+            )));
         }
+        Self::unmount_by_id(path, id, !managed)
+    }
+
+    /// A lazy detach can leave a session alive after a different mount
+    /// takes its path. Recheck the original mount ID before each command.
+    #[cfg(target_os = "linux")]
+    fn unmount_by_id(path: &std::path::Path, id: u64, allow_lazy: bool) -> Result<(), FuseError> {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let commands = Self::unmount_commands(path);
+        let attempts = if allow_lazy {
+            &commands[..]
+        } else {
+            &commands[..1]
+        };
+        for (program, args) in attempts {
+            if Self::path_mount_id(path) != Some(id) {
+                return Ok(());
+            }
+            // A stuck helper must not prevent escalation. Avoid pipes that
+            // a descendant could keep open after the helper exits.
+            let mut child = match Command::new(program)
+                .args(args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(child) => child,
+                Err(error) => {
+                    tracing::warn!(program, %error, "cannot start unmount helper");
+                    continue;
+                }
+            };
+            let deadline = Instant::now() + Duration::from_secs(1);
+            loop {
+                match child.try_wait()? {
+                    Some(status) if status.success() => return Ok(()),
+                    Some(status) => {
+                        tracing::warn!(program, %status, "unmount helper failed");
+                        break;
+                    }
+                    None if Instant::now() >= deadline => {
+                        tracing::warn!(program, "unmount helper timed out");
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                    None => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+        }
+        Err(FuseError::UnmountFailed(path.display().to_string()))
     }
 
     /// Bounded, non-panicking force cleanup of a mountpoint. Returns as soon
@@ -222,11 +327,14 @@ impl MountHandle {
     /// than a slow teardown.
     #[cfg(target_os = "linux")]
     fn force_unmount_path(path: &std::path::Path) {
+        let Some(id) = Self::path_mount_id(path) else {
+            return;
+        };
         for _ in 0..50 {
-            if !Self::path_is_mounted(path) {
+            let _ = Self::unmount_by_id(path, id, true);
+            if Self::path_mount_id(path) != Some(id) {
                 return;
             }
-            Self::try_unmount_once(path);
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
 
@@ -502,5 +610,24 @@ mod tests {
             session: None,
         };
         drop(handle);
+    }
+
+    /// `is_mounted` must consult the authoritative mount table: a plain
+    /// directory that was never a mountpoint reads as `false`. The metadata
+    /// probe it replaced returned `true` for any existing directory, so a
+    /// handle around a never-mounted (or already-unmounted) path lied.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn is_mounted_is_false_for_a_directory_that_was_never_mounted() {
+        let dir = std::env::temp_dir().join("skillfs-is-mounted-plain-directory");
+        std::fs::create_dir_all(&dir).expect("create probe directory");
+        let handle = MountHandle {
+            mountpoint: dir,
+            session: None,
+        };
+        assert!(
+            !handle.is_mounted(),
+            "a plain directory that was never mounted must not read as mounted"
+        );
     }
 }

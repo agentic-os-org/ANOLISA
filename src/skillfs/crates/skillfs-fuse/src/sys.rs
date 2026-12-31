@@ -59,41 +59,8 @@ pub(crate) fn rename_noreplace(_old: &Path, _new: &Path) -> std::io::Result<()> 
     Err(std::io::Error::from_raw_os_error(libc::ENOSYS))
 }
 
-// ---------------------------------------------------------------------------
-// openat-family helpers for long-path passthrough operations.
-//
-// SkillFS callbacks normally call `std::fs::*` on the full absolute physical
-// path (e.g. `<source>/<skill>/<sandbox>/<comp1>/.../<leaf>`). When the
-// caller-supplied relative path approaches `PATH_MAX`, that absolute path can
-// exceed the kernel's userspace limit and the daemon's `openat(AT_FDCWD,
-// huge_path, …)` syscall fails with `ENAMETOOLONG` even though Linux would
-// have accepted the operation against a shorter parent fd. These helpers let
-// callbacks fall back to *at syscalls anchored at the parent directory: open
-// the parent's physical path (which fits when the leaf alone would not), then
-// pass only the leaf component to the syscall.
-// ---------------------------------------------------------------------------
-
-/// Open a directory by its absolute physical path with flags suitable for
-/// passing the resulting fd to `*at` syscalls.
-pub(crate) fn open_dir_path(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::io::FromRawFd;
-
-    let c = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
-    let fd = unsafe {
-        libc::open(
-            c.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: fd was just produced by open(2) and is owned exclusively here.
-    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
-}
+// The *at helpers address a leaf relative to its pinned backing directory,
+// so callers can operate beyond the limit on a single pathname argument.
 
 pub(crate) fn cstring_from_os_str(s: &std::ffi::OsStr) -> std::io::Result<std::ffi::CString> {
     use std::ffi::CString;
@@ -101,27 +68,7 @@ pub(crate) fn cstring_from_os_str(s: &std::ffi::OsStr) -> std::io::Result<std::f
     CString::new(s.as_bytes()).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))
 }
 
-pub(crate) fn openat_leaf(
-    dir: &std::fs::File,
-    leaf: &std::ffi::OsStr,
-    flags: i32,
-    mode: u32,
-) -> std::io::Result<std::fs::File> {
-    use std::os::unix::io::{AsRawFd, FromRawFd};
-    let c = cstring_from_os_str(leaf)?;
-    let fd = unsafe {
-        libc::openat(
-            dir.as_raw_fd(),
-            c.as_ptr(),
-            flags | libc::O_CLOEXEC,
-            mode as libc::c_uint,
-        )
-    };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
-}
+pub(crate) use skillfs_core::backing::openat_leaf;
 
 pub(crate) fn mkdirat_leaf(
     dir: &std::fs::File,
@@ -165,6 +112,21 @@ pub(crate) fn fstatat_leaf(
         return Err(std::io::Error::last_os_error());
     }
     Ok(st)
+}
+
+/// Change the mode of a leaf relative to its open parent directory.
+pub(crate) fn fchmodat_leaf(
+    dir: &std::fs::File,
+    leaf: &std::ffi::OsStr,
+    mode: libc::mode_t,
+) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let c = cstring_from_os_str(leaf)?;
+    let rc = unsafe { libc::fchmodat(dir.as_raw_fd(), c.as_ptr(), mode, 0) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// `fchownat` against an open parent directory, the owner-setting twin of
@@ -245,4 +207,24 @@ pub(crate) fn renameat2_leaf(
     _flags: u32,
 ) -> std::io::Result<()> {
     Err(std::io::Error::from_raw_os_error(libc::ENOSYS))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn fchmodat_updates_leaf_relative_to_parent() -> std::io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = std::fs::File::open(tmp.path())?;
+        let leaf = OsStr::new("file");
+        let file = std::fs::File::create(tmp.path().join(leaf))?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+
+        fchmodat_leaf(&dir, leaf, 0o600)?;
+        assert_eq!(file.metadata()?.permissions().mode() & 0o777, 0o600);
+        Ok(())
+    }
 }

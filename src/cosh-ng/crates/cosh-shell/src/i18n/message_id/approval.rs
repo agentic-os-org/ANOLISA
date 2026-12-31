@@ -219,3 +219,48 @@ macro_rules! approval_trust_catalog_ids {
         );
     };
 }
+
+// Trailing segment: appended after all existing segments so every
+// pre-existing MessageId discriminant stays stable.
+macro_rules! approval_git_repo_config_ids {
+    ($next:ident, $remaining:tt, $($ids:ident,)*) => {
+        $next!(
+            $remaining,
+            $($ids,)*
+            ApprovalRiskPhraseGitRepoConfigExecution,
+            ApprovalCommandOutputUnredacted,
+            ApprovalTurnOutputUnredacted,
+            ApprovalOutputScrollback,
+        );
+    };
+}
+
+macro_rules! approval_disclosure_ids {
+    ($next:ident, $remaining:tt, $($ids:ident,)*) => {
+        $next!(
+            $remaining,
+            $($ids,)*
+            ApprovalOutputEnvironment,
+            ApprovalOutputSensitive,
+            ApprovalOutputArguments,
+            ApprovalOutputUnknown,
+            ApprovalOutputCombined,
+            ApprovalOutputSourceEnvironment,
+            ApprovalOutputSourceSensitive,
+            ApprovalOutputSourceArguments,
+            ApprovalOutputCombinedCompact,
+            ApprovalDetailsPagingKeys,
+            ApprovalDetailsPagePosition,
+            ApprovalTerminalBoundaryDetails,
+            ApprovalPreviewBoundaryDetails,
+            ApprovalTurnScopeDetails,
+            ApprovalHelpBoundaryGroup,
+            ApprovalHelpTerminalLabel,
+            ApprovalHelpPreviewLabel,
+            ApprovalHelpTurnLabel,
+            ApprovalIrrecoverableWarningCompact,
+            ApprovalHookNoticeSummary,
+            ApprovalHookNoticeCompact,
+        );
+    };
+}

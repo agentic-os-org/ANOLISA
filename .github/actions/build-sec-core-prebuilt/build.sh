@@ -34,7 +34,7 @@ done
 [ -n "$VERSION" ] || die '--version is required'
 [ -n "$SOURCE_REPO" ] || die '--source-repo is required'
 [ -n "$OUTPUT_DIR" ] || die '--output-dir is required'
-[ "$TARGET_OS/$TARGET_ARCH/$PROFILE" = linux/x86_64/gnu2.28-x86_64 ] || \
+[ "$TARGET_OS/$TARGET_ARCH/$PROFILE" = linux/x86_64/gnu2.28-x86_64-sec-core ] || \
     die "profile $PROFILE does not match target $TARGET_OS/$TARGET_ARCH"
 
 for command in cargo flock git install npm python3 sha256sum; do
@@ -109,6 +109,12 @@ for project in v2 linux-sandbox; do
     cargo metadata --format-version 1 --locked --filter-platform "$RUST_TARGET" \
         --manifest-path "$COMPONENT_ROOT/$project/Cargo.toml" >/dev/null
 done
+
+# Cross mounts external path crates, but not the workspace manifest they inherit.
+SOURCE_VOLUME="$(python3 -c \
+    'import shlex, sys; print(shlex.quote(f"--volume={sys.argv[1]}:{sys.argv[1]}:ro"))' \
+    "$COMPONENT_ROOT")"
+export CROSS_CONTAINER_OPTS="${CROSS_CONTAINER_OPTS:+$CROSS_CONTAINER_OPTS }$SOURCE_VOLUME"
 
 python3 "$COMMON_DIR/reproducible-build.py" \
     --source-root "$COMPONENT_ROOT" \

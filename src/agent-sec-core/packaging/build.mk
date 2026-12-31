@@ -38,6 +38,8 @@ RPM_INSTALL_COMMON_TARGETS := install-cosh-hook install-codex-plugin install-qod
 # install-cli-v2, mirroring the build/install split used for linux-sandbox.
 V2_BIN_BUILD_DIR ?= $(BUILD_DIR)/v2/bin
 V2_CARGO_TARGET_DIR ?= $(abspath v2/target)
+V2_CARGO_ENV = $(CARGO_BUILD_ENV) ASC_GATEWAY_DATADIR="$(BUILD_GATEWAY_DATADIR)" CARGO_TARGET_DIR="$(abspath $(V2_CARGO_TARGET_DIR))"
+V2_DAEMON_BIN = $(abspath $(V2_CARGO_TARGET_DIR))/$(if $(RAW_RUST_TARGET),$(RAW_RUST_TARGET)/)daemon-release/agent-sec-daemon
 
 define require_single_cli_wheel
 set -- "$(1)"/$(CLI_WHEEL_PATTERN); \
@@ -65,12 +67,25 @@ build-cli: ## Build agent-sec-cli wheel with maturin (Rust + Python)
 
 .PHONY: build-cli-v2
 build-cli-v2: ## Build V2 Rust CLI and daemon binaries
-	cd v2 && $(CARGO_BUILD_ENV) CARGO_TARGET_DIR="$(abspath $(V2_CARGO_TARGET_DIR))" $(RAW_RUST_BUILDER) build --release --locked $(CARGO_OFFLINE_FLAGS) --workspace
+	cd v2 && $(V2_CARGO_ENV) $(RAW_RUST_BUILDER) build --release --locked $(CARGO_OFFLINE_FLAGS) --workspace --exclude asc-daemon
+	cd v2 && $(V2_CARGO_ENV) bash ../packaging/build-daemon.sh "$(V2_DAEMON_BIN)" "$(if $(RAW_RUST_TARGET),,$(V2_RPM_TARGET))" \
+		$(RAW_RUST_BUILDER) rustc --profile daemon-release --locked $(CARGO_OFFLINE_FLAGS) -p asc-daemon --bin agent-sec-daemon
 	install -d -m 0755 $(V2_BIN_BUILD_DIR)
 	cp -p "$(abspath $(V2_CARGO_TARGET_DIR))/$(RAW_RUST_RELEASE_SUBDIR)/agent-sec-cli" \
-		"$(abspath $(V2_CARGO_TARGET_DIR))/$(RAW_RUST_RELEASE_SUBDIR)/agent-sec-daemon" \
+		"$(V2_DAEMON_BIN)" \
 		"$(abspath $(V2_CARGO_TARGET_DIR))/$(RAW_RUST_RELEASE_SUBDIR)/agent-sec-daemon-health" \
+		"$(abspath $(V2_CARGO_TARGET_DIR))/$(RAW_RUST_RELEASE_SUBDIR)/asc-sandbox-docker-guard" \
 		$(V2_BIN_BUILD_DIR)/
+
+# Only sidecar images using the Kubernetes snapshot probe need this toolchain.
+.PHONY: stage-kubernetes-cgroup-probe
+stage-kubernetes-cgroup-probe: ## Stage the optional x86-64 cgroup probe for a Kubernetes sidecar image
+	@case "$(TARGET_ARCH)" in x86_64|amd64) ;; \
+		*) echo "The Kubernetes cgroup probe requires x86-64" >&2; exit 1 ;; esac
+	$(MAKE) -C v2/apps/asc-daemon/cgroup install \
+		BUILD="$(abspath $(BUILD_DIR)/v2/cgroup-probe/build)" \
+		DESTDIR="$(abspath $(BUILD_DIR)/v2/cgroup-probe/rootfs)" \
+		PREFIX=/usr/libexec/agent-sec
 
 .PHONY: setup
 setup: ## Install all dependencies (including dev), create .venv
@@ -150,13 +165,19 @@ stage-gateway: ## Stage static secret gateway assets without installing mitmprox
 		v2/gateway/addon/asc_gateway_policy.py v2/gateway/mitmproxy.provenance \
 		packaging/gateway/agent-sec-gateway.service.in packaging/gateway/gateway.conf \
 		"$(BUILD_DIR)/gateway/"
-	install -m 0644 v2/crates/asc-gateway-plan/policies/github.json \
-		"$(BUILD_DIR)/gateway/github-policy.json"
+	install -m 0644 v2/crates/asc-gateway-plan/policies/github.cedar \
+		"$(BUILD_DIR)/gateway/github.cedar"
 	install -m 0755 packaging/gateway/install-mitmproxy.sh "$(BUILD_DIR)/gateway/"
 
 .PHONY: build-all-v2
 build-all-v2: $(call component_build_targets,build-cli-v2) stage-gateway ## Build all components with the V2 Rust CLI/daemon
 	@echo "📦 All artifacts collected to $(BUILD_DIR)/"
+
+.PHONY: build-core
+build-core: build-sandbox build-cli-v2 stage-gateway stage-skills stage-component-manifest ## Prepare V2 core and skills without framework plugins
+
+.PHONY: build-core-with-cosh
+build-core-with-cosh: build-core stage-cosh-extension ## Prepare V2 core, skills and the Cosh extension
 
 .PHONY: build-all-v2-offline
 build-all-v2-offline: OFFLINE_BUILD := 1

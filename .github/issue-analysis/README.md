@@ -24,7 +24,7 @@ The selector reads the Issue's current labels. Exactly one `component:*` label
 must map to an enabled public component. Unlabelled, mismatched, ambiguous,
 closed or already prioritized Issues are skipped before source collection,
 container builds and model calls. Any `priority:*` label protects existing
-grading. The same selection rules apply to Router, single and batch entrypoints.
+grading. The same selection rules apply to manual single and batch runs.
 
 Component identity, source paths and triagers come from
 `.github/components.json`. Analysis entrypoints and scope notes are defined in
@@ -37,15 +37,6 @@ Other components use the captured GitHub priority descriptions.
 Configure `QODER_PERSONAL_ACCESS_TOKEN` as a repository Actions secret. Define
 `priority:p0` through `priority:p3` with descriptions in the repository's label
 settings. Missing definitions leave ordinary priority decisions unresolved.
-
-## Automatic analysis
-
-Issue Router calls `issue-analysis.yml` after applying a new routing decision,
-using `target_ref=main` and `publish=true`. The original dispatcher must have
-repository write, maintain or admin access. Dry runs, shadow mode, low confidence,
-manual component conflicts and repeated routing decisions do not start analysis.
-A later routing-notification failure does not block an applied route's analysis.
-Cancelled runs do not start analysis.
 
 Changing the component variable affects subsequent workflow runs. Historical
 Issues are selected through an explicit batch run; changing the variable does
@@ -95,7 +86,8 @@ same unprioritized Issues again.
 
 The existing `sec-core-issue-analysis.yml` manual inputs and script entrypoint
 delegate to the shared implementation and use the same component variable.
-`--ref` selects workflow code; `target_ref` selects analyzed source.
+`--ref` selects workflow code; `target_ref` selects analyzed source. The
+source snapshot has a total limit of 256 MiB.
 
 ## Reports and publication
 
@@ -112,7 +104,7 @@ SecCore retains its existing report markers for safe retries.
 
 Use **Re-run failed jobs** for failed analysis or publication. Publication can
 reuse validated artifacts from an earlier attempt, including partial label
-writes. Redispatching a repeated Router decision does not retry its analysis.
+writes.
 
 ## DingTalk result notifications
 

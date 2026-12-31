@@ -99,8 +99,8 @@ agent-sec-cli verify
 agent-sec-cli verify --skill /path/to/skill
 
 # Security event summary
-agent-sec-cli summary --hours 24 --format text
-agent-sec-cli summary --hours 72 --format json
+agent-sec-cli events --summary --last-hours 24
+agent-sec-cli events --last-hours 72 --count-by category   # grouped counts as JSON
 
 # Observability record ingestion
 agent-sec-cli observability record --format json --stdin < record.json
@@ -119,7 +119,7 @@ Run it from the same shell/container/service environment that starts the target 
 
 Supported capability filters are fixed to `code-scan`, `prompt-scan`, `pii-check`, `skill-ledger`, and `observability`; plugin-internal IDs are not accepted as aliases.
 
-For `observability`, the view applies the shared `OBSERVABILITY_TIMEOUT` environment semantics used by all six integrations: the default is `5` seconds, invalid or non-positive values fall back to `5`, and larger values are capped at `5`. Hermes configuration can still select a lower runtime timeout when the environment variable is absent, which remains outside this environment-only view.
+For `observability`, the view applies the shared `OBSERVABILITY_TIMEOUT` environment semantics used by all six integrations: the default is `5` seconds, invalid or non-positive values fall back to `5`, and larger values are capped at `5`. Hermes configuration can still select a lower runtime timeout when the environment variable is absent, which remains outside this environment-only view. For Codex, the view also mirrors the hook-side bounds for `PROMPT_SCANNER_TIMEOUT` and `SKILL_LEDGER_TIMEOUT`: invalid or non-positive values fall back to `10` and `5` seconds, and values above `300` are capped at `300`; other integrations retain their existing timeout semantics.
 
 Table output is limited to the stable user-facing columns `CAPABILITY`, `ENABLED`, `MODE`, `SCAN_MODE`, `TIMEOUT(s)`, and `DIAGNOSTICS`. JSON output uses the same user-facing fields plus sanitized `env` entries with `effective` and `default` values. Neither format exposes hook matcher lists, source labels, Agent config contents, config paths, or raw environment variable values. Diagnostics name the invalid setting and fallback behavior without echoing the original value.
 

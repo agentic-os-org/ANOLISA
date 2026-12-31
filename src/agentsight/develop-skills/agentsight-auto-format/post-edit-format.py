@@ -71,28 +71,36 @@ FORMATTERS = {
 }
 
 
+def _append_path(paths, value):
+    """Keep only non-empty string paths, so odd payloads cannot reach os.path."""
+    if isinstance(value, str) and value.strip():
+        paths.append(value)
+
+
 def extract_paths(raw):
     """Extract file paths from stdin (hook JSON or plain text)."""
-    paths = []
     try:
         data = json.loads(raw)
-        if isinstance(data, dict):
-            # Hook format: {"tool_input": {"file_path": "..."}, ...}
-            tool_input = data.get("tool_input", {})
-            if isinstance(tool_input, dict) and "file_path" in tool_input:
-                paths.append(tool_input["file_path"])
-            # Legacy: {"file_path": "..."}
-            elif "file_path" in data:
-                paths.append(data["file_path"])
-            # Legacy MultiEdit: {"edits": [{"file_path": "..."}, ...]}
-            # This optional field may be null or a scalar; only a list is meaningful.
-            edits = data.get("edits")
-            if isinstance(edits, list):
-                for edit in edits:
-                    if isinstance(edit, dict) and "file_path" in edit:
-                        paths.append(edit["file_path"])
-    except json.JSONDecodeError:
-        paths = [line.strip() for line in raw.splitlines() if line.strip()]
+    except (ValueError, RecursionError):
+        # Oversized integers and deep nesting are not JSONDecodeError, but a
+        # hook payload that cannot be decoded still degrades to line input.
+        return [line.strip() for line in raw.splitlines() if line.strip()]
+    paths = []
+    if isinstance(data, dict):
+        # Hook format: {"tool_input": {"file_path": "..."}, ...}
+        tool_input = data.get("tool_input", {})
+        if isinstance(tool_input, dict) and "file_path" in tool_input:
+            _append_path(paths, tool_input["file_path"])
+        # Legacy: {"file_path": "..."}
+        elif "file_path" in data:
+            _append_path(paths, data["file_path"])
+        # Legacy MultiEdit: {"edits": [{"file_path": "..."}, ...]}
+        # This optional field may be null or a scalar; only a list is meaningful.
+        edits = data.get("edits")
+        if isinstance(edits, list):
+            for edit in edits:
+                if isinstance(edit, dict) and "file_path" in edit:
+                    _append_path(paths, edit["file_path"])
     return paths
 
 

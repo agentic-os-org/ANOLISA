@@ -20,9 +20,10 @@ pub mod qoder;
 pub mod store;
 
 pub use store::{
-    strip_system_context, StepContext, StepHit, StepScanFilter, StepScanOutcome, StepView,
-    TrajectoryAgentActivitySummary, TrajectoryFilters, TrajectoryMaintenancePolicy,
-    TrajectoryMaintenanceReport, TrajectoryRecord, TrajectoryStore, TrajectorySummary,
+    has_user_authored_text, strip_system_context, StepContext, StepHit, StepScanFilter,
+    StepScanOutcome, StepView, TrajectoryAgentActivitySummary, TrajectoryFilters,
+    TrajectoryMaintenancePolicy, TrajectoryMaintenanceReport, TrajectoryRecord, TrajectoryStore,
+    TrajectorySummary,
 };
 
 use std::path::PathBuf;
@@ -48,7 +49,8 @@ pub struct CollectorConfig {
 
 /// Scan-convert-persist loop; returns when `stop` is cleared.
 ///
-/// Runs one scan immediately, then sleeps `scan_interval_secs` between rounds
+/// Runs scans while `stop` is `true` (returning without scanning if `stop` is
+/// already `false` on entry), sleeping `scan_interval_secs` between rounds
 /// (checking `stop` every second). Database lifecycle is owned by the caller's
 /// maintenance worker.
 pub fn run_collector_loop(
@@ -61,9 +63,7 @@ pub fn run_collector_loop(
         config.scan_interval_secs
     );
 
-    // Single exit point: the loop always exits via the `sleep_or_stop` check,
-    // avoiding split semantics between the while-condition and the helper.
-    loop {
+    while stop.load(Ordering::SeqCst) {
         scan_once(&store, config);
         if !sleep_or_stop(stop, config.scan_interval_secs) {
             break;
@@ -132,6 +132,14 @@ fn process_session(
         cline::scan_fingerprint(&session.path, &session.project, file_size, file_mtime_ns)?
     } else if session.source == "gemini-cli" {
         gemini::scan_fingerprint(&session.project, file_size, file_mtime_ns)
+    } else if session.source == "codex" {
+        codex::scan_fingerprint_v1(file_size)
+    } else if matches!(
+        session.source.as_str(),
+        "claude-code" | "qoder" | "qoderwork" | "cursor"
+    ) {
+        // Recollect raw-size snapshots that lost grouped assistant activity.
+        !file_size
     } else {
         file_size
     };
@@ -167,10 +175,11 @@ fn process_session(
     let content = String::from_utf8_lossy(&content);
     // Recognize whole-file formats before JSONL: individual pretty-printed
     // lines can be valid JSON without representing session events.
-    let mut events = gemini::legacy_document(&content)
+    let (mut events, complete) = gemini::legacy_document(&content)
         .map(|document| vec![document])
         .or_else(|| cline::record_array(&content))
-        .unwrap_or_else(|| qoder::load_jsonl_events(&content));
+        .map(|events| (events, true))
+        .unwrap_or_else(|| qoder::parse_jsonl_events(&content));
     // A compact Cline writer puts the whole array on one JSONL line.
     cline::normalize_events(&mut events);
     if events.is_empty() {
@@ -190,7 +199,7 @@ fn process_session(
         !is_codex && (session.source == "gemini-cli" || gemini::is_gemini_chat(&events));
     let is_cline = !is_codex && !is_gemini && cline::is_cline_task(&events);
     if is_cline {
-        cline::append_ui_records(&session.path, &mut events);
+        cline::try_append_ui_records(&session.path, &mut events)?;
     }
     let mut trajectory = if is_codex {
         codex::convert_codex_events(&events, &session.source)?
@@ -201,8 +210,21 @@ fn process_session(
     } else {
         atif::convert_qoder_events(&events, &session.source)?
     };
-    if trajectory.steps.is_empty() {
-        if is_gemini && gemini::explicitly_cleared(&events) {
+    // A partial transcript can contain retained tool evidence without any
+    // complete conversation steps. Persist that evidence without inventing
+    // user turns; truly empty/unsupported documents still follow the old path.
+    let has_unmatched_results = trajectory
+        .extra
+        .as_ref()
+        .and_then(|extra| extra.get("unmatched_tool_results"))
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|results| !results.is_empty());
+    if trajectory.steps.is_empty() && !has_unmatched_results {
+        if is_gemini
+            && complete
+            && matches!(content, std::borrow::Cow::Borrowed(_))
+            && gemini::explicitly_cleared(&events)
+        {
             // A successful rewind can remove every turn. The previous
             // snapshot must not survive under the new file fingerprint.
             store.clear_replayed_file(&file_path, file_size, file_mtime_ns)?;
@@ -259,17 +281,14 @@ fn process_session(
             .and_then(|m| m.total_completion_tokens)
             .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
         start_time: trajectory.steps.iter().find_map(|s| s.timestamp.clone()),
-        end_time: trajectory
-            .steps
-            .iter()
-            .rev()
-            .find_map(|s| s.timestamp.clone()),
+        end_time: last_activity(&trajectory),
         first_user_message,
         last_user_message,
         atif_json,
         project,
         source: session.source.clone(),
-        is_subagent: session.is_subagent,
+        is_subagent: session.is_subagent
+            || (session.source == "codex" && codex::is_subagent(&events)),
         file_path,
         file_size,
         file_mtime_ns,
@@ -278,22 +297,98 @@ fn process_session(
     Ok(true)
 }
 
-/// Sleep `interval_secs` in 1s slices; returns `false` as soon as `stop` is
-/// cleared (mirrors the main crate's `utils::thread::sleep_or_stop`).
+/// Collected last activity includes turn content and tool events within a grouped step.
+fn last_activity(trajectory: &agentsight_atif::AtifTrajectory) -> Option<String> {
+    let mut latest = None;
+    for step in &trajectory.steps {
+        let issued = step.timestamp.as_deref().and_then(|raw| {
+            chrono::DateTime::parse_from_rfc3339(raw)
+                .ok()
+                .map(|time| (time, raw))
+        });
+        let tool_times = step
+            .tool_calls
+            .iter()
+            .flatten()
+            .filter_map(|call| call.extra.as_ref())
+            .flat_map(|extra| {
+                ["start_timestamp", "result_timestamp"]
+                    .into_iter()
+                    .filter_map(|key| extra.get(key))
+            });
+        let end_time = step
+            .extra
+            .as_ref()
+            .and_then(|extra| extra.get("end_timestamp"));
+        let agent_activity = tool_times.chain(end_time).filter_map(|value| {
+            if step.source != agentsight_atif::StepSource::Agent {
+                return None;
+            }
+            let raw = value.as_str()?;
+            let end = chrono::DateTime::parse_from_rfc3339(raw).ok()?;
+            issued
+                .is_none_or(|(start, _)| end >= start)
+                .then_some((end, raw))
+        });
+        for (timestamp, raw) in issued.into_iter().chain(agent_activity) {
+            if latest
+                .as_ref()
+                .is_none_or(|(previous, _)| timestamp > *previous)
+            {
+                latest = Some((timestamp, raw));
+            }
+        }
+    }
+    latest.map(|(_, raw)| raw.to_owned()).or_else(|| {
+        // Keep the legacy fallback for documents without any parseable time.
+        trajectory
+            .steps
+            .iter()
+            .rev()
+            .find_map(|step| step.timestamp.clone())
+    })
+}
+
+/// Sleep up to `interval_secs` in 1s slices, checking `stop` before each sleep
+/// and before returning (`interval_secs == 0` returns `stop`'s current value).
 fn sleep_or_stop(stop: &AtomicBool, interval_secs: u64) -> bool {
     for _ in 0..interval_secs {
-        std::thread::sleep(Duration::from_secs(1));
         if !stop.load(Ordering::SeqCst) {
             return false;
         }
+        std::thread::sleep(Duration::from_secs(1));
     }
-    true
+    stop.load(Ordering::SeqCst)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn zero_interval_still_observes_shutdown() {
+        assert!(!sleep_or_stop(&AtomicBool::new(false), 0));
+        assert!(sleep_or_stop(&AtomicBool::new(true), 0));
+    }
+
+    #[test]
+    fn stopped_collector_does_not_ingest_another_round() {
+        let base = tmp_dir("already-stopped");
+        let projects = base.join("projects");
+        write_session(&projects);
+        let store = Arc::new(TrajectoryStore::new_with_path(&base.join("t.db")).unwrap());
+        let config = CollectorConfig {
+            scan_interval_secs: 0,
+            scan_dirs: Some(vec![projects]),
+            maintenance: TrajectoryMaintenancePolicy {
+                retention_days: 0,
+                ..Default::default()
+            },
+        };
+        run_collector_loop(store.clone(), &config, &AtomicBool::new(false));
+        assert_eq!(store.count().unwrap(), 0);
+    }
 
     const UUID_A: &str = "be0aa488-4e56-4604-bdf0-e12cc387392d";
 

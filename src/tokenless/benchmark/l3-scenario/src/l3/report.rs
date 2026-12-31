@@ -38,6 +38,8 @@ pub struct ScenarioRow {
     pub size_label: Option<String>,
     /// False for assets this repo adds on top of the reference's fixtures.
     pub headroom_native: bool,
+    /// Capability overlay samples, kept out of reference-asset aggregates.
+    pub capability_overlay: bool,
     /// Authoritative token count before compression.
     pub tokens_before: usize,
     /// Latency target the reference sets for this scenario, when it sets one.
@@ -55,11 +57,18 @@ pub struct ScenarioRow {
     pub tokenless_missing: Vec<String>,
     /// tokenless compression time, in-process.
     pub tokenless_ms: f64,
+    /// Production disposition, retention form and operators explaining this row's rate.
+    pub tokenless_lifecycle: LifecycleSummary,
 
     /// The reference rate under its own benchmark's pipeline assembly.
     pub headroom_pure_rate: Option<f64>,
+    /// Worker time for the pure-stage assembly that the pipeline targets specify.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub headroom_pure_ms: Option<f64>,
     /// The reference rate with ContentRouter, its recommended entry point.
     pub headroom_router_rate: Option<f64>,
+    /// CCR markers the router output carries, each exported with its original.
+    pub headroom_ccr_entries: Option<usize>,
     /// The reference retention under the router variant.
     pub headroom_retention: Option<(usize, usize)>,
     /// Critical items the reference dropped.
@@ -83,11 +92,28 @@ pub struct ScenarioRow {
     pub headroom_probe: Option<super::probe::ProbeScore>,
 }
 
+/// Production PostTool dispositions across one scenario's tool messages, deduplicated and sorted.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct LifecycleSummary {
+    /// PostTool dispositions, e.g. `applied`, `passthrough`, `no_savings`.
+    pub dispositions: Vec<String>,
+    /// Recoverability of the emitted outputs: `lossless` keeps everything
+    /// inline, `retrievable` offloads behind Stash markers, `unrecoverable`
+    /// deletes without a recovery path.
+    pub recoverability: Vec<String>,
+    /// Operations that shaped the outputs, in wire names.
+    pub operations: Vec<String>,
+    /// Stash references the emitted conversation carries.
+    pub stash_entries: usize,
+}
+
 /// Aggregate of one content-type group.
 #[derive(Debug, Clone, Serialize)]
 pub struct GroupRow {
     /// The reference's content type.
     pub content_type: String,
+    /// Separates reference assets from capability overlays.
+    pub capability_overlay: bool,
     /// Scenarios in the group.
     pub scenarios: usize,
     /// Scenarios where tokenless has an entry point.
@@ -135,6 +161,12 @@ pub struct RunSummary {
     pub headroom: Option<HeadroomProvenance>,
     /// Probe model, when the semantic probe ran.
     pub probe_model: Option<String>,
+    /// Recovery mode published with the primary artifact, so configurations never merge.
+    pub tokenless_mode: String,
+    /// Whether the comparison side actually ran.
+    pub comparison_status: String,
+    /// Declared schema retrieval fixture; not a certified host implementation.
+    pub schema_recovery_tool: Option<String>,
     /// Anything that degraded rather than failed the run.
     pub degradations: Vec<String>,
     /// Latency of each side, for the summary table.
@@ -211,16 +243,17 @@ impl Report {
                 }
             }
 
-            // The reference publishes latency targets for the pipeline scenarios;
-            // exceeding one is its own signal, on its own basis.
-            if let (Some(target), Some(actual)) = (row.headroom_target_ms, row.headroom_ms)
+            // The published pipeline timings exclude the extra ContentRouter stage.
+            if let (Some(target), Some(actual)) = (row.headroom_target_ms, row.headroom_pure_ms)
                 && actual > target
             {
                 gate.push(GateSignal {
                     subject: row.scenario.clone(),
                     side: Some("the reference".to_string()),
                     kind: "latency_target".to_string(),
-                    detail: format!("{actual:.1} ms against its own {target:.0} ms target"),
+                    detail: format!(
+                        "pure_stage took {actual:.1} ms against a {target:.0} ms target"
+                    ),
                 });
             }
 
@@ -310,6 +343,7 @@ mod tests {
             scenario: "structured_5000".into(),
             size_label: None,
             headroom_native: true,
+            capability_overlay: false,
             tokens_before: 1000,
             headroom_target_ms: None,
             tokenless_rate: rate,
@@ -318,8 +352,11 @@ mod tests {
             tokenless_retention: retention,
             tokenless_missing: vec!["error_entry: disk full".into()],
             tokenless_ms: 0.0,
+            tokenless_lifecycle: LifecycleSummary::default(),
             headroom_pure_rate: None,
+            headroom_pure_ms: None,
             headroom_router_rate: None,
+            headroom_ccr_entries: None,
             headroom_retention: None,
             headroom_missing: vec![],
             headroom_ms: None,
@@ -341,6 +378,9 @@ mod tests {
                 untracked_build_inputs: None,
                 headroom: None,
                 probe_model: None,
+                tokenless_mode: "no-recovery".into(),
+                comparison_status: "not_executed".into(),
+                schema_recovery_tool: None,
                 degradations: vec![],
                 tokenless_latency: None,
                 headroom_latency: None,
@@ -380,6 +420,7 @@ mod tests {
     fn a_content_type_with_no_entry_point_is_a_capability_gap() {
         let group = GroupRow {
             content_type: "text".into(),
+            capability_overlay: false,
             scenarios: 4,
             tokenless_applicable: 0,
             tokenless: None,
@@ -397,7 +438,7 @@ mod tests {
     #[test]
     fn missing_headroom_target_is_not_a_latency_signal() {
         let mut base = row(Some(0.5), Some((5, 5)));
-        base.headroom_ms = Some(900.0);
+        base.headroom_pure_ms = Some(900.0);
         base.headroom_target_ms = None;
         let mut r = report(vec![base], vec![]);
         r.compute_gate();
@@ -405,13 +446,30 @@ mod tests {
     }
 
     #[test]
-    fn exceeding_a_published_target_is_flagged() {
+    fn latency_target_only_checks_the_pure_stage_assembly() {
         let mut base = row(Some(0.5), Some((5, 5)));
-        base.headroom_ms = Some(120.0);
         base.headroom_target_ms = Some(30.0);
+        base.headroom_ms = Some(120.0);
+        for time in [None, Some(10.0), Some(30.0)] {
+            base.headroom_pure_ms = time;
+            let mut r = report(vec![base.clone()], vec![]);
+            r.compute_gate();
+            assert!(r.gate.is_empty(), "pure_stage time {time:?}");
+        }
+    }
+
+    #[test]
+    fn slow_pure_stage_is_flagged_even_with_a_fast_router() {
+        let mut base = row(Some(0.5), Some((5, 5)));
+        base.headroom_target_ms = Some(30.0);
+        base.headroom_pure_ms = Some(42.0);
+        base.headroom_ms = Some(10.0);
         let mut r = report(vec![base], vec![]);
         r.compute_gate();
-        assert!(r.gate.iter().any(|g| g.kind == "latency_target"));
+        assert_eq!(r.gate.len(), 1);
+        assert_eq!(r.gate[0].kind, "latency_target");
+        assert!(r.gate[0].detail.contains("pure_stage"));
+        assert!(r.gate[0].detail.contains("42.0 ms"));
     }
 
     #[test]

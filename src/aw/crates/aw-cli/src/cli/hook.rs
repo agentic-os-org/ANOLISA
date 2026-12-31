@@ -10,6 +10,66 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(super) fn close_operation(
+    instance_id: String,
+    event: &str,
+    normalized: &serde_json::Value,
+    missing_call: &'static str,
+) -> Result<Operation> {
+    let session_id = normalized["session_id"]
+        .as_str()
+        .ok_or("missing session")?
+        .into();
+    let operation = if event == "input.submit" {
+        Operation::CloseInputEvent {
+            instance_id,
+            session_id,
+            turn_id: normalized["turn_id"].as_str().ok_or("missing turn")?.into(),
+        }
+    } else {
+        Operation::CloseHookEvent {
+            instance_id,
+            event: event.into(),
+            session_id,
+            call_id: normalized["tool"]["call_id"]
+                .as_str()
+                .ok_or(missing_call)?
+                .into(),
+        }
+    };
+    Ok(operation)
+}
+
+// The outer command must not turn a delivery failure into a neutral reply.
+#[derive(Debug)]
+pub(super) struct DeliveryError(pub(super) aw_adapter::Error);
+
+impl std::fmt::Display for DeliveryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for DeliveryError {}
+
+// Rejected native output and ordinary command failures use the active action.
+// StepDelivery already handles optional timeouts. Other optional failures must propagate.
+pub(super) fn can_report_failure(output: &serde_json::Value) -> bool {
+    if output["kind"] == "native" {
+        return output["status"] == "ok"
+            || (output["status"] == "error" && output["assurance"] != "best_effort");
+    }
+    aw_adapter::callback::recoverable_provider_fault(output)
+}
+
+pub(super) fn failure_reply(adapter: &dyn Adapter, blocked: bool) -> HookOutput {
+    let mut output = adapter.reply(blocked);
+    output
+        .stderr
+        .extend_from_slice(b"AW step failed; query instance audit for metadata\n");
+    output
+}
+
 pub(super) fn callback(args: &Arguments) -> Exit {
     let selected = args
         .required("--adapter")
@@ -25,15 +85,15 @@ pub(super) fn callback(args: &Arguments) -> Exit {
         Ok(exit) => exit,
         Err(error) => {
             eprintln!("aw hook failed: {error}");
-            if (args
-                .flags
-                .get("--adapter")
-                .is_some_and(|v| matches!(v.as_str(), "claude-sdk" | "hermes"))
-                && args
-                    .flags
-                    .get("--event")
-                    .is_some_and(|v| v == "input.submit"))
+            let event = args.flags.get("--event").map_or("", String::as_str);
+            let dialect = args.flags.get("--adapter").map_or("", String::as_str);
+            // Only the native bridge knows which tool selectors matched when
+            // transport fails. A synthetic decision could deny an unrelated tool
+            // or release an unchecked result.
+            if error.is::<DeliveryError>()
+                || aw_adapter::callback::propagate_failure(dialect, event)
                 || args.flags.contains_key("--close-event")
+                || args.flags.contains_key("--event-receipt")
                 || args
                     .flags
                     .get("--on-error")
@@ -41,10 +101,7 @@ pub(super) fn callback(args: &Arguments) -> Exit {
             {
                 return Exit::Code(1);
             }
-            let blocked = args
-                .flags
-                .get("--event")
-                .is_some_and(|v| matches!(v.as_str(), "input.submit" | "tool.before"))
+            let blocked = matches!(event, "input.submit" | "tool.before" | "security.violation")
                 && args.flags.get("--on-error").is_some_and(|v| v == "block");
             match emit(adapter.reply(blocked)) {
                 Ok(exit) => exit,
@@ -58,10 +115,11 @@ pub(super) fn callback(args: &Arguments) -> Exit {
 }
 
 fn invoke(args: &Arguments, adapter: &dyn Adapter) -> Result<Exit> {
-    if args
-        .flags
-        .get("--step")
-        .is_some_and(|step| step == aw_adapter::reload::DISPATCH)
+    if !args.flags.contains_key("--close-event")
+        && args
+            .flags
+            .get("--step")
+            .is_some_and(|step| step == aw_adapter::reload::DISPATCH)
     {
         return emit(super::dispatch::invoke(args, adapter)?);
     }
@@ -73,6 +131,7 @@ fn invoke(args: &Arguments, adapter: &dyn Adapter) -> Result<Exit> {
             "--step",
             "--on-error",
             "--close-event",
+            "--event-receipt",
         ],
         false,
     )?;
@@ -133,6 +192,11 @@ pub(super) fn invoke_bound(
         }
         _ => return Err("unsupported event cleanup bridge".into()),
     };
+    let receipt = match args.flags.get("--event-receipt").map(String::as_str) {
+        None => false,
+        Some("true") if binding.adapter == "claude-sdk" && !close => true,
+        _ => return Err("unsupported event receipt bridge".into()),
+    };
     let event = args.required("--event")?;
     let step = args.required("--step")?;
     let on_error = args.required("--on-error")?;
@@ -157,32 +221,14 @@ pub(super) fn invoke_bound(
         input,
         route.replacement_step.is_some(),
     )?;
-    let client = Client::connect(&binding.socket, deadline)?;
-    if client.identity() != &binding.binding.identity {
-        return Err("stale hook binding".into());
-    }
+    let client = Client::from_identity(&binding.socket, binding.binding.identity.clone());
     if close {
-        let session_id = normalized["session_id"]
-            .as_str()
-            .ok_or("missing session")?
-            .into();
-        let operation = if event == "input.submit" {
-            Operation::CloseInputEvent {
-                instance_id: binding.binding.instance_id,
-                session_id,
-                turn_id: normalized["turn_id"].as_str().ok_or("missing turn")?.into(),
-            }
-        } else {
-            Operation::CloseHookEvent {
-                instance_id: binding.binding.instance_id,
-                event: event.into(),
-                session_id,
-                call_id: normalized["tool"]["call_id"]
-                    .as_str()
-                    .ok_or("missing call")?
-                    .into(),
-            }
-        };
+        let operation = close_operation(
+            binding.binding.instance_id,
+            event,
+            &normalized,
+            "missing call",
+        )?;
         client.call(operation, deadline)?;
         return Ok(Exit::Code(0));
     }
@@ -195,8 +241,13 @@ pub(super) fn invoke_bound(
             },
             deadline,
         )?;
-        return emit(adapter.reply(false));
+        let mut output = adapter.reply(false);
+        if receipt {
+            output.stdout = br#"{"event_complete":true}"#.to_vec();
+        }
+        return emit(output);
     }
+    let has_projection = normalized["tool"].get("result_projection").is_some();
     let handle: EventHandle = serde_json::from_value(client.call(
         Operation::OpenHookEvent {
             instance_id: binding.binding.instance_id.clone(),
@@ -205,31 +256,57 @@ pub(super) fn invoke_bound(
         },
         deadline,
     )?)?;
-    let result: Result<HookOutput> = client
-        .call(
-            Operation::InvokeStep {
-                event_id: handle.event_id.clone(),
-                instance_id: binding.binding.instance_id.clone(),
-                step_id: step.into(),
-                native_environment: Some(std::env::vars_os().collect()),
-            },
-            deadline,
+    let invoked = client.call(
+        Operation::InvokeStep {
+            event_id: handle.event_id.clone(),
+            instance_id: binding.binding.instance_id.clone(),
+            step_id: step.into(),
+            native_environment: Some(std::env::vars_os().collect()),
+        },
+        deadline,
+    );
+    let replayed = invoked
+        .as_ref()
+        .is_ok_and(|value| value["stop_replay"] == true);
+    let mut complete =
+        invoked.is_ok() && (replayed || handle.steps.last().map(String::as_str) == Some(step));
+    let result: Result<HookOutput> = invoked.map_err(Into::into).and_then(|output| {
+        let can_report = can_report_failure(&output);
+        let replaces_result = route.replacement_step.as_deref() == Some(step);
+        // InvokeStep confirmed selection. Apply the command's action before
+        // the outer transport handler defers unknown results to the bridge.
+        let native_command = output["kind"] == "native"
+            && !replaces_result
+            && matches!(on_error, "block" | "report")
+            && !receipt
+            && !args.flags.contains_key("--action"); // Scope invocations retain errors.
+        aw_adapter::callback::StepDelivery {
+            on_error,
+            replaces_result,
+            has_projection,
+            report_observer: false,
+        }
+        .reply(
+            adapter,
+            &binding.adapter,
+            event,
+            &value,
+            output,
+            &mut std::io::stderr(),
         )
-        .map_err(Into::into)
-        .and_then(|output| {
-            aw_adapter::callback::response(
-                adapter,
-                event,
-                on_error,
-                output,
-                &binding.adapter,
-                &value,
-                &mut std::io::stderr(),
-            )
-            .map_err(Into::into)
-        });
+        .or_else(|error| {
+            if on_error == "report" && !can_report {
+                Err(DeliveryError(error).into())
+            } else if native_command {
+                Ok(failure_reply(adapter, on_error == "block"))
+            } else {
+                Err(error.into())
+            }
+        })
+    });
     // SDK loops stop on vetoes or fail-closed errors; unvisited steps cannot complete the event.
-    if matches!(event, "input.submit" | "tool.before")
+    if !replayed
+        && matches!(event, "input.submit" | "tool.before" | "turn.stop")
         && handle.steps.last().map(String::as_str) != Some(step)
         && aw_adapter::callback::stops_before(&binding.adapter, result.as_ref().ok(), on_error)
     {
@@ -242,12 +319,35 @@ pub(super) fn invoke_bound(
         ) {
             // Cleanup failure must not turn a denial into report-mode allow.
             eprintln!("aw hook event close failed: {error}");
+            if receipt {
+                return Err(error.into());
+            }
+        } else {
+            complete = true;
         }
+    }
+    if receipt {
+        let mut output = match result {
+            Ok(output) => output,
+            Err(error) => {
+                eprintln!("aw hook failed: {error}");
+                HookOutput {
+                    exit: Exit::Code(1),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                }
+            }
+        };
+        if !output.stdout.is_empty() {
+            return Err("event receipt does not support native output rewrites".into());
+        }
+        output.stdout = serde_json::to_vec(&serde_json::json!({"event_complete": complete}))?;
+        return emit(output);
     }
     emit(result?)
 }
 
-fn emit(output: HookOutput) -> Result<Exit> {
+pub(super) fn emit(output: HookOutput) -> Result<Exit> {
     std::io::stdout().write_all(&output.stdout)?;
     std::io::stdout().flush()?;
     std::io::stderr().write_all(&output.stderr)?;
@@ -256,6 +356,10 @@ fn emit(output: HookOutput) -> Result<Exit> {
 }
 
 pub(super) fn read_input(deadline: Instant) -> Result<Vec<u8>> {
+    read_limited_input(deadline, aw_provider::MAX_MESSAGE_BYTES)
+}
+
+pub(super) fn read_limited_input(deadline: Instant, limit: usize) -> Result<Vec<u8>> {
     let mut input = Vec::new();
     let mut buffer = [0u8; 8192];
     loop {
@@ -292,8 +396,8 @@ pub(super) fn read_input(deadline: Instant) -> Result<Vec<u8>> {
             return Ok(input);
         }
         input.extend_from_slice(&buffer[..count as usize]);
-        if input.len() > 1024 * 1024 {
-            return Err("native hook stdin exceeds one MiB".into());
+        if input.len() > limit {
+            return Err("native hook stdin exceeds size limit".into());
         }
     }
 }

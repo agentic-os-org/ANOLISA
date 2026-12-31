@@ -3,16 +3,77 @@ use crate::{
     RepositoryError, SqlitePolicyRepository,
     records::{decode, encode, finalize_scope, id, read_binding, read_scope, save_binding},
 };
-use asc_foundation_types::ResourceId;
+use asc_foundation_types::{ResourceId, Revision};
 use asc_policy_repository::{
     BindingReconcileCatalog, BindingStateRepository, BindingStateSnapshot, BindingStateWrite,
     ReconcileCandidate, StoreError, WriteReceipt, WriteResult, apply_binding_write, write_digest,
 };
 use rusqlite::{OptionalExtension, params};
 
+impl SqlitePolicyRepository {
+    /// Select process Bindings in a single read transaction. The caller verifies
+    /// the live ancestor identities and the enforcer's deployed target IDs.
+    ///
+    /// # Errors
+    /// Returns storage or validation failures without partial results.
+    pub fn process_diagnostic_candidates(
+        &self,
+        lineage: &[asc_policy_types::process_discovery::ProcessIdentity],
+    ) -> Result<Vec<BindingStateSnapshot>, StoreError> {
+        self.access(false, |tx| {
+            // A pending or failed withdrawal can still be enforced. Keep live
+            // Scope candidates with recorded targets in either storage format.
+            let mut query = tx.prepare(
+                "SELECT binding_id FROM bindings JOIN scopes USING (scope_id)
+                 WHERE (boot_id,pid_namespace,pid,start_time) IN (
+                    SELECT json_extract(value,'$.bootId'),json_extract(value,'$.pidNamespace'),
+                           json_extract(value,'$.pid'),CAST(json_extract(value,'$.startTime') AS TEXT)
+                    FROM json_each(?1))
+                   AND scopes.phase='ACTIVE'
+                   AND coalesce(json_array_length(deployments_json,'$.targets'),
+                                json_array_length(deployments_json)) > 0
+                 ORDER BY binding_id LIMIT 17",
+            )?;
+            let mut candidates = vec![];
+            for row in query.query_map([encode(&lineage)?], |row| row.get::<_, String>(0))? {
+                if candidates.len() == 16 {
+                    // An incomplete set cannot establish a unique match.
+                    return Ok(vec![]);
+                }
+                let snapshot = read_binding(tx, &id(row?)?)?.ok_or(StoreError::Corrupt)?;
+                if read_scope(tx, &snapshot.binding.spec.scope.scope_id)?
+                    .is_some_and(|s| s.scope.status == asc_policy_types::scope::ScopeStatus::Active)
+                {
+                    candidates.push(snapshot);
+                }
+            }
+            Ok(candidates)
+        })
+        .map_err(RepositoryError::store)
+    }
+}
+
 impl BindingStateRepository for SqlitePolicyRepository {
     fn check_writable(&self) -> Result<(), StoreError> {
         self.check_storage().map_err(RepositoryError::store)
+    }
+    fn archived_cedar_source(
+        &self,
+        id: &ResourceId,
+        revision: Revision,
+    ) -> Result<Option<asc_policy_types::cedar::CedarPolicySource>, StoreError> {
+        self.access(false, |tx| {
+            let source: Option<String> = tx
+                .query_row(
+                    "SELECT json_extract(source_json,'$.content') FROM cedar_source_history
+                 WHERE policy_id=?1 AND revision=?2",
+                    params![id.as_str(), revision.get()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            source.as_deref().map(decode).transpose()
+        })
+        .map_err(RepositoryError::store)
     }
     fn get_binding_state(
         &self,

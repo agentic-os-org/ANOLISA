@@ -9,6 +9,229 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-23
+
+### Upgrading from 0.7.0
+
+1. Correct unknown keys in `skillfs-views.toml`. Invalid or unreadable views
+   now stop the mount. Without a views file, all Skills stay in the default view.
+2. Use regular files for mount configuration, logs and PID files. SkillFS
+   rejects named pipes at startup. Set `--audit-queue-capacity` to at most
+   65536 events. Use `0` for the default of 1024.
+3. For file-based activation, use `.skill-meta/versions/<version>.snapshot`
+   as the snapshot target. Extra slashes or dot segments hide the Skill.
+4. Give the session report exporter write access to the output directory
+   so it can replace a completed report safely.
+
+### Fixed
+
+- If a foreground mount still runs five seconds after a shutdown signal,
+  it reports a failure. A new mount can recover a disconnected foreground mount.
+- Flat mounts reject Skill names that start with a dot on creation and
+  rename. In the Hermes layout, ordinary callers cannot look up the root
+  `.skill-meta` directory.
+- Notification counters update after SkillFS finishes processing reloads
+  and schedules any retries.
+- The sidecar passes all lines of `SKILLFS_EXTRA_ARGS` to the mount.
+  The mount probe recognizes paths with spaces and rejects missing values.
+- On managed package mounts, `skillfs explain --mountpoint DIR --skill NAME`
+  shows which package supplied the Skill at startup. Readers can finish
+  an open package document if its source becomes an external link.
+  New opens still fail.
+- Package validation reports recursive links and missing `SKILL.md` files
+  in empty Skill directories. `skillfs mount` and `skillfs explain` show why
+  SkillFS rejected a package even when a warning comes first.
+- `skillfs tools-stdio` resolves a relative `--data-dir` from the caller's
+  working directory before the server changes directories.
+- Command rewriting keeps npm for `npm run` and `npm test` with options or
+  `--`. Rewritten Python environment commands reuse existing environments
+  unless the caller specifies `--clear`.
+- Session exports reject output paths that point to input logs or
+  configuration files. A failed write preserves the previous report for
+  regular files with one link. Chat reports count fully read sessions,
+  list skipped files and exit with status 1 on read errors.
+
+## [0.7.0] - 2026-12-18
+
+### Upgrading from 0.6.1
+
+1. Update mount commands and configs to pass `--security` whenever using
+   `--decision-command`, keep source directories outside the mountpoint, and
+   use a separate mountpoint (not `--in-place`) for categorized sources with
+   decision commands.
+2. Check custom OS adapter rule files for conflicting mappings in either
+   direction; use one-way rules for non-canonical alternatives.
+3. If `RUST_LOG` is set in your environment, the CLI now applies it directly
+   (default remains `info`; `--verbose` selects `debug`).
+
+### Added
+
+- **Agent Plugins 1.0 support (experimental)**: validate plugin packages
+  offline (`skillfs validate --package`), mount read-only packages under
+  `/plugins/<id>` via `[[packages]]`, and project selected package Skills into
+  `/skills` with source attribution in `skillfs explain`.
+- **Shell access to plugin MCP tools (experimental)**: expose a trusted
+  package's stdio MCP server to shell agents with
+  `skillfs tools PACKAGE SERVER MOUNTPOINT --data-dir DIR` (requires optional
+  `mcpfs-fusefs`).
+- **Improved Skill usage reports**: count native OpenClaw `read` calls on
+  `skills/<name>/SKILL.md` in session reports, and break chat-report ties
+  deterministically by name.
+
+### Changed
+
+- **Stronger FUSE mount isolation**: enforce `nosuid`/`nodev` and owner-only
+  permission changes on mounts, preventing privilege escalation and cross-user
+  file tampering.
+- **Cleaner Hermes views**: hide secondary-only Skills and `.skill-meta` from
+  Hermes root listings while keeping direct access to known secondary paths
+  and reserving `skill-discover`.
+- **Stricter startup validation and logging**: require `--security` for
+  decision commands, reject mounts placed above their source directory,
+  validate OS adapter rules in both directions, and honor `RUST_LOG`.
+
+### Fixed
+
+- Serve approved activation snapshots accurately for categorized flat mounts
+  and `skill-discover`, and release managed mount locks promptly after client
+  exit.
+- Preserve `pip` inside shell command substitutions and multi-directory
+  `python -m venv` calls when `uv` is installed.
+- Handle large package scans in `skillfs explain --config` without exhausting
+  open-file limits, and keep existing empty directories if `ledger-init.py`
+  seeding fails.
+- Count Cosh `name`-keyed skill invocations separately from `list` actions in
+  chat usage reports (previously missed named invocations), use the configured
+  agent workspace when session headers omit `cwd`, and skip undecodable JSONL
+  lines instead of aborting.
+
+## [0.6.1] - 2026-12-08
+
+### Fixed
+
+- Update file attributes and create, rename, remove or link entries whose
+  backing parent paths exceed the system path-length limit.
+- Enforce access controls for Skill metadata and activation attributes
+  consistently across mount layouts. Verify trusted writers against
+  their running executables.
+- Pick up activation updates made during a reload on the next watcher
+  pass. Reject snapshot targets with noncanonical path spelling.
+- Keep Skills with parse errors out of the default view generated by
+  `skillfs classify`. Assign them to `other` and report a warning.
+- Preserve valid OpenClaw workspace mappings in session usage reports
+  when the agent list contains invalid records.
+
+## [0.6.0] - 2026-12-04
+
+### Upgrading from 0.5.9
+
+1. Before replacing the binary, run `skillfs stop MOUNT` with 0.5.9 for
+   each managed mount. Version 0.6.0 refuses to unmount instances whose
+   ownership it cannot verify. If already upgraded, follow the
+   [managed mount cleanup steps](../../docs/user-guide/en/skillfs/index.md#managed-mount).
+2. If you use file-based activation, preserve the current record in a regular
+   `.skill-meta/activation.json` file under a real `.skill-meta` directory.
+   Update the writer to keep both paths free of symlinks. A linked record
+   can hide the Skill on reload. After remounting, read each affected Skill
+   through the mount and verify the expected snapshot.
+
+### Added
+
+- On Linux, run `skillfs explain --mountpoint MOUNT --skill NAME` to see
+  which source the running worker selected and whether the default view
+  lists the Skill. This supports managed, read-only multi-source mounts.
+  Use `--format json` for scripts.
+
+### Changed
+
+- Speed up uncached OS command adaptation by scanning only candidate rules.
+- Verify worker options and mount ownership before reusing a managed mount.
+  If a mount is busy, close open files, leave the mounted directory and
+  retry `skillfs stop`.
+
+### Fixed
+
+- Resolve mountpoint links before checking for source overlap. Keep mounted
+  links within their subtree and reject linked activation targets. Resolve
+  activated snapshots relative to the daemon root.
+- Refuse symlinks for audit and activation logs. Process logs fall back to
+  stderr and operations logging skips linked destinations.
+- Honor open write handles when truncating files after a mode change. Support
+  `chmod` on long backing paths and omit invalid UTF-8 names and unreachable
+  Hermes entries from listings.
+- Report unreadable directories in `validate`, enforce the size limit during
+  reads and preserve retry delays when new staging events arrive.
+- Keep Markdown examples out of parameter and return fields. Resume command
+  adaptation after fenced examples, preserve Python-specific venv options
+  and handle bare inline installs in Yarn environments.
+- Recognize escaped distribution IDs and non-UTF-8 environment values.
+  Reject conflicting OS rules even when one leaves the command unchanged.
+- Exclude paths such as `soft-skills/` from Skill usage counts and reject boolean timestamps
+  in session logs.
+
+## [0.5.9] - 2026-11-26
+
+### Added
+
+- Use `skillfs explain --config PATH` before mounting to see which source copy
+  wins and whether a Skill appears in the default view. Add `--skill NAME` to
+  inspect one Skill and `--format json` for a structured report
+  ([#10100](https://github.com/agentic-os-org/ANOLISA/pull/10100)).
+
+### Fixed
+
+- Count unique Skills toward `max_skills`. Report duplicate names across
+  categories without letting them consume slots needed by other Skills
+  ([#10560](https://github.com/agentic-os-org/ANOLISA/pull/10560)).
+- Stop fallback descriptions at the next ATX heading and end parameter
+  and return sections before later top-level content
+  ([#10497](https://github.com/agentic-os-org/ANOLISA/pull/10497),
+  [#10651](https://github.com/agentic-os-org/ANOLISA/pull/10651)).
+- Read parameter and return sections that follow a fenced example at the end
+  of a Markdown list item
+  ([#10709](https://github.com/agentic-os-org/ANOLISA/pull/10709)).
+- Preserve the original `SKILL.md` when a conditional block repeats `@else`.
+  Command normalization ignores inline directive references and malformed
+  directive markers
+  ([#10475](https://github.com/agentic-os-org/ANOLISA/pull/10475),
+  [#10552](https://github.com/agentic-os-org/ANOLISA/pull/10552)).
+- Skip directories and other non-regular session log entries. Read the
+  usage script's JSON configuration and write its JSON reports in UTF-8
+  ([#10572](https://github.com/agentic-os-org/ANOLISA/pull/10572),
+  [#10620](https://github.com/agentic-os-org/ANOLISA/pull/10620)).
+
+## [0.5.8] - 2026-11-20
+
+### Fixed
+
+- Wait for FUSE readiness and return startup errors for background mounts.
+  Handle the `MountPending` timeout variant in exhaustive `FuseError` matches
+  ([#9913](https://github.com/agentic-os-org/ANOLISA/pull/9913)).
+- Skip `.jsonl` directories when reading chat logs
+  ([#10228](https://github.com/agentic-os-org/ANOLISA/pull/10228)).
+- Group numeric session timestamps by UTC date, including zero, and preserve ISO dates
+  ([#10357](https://github.com/agentic-os-org/ANOLISA/pull/10357)).
+
+## [0.5.7] - 2026-11-11
+
+### Fixed
+
+- Managed stop and orphan cleanup preserve unrelated processes sharing the
+  `skillfs` executable name
+  ([#9825](https://github.com/agentic-os-org/ANOLISA/pull/9825)).
+- Promoted Skill directories become readable and discoverable immediately
+  ([#9820](https://github.com/agentic-os-org/ANOLISA/pull/9820)).
+- Contract sections with valid closing hashes are parsed and validated correctly
+  ([#9826](https://github.com/agentic-os-org/ANOLISA/pull/9826)).
+- Command adaptation preserves pip-only installs, wrapped commands and multiline
+  shell data ([#9821](https://github.com/agentic-os-org/ANOLISA/pull/9821),
+  [#9824](https://github.com/agentic-os-org/ANOLISA/pull/9824),
+  [#9823](https://github.com/agentic-os-org/ANOLISA/pull/9823)).
+- Usage scripts skip non-UTF-8 records and count bare Skill directory references
+  when a recorded workspace is unavailable
+  ([#9822](https://github.com/agentic-os-org/ANOLISA/pull/9822),
+  [#9530](https://github.com/agentic-os-org/ANOLISA/pull/9530)).
+
 ## [0.5.6] - 2026-11-06
 
 ### Changed

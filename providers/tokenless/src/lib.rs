@@ -1,8 +1,9 @@
 //! Bridge AW tool lifecycle events through the public Tokenless Protocol v2 CLI.
 
 mod pretool;
+mod profile_cache;
+mod protocol;
 
-use aw_exec::{CommandSpec, Limits};
 pub mod view;
 use aw_provider::{Protocol, Reply, Request, MAX_MESSAGE_BYTES, VERSION};
 use serde::Deserialize;
@@ -10,7 +11,6 @@ use serde_json::{json, Value};
 use std::{
     io::{Read, Write},
     path::Path,
-    sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
 
@@ -20,20 +20,12 @@ struct Config {
     version: u8,
 }
 
-#[derive(Deserialize)]
-struct Compression {
-    protocol_version: u8,
-    operation: String,
-    attribution: Value,
-    result: Value,
-}
-
 /// Process one EOF-terminated AW request using a bounded CLI invocation.
 ///
 /// The Host must bound this process's entire lifetime, including blocking stdio.
 /// Only a projected text slot can be replaced; recovery is explicitly unavailable.
 /// State is kept in `data_dir`, separate from the immutable installation.
-/// PreTool rewrites come from the RTK linked into `cli`; suggested retries run
+/// PreTool rewrites come from the RTK linked into `cli`; rewritten commands run
 /// that CLI by absolute path, so no RTK is discovered from `PATH` or `HOME`.
 ///
 /// # Errors
@@ -85,7 +77,7 @@ fn dispatch(
     let value = request.as_value();
     if value["method"] == "describe" {
         return Ok(
-            json!({"operations":[{"name":"post_tool","events":["tool.after"],"effects":["replace_result"]},{"name":"pre_tool","events":["tool.before"],"effects":["block"]}]}),
+            json!({"operations":[{"name":"post_tool","events":["tool.after"],"effects":["replace_result"]},{"name":"pre_tool","events":["tool.before"],"effects":["block","replace_input"]}]}),
         );
     }
     let config: Config =
@@ -100,11 +92,12 @@ fn dispatch(
     if !before && !(value["operation"] == "post_tool" && value["event"]["name"] == "tool.after") {
         return Err("unsupported_operation_event");
     }
-    if !value["allowed_effects"].as_array().is_some_and(|effects| {
-        effects
-            .iter()
-            .any(|effect| effect == if before { "block" } else { "replace_result" })
-    }) {
+    let effects = value["allowed_effects"]
+        .as_array()
+        .ok_or("replacement_not_admitted")?;
+    let admitted = |name: &str| effects.iter().any(|effect| effect == name);
+    let rewrite = before && admitted("replace_input");
+    if !rewrite && !admitted(if before { "block" } else { "replace_result" }) {
         return Err("replacement_not_admitted");
     }
     let neutral = json!({"input_digest":value["input_digest"],"effects":[]});
@@ -112,99 +105,66 @@ fn dispatch(
     if before && !pretool::supported(&event["tool"]) {
         return Ok(neutral);
     }
-    if before && pretool::optimization(event, data_dir, cli) == "rtk" {
+    let optimization = pretool::optimization(event, data_dir, cli);
+    if before && optimization == "rtk" {
         return Ok(neutral);
     }
     let projection = &event["tool"]["result_projection"];
     if !before && projection["status"] != "success" {
         return Ok(neutral);
     }
-    let attribution = json!({"agent_id":event["agent"]["binding_id"], "session_id":event["session_id"], "tool_use_id":event["tool"]["call_id"]});
-    // Tokenless rejects null optional IDs; absence is distinct from a native ID.
-    let mut attribution = attribution;
-    attribution
-        .as_object_mut()
-        .ok_or("invalid_attribution")?
-        .retain(|_, value| !value.is_null());
-    let mut operation = json!({"result_kind":"tool", "tool_name":event["tool"]["name"],"content":projection["text"],"status":projection["status"],"content_origin":projection["content_origin"],"output_optimization":pretool::optimization(event, data_dir, cli), "capabilities":{"replace_output":true,"replace_with_text":true,"recovery":{"kind":"none"}}});
-    if let Some(command) = projection.get("command") {
-        operation["command"] = command.clone();
-    }
-    if before {
-        operation = json!({"tool_name":event["tool"]["name"],"arguments":event["tool"]["input"],"command_field":"command","capabilities":{"replace_arguments":false,"block_and_suggest":true}});
-    }
-    let operation_name = if before { "pre_tool" } else { "post_tool" };
-    let input = serde_json::to_vec(&json!({"protocol_version":2,"operation":operation_name,"attribution":attribution,"input":operation})).map_err(|_| "invalid_compression_input")?;
     let milliseconds = value["budget_ms"].as_f64().ok_or("invalid_budget")?;
-    let remaining = Duration::try_from_secs_f64(milliseconds / 1000.0)
-        .map_err(|_| "invalid_budget")?
-        .min(timeout)
-        .checked_sub(started.elapsed())
-        .filter(|time| !time.is_zero())
-        .ok_or("deadline_exceeded")?;
-    let deadline = Instant::now() + remaining;
-    let mut environment: std::collections::BTreeMap<_, _> = std::env::vars_os().collect();
-    environment.insert("TOKENLESS_DATA_DIR".into(), data_dir.as_os_str().into());
-    let command = CommandSpec {
-        program: cli.into(),
-        args: vec!["compress".into()],
-        cwd: std::env::current_dir().map_err(|_| "cli_context_error")?,
-        environment,
+    let budget =
+        Duration::try_from_secs_f64(milliseconds / 1000.0).map_err(|_| "invalid_budget")?;
+    let budget = if before {
+        budget
+    } else {
+        post_tool_budget(budget)
     };
-    let result = aw_exec::run(
-        &command,
-        &input,
-        Limits {
-            input_bytes: MAX_MESSAGE_BYTES,
-            stdout_bytes: MAX_MESSAGE_BYTES,
-            stderr_bytes: 65536,
-        },
-        deadline,
-        &AtomicBool::new(false),
-    )
-    .map_err(|error| match error {
-        aw_exec::Error::DeadlineExceeded => "deadline_exceeded",
-        aw_exec::Error::OutputLimit { .. } => "cli_output_limit",
-        _ => "cli_transport_error",
-    })?;
-    if !result.status.success() {
-        return Err("cli_failed");
-    }
-    let result: Compression =
-        serde_json::from_slice(&result.stdout).map_err(|_| "invalid_compression_result")?;
-    if result.protocol_version != 2
-        || result.operation != operation_name
-        || result.attribution != attribution
-    {
-        return Err("invalid_compression_result");
-    }
+    let deadline = started
+        .checked_add(budget.min(timeout))
+        .ok_or("invalid_budget")?;
+    let session = protocol::Session::new(event, cli, data_dir, deadline)?;
     if before {
-        return pretool::reply(value, &result.result);
+        return session.pre_tool(value, rewrite, data_dir);
     }
-    let output = result.result["output"]
+    match replacement(&session, &event["tool"], optimization)? {
+        Some(output) => Ok(json!({"input_digest":value["input_digest"],"effects":[{
+            "type":"replace_result","text":output,"reason_code":"tokenless_compressed"
+        }]})),
+        None => Ok(neutral),
+    }
+}
+
+// Reserve time for cleanup and the Provider reply without consuming short requests.
+fn post_tool_budget(budget: Duration) -> Duration {
+    budget - (budget / 10).min(Duration::from_millis(100))
+}
+
+fn replacement(
+    session: &protocol::Session,
+    tool: &Value,
+    optimization: &'static str,
+) -> Result<Option<String>, &'static str> {
+    let result = session.post_tool(tool, optimization)?;
+    let output = result["output"]
         .as_str()
         .ok_or("invalid_compression_result")?;
-    match result.result["disposition"]
+    let original = tool["result_projection"]["text"]
+        .as_str()
+        .ok_or("invalid_projection")?;
+    match result["disposition"]
         .as_str()
         .ok_or("invalid_compression_result")?
     {
-        "applied"
-            if output.is_empty()
-                || output.len()
-                    >= projection["text"]
-                        .as_str()
-                        .ok_or("invalid_projection")?
-                        .len() =>
-        {
+        "applied" if output.is_empty() || output.len() >= original.len() => {
             Err("non_shrinking_replacement")
         }
-        "applied" => Ok(
-            json!({"input_digest":value["input_digest"],"effects":[{"type":"replace_result","text":output,"reason_code":"tokenless_compressed"}]}),
-        ),
+        "applied" => Ok(Some(output.to_owned())),
         "dry_run" | "passthrough" | "no_savings" | "recoverability_unavailable"
-            if output == projection["text"] =>
+            if output == original =>
         {
-            Ok(neutral)
+            Ok(None)
         }
         "timeout" => Err("compression_timeout"),
         "tool_error" => Err("compression_error"),
@@ -224,4 +184,19 @@ pub enum Error {
     /// A response could not be constructed.
     #[error("AW Tokenless Provider response construction failed")]
     Internal,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn post_tool_reserve_scales_with_short_budgets_and_is_capped() {
+        for (budget, available) in [(10, 9), (100, 90), (2_000, 1_900)] {
+            assert_eq!(
+                post_tool_budget(Duration::from_millis(budget)),
+                Duration::from_millis(available)
+            );
+        }
+    }
 }

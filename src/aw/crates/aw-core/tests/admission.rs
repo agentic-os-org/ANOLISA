@@ -2,8 +2,8 @@
 
 use aw_config::Validator;
 use aw_core::admission::{
-    admit, preflight, AdapterCapabilities, AdmissionEngine, AdmissionError, AdmittedPolicy,
-    ProviderEvidence, StepExecution,
+    admit, preflight, validate_target, AdapterCapabilities, AdmissionEngine, AdmissionError,
+    AdmittedPolicy, ProviderEvidence, StepExecution,
 };
 use aw_provider::{Protocol, Reply, VERSION};
 use serde_json::{json, Value};
@@ -68,6 +68,7 @@ fn digest(bytes: &[u8]) -> String {
 
 fn capabilities(adapter: &str) -> AdapterCapabilities {
     AdapterCapabilities {
+        post_permission: false,
         failure_actions: Default::default(),
         adapter: adapter.into(),
         version: "fixture-1".into(),
@@ -230,10 +231,10 @@ fn adapter_evidence_cannot_expand_the_implemented_surface() {
     let doc = document();
     let providers = providers(&doc);
     for (event, effect) in [
-        ("tool.before", "ask"),
-        ("tool.before", "replace_input"),
+        ("session.end", "ask"),
+        ("tool.after", "replace_input"),
         ("tool.after", "block"),
-        ("permission.request", "observe"),
+        ("permission.request", "replace_input"),
     ] {
         let mut adapter = capabilities("qoder");
         adapter.events.insert(event.into(), vec![effect.into()]);
@@ -257,19 +258,51 @@ fn adapter_evidence_cannot_expand_the_implemented_surface() {
 }
 
 #[test]
+fn post_permission_evidence_requires_tool_before_input_replacement() {
+    let mut doc = document();
+    doc["spec"]["events"] = json!({});
+    let config = CONFIGURATION.parse(&bytes(&doc)).unwrap();
+    let mut caps = capabilities("pi");
+    caps.post_permission = true;
+    for (effects, valid) in [
+        (None, false),
+        (Some(vec!["observe".into()]), false),
+        (Some(vec!["observe".into(), "replace_input".into()]), true),
+    ] {
+        caps.events.remove("tool.before");
+        if let Some(effects) = effects {
+            caps.events.insert("tool.before".into(), effects);
+        }
+        let active = preflight(&config, "pi", &caps);
+        let shadow = aw_core::resolver::resolve_shadow_preflight(&config, "pi", &caps);
+        assert_eq!(active.is_ok(), valid);
+        assert_eq!(
+            active.err().map(|e| e.to_string()),
+            shadow.err().map(|e| e.to_string())
+        );
+    }
+}
+
+#[test]
 fn unsupported_events_effects_and_failure_actions_are_rejected() {
     for (event, field, value, expected) in [
         (
             "permission.request",
             None,
             json!({"enabled": true, "required": false, "steps": []}),
-            "enabled event is not supported",
+            "Adapter evidence lacks an enabled event",
         ),
         (
             "permission.request",
             None,
             json!({"enabled": true, "required": true, "steps": []}),
-            "enabled event is not supported",
+            "Adapter evidence lacks an enabled event",
+        ),
+        (
+            "tool.before",
+            Some("effects"),
+            json!(["ask"]),
+            "requested effect is not supported by the implementation and Adapter",
         ),
         (
             "tool.before",
@@ -362,9 +395,63 @@ fn unsupported_events_effects_and_failure_actions_are_rejected() {
 }
 
 #[test]
+fn offline_target_validation_does_not_open_profile_files() {
+    let mut doc = document();
+    doc["spec"]["agents"]["app"] = json!({
+        "adapter":"sdk","argv":["/unexecuted/agent"],
+        "sdk":{"profile_files":[{"path":"/does-not-exist/tools.json","sha256":"a".repeat(64)}]}
+    });
+    let config = CONFIGURATION.parse(&bytes(&doc)).unwrap();
+    validate_target(&config, "app").unwrap();
+}
+
+#[test]
+fn boolean_replacements_fail_before_best_effort_capability_filtering() {
+    for (event, effect, on_error, best_effort) in [
+        ("tool.before", "replace_input", "block", false),
+        ("tool.after", "replace_result", "report", false),
+        ("tool.after", "replace_result", "report", true),
+    ] {
+        let mut doc = document();
+        doc["spec"]["providers"]["boolean"] = json!({
+            "transport":{"type":"stdio","location":"agent","argv":["/unexecuted/hook"]},
+            "timeout_ms":250,"max_output_bytes":4096
+        });
+        let mut step =
+            json!({"id":"check","provider":"boolean","effects":[effect],"on_error":on_error});
+        if best_effort {
+            step["assurance"] = json!("best_effort");
+        }
+        doc["spec"]["events"][event] = json!({"enabled":true,"steps":[step]});
+        let config = CONFIGURATION.parse(&bytes(&doc)).unwrap();
+        let expected = "boolean Hooks cannot replace input or results";
+        assert_eq!(
+            validate_target(&config, "qoder").map_err(reason),
+            Err(expected)
+        );
+        let mut caps = capabilities("qoder");
+        assert_eq!(
+            reason(preflight(&config, "qoder", &caps).unwrap_err()),
+            expected
+        );
+        if best_effort {
+            caps.events.remove(event);
+            assert_eq!(
+                reason(preflight(&config, "qoder", &caps).unwrap_err()),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
 fn result_replacement_must_be_the_last_applicable_step() {
     let mut doc = document();
+    let validate = |doc: &Value| {
+        validate_target(&CONFIGURATION.parse(&bytes(doc)).unwrap(), "qoder").map_err(reason)
+    };
     doc["spec"]["events"]["tool.after"]["steps"][0]["effects"] = json!(["replace_result"]);
+    assert_eq!(validate(&doc), Ok(()));
     let mut adapter = capabilities("qoder");
     let mut operations = operations();
     operations[1]["effects"] = json!(["observe", "replace_result"]);
@@ -391,16 +478,31 @@ fn result_replacement_must_be_the_last_applicable_step() {
         .as_array_mut()
         .unwrap()
         .push(later);
+    let expected = "result replacement must be the last applicable enabled event step";
     assert_eq!(
         admit_policy(&doc, "qoder", &adapter, &providers).unwrap_err(),
-        "result replacement must be the last applicable enabled event step"
+        expected
     );
+    assert_eq!(validate(&doc), Err(expected));
+    let mut duplicate = doc.clone();
+    duplicate["spec"]["events"]["tool.after"]["steps"][1]["effects"] = json!(["replace_result"]);
+    assert_eq!(validate(&duplicate), Ok(()));
+    assert!(admit_policy(&duplicate, "qoder", &adapter, &providers).is_ok());
+    duplicate["spec"]["events"]["tool.after"]["steps"][1]["mode"] = json!("shadow");
+    assert_eq!(validate(&duplicate), Ok(()));
     // Disabled or projected-out later steps are not applicable.
     doc["spec"]["events"]["tool.after"]["steps"][1]["enabled"] = json!(false);
+    assert_eq!(validate(&doc), Ok(()));
     assert!(admit_policy(&doc, "qoder", &adapter, &providers).is_ok());
     doc["spec"]["events"]["tool.after"]["steps"][1]["enabled"] = json!(true);
     doc["spec"]["events"]["tool.after"]["steps"][1]["match"] =
         json!({"tools": ["native:openclaw:custom_tool"]});
+    assert_eq!(validate(&doc), Ok(()));
+    let config = CONFIGURATION.parse(&bytes(&doc)).unwrap();
+    assert_eq!(
+        validate_target(&config, "openclaw").map_err(reason),
+        Err(expected)
+    );
     assert!(admit_policy(&doc, "qoder", &adapter, &providers).is_ok());
 }
 
@@ -472,3 +574,70 @@ fn disabled_events_and_steps_need_no_provider_evidence_and_preserve_order() {
 
 #[path = "admission/engine.rs"]
 mod engine;
+
+#[path = "admission/gates.rs"]
+mod gates;
+
+#[test]
+fn input_replacement_requires_one_initial_or_terminal_fail_closed_step() {
+    let mut doc = document();
+    let mut caps = capabilities("qoder");
+    caps.events
+        .get_mut("tool.before")
+        .unwrap()
+        .extend(["ask".into(), "replace_input".into()]);
+    let rewrite = json!({"id":"rewrite","provider":"policy","operation":"rewrite","effects":["replace_input"],"on_error":"block"});
+    let ask = json!({"id":"approve","provider":"policy","operation":"approve","effects":["ask"],"on_error":"block"});
+    let scan = doc["spec"]["events"]["tool.before"]["steps"][0].clone();
+    let mut report = scan.clone();
+    report["on_error"] = json!("report");
+    let mut later = scan.clone();
+    later["id"] = json!("later");
+    let mut mixed = rewrite.clone();
+    mixed["effects"] = json!(["observe", "block", "replace_input"]);
+    let mut second = rewrite.clone();
+    second["id"] = json!("rewrite-two");
+    let mut observed = rewrite.clone();
+    observed["effects"] = json!(["observe", "replace_input"]);
+    for (steps, allowed, handoff) in [
+        (json!([rewrite, ask]), true, None),
+        (json!([ask, rewrite]), true, Some("rewrite")),
+        (json!([rewrite, scan]), true, None),
+        (json!([observed]), true, None),
+        (json!([scan, rewrite]), true, Some("rewrite")),
+        (json!([scan, mixed]), true, Some("rewrite")),
+        (json!([mixed]), true, Some("rewrite")),
+        (json!([mixed, scan]), false, None),
+        (json!([scan, rewrite, later]), false, None),
+        (json!([rewrite, second]), false, None),
+        (json!([rewrite, report]), false, None),
+        (json!([report, mixed]), false, None),
+    ] {
+        doc["spec"]["events"]["tool.before"]["steps"] = steps;
+        let config = CONFIGURATION.parse(&bytes(&doc)).unwrap();
+        assert_eq!(validate_target(&config, "qoder").is_ok(), allowed);
+        for supported in [false, true] {
+            caps.post_permission = supported;
+            let result = preflight(&config, "qoder", &caps);
+            let shadow = aw_core::resolver::resolve_shadow_preflight(&config, "qoder", &caps);
+            let admitted = allowed && (handoff.is_none() || supported);
+            if allowed && handoff.is_some() && !supported {
+                assert!(
+                    matches!(&result, Err(AdmissionError::Rejected(reason)) if *reason == aw_contracts::hook_plan::HANDOFF_UNSUPPORTED)
+                );
+            }
+            assert_eq!(result.is_ok(), admitted);
+            assert_eq!(shadow.is_ok(), admitted);
+            if let Ok(steps) = result {
+                assert_eq!(shadow.unwrap().1, steps);
+                assert_eq!(
+                    steps
+                        .iter()
+                        .find(|s| s.post_permission)
+                        .map(|s| s.step_id.as_str()),
+                    handoff
+                );
+            }
+        }
+    }
+}

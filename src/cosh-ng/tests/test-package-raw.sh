@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # Exercise the component-owned raw packer without compiling native binaries.
 set -euo pipefail
+umask 022
+
+file_mode() {
+    stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"
+}
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP="$(mktemp -d /tmp/cosh-ng-raw-package-test.XXXXXX)"
@@ -18,6 +23,12 @@ install -d -m 0755 \
 install -p -m 0644 "$ROOT/packaging/anolisa/raw/component.toml" "$LINUX_CONTRACT"
 install -p -m 0644 "$ROOT/packaging/anolisa/raw/component.macos.toml" "$MACOS_CONTRACT"
 install -p -m 0644 "$ROOT/Cargo.toml" "$SOURCE/Cargo.toml"
+install -p -m 0644 "$ROOT/Cargo.lock" "$SOURCE/Cargo.lock"
+for member in "$ROOT"/crates/*/Cargo.toml; do
+    member_name="$(basename "$(dirname "$member")")"
+    install -d -m 0755 "$SOURCE/crates/$member_name"
+    install -p -m 0644 "$member" "$SOURCE/crates/$member_name/Cargo.toml"
+done
 install -p -m 0644 "$ROOT/LICENSE" "$SOURCE/LICENSE"
 install -p -m 0644 "$ROOT/README.md" "$SOURCE/README.md"
 install -p -m 0644 "$ROOT/packaging/systemd/cosh-gateway@.service.in" \
@@ -84,10 +95,11 @@ os_name, arch, destination, version = sys.argv[1:]
 if os_name == "linux":
     machine = {"x86_64": 62, "aarch64": 183}[arch]
     header = bytearray(64)
-    header[:6] = b"\x7fELF\x02\x01"
+    header[:7] = b"\x7fELF\x02\x01\x01"
     struct.pack_into("<H", header, 16, 2)
     struct.pack_into("<H", header, 18, machine)
     struct.pack_into("<I", header, 20, 1)
+    struct.pack_into("<H", header, 52, 64)
     content = bytes(header)
 else:
     cpu = {"aarch64": 0x0100000C, "x86_64": 0x01000007}[arch]
@@ -151,6 +163,8 @@ cmp "$OUT_ONE/$X64_ARTIFACT" "$OUT_TWO/$X64_ARTIFACT"
 
 run_pack linux arm64 "$LINUX_ARM64" "$TMP/out-linux-arm64"
 test -f "$TMP/out-linux-arm64/cosh-ng-$VERSION-linux-aarch64.tar.gz"
+test -z "$(find "$TMP/out-linux-arm64" -maxdepth 1 -name '.*.tmp.*' -print -quit)"
+test "$(file_mode "$TMP/out-linux-arm64/cosh-ng-$VERSION-linux-aarch64.tar.gz")" = "644"
 run_pack darwin arm64 "$MACOS_ARM64" "$TMP/out-macos-arm64"
 MACOS_ARTIFACT="cosh-ng-$VERSION-macos-aarch64.tar.gz"
 test -f "$TMP/out-macos-arm64/$MACOS_ARTIFACT"
@@ -176,6 +190,7 @@ python3 "$ROOT/packaging/raw/verify-binaries.py" \
     --os linux --arch aarch64 "$LINUX_ARM64/cosh-cli" >/dev/null
 python3 "$ROOT/packaging/raw/verify-binaries.py" \
     --os macos --arch aarch64 "$MACOS_ARM64/cosh-cli" >/dev/null
+python3 "$ROOT/tests/test_verify_binaries_headers.py"
 if python3 "$ROOT/packaging/raw/verify-binaries.py" \
     --os linux --arch aarch64 "$LINUX_X64/cosh-cli" >/dev/null 2>&1; then
     echo "ERROR: mislabeled x86_64 binary unexpectedly passed as aarch64" >&2
@@ -195,16 +210,19 @@ import sys
 # Minimal ELF carrying DT_NEEDED libssl.so.1.1, used to verify the
 # packaging validator rejects any OpenSSL-linked binary.
 strings = b"\0libssl.so.1.1\0"
-dynamic = struct.pack("<qQqQqQ", 1, 1, 5, 0x1000, 0, 0)
+dynamic = struct.pack(
+    "<qQqQqQqQ", 1, 1, 5, 0x1000, 10, len(strings), 0, 0
+)
 vaddr = 0x1000
 strtab_offset = 0x1000
 dynamic_offset = strtab_offset + len(strings)
 
 header = bytearray(64)
-header[:6] = b"\x7fELF\x02\x01"
+header[:7] = b"\x7fELF\x02\x01\x01"
 struct.pack_into("<H", header, 16, 2)
 struct.pack_into("<H", header, 18, 62)
 struct.pack_into("<I", header, 20, 1)
+struct.pack_into("<H", header, 52, 64)
 struct.pack_into("<Q", header, 32, 64)
 struct.pack_into("<HH", header, 54, 56, 2)
 
@@ -265,6 +283,13 @@ test_native_without_metadata() {
         "$native_bins"
     sed "0,/version = \"$VERSION\"/s//version = \"$native_version\"/" \
         "$ROOT/Cargo.toml" > "$native_source/Cargo.toml"
+    sed "s/^version = \"$VERSION\"$/version = \"$native_version\"/" \
+        "$ROOT/Cargo.lock" > "$native_source/Cargo.lock"
+    for member in "$ROOT"/crates/*/Cargo.toml; do
+        member_name="$(basename "$(dirname "$member")")"
+        install -d -m 0755 "$native_source/crates/$member_name"
+        install -p -m 0644 "$member" "$native_source/crates/$member_name/Cargo.toml"
+    done
     sed "0,/version = \"$VERSION\"/s//version = \"$native_version\"/" \
         "$ROOT/packaging/anolisa/raw/component.toml" > "$native_source/packaging/anolisa/raw/component.toml"
     install -p -m 0644 "$ROOT/LICENSE" "$native_source/LICENSE"
@@ -307,6 +332,7 @@ TARGET_OS=linux \
 TARGET_ARCH=x86_64 \
 DESTDIR="$STAGED" \
     "$ROOT/packaging/raw/package.sh" stage >/dev/null
+test ! -e "$STAGED/bin/cosh-switch"
 
 install -d -m 0755 "$TMP/not-empty"
 printf 'occupied\n' > "$TMP/not-empty/file"
@@ -399,9 +425,6 @@ fi
 cmp "$ROOT/LICENSE" "$EXTRACTED/share/doc/cosh-ng/LICENSE"
 cmp "$ROOT/README.md" "$EXTRACTED/share/doc/cosh-ng/README.md"
 test -z "$(find "$EXTRACTED" -type l -print -quit)"
-file_mode() {
-    stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"
-}
 test "$(file_mode "$EXTRACTED/bin/cosh")" = 755
 test "$(file_mode "$EXTRACTED/libexec/anolisa/cosh-ng/cosh-gateway")" = 755
 test "$(file_mode "$EXTRACTED/libexec/anolisa/cosh-ng/cosh-shell")" = 755
@@ -439,21 +462,62 @@ test "$(bash "$LINKED_BIN/cosh" --version)" = $'1\n--version'
 test "$("$EXTRACTED/bin/cosh" prompt)" = $'1\nprompt'
 test "$(printf '' | "$EXTRACTED/bin/cosh")" = "0"
 
-NO_RPM_OUTPUT="$TMP/cosh-switch-no-rpm.out"
-if PATH="$TMP/no-rpm-path" "$BASH" \
-    "$EXTRACTED/bin/cosh-switch" >"$NO_RPM_OUTPUT" 2>&1; then
-    echo "ERROR: cosh-switch unexpectedly succeeded without RPM ownership" >&2
-    exit 1
-else
-    test "$?" -eq 1
-fi
-grep -Fq 'only supported for RPM-managed cosh-ng/copilot-shell' "$NO_RPM_OUTPUT"
-grep -Fq 'switch components with anolisa install/uninstall' "$NO_RPM_OUTPUT"
+test ! -e "$EXTRACTED/bin/cosh-switch"
 
 python3 "$ROOT/packaging/raw/verify-release.py" \
     "$SOURCE" "$LINUX_CONTRACT" --os linux --arch x86_64 >/dev/null
 python3 "$ROOT/packaging/raw/verify-release.py" \
     "$SOURCE" "$MACOS_CONTRACT" --os macos --arch aarch64 >/dev/null
+python3 "$ROOT/tests/test_verify_release_semver.py"
+LOCK_FIXTURES="$TMP/lockfile-fixtures"
+install -d -m 0755 "$LOCK_FIXTURES"
+python3 - "$ROOT/Cargo.lock" "$LOCK_FIXTURES" <<'PY'
+import pathlib
+import re
+import sys
+
+source = pathlib.Path(sys.argv[1])
+destination = pathlib.Path(sys.argv[2])
+separator = "\n[[package]]\n"
+header, *packages = source.read_text(encoding="utf-8").split(separator)
+target = next(
+    block
+    for block in packages
+    if re.search(r'^name = "cosh-cli"$', block, re.MULTILINE)
+)
+version = re.search(r'^version = "([^"]+)"$', target, re.MULTILINE).group(1)
+mismatched = target.replace(f'version = "{version}"', 'version = "9.8.7"', 1)
+assert mismatched != target
+fixtures = {
+    "mismatch": [mismatched if block == target else block for block in packages],
+    "missing": [block for block in packages if block != target],
+    "duplicate": packages + [target],
+}
+for name, blocks in fixtures.items():
+    (destination / name).write_text(
+        separator.join([header, *blocks]), encoding="utf-8"
+    )
+PY
+reject_lockfile() {
+    local name="$1"
+    local expected="$2"
+    install -p -m 0644 "$LOCK_FIXTURES/$name" "$SOURCE/Cargo.lock"
+    if python3 "$ROOT/packaging/raw/verify-release.py" \
+        "$SOURCE" "$LINUX_CONTRACT" --os linux --arch x86_64 \
+        >"$TMP/lock-reject-$name.out" 2>&1; then
+        echo "ERROR: verify-release accepted $name Cargo.lock" >&2
+        exit 1
+    fi
+    grep -Fq "$expected" "$TMP/lock-reject-$name.out" || {
+        echo "ERROR: verify-release rejected $name Cargo.lock without expected diagnostic" >&2
+        exit 1
+    }
+}
+reject_lockfile mismatch \
+    "cosh-cli version '9.8.7' does not match Cargo.toml workspace version"
+reject_lockfile missing "is missing workspace package cosh-cli"
+reject_lockfile duplicate "has duplicate workspace package cosh-cli"
+install -p -m 0644 "$ROOT/Cargo.lock" "$SOURCE/Cargo.lock"
 python3 - "$LINUX_CONTRACT" "$MACOS_CONTRACT" <<'PY'
 import pathlib
 import sys

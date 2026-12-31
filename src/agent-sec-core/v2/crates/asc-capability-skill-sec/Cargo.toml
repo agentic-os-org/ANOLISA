@@ -15,6 +15,7 @@ asc-capability-code-scan = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }
 fancy-regex = { workspace = true }
+nix = { workspace = true }
 ring = { workspace = true }
 rustix = { workspace = true }
 serde = { workspace = true }
@@ -25,7 +26,6 @@ tempfile = { workspace = true }
 yaml-rust2 = { workspace = true }
 
 [dev-dependencies]
-nix = { workspace = true }
 serde_yaml = { workspace = true }
 
 [lints]

@@ -6,10 +6,8 @@ mod locks;
 
 use super::{fs, journal, prepare, ChangeSet, SourceFile};
 use crate::store::{
-    database::{
-        DatabasePaths, Installation, InstalledDatabase, InstalledPackage, Inventory, Manager,
-        Registration, RegistrationPointer, Scope, SourceEvidence,
-    },
+    database::{DatabasePaths, InstalledDatabase, Inventory, RegistrationPointer},
+    tests::tool_database,
     Error,
 };
 use std::{
@@ -82,37 +80,10 @@ impl Fixture {
 
     fn changes(&self, existing: bool) -> ChangeSet {
         let source = self.source("tool", b"new tool\n");
-        let files = BTreeMap::from([("bin/tool".into(), source.metadata.clone())]);
-        let package = InstalledPackage {
-            package_id: "example.tool".into(),
-            version: "1.2.3".into(),
-            os: "linux".into(),
-            arch: std::env::consts::ARCH.into(),
-            files,
-            dependencies: Vec::new(),
-            source: SourceEvidence {
-                bundle_sha256: None,
-                source_commit: None,
-            },
-            provider: None,
-        };
         let mut changes = ChangeSet {
             prefix: self.prefix.clone(),
             database_before: None,
-            database_after: InstalledDatabase {
-                schema_version: 1,
-                generation: 1,
-                installations: vec![Installation {
-                    installation_id: "install-one".into(),
-                    prefix: self.prefix.clone(),
-                    // SAFETY: geteuid only queries the fixture process identity.
-                    owner_uid: unsafe { libc::geteuid() },
-                    scope: Scope::User,
-                    manager: Manager::Raw,
-                    registration: Registration::Registered,
-                    packages: vec![package],
-                }],
-            },
+            database_after: tool_database(&self.prefix, "install-one", "1.2.3", &source.metadata),
             installation_id: "install-one".into(),
             verify: BTreeMap::new(),
             writes: BTreeMap::from([("bin/tool".into(), source)]),
@@ -201,6 +172,35 @@ impl Fixture {
         );
     }
 
+    #[track_caller]
+    fn assert_needs_recovery(&self) {
+        assert!(matches!(
+            Inventory::read(&self.paths, None),
+            Err(Error::NeedsRecovery(_))
+        ));
+    }
+
+    #[track_caller]
+    fn assert_empty_inventory(&self) {
+        let inventory = Inventory::read(&self.paths, None).unwrap();
+        assert_eq!(inventory.generation, Some(0));
+        assert!(inventory.installations.is_empty());
+    }
+
+    #[track_caller]
+    fn assert_installed(&self) {
+        assert_eq!(
+            disk::read(self.prefix.join("bin/tool")).unwrap(),
+            b"new tool\n"
+        );
+        let inventory = Inventory::read(&self.paths, None).unwrap();
+        assert_eq!(inventory.generation, Some(1));
+        assert_eq!(
+            inventory.installations[0].packages[0].package_id,
+            "example.tool"
+        );
+    }
+
     fn recover(&self) -> super::RecoveryReport {
         super::recover(&self.paths, &AtomicBool::new(false)).unwrap()
     }
@@ -244,10 +244,7 @@ fn sigkill_before_database_commit_rolls_back_and_replay_is_idempotent() {
     assert_eq!(report.rolled_back, 1);
     assert!(report.conflicts.is_empty());
     assert!(!fixture.prefix.exists());
-    let inventory = Inventory::read(&fixture.paths, None).unwrap();
-    assert_eq!(inventory.generation, Some(0));
-    assert!(inventory.installations.is_empty());
-    drop(inventory);
+    fixture.assert_empty_inventory();
     assert_eq!(fixture.recover().rolled_back, 0);
 }
 
@@ -256,24 +253,11 @@ fn sigkill_after_commit_and_before_cleanup_finishes_without_undoing_payload() {
     for phase in ["postcommit", "precleanup"] {
         let fixture = Fixture::new();
         fixture.kill(phase, false);
-        assert!(matches!(
-            Inventory::read(&fixture.paths, None),
-            Err(Error::NeedsRecovery(_))
-        ));
+        fixture.assert_needs_recovery();
         let report = fixture.recover();
         assert_eq!(report.committed, 1, "{phase}");
         assert!(report.conflicts.is_empty());
-        assert_eq!(
-            disk::read(fixture.prefix.join("bin/tool")).unwrap(),
-            b"new tool\n"
-        );
-        let inventory = Inventory::read(&fixture.paths, None).unwrap();
-        assert_eq!(inventory.generation, Some(1));
-        assert_eq!(
-            inventory.installations[0].packages[0].package_id,
-            "example.tool"
-        );
-        drop(inventory);
+        fixture.assert_installed();
         assert_eq!(fixture.recover().committed, 0);
     }
 }
@@ -291,10 +275,7 @@ fn recovery_keeps_user_replacements_and_retains_management_metadata() {
     let marker = disk::read(fixture.prefix.join(".local-packages/installation.json")).unwrap();
     assert!(serde_json::from_slice::<RegistrationPointer>(&marker).is_ok());
     assert!(!fixture.recover().conflicts.is_empty());
-    assert!(matches!(
-        Inventory::read(&fixture.paths, None),
-        Err(Error::NeedsRecovery(_))
-    ));
+    fixture.assert_needs_recovery();
 }
 
 #[test]
@@ -387,6 +368,35 @@ fn cleanup_retry_keeps_unknown_files_without_losing_its_recovery_path() {
     assert_eq!(fixture.recover().rolled_back, 1);
     assert!(!fixture.prefix.exists());
     assert_eq!(fixture.recover().rolled_back, 0);
+}
+
+#[test]
+fn competing_first_install_discards_only_its_own_staging_directory() {
+    let fixture = Fixture::new();
+    let changes = fixture.changes(false);
+    let paths = &fixture.paths;
+    assert!(prepare::initialize(paths, &changes).unwrap());
+    let root = fs::directory_identity(&paths.root).unwrap();
+    let database = fs::identity(&paths.installed()).unwrap();
+    let sibling = fixture.root.join(".local-database-init-other");
+    fixture.directory(&sibling);
+
+    // The second initializer already observed a missing root before the first rename.
+    prepare::publish_empty_database(paths).unwrap();
+    assert_eq!(fs::directory_identity(&paths.root).unwrap(), root);
+    assert_eq!(fs::identity(&paths.installed()).unwrap(), database);
+    let _lock = fs::lock(&paths.root.join("lock"), false).unwrap();
+    let stages: Vec<_> = fs::entries(&fixture.root)
+        .unwrap()
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .as_encoded_bytes()
+                .starts_with(b".local-database-init-")
+        })
+        .collect();
+    assert_eq!(stages, [sibling]);
 }
 
 #[test]
@@ -484,18 +494,12 @@ fn journal_creation_gap_retires_only_its_empty_directory_and_allows_new_operatio
     let fixture = Fixture::new();
     fixture.kill("journal-directory-created", false);
     assert!(!fixture.prefix.exists());
-    assert!(matches!(
-        Inventory::read(&fixture.paths, None),
-        Err(Error::NeedsRecovery(_))
-    ));
+    fixture.assert_needs_recovery();
     let first = fixture.recover();
     assert_eq!((first.committed, first.rolled_back), (0, 0));
     assert!(first.conflicts.is_empty());
     assert!(fixture.recover().conflicts.is_empty());
-    let inventory = Inventory::read(&fixture.paths, None).unwrap();
-    assert_eq!(inventory.generation, Some(0));
-    assert!(inventory.installations.is_empty());
-    drop(inventory);
+    fixture.assert_empty_inventory();
     let mut changes = fixture.changes(false);
     changes.database_before = Some(disk::read(fixture.paths.installed()).unwrap());
     super::apply(&fixture.paths, &changes, &AtomicBool::new(false)).unwrap();
@@ -509,26 +513,14 @@ fn journal_creation_gap_retires_only_its_empty_directory_and_allows_new_operatio
 fn final_journal_unlink_gap_preserves_committed_payload_and_recovery_is_idempotent() {
     let fixture = Fixture::new();
     fixture.kill("journal-file-removed", false);
-    assert!(matches!(
-        Inventory::read(&fixture.paths, None),
-        Err(Error::NeedsRecovery(_))
-    ));
+    fixture.assert_needs_recovery();
     let first = fixture.recover();
     assert_eq!((first.committed, first.rolled_back), (0, 0));
     assert!(first.conflicts.is_empty());
     let second = fixture.recover();
     assert_eq!((second.committed, second.rolled_back), (0, 0));
     assert!(second.conflicts.is_empty());
-    assert_eq!(
-        disk::read(fixture.prefix.join("bin/tool")).unwrap(),
-        b"new tool\n"
-    );
-    let inventory = Inventory::read(&fixture.paths, None).unwrap();
-    assert_eq!(inventory.generation, Some(1));
-    assert_eq!(
-        inventory.installations[0].packages[0].package_id,
-        "example.tool"
-    );
+    fixture.assert_installed();
 }
 
 #[test]

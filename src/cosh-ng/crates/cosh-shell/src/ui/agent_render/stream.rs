@@ -9,13 +9,15 @@ use ratatui::{
 
 use super::buffer_to_styled_lines;
 use super::card::StreamingCardFrame;
-use super::markdown::{is_table_row, is_table_separator_row, MarkdownRenderModel};
+use super::markdown::MarkdownRenderModel;
 use super::wrap::{
     char_width, display_width, is_cjk_breakable, is_line_closing_punctuation, line_to_string,
     should_buffer_word_char, strip_ansi_escape, wrap_plain_line,
 };
 use super::RatatuiInlineRenderer;
 use crate::types::CardKind;
+
+mod split;
 
 pub struct StreamingAgentBlock {
     width: usize,
@@ -37,6 +39,7 @@ pub struct MarkdownStreamBlock {
     renderer: RatatuiInlineRenderer,
     pending: String,
     started: bool,
+    rendered_body: bool,
 }
 
 impl StreamingAgentBlock {
@@ -108,6 +111,7 @@ impl StreamingAgentBlock {
         self.flush_pending_word(output)?;
         self.flush_pending_cjk_group(output)?;
         self.pending_backticks = 0;
+        self.skip_until_newline = false;
 
         if !self.started {
             return Ok(false);
@@ -355,6 +359,7 @@ impl MarkdownStreamBlock {
             renderer,
             pending: String::new(),
             started: false,
+            rendered_body: false,
         }
     }
 
@@ -364,7 +369,7 @@ impl MarkdownStreamBlock {
         }
 
         self.pending.push_str(&strip_ansi_escape(text));
-        while let Some(split_at) = stable_markdown_split(&self.pending) {
+        while let Some(split_at) = split::stable_markdown_split(&self.pending) {
             let stable = self.pending[..split_at].to_string();
             self.pending.replace_range(..split_at, "");
             self.write_markdown_fragment(output, &stable)?;
@@ -400,6 +405,10 @@ impl MarkdownStreamBlock {
         !self.pending.trim().is_empty()
     }
 
+    pub(crate) fn has_rendered_body(&self) -> bool {
+        self.rendered_body
+    }
+
     fn write_markdown_fragment<W: Write>(&mut self, output: &mut W, text: &str) -> io::Result<()> {
         if self.renderer.styled && !self.renderer.plain {
             return self.write_styled_markdown_fragment(output, text);
@@ -411,6 +420,7 @@ impl MarkdownStreamBlock {
         }
 
         if !self.started {
+            writeln!(output)?;
             if self.renderer.plain {
                 writeln!(
                     output,
@@ -439,6 +449,7 @@ impl MarkdownStreamBlock {
                 &line,
             )?;
         }
+        self.rendered_body = true;
         Ok(())
     }
 
@@ -462,6 +473,7 @@ impl MarkdownStreamBlock {
         }
 
         if !self.started {
+            writeln!(output)?;
             writeln!(
                 output,
                 "{}",
@@ -473,9 +485,13 @@ impl MarkdownStreamBlock {
             self.started = true;
         }
 
+        let width = self.renderer.content_width();
+        let i18n = self.renderer.i18n();
+        let truncation_notice = i18n.t(crate::MessageId::AgentResponseTruncated);
         for line in lines {
-            write_styled_card_line(output, self.renderer.content_width(), line)?;
+            write_styled_card_line(output, width, line, truncation_notice)?;
         }
+        self.rendered_body = true;
         Ok(())
     }
 
@@ -515,23 +531,27 @@ fn write_styled_card_line<W: Write>(
     output: &mut W,
     content_width: usize,
     line: Line<'static>,
+    truncation_notice: &str,
 ) -> io::Result<()> {
-    for row in styled_line_rows(content_width, line) {
+    let width = content_width.max(1) as u16;
+    // Trimming would drop the indentation of a nested list item.
+    let trim = !line_to_string(&line).starts_with(' ');
+    let paragraph = Paragraph::new(line).wrap(Wrap { trim });
+    let height = paragraph.line_count(width).max(1);
+    // Ratatui shrinks both dimensions above u16::MAX cells.
+    let max_height = usize::from(u16::MAX / width);
+    let area = Rect::new(0, 0, width, height.min(max_height) as u16);
+    let mut buffer = Buffer::empty(area);
+    paragraph.render(area, &mut buffer);
+    for row in buffer_to_styled_lines(&buffer, area) {
         writeln!(output, "{}", styled_frame_line(content_width, &row))?;
     }
+    if height > max_height {
+        for row in wrap_plain_line(truncation_notice, content_width) {
+            writeln!(output, "{}", styled_frame_line(content_width, &row))?;
+        }
+    }
     Ok(())
-}
-
-fn styled_line_rows(content_width: usize, line: Line<'static>) -> Vec<String> {
-    let width = content_width.max(1);
-    let plain = line_to_string(&line);
-    let height = display_width(&plain).max(1).div_ceil(width).max(1);
-    let area = Rect::new(0, 0, width as u16, height as u16);
-    let mut buffer = Buffer::empty(area);
-    Paragraph::new(line)
-        .wrap(Wrap { trim: true })
-        .render(area, &mut buffer);
-    buffer_to_styled_lines(&buffer, area)
 }
 
 fn styled_frame_line(content_width: usize, content: &str) -> String {
@@ -542,124 +562,4 @@ fn styled_frame_line(content_width: usize, content: &str) -> String {
     let visible_width = display_width(&strip_ansi_escape(content));
     let padding = " ".repeat(content_width.saturating_sub(visible_width));
     format!("│ {content}{padding} │")
-}
-
-fn stable_markdown_split(text: &str) -> Option<usize> {
-    if text.trim().is_empty() {
-        return None;
-    }
-
-    if markdown_fence_is_open(text) {
-        return None;
-    }
-
-    if let Some(idx) = text.rfind("\n\n") {
-        return Some(idx + 2);
-    }
-
-    if table_block_is_open(text) {
-        return None;
-    }
-
-    if let Some(idx) = stable_complete_markdown_line_split(text) {
-        return Some(idx);
-    }
-
-    sentence_boundary(text)
-}
-
-fn stable_complete_markdown_line_split(text: &str) -> Option<usize> {
-    let split_at = text.rfind('\n')? + 1;
-    let line = text[..split_at].lines().last()?.trim_end();
-    if complete_markdown_line_can_flush(line) {
-        Some(split_at)
-    } else {
-        None
-    }
-}
-
-fn complete_markdown_line_can_flush(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    heading_line(trimmed)
-        || block_quote_line(trimmed)
-        || list_item_line(trimmed)
-        || indented_code_line(line)
-}
-
-fn markdown_fence_is_open(text: &str) -> bool {
-    text.lines()
-        .filter(|line| line.trim_start().starts_with("```"))
-        .count()
-        % 2
-        == 1
-}
-
-fn table_block_is_open(text: &str) -> bool {
-    let tail = text
-        .rsplit_once("\n\n")
-        .map(|(_, tail)| tail)
-        .unwrap_or(text);
-    let rows = tail
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .collect::<Vec<_>>();
-    if rows.is_empty() {
-        return false;
-    }
-
-    for line in &rows {
-        if !is_table_row(line) {
-            return false;
-        }
-    }
-
-    match rows.len() {
-        1 => true,
-        _ => is_table_separator_row(rows[1]),
-    }
-}
-
-fn heading_line(line: &str) -> bool {
-    let level = line.chars().take_while(|ch| *ch == '#').count();
-    level > 0 && level <= 6 && line[level..].starts_with(' ')
-}
-
-fn block_quote_line(line: &str) -> bool {
-    line.starts_with('>')
-}
-
-fn list_item_line(line: &str) -> bool {
-    line.strip_prefix("- ")
-        .or_else(|| line.strip_prefix("* "))
-        .is_some()
-        || ordered_list_item_line(line)
-}
-
-fn ordered_list_item_line(line: &str) -> bool {
-    let Some((digits, rest)) = line.split_once('.') else {
-        return false;
-    };
-    !digits.is_empty() && digits.chars().all(|ch| ch.is_ascii_digit()) && rest.starts_with(' ')
-}
-
-fn indented_code_line(line: &str) -> bool {
-    line.starts_with("    ") || line.starts_with('\t')
-}
-
-fn sentence_boundary(text: &str) -> Option<usize> {
-    let mut last_boundary = None;
-    for (idx, ch) in text.char_indices() {
-        if matches!(ch, '。' | '！' | '？') {
-            last_boundary = Some(idx + ch.len_utf8());
-        }
-    }
-
-    let boundary = last_boundary?;
-    if boundary < 24 {
-        return None;
-    }
-    if text[boundary..].chars().count() > 16 {
-        return None;
-    }
-    Some(boundary)
 }

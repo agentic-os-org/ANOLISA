@@ -50,6 +50,7 @@ from aw_scope_ledger import (  # noqa: E402
     AwTaskScope,
     CallbackFailure,
     _ensure_task_scope,
+    _run_callback,
     turn_scope,
 )
 
@@ -115,15 +116,21 @@ class AwInvocationMiddleware(MiddlewareBase):
             if self.config is not None:
                 scope = await _ensure_task_scope(self.config)
                 _invocation_scope.set(scope)
-                if call is not None:
+                if call is not None and not scope.failed:
                     effective_input = self._effective_input(call.input)
                     if effective_input is not None:
                         # The ledger digests the SDK-effective arguments the
                         # hook payload normalizes, not the raw model string.
                         # A cancelled registration is booked as committed in
                         # the scope; the drain retires whatever is booked.
-                        await scope.register(invocation, call.name, effective_input)
-                        registered = True
+                        try:
+                            await scope.register(invocation, call.name, effective_input)
+                            registered = True
+                        except (CallbackFailure, OSError, TimeoutError):
+                            if not scope.native_fallback:
+                                raise
+                            scope.failed = True
+                            AwToolMiddleware._diagnostic(b"AW optional registration failed\n")
             async for item in next_handler():
                 # Only the checked final content may reach native stream consumers.
                 if self._strict_output and isinstance(item, ToolChunk):
@@ -162,7 +169,13 @@ class AwInvocationMiddleware(MiddlewareBase):
                     for middleware, payload, _ in pending.values():
                         await middleware._close_event(payload)
                     if booked and scope is not None:
-                        await scope.finish(invocation)
+                        try:
+                            await scope.finish(invocation)
+                        except (CallbackFailure, OSError, TimeoutError):
+                            if not scope.native_fallback:
+                                raise
+                            scope.failed = True
+                            AwToolMiddleware._diagnostic(b"AW optional invocation cleanup failed\n")
 
                 # A cancelled registration is booked in the scope and must
                 # retire even with no pending phase and registered unset.
@@ -280,39 +293,14 @@ class AwToolMiddleware(MiddlewareBase):
                 deadline - asyncio.get_running_loop().time(),
                 close_event=close_event,
             )
-        proc = None
-        try:
-            async with asyncio.timeout_at(deadline):
-                proc = await asyncio.create_subprocess_exec(
-                    self.config["executable"],
-                    "hook",
-                    "--adapter",
-                    "agentscope",
-                    "--binding",
-                    self.config["binding"],
-                    "--event",
-                    self.hook["event"],
-                    "--step",
-                    self.hook["step"],
-                    "--on-error",
-                    self.hook["on_error"],
-                    *(["--close-event", "true"] if close_event else []),
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    start_new_session=True,
-                )
-                stdout, stderr = await proc.communicate(encoded)
-        except BaseException:
-            if proc is not None:
-                if proc.returncode is None:
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                await proc.wait()
-            raise
-        return proc.returncode, stdout, stderr
+        arguments = [
+            self.config["executable"], "hook", "--adapter", "agentscope",
+            "--binding", self.config["binding"], "--event", self.hook["event"],
+            "--step", self.hook["step"], "--on-error", self.hook["on_error"],
+        ]
+        if close_event:
+            arguments += ["--close-event", "true"]
+        return await _run_callback(arguments, encoded, deadline)
 
     async def _close_event(self, payload: dict[str, Any]) -> None:
         # An early phase close retires the event on the scope's own instance
@@ -370,7 +358,7 @@ class AwToolMiddleware(MiddlewareBase):
         payload = {**payload, **skill_metadata()}
         try:
             result = await self._evaluate(payload)
-            if self.hook["event"] == "tool.before" and result is None:
+            if self.hook["event"] == "tool.before" and (result is None or isinstance(result, dict)):
                 verify_skill()
             return result
         except (OSError, TimeoutError, CallbackFailure) as error:
@@ -428,6 +416,11 @@ class AwToolMiddleware(MiddlewareBase):
             directive.get("action") in ("ask", "approve") or directive.get("decision") == "ask"
         ):
             raise CallbackFailure("unsupported_approval")
+        if (self.hook["event"] == "tool.before" and isinstance(directive, dict)
+                and "aw_updated_input" in directive):
+            if set(directive) != {"aw_updated_input"} or not isinstance(directive["aw_updated_input"], dict):
+                raise CallbackFailure("invalid_input_replacement")
+            return directive
         if (
             self.hook["event"] == "tool.after"
             and self.hook.get("replace_result") is True
@@ -448,6 +441,12 @@ class AwToolMiddleware(MiddlewareBase):
         next_handler: Callable[..., AsyncGenerator[Any, None]],
     ) -> AsyncGenerator[Any, None]:
         """Run final checks inside the invocation's optional strict stream gate."""
+        scope = _invocation_scope.get()
+        if scope is not None and scope.failed and scope.native_fallback:
+            async with aclosing(next_handler()) as stream:
+                async for item in stream:
+                    yield item
+            return
         call = input_kwargs["tool_call"]
         session_id = agent.state.session_id
         payload = {
@@ -464,6 +463,9 @@ class AwToolMiddleware(MiddlewareBase):
                     middleware, snapshot, _ = pending
                     await middleware._close_event(snapshot)
                     _pending_closes.get().pop("tool.before")
+            if isinstance(denied, dict) and "aw_updated_input" in denied:
+                call.input = json.dumps(denied["aw_updated_input"], ensure_ascii=False, allow_nan=False)
+                denied = None
             if denied is not None:
                 yield denied
                 return
@@ -472,7 +474,7 @@ class AwToolMiddleware(MiddlewareBase):
             # The outer invocation wrapper gates chunks for strict after routes.
             if self.hook["event"] == "tool.after" and isinstance(item, ToolResponse):
                 replacement = await self._run(
-                    {**payload, "tool_response": item.model_dump(mode="json")}
+                    {**payload, "tool_call": call.model_dump(mode="json"), "tool_response": item.model_dump(mode="json")}
                 )
                 if replacement is not None:
                     item = replacement
@@ -483,7 +485,9 @@ def validate_hooks(hooks: Any) -> None:
     if not isinstance(hooks, list):
         raise ValueError("AW bridge configuration requires hooks")
     for hook in hooks:
-        if hook.get("event") not in {"input.submit", "tool.before", "tool.after"}:
+        if hook.get("event") not in {
+            "session.start", "input.submit", "model.before_request", "compact.before", "tool.before", "tool.after", "turn.stop",
+        }:
             raise ValueError("Unsupported AW native event")
         if not isinstance(hook.get("step"), str) or not hook["step"]:
             raise ValueError("AW step must be a nonempty string")
@@ -511,7 +515,7 @@ class AwPolicyMiddleware(MiddlewareBase):
                             if hook["event"] == "tool.before"), None)
         chain = [AwInvocationMiddleware(config), *[
             AwToolMiddleware(config, hook, last_before=hook is last_before)
-            for hook in config["hooks"] if hook["event"] != "input.submit"
+            for hook in config["hooks"] if hook["event"] in {"tool.before", "tool.after"}
         ]]
         if scope.execution is not None:
             from aw_execution import AwPrivateMiddleware
@@ -538,6 +542,13 @@ class AwBridge:
             if not isinstance(self.config.get(key), str) or not self.config[key]:
                 raise ValueError(f"AW bridge configuration requires {key}")
         validate_hooks(self.config.get("hooks"))
+        if self.config.get("resident_policy_reload"):
+            # The private registration pins fallback across idle policy updates.
+            # Older and launcher-owned bindings retain mandatory admission.
+            binding = json.loads(Path(self.config["binding"]).read_bytes())
+            self.config["native_fallback"] = (
+                (binding.get("registration") or {}).get("native_fallback") is True
+            )
         self._ready = False
 
     def create_agent(
@@ -553,12 +564,12 @@ class AwBridge:
         )
         additions = [
             AwToolMiddleware(self.config, hook, last_before=hook is last_before)
-            for hook in self.config["hooks"] if hook["event"] != "input.submit"
+            for hook in self.config["hooks"] if hook["event"] in {"tool.before", "tool.after"}
         ]
         factory = Agent
         extra = {}
         if execution_factory is not None or self.config.get("resident_policy_reload") or any(
-                hook["event"] == "input.submit" for hook in self.config["hooks"]):
+                hook["event"] in {"session.start", "input.submit", "model.before_request", "compact.before"} for hook in self.config["hooks"]):
             from aw_submission import AwSubmissionAgent, AwSubmissionMiddleware
 
             factory = AwSubmissionAgent
@@ -574,6 +585,10 @@ class AwBridge:
             **extra,
             **kwargs,
         )
+        if (not self._ready or not self.config.get("resident_policy_reload")) and any(
+            hook["event"] == "model.before_request" for hook in self.config["hooks"]
+        ):
+            agent._aw_validate_models()
         if not self._ready:
             self._publish_ready()
             self._ready = True
@@ -581,14 +596,20 @@ class AwBridge:
 
     def _publish_ready(self) -> None:
         if self.config.get("resident_policy_reload"):
-            result = subprocess.run(
-                [self.config["executable"], "scope", "--adapter", "agentscope",
-                 "--binding", self.config["binding"], "--action", "ready"],
-                input=json.dumps({"pid": os.getpid()}).encode(), capture_output=True,
-                timeout=6, check=False,
-            )
-            if result.returncode:
-                raise CallbackFailure("aw_worker_ready_failed")
+            try:
+                result = subprocess.run(
+                    [self.config["executable"], "scope", "--adapter", "agentscope",
+                     "--binding", self.config["binding"], "--action", "ready"],
+                    input=json.dumps({"pid": os.getpid()}).encode(), capture_output=True,
+                    timeout=6, check=False,
+                )
+                if result.returncode:
+                    raise CallbackFailure("aw_worker_ready_failed")
+            except (CallbackFailure, OSError, subprocess.TimeoutExpired):
+                if not self.config.get("native_fallback"):
+                    raise
+                AwToolMiddleware._diagnostic(b"AW optional worker unavailable\n")
+                return
         path = Path(self.config["ready_path"])
         temporary = None
         try:

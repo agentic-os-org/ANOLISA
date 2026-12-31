@@ -261,6 +261,25 @@ pub struct BeforeModelResponse {
     pub visible_markers: Vec<String>,
 }
 
+/// Level of PostTool output replacement supported by the calling host.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostToolReplacementCapability {
+    /// Host supports full PostTool replacement including CCR/stash recovery.
+    #[default]
+    FullRetrievable,
+    /// Host supports lossless PostTool replacement only (no retrievable stash markers).
+    LosslessOnly,
+    /// Host does not support PostTool output replacement.
+    None,
+}
+
+impl PostToolReplacementCapability {
+    fn is_default(&self) -> bool {
+        *self == Self::FullRetrievable
+    }
+}
+
 /// Host capabilities relevant to PreTool.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -271,6 +290,12 @@ pub struct PreToolCapabilities {
     /// The host can block this call and suggest a retry.
     #[serde(default)]
     pub block_and_suggest: bool,
+    /// PostTool replacement capability declared by the host.
+    #[serde(
+        default,
+        skip_serializing_if = "PostToolReplacementCapability::is_default"
+    )]
+    pub post_tool_replacement: PostToolReplacementCapability,
 }
 
 /// Input for the PreTool lifecycle operation.
@@ -413,6 +438,25 @@ pub struct PostToolRequest {
     pub output_optimization: OutputOptimization,
     /// Host capabilities for applying the result.
     pub capabilities: PostToolCapabilities,
+    /// Process exit status reported by the host, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Separate stderr stream when the host keeps stdout and stderr split.
+    ///
+    /// Reserved for forward compatibility; currently unconsumed by Core.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr: Option<String>,
+    /// Original pre-rewrite command line, when retained by the host.
+    ///
+    /// Checked alongside `command` against `exclude_commands` so rewritten
+    /// shell calls still honor command exclusions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_command: Option<String>,
+    /// Working directory where the command ran, when provided by the host.
+    ///
+    /// Reserved for forward compatibility; currently unconsumed by Core.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
 }
 
 /// Final PostTool disposition.
@@ -465,8 +509,14 @@ pub enum ContentType {
     StackTrace,
     /// Unified diff.
     Diff,
+    /// Standard English `git status` output.
+    VcsStatus,
+    /// Standard `git log` / `git show --stat` commit listing.
+    VcsLog,
     /// Complete HTML document.
     Html,
+    /// Browser accessibility-tree snapshot (Playwright MCP or chrome-devtools-mcp).
+    BrowserSnapshot,
     /// Delimiter-consistent table.
     Tabular,
     /// Program source code.
@@ -487,7 +537,10 @@ impl ContentType {
             Self::BuildLog => "build_log",
             Self::StackTrace => "stack_trace",
             Self::Diff => "diff",
+            Self::VcsStatus => "vcs_status",
+            Self::VcsLog => "vcs_log",
             Self::Html => "html",
+            Self::BrowserSnapshot => "browser_snapshot",
             Self::Tabular => "tabular",
             Self::SourceCode => "source_code",
             Self::PlainText => "plain_text",
@@ -502,9 +555,9 @@ impl ContentType {
 pub enum AppliedOperation {
     /// Function schema descriptions were compacted.
     SchemaCompression,
-    /// ANSI SGR presentation sequences were removed from a build log.
+    /// ANSI SGR presentation sequences were removed from terminal output.
     TerminalCleanup,
-    /// Repeated build/test progress was reduced behind retrieval markers.
+    /// Reduced build-log layout or progress; [`PostToolResponse::recoverability`] states recovery guarantees.
     BuildLogReduction,
     /// CSV/TSV quoting and record terminators changed with all cells retained.
     TabularCompaction,
@@ -514,9 +567,17 @@ pub enum AppliedOperation {
     SearchPathSharing,
     /// Unmodified Git diff context was reduced with the original available in Stash.
     DiffReduction,
-    /// An HTML page was rendered as Markdown with enumerated non-content elements
-    /// removed and the original available in Stash.
+    /// Standard English `git status` output was compacted while preserving repository state.
+    VcsStatusReduction,
+    /// Standard `git log` output was compacted losslessly or summarized with Stash recovery.
+    VcsLogReduction,
+    /// HTML was rendered as Markdown with the original available in Stash: a page,
+    /// with enumerated non-content elements removed, or (with the `json` content
+    /// type) fragments inside JSON string values, with nothing visible removed.
     HtmlExtraction,
+    /// A browser accessibility snapshot was re-encoded as a record table with
+    /// every element reference retained and the original available in Stash.
+    BrowserSnapshotReduction,
     /// JSON was serialized compactly, optionally unwrapping one JSON string
     /// envelope, without omitting payload values.
     JsonCleanup,
@@ -540,7 +601,10 @@ impl AppliedOperation {
             Self::TabularRowReduction => "tabular_row_reduction",
             Self::SearchPathSharing => "search_path_sharing",
             Self::DiffReduction => "diff_reduction",
+            Self::VcsStatusReduction => "vcs_status_reduction",
+            Self::VcsLogReduction => "vcs_log_reduction",
             Self::HtmlExtraction => "html_extraction",
+            Self::BrowserSnapshotReduction => "browser_snapshot_reduction",
             Self::JsonCleanup => "json_cleanup",
             Self::JsonRecordReduction => "json_record_reduction",
             Self::JsonTruncation => "json_truncation",
@@ -586,7 +650,8 @@ pub struct PostToolResponse {
     pub stash_keys: Vec<String>,
     /// Token estimator identity for both counts.
     pub tokenizer_id: String,
-    /// Additive context for a tool error.
+    /// Optional additive context; reserved for wire compatibility (always None while
+    /// environment-error attribution is retired).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub additional_context: Option<String>,
 }

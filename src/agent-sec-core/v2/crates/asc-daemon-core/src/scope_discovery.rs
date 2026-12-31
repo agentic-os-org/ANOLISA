@@ -4,6 +4,7 @@
 //! deduplication. The worker submits selected instances to PAP for Binding admission.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use asc_policy_types::Validate;
@@ -25,6 +26,8 @@ pub struct ProcessFingerprint {
     pub inode: u64,
     /// Verified kernel UID; absent when credentials could not be safely observed.
     pub uid: Option<u32>,
+    /// Whole `/proc/PID/cmdline` arguments; empty unless the selector matches them.
+    pub arguments: Vec<OsString>,
 }
 
 /// One verified process snapshot supplied by the procfs adapter.
@@ -56,6 +59,7 @@ pub struct ScanResult {
 pub struct ScopeDiscoveryState {
     selector: ScopeSelector,
     owner_uid: Option<u32>,
+    strict_uid: bool,
     pinned_pid: Option<ProcessIdentity>,
     checked: BTreeMap<u32, CheckedProcess>,
     instances: BTreeMap<u32, ProcessIdentity>,
@@ -68,6 +72,7 @@ impl ScopeDiscoveryState {
     pub fn for_scope(scope: PreparedScope) -> Result<Self, &'static str> {
         Self::from_seed(asc_pap::ScopeDiscoverySeed {
             scope,
+            cgroup: None,
             pinned_process: None,
             instances: Vec::new(),
         })
@@ -81,14 +86,18 @@ impl ScopeDiscoveryState {
             scope,
             pinned_process,
             instances,
+            cgroup: _,
         } = seed;
         scope.validate().map_err(|_| "invalid scope assignment")?;
-        if matches!(scope.selector, ScopeSelector::CgroupId { .. }) {
+        if matches!(
+            scope.selector,
+            ScopeSelector::CgroupId { .. } | ScopeSelector::KubernetesContainerCgroup { .. }
+        ) {
             return Err("cgroup discovery is unsupported");
         }
         Ok(Self {
-            owner_uid: scope
-                .uses_credentials()
+            strict_uid: scope.uses_credentials(),
+            owner_uid: (scope.uses_credentials() || scope.automatic_backend().is_some())
                 .then_some(scope.owner_uid)
                 .flatten(),
             selector: scope.selector,
@@ -106,6 +115,16 @@ impl ScopeDiscoveryState {
         self.owner_uid.is_some()
     }
 
+    /// Whether the procfs adapter must read `/proc/PID/cmdline` arguments.
+    pub fn requires_arguments(&self) -> bool {
+        matches!(
+            self.selector,
+            ScopeSelector::Process {
+                matcher: ProcessMatcher::CmdlineArg { .. }
+            }
+        )
+    }
+
     /// Applies a scan. `present` includes PIDs whose metadata could not be read.
     /// File selections survive failed reads and prune absence only on complete scans.
     /// Credential selections require current verified ownership before submission.
@@ -116,7 +135,7 @@ impl ScopeDiscoveryState {
         complete: bool,
     ) -> ScanResult {
         let mut result = ScanResult::default();
-        if self.owner_uid.is_some() {
+        if self.strict_uid {
             // Credentials are admitted only from this scan's verified owner facts.
             // File selections deliberately retain their historic unreadable-instance semantics.
             self.instances.retain(|_, identity| {
@@ -134,6 +153,9 @@ impl ScopeDiscoveryState {
             if self.owner_uid.is_none() {
                 fingerprint.uid = None;
             }
+            if !self.requires_arguments() {
+                fingerprint.arguments.clear();
+            }
             // A successfully observed replacement proves the previous instance exited.
             if self
                 .instances
@@ -142,6 +164,7 @@ impl ScopeDiscoveryState {
             {
                 self.instances.remove(&identity.pid);
             }
+            let observation_uid = fingerprint.uid;
             let matches = if let Some(previous) =
                 self.checked.get(&identity.pid).filter(|previous| {
                     previous.identity == identity && previous.fingerprint == fingerprint
@@ -157,6 +180,14 @@ impl ScopeDiscoveryState {
                     ScopeSelector::Process {
                         matcher: ProcessMatcher::Executable { executable },
                     } => fingerprint.executable.as_os_str() == std::ffi::OsStr::new(executable),
+                    // Any argv entry can match, including a script path opened by an editor.
+                    // UID and cgroup checks cannot establish that the process runs the script.
+                    ScopeSelector::Process {
+                        matcher: ProcessMatcher::CmdlineArg { cmdline_arg },
+                    } => fingerprint
+                        .arguments
+                        .iter()
+                        .any(|argument| argument == std::ffi::OsStr::new(cmdline_arg)),
                     ScopeSelector::Pid { pid } => {
                         let selected = *pid == identity.pid
                             && self.pinned_pid.as_ref().is_none_or(|p| p == &identity);
@@ -165,12 +196,10 @@ impl ScopeDiscoveryState {
                         }
                         selected
                     }
-                    ScopeSelector::CgroupId { .. } => false,
+                    ScopeSelector::CgroupId { .. }
+                    | ScopeSelector::KubernetesContainerCgroup { .. } => false,
                 };
-                let matches = matches
-                    && self
-                        .owner_uid
-                        .is_none_or(|uid| fingerprint.uid == Some(uid));
+
                 self.checked.insert(
                     identity.pid,
                     CheckedProcess {
@@ -181,6 +210,11 @@ impl ScopeDiscoveryState {
                 );
                 matches
             };
+            let uid_matches = self.owner_uid.is_none_or(|uid| match observation_uid {
+                Some(actual) => actual == uid,
+                None => !self.strict_uid && self.instances.get(&identity.pid) == Some(&identity),
+            });
+            let matches = matches && uid_matches;
             if !matches {
                 self.instances.remove(&identity.pid);
             }
@@ -249,6 +283,7 @@ mod tests {
                 device: 1,
                 inode: 2,
                 uid: None,
+                arguments: Vec::new(),
             },
         }
     }
@@ -257,15 +292,26 @@ mod tests {
     fn credential_owner_changes_invalidate_matches_without_changing_file_selection() {
         let mut assigned = scope();
         assigned.owner_uid = Some(1000);
-        assigned.policy_snapshots[0].template =
-            asc_policy_types::authoring::PolicySource::SecCore(
-                serde_json::from_value(serde_json::json!({
-                    "specVersion":"0.1", "rules":[{"effect":"allow","category":"network","action":"use_credential",
-                        "target":{"type":"http_request","credentialId":"github","scheme":"https",
-                            "host":"api.github.com","path":"/repos/**","methods":["GET"],"responseRewrite":"buffered"}}]
-                }))
-                .unwrap(),
-            );
+        assigned.policy_snapshots[0].template = serde_json::from_value(serde_json::json!({
+            "language": "cedar", "content": {
+                "schema": {"schemaId": "seccore.system", "revision": 3},
+                "text": r#"@id("owner-selection")
+@modify("inject_credential")
+@real_token_file("/tmp/asc-discovery-real")
+@fake_token_file("/tmp/asc-discovery-fake")
+@inject_header("Authorization")
+@inject_format("auto")
+@response_rewrite("true")
+permit(principal, action == SecCore::Action::"network.send", resource is SecCore::HttpEndpoint)
+when { resource.host == "api.github.com" && context.input.scheme == "https" };"#
+            }
+        }))
+        .unwrap();
+        assigned.policy_snapshots[0].credential_bindings =
+            vec![asc_policy_types::policy::CredentialBinding {
+                rule_id: "owner-selection".into(),
+                pair_id: "pair-owner-selection".into(),
+            }];
         let mut credentials = ScopeDiscoveryState::for_scope(assigned).unwrap();
         let mut file = state();
         let present = BTreeSet::from([10]);
@@ -302,12 +348,39 @@ mod tests {
     }
 
     #[test]
+    fn automatic_file_owner_retains_only_previously_selected_instances_on_unknown_uid() {
+        use asc_policy_types::policy::{DeploymentBackend, DeploymentSelection};
+        let mut scope = scope();
+        scope.owner_uid = Some(1000);
+        scope.policy_snapshots[0].deployment = Some(DeploymentSelection {
+            skipped: Vec::new(),
+            fragments: std::collections::BTreeMap::new(),
+            backend: DeploymentBackend::ActPlane,
+            statement_ids: BTreeSet::from(["policy0".into()]),
+        });
+        let mut file = ScopeDiscoveryState::for_scope(scope).unwrap();
+        let present = BTreeSet::from([10]);
+        let unreadable = || process(10, 1, "/bin/agent");
+        file.reconcile(vec![unreadable()], &present, true);
+        assert_eq!(file.instances().count(), 0);
+        file.reconcile(vec![process_with_uid(1000)], &present, true);
+        assert_eq!(file.instances().count(), 1);
+        file.reconcile(vec![unreadable()], &present, true);
+        assert_eq!(file.instances().count(), 1);
+        file.reconcile(vec![process_with_uid(1001)], &present, true);
+        assert_eq!(file.instances().count(), 0);
+        file.reconcile(vec![unreadable()], &present, true);
+        assert_eq!(file.instances().count(), 0);
+    }
+
+    #[test]
     fn restart_seed_preserves_unreadable_instance_and_pid_pin() {
         let mut scope = scope();
         scope.selector = ScopeSelector::Pid { pid: 10 };
         let identity = process(10, 1, "/bin/agent").identity;
         let mut recovered = ScopeDiscoveryState::from_seed(asc_pap::ScopeDiscoverySeed {
             scope,
+            cgroup: None,
             pinned_process: Some(identity.clone()),
             instances: vec![identity],
         })
@@ -384,6 +457,62 @@ mod tests {
             1
         );
         assert_eq!(state.instances().next().unwrap().start_time, 2);
+    }
+
+    fn with_arguments(pid: u32, arguments: &[&str]) -> ProcessObservation {
+        let mut observation = process(pid, 1, "/usr/bin/node-24");
+        observation.fingerprint.arguments = arguments.iter().map(OsString::from).collect();
+        observation
+    }
+
+    #[test]
+    fn cmdline_arg_matches_one_whole_argument_at_any_position() {
+        let mut assigned = scope();
+        assigned.selector = ScopeSelector::Process {
+            matcher: ProcessMatcher::CmdlineArg {
+                cmdline_arg: "/usr/local/bin/qodercli".to_owned(),
+            },
+        };
+        let mut state = ScopeDiscoveryState::for_scope(assigned).unwrap();
+        assert!(state.requires_arguments());
+        assert!(!self::state().requires_arguments());
+        let present = BTreeSet::from([10, 20, 30, 40, 50]);
+        let scan = || {
+            vec![
+                with_arguments(10, &["node", "/usr/local/bin/qodercli", "chat"]),
+                with_arguments(20, &["node", "/opt/other.js"]),
+                with_arguments(30, &["node", "/usr/local/bin/qodercli-other"]),
+                with_arguments(40, &["node", "--require=/usr/local/bin/qodercli"]),
+                with_arguments(50, &["python3", "-u", "/usr/local/bin/qodercli"]),
+            ]
+        };
+        let first = state.reconcile(scan(), &present, true);
+        assert_eq!(first.instances_selected, 2);
+        assert_eq!(
+            state.instances().map(|i| i.pid).collect::<Vec<_>>(),
+            vec![10, 50]
+        );
+        assert_eq!(state.reconcile(scan(), &present, true).cached, 5);
+        let replaced = state.reconcile(
+            vec![with_arguments(10, &["node", "/opt/other.js"])],
+            &BTreeSet::from([10]),
+            true,
+        );
+        assert_eq!(replaced.matched_checks, 1);
+        assert_eq!(state.instances().count(), 0);
+    }
+
+    #[test]
+    fn non_cmdline_selectors_ignore_argument_changes() {
+        let mut state = state();
+        let present = BTreeSet::from([10]);
+        let mut observation = process(10, 1, "/bin/agent");
+        observation.fingerprint.arguments = vec!["agent".into()];
+        state.reconcile(vec![observation], &present, true);
+        let mut changed = process(10, 1, "/bin/agent");
+        changed.fingerprint.arguments = vec!["agent".into(), "--other".into()];
+        assert_eq!(state.reconcile(vec![changed], &present, true).cached, 1);
+        assert_eq!(state.instances().count(), 1);
     }
 
     #[test]

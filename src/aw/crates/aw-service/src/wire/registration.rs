@@ -7,6 +7,19 @@ use std::{collections::BTreeMap, ffi::OsString};
 /// Stable JSON lifecycle envelope exposed by `aw instance`.
 pub const REGISTRATION_VERSION: &str = "aw-instance/v1";
 
+/// Negotiated direct SDK extension; old services omit this discovery field.
+pub const SDK_VERSION: &str = "aw-sdk/v1";
+
+/// Application-selected behavior when the service transport becomes unavailable.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Availability {
+    /// Keep AW admission mandatory throughout the task.
+    Required,
+    /// Retire this task's AW contribution on transport loss, preserving native execution.
+    NativeFallback,
+}
+
 /// Caller-selected live process, corroborated against the Unix socket peer.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -37,6 +50,43 @@ pub struct RegistrationHandle {
     pub binding: Binding,
 }
 
+/// Native time limits reported by the installed SDK worker for an event.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum CallbackWindow {
+    /// Each hook receives its own native budget.
+    PerHook {
+        /// Maximum policy budget after reserving time for this hook's cleanup.
+        max_hook_budget_ms: u64,
+    },
+    /// All hooks must complete within a single native callback.
+    Shared {
+        /// Milliseconds available after reserving native admission time.
+        available_ms: u64,
+        /// Transport and cleanup allowance required by each hook invocation.
+        per_hook_overhead_ms: u64,
+    },
+}
+
+pub(crate) fn valid_callback_windows(windows: &BTreeMap<String, CallbackWindow>) -> bool {
+    use aw_contracts::source::{is_hook_event, HOOK_EVENTS};
+    // Workers may declare windows for known events before a policy enables them.
+    windows.len() <= HOOK_EVENTS.len()
+        && windows
+            .keys()
+            .all(|event| event.len() <= 64 && is_hook_event(event))
+}
+
+fn callback_windows<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, CallbackWindow>, D::Error> {
+    let windows = BTreeMap::deserialize(d)?;
+    if !valid_callback_windows(&windows) {
+        return Err(serde::de::Error::custom("invalid callback windows"));
+    }
+    Ok(windows)
+}
+
 /// Independent lifecycle commands. Ready acknowledges installed native routes;
 /// registration alone establishes no native interception or effect adoption.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -46,6 +96,63 @@ pub enum RegistrationCommand {
     Register {
         /// Recovery key; repeating identical input returns the retained state.
         key: RegistrationKey,
+        /// Optional policy snapshot; launch and daemon settings must match the service.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        config: Option<String>,
+        /// Existing configured target.
+        target: String,
+        /// Adapter-verified capabilities at the application's native entrypoint.
+        capabilities: Capabilities,
+        /// Absolute Provider working directory supplied by the application.
+        cwd: String,
+        /// Complete explicit Provider environment; never inherited from the daemon.
+        #[serde(with = "environment")]
+        environment: BTreeMap<OsString, OsString>,
+    },
+    /// Register installed public SDK callbacks without launching the application.
+    RegisterSdk {
+        /// Explicit SDK protocol discovered before sending this action.
+        sdk_version: String,
+        /// Optional native and wrapper SourceCapability documents for tool callbacks.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_sources: Option<Vec<serde_json::Value>>,
+        /// Verified profile IDs and digests for deployments with custom targets.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_digests: Option<BTreeMap<String, String>>,
+        /// Bounded native callbacks declared by the installed worker, keyed by event.
+        #[serde(
+            default,
+            deserialize_with = "callback_windows",
+            skip_serializing_if = "BTreeMap::is_empty"
+        )]
+        callback_windows: BTreeMap<String, CallbackWindow>,
+        /// Use application scopes as the idle boundary for policy updates.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        scope_reload: bool,
+        /// Immutable availability choice for this instance and its tasks.
+        availability: Availability,
+        /// Recovery key scoped to the authenticated application owner.
+        key: RegistrationKey,
+        /// Optional policy snapshot; startup fields must match the service.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        config: Option<String>,
+        /// Configured native dialect selected by the application.
+        target: String,
+        /// Installed callback capabilities; no Agent version allowlist is imposed.
+        capabilities: Capabilities,
+        /// Absolute Provider working directory.
+        cwd: String,
+        /// Explicit Provider environment, retained independently of the daemon.
+        #[serde(with = "environment")]
+        environment: BTreeMap<OsString, OsString>,
+    },
+    /// Prepare a native command bridge with root callbacks and idle-only updates.
+    RegisterNative {
+        /// Recovery key; repeating identical input returns the retained state.
+        key: RegistrationKey,
+        /// Optional policy snapshot; launch and daemon settings must match the service.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        config: Option<String>,
         /// Existing configured target.
         target: String,
         /// Adapter-verified capabilities at the application's native entrypoint.

@@ -86,7 +86,9 @@ pub fn serialize_cosh_core_initialize(request_id: &str) -> String {
             "capabilities": {
                 "can_handle_can_use_tool": true,
                 "can_handle_host_executed_shell": true,
-                "can_handle_ecs_trial_v1": true
+                "can_handle_ecs_trial_v1": true,
+                "can_handle_oauth_first_use_v1": true,
+                "can_handle_turn_cancelled": true
             }
         }
     })
@@ -136,6 +138,20 @@ pub fn serialize_co_allow(request_id: &str) -> String {
             "request_id": request_id,
             "response": {
                 "behavior": "allow"
+            }
+        }
+    })
+    .to_string()
+}
+
+pub fn serialize_co_allow_always(request_id: &str) -> String {
+    json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": request_id,
+            "response": {
+                "behavior": "allow_always"
             }
         }
     })

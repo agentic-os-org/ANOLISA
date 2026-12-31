@@ -11,6 +11,8 @@ fn steps(event: &str, replacement: bool) -> Vec<AdmittedStep> {
     ["observe", "user", "compress"]
         .into_iter()
         .map(|id| AdmittedStep {
+            assurance: None,
+            post_permission: false,
             event: event.into(),
             step_id: id.into(),
             provider: id.into(),
@@ -69,13 +71,16 @@ fn native_plans_preserve_qoder_parallelism_and_qwenpaw_onion_order() {
             .collect::<Vec<_>>(),
         ["observe", "user", "compress"]
     );
-    assert!(plan(
+    let qoder = plan(
         &document("qoder"),
         "target",
         &steps("tool.after", true),
-        "tool.after"
+        "tool.after",
     )
-    .is_err());
+    .unwrap();
+    assert!(qoder.replacement);
+    assert_eq!(qoder.groups.len(), 3);
+    assert!(qoder.groups.iter().all(|group| group.len() == 1));
 }
 
 #[test]
@@ -123,6 +128,7 @@ fn native_routes_use_only_the_targets_admitted_steps() {
         .parse(&serde_json::to_vec(&value).unwrap())
         .unwrap();
     let capabilities = AdapterCapabilities {
+        post_permission: false,
         adapter: "qoder-sdk".into(),
         version: "1.0.56".into(),
         entrypoint: "sdk-worker".into(),
@@ -133,7 +139,7 @@ fn native_routes_use_only_the_targets_admitted_steps() {
         failure_actions: BTreeMap::new(),
     };
     let selected = aw_core::admission::preflight(&config, "sdk", &capabilities).unwrap();
-    let native = adapter::native_steps(&selected, "tool.after", false);
+    let native = adapter::native_steps(config.as_value(), &selected, "tool.after", false);
     assert_eq!(native.len(), 1);
     assert_eq!(native[0].step_id, "sdk");
     let dynamic = plan(config.as_value(), "sdk", &selected, "tool.after").unwrap();
@@ -392,6 +398,7 @@ fn policy_updates_use_native_entrypoints_across_framework_releases() {
     ] {
         for version in ["1.0.55", "1.0.57", "3.0.0-preview", "2026.10.29"] {
             let mut capabilities = AdapterCapabilities {
+                post_permission: false,
                 adapter: adapter.into(),
                 version: version.into(),
                 entrypoint: entrypoint.into(),
@@ -407,4 +414,200 @@ fn policy_updates_use_native_entrypoints_across_framework_releases() {
             assert!(supported(&capabilities).is_err());
         }
     }
+}
+
+mod hermes;
+
+#[test]
+fn openclaw_dispatch_preserves_first_denial_and_tokenless_fresh_arguments() {
+    let arguments = json!({"command":"rtk git status --short","cwd":"/work tree"});
+    let retry = format!(
+        "[tokenless:rewrite] Retry this tool with arguments: {}",
+        serde_json::to_string(&arguments).unwrap()
+    );
+    for reason in ["Custom security refusal".to_owned(), retry.clone()] {
+        let mut veto = HookOutput {
+            exit: NativeExit::Code(0),
+            stdout: br#"{"block":true,"nativeMetadata":"retained"}"#.to_vec(),
+            stderr: vec![],
+        };
+        adapter::block_reason("openclaw", &mut veto, &reason).unwrap();
+        let output = combine(
+            "openclaw",
+            vec![
+                adopt_step("openclaw", "tool.before", "block", veto).unwrap(),
+                HookOutput {
+                    exit: NativeExit::Code(0),
+                    stdout: br#"{"block":false,"blockReason":"later approval"}"#.to_vec(),
+                    stderr: vec![],
+                },
+                HookOutput {
+                    exit: NativeExit::Code(2),
+                    stdout: br#"{"block":true,"blockReason":"later denial"}"#.to_vec(),
+                    stderr: vec![],
+                },
+            ],
+        )
+        .unwrap();
+        assert!(matches!(output.exit, NativeExit::Code(0)));
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["block"], true);
+        assert_eq!(value["blockReason"], reason);
+        assert_eq!(value["nativeMetadata"], "retained");
+        assert!(value.get("params").is_none());
+        if reason == retry {
+            let corrected = reason
+                .strip_prefix("[tokenless:rewrite] Retry this tool with arguments: ")
+                .unwrap();
+            assert_eq!(serde_json::from_str::<Value>(corrected).unwrap(), arguments);
+        }
+    }
+}
+
+#[test]
+fn openclaw_dispatch_failure_without_a_native_reason_keeps_a_block_envelope() {
+    for stdout in [
+        vec![],
+        b"invalid".to_vec(),
+        br#"{"blockReason":" "}"#.to_vec(),
+    ] {
+        let output = combine(
+            "openclaw",
+            vec![HookOutput {
+                exit: NativeExit::Code(2),
+                stdout,
+                stderr: vec![],
+            }],
+        )
+        .unwrap();
+        assert!(matches!(output.exit, NativeExit::Code(0)));
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["block"], true);
+        assert_eq!(value["blockReason"], "Tool blocked by AW policy");
+    }
+}
+
+#[test]
+fn native_execution_claims_match_each_bridges_lifecycle_identity() {
+    let native = json!({"native":{"context":{"sessionId":"session","runId":"run"},
+        "event":{"runId":"run"}}});
+    assert_eq!(
+        execution_claim("openclaw", "gateway", &native).unwrap(),
+        ExecutionClaim::Request(tool_key("session", "run").unwrap())
+    );
+    let mut fallback = native.clone();
+    fallback["native"]["context"]
+        .as_object_mut()
+        .unwrap()
+        .remove("runId");
+    assert_eq!(
+        execution_claim("openclaw", "gateway", &fallback).unwrap(),
+        ExecutionClaim::Request(tool_key("session", "run").unwrap())
+    );
+    let mut mismatch = native.clone();
+    mismatch["native"]["event"]["runId"] = json!("another-run");
+    assert!(execution_claim("openclaw", "gateway", &mismatch).is_err());
+    for identity in [Value::Null, json!(""), json!("x".repeat(513))] {
+        let mut invalid = native.clone();
+        invalid["native"]["context"]["sessionId"] = identity;
+        assert!(execution_claim("openclaw", "gateway", &invalid).is_err());
+    }
+    assert_eq!(
+        execution_claim(
+            "qoder",
+            "print",
+            &json!({"name":"input.submit","session_id":"session"})
+        )
+        .unwrap(),
+        ExecutionClaim::Request("session".into())
+    );
+    for event in ["tool.before", "tool.after"] {
+        assert_eq!(
+            execution_claim(
+                "qoder",
+                "print",
+                &json!({"name":event,"session_id":"session",
+            "tool":{"call_id":"call"}})
+            )
+            .unwrap(),
+            ExecutionClaim::Tool(tool_key("session", "call").unwrap())
+        );
+    }
+    assert!(execution_claim(
+        "qoder",
+        "print",
+        &json!({"name":"tool.before","session_id":"session"})
+    )
+    .is_err());
+    assert_eq!(
+        execution_claim("hermes", "chat", &json!({})).unwrap(),
+        ExecutionClaim::SerialRequest
+    );
+    assert!(execution_claim("hermes", "gateway", &json!({})).is_err());
+    assert!(execution_claim("unsupported", "application", &native).is_err());
+}
+
+#[test]
+fn scope_routes_match_scope_policy_and_reject_mismatched_targets() {
+    let doc = document("pi");
+    let capabilities = AdapterCapabilities {
+        post_permission: false,
+        adapter: "pi".into(),
+        version: "1.5.2".into(),
+        entrypoint: "sdk".into(),
+        events: BTreeMap::from([(
+            "tool.after".into(),
+            vec!["observe".into(), "replace_result".into()],
+        )]),
+        failure_actions: BTreeMap::new(),
+    };
+    let admitted = steps("tool.after", true);
+    let prepared = scope_routes(&doc, "target", &admitted, &capabilities).unwrap();
+    assert_eq!(
+        prepared.to_policy_value(),
+        scope_policy(&doc, "target", &admitted, &capabilities).unwrap()
+    );
+    assert_eq!(
+        prepared.event("tool.after").unwrap().replacement_step(),
+        Some("compress")
+    );
+    assert!(scope_routes(&doc, "missing", &admitted, &capabilities).is_err());
+    let mut invalid_sdk = crate::adapter::catalog::SDK.capabilities("v0", "application");
+    invalid_sdk.version = "v0".into();
+    assert_eq!(
+        scope_routes(&doc, "target", &[], &invalid_sdk)
+            .unwrap_err()
+            .to_string(),
+        "resident policy adapter differs from its target"
+    );
+    let mut null_budget = document("qoder");
+    null_budget["spec"]["execution"]["default_event_budget_ms"] = Value::Null;
+    assert_eq!(
+        plan(
+            &null_budget,
+            "target",
+            &steps("tool.after", true),
+            "tool.after"
+        )
+        .err()
+        .unwrap()
+        .to_string(),
+        "invalid event budget"
+    );
+}
+
+#[test]
+fn stream_selection_covers_each_writer_and_excludes_observers() {
+    let mut selected = steps("tool.after", true);
+    selected[1].execution = selected[2].execution.clone();
+    selected[1].step_tools = vec!["read".into()];
+    selected[1].assurance = Some("best_effort".into());
+    selected[2].step_tools = vec!["write".into()];
+    let selected = selected.iter().collect::<Vec<_>>();
+    let policy = ResultPolicy::for_writers(&selected).unwrap();
+    assert!(policy.selects("hermes", "read"));
+    assert!(policy.selects("hermes", "write"));
+    assert!(!policy.selects("hermes", "other"));
+    assert!(!policy.best_effort);
+    assert!(ResultPolicy::for_writers(&selected[..1]).is_none());
 }

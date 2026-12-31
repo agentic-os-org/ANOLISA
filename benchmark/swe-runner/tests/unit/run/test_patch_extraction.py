@@ -12,8 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import shlex
 import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 from swe_runner.run.workspace.git import get_git_revision
 from swe_runner.run.workspace.patches import extract_patch
@@ -44,6 +48,28 @@ def _init_repo(repo: Path) -> str:
 
 
 class TestExtractPatch:
+    @pytest.mark.parametrize("present", [False, True], ids=["missing", "custom"])
+    def test_prediction_ignores_personal_diff_order(self, tmp_path: Path, present: bool) -> None:
+        repo = tmp_path / "project"
+        base = _init_repo(repo)
+        order = ".git/info/diff-order"
+        if present:
+            (repo / order).write_bytes(b"z.py\n")
+        _run_git(repo, "config", "diff.orderFile", order)
+        (repo / "foo.py").write_text("print('fixed')\n", encoding="utf-8")
+        (repo / "z.py").write_text("VALUE = 7\n", encoding="utf-8")
+
+        patch = extract_patch(repo, base_revision=base)
+
+        assert patch is not None
+        assert patch.index(_SAMPLE_DIFF_FRAGMENT) < patch.index("diff --git a/z.py b/z.py")
+        assert _run_git(repo, "config", "--get", "diff.orderFile").stdout.strip() == order
+        checkout = tmp_path / "checkout"
+        _run_git(repo, "worktree", "add", "--quiet", "--detach", str(checkout), base)
+        subprocess.run(["git", "-C", str(checkout), "apply", "-"], input=patch.encode(), check=True)
+        assert (checkout / "foo.py").read_text(encoding="utf-8") == "print('fixed')\n"
+        assert (checkout / "z.py").read_text(encoding="utf-8") == "VALUE = 7\n"
+
     def test_extract_patch_respects_git_exclude_for_openclaw_workspace_files(self, tmp_path: Path) -> None:
         base_revision = _init_repo(tmp_path)
         info_dir = tmp_path / ".git" / "info"
@@ -91,6 +117,37 @@ class TestExtractPatch:
         assert result is not None
         assert "diff --git a/new_module.py b/new_module.py" in result
         assert "+VALUE = 1" in result
+
+    def test_extract_patch_keeps_parent_edits_around_unborn_repositories(self, tmp_path: Path) -> None:
+        repo = tmp_path / "project"
+        base = _init_repo(repo)
+        _run_git(repo, "init", "work/[a]")
+        (repo / "work/[a]/private.txt").write_text("nested data\n", encoding="utf-8")
+        _run_git(repo, "init", "--separate-git-dir", str(tmp_path / "metadata"), "scratch space")
+        _init_repo(repo / "committed")
+        (repo / "foo.py").write_text("print('outer')\n", encoding="utf-8")
+        (repo / "work/a").write_text("literal sibling\n", encoding="utf-8")
+        (repo / ".git/info/exclude").write_text("ignored.txt\n", encoding="utf-8")
+        (repo / "ignored.txt").touch()
+
+        result = extract_patch(work_dir=repo, base_revision=base)
+
+        assert result is not None
+        assert "+print('outer')" in result
+        assert "+literal sibling" in result
+        assert _run_git(repo, "ls-files", "--stage", "committed").stdout.startswith("160000 ")
+        for excluded in ("work/[a]", "scratch space", "committed", "ignored.txt", "nested data"):
+            assert excluded not in result
+
+    def test_unborn_repository_alone_does_not_produce_a_patch(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        base = _init_repo(tmp_path)
+        _run_git(tmp_path, "init", "scratch")
+        (tmp_path / "scratch/notes").write_text("unfinished\n", encoding="utf-8")
+        assert extract_patch(work_dir=tmp_path, base_revision=base) is None
+        assert "PATCH_EXTRACT_FAILED" not in caplog.text
+        assert _run_git(tmp_path, "ls-files").stdout.splitlines() == ["foo.py"]
 
     def test_extract_patch_returns_none_when_clean(self, tmp_path: Path) -> None:
         base_revision = _init_repo(tmp_path)
@@ -204,3 +261,93 @@ class TestExtractPatch:
         assert "Binary files" not in result
         assert "asset.bin" not in result
         assert "+print('new')" in result
+
+    @staticmethod
+    def _configure_utf16_textconv(repo: Path) -> bytes:
+        original_bytes = "line one\n".encode("utf-16")
+        (repo / ".gitattributes").write_text("*.utf16 diff=utf16\n", encoding="utf-8")
+        (repo / "note.utf16").write_bytes(original_bytes)
+        _run_git(repo, "add", ".gitattributes", "note.utf16")
+        _run_git(repo, "commit", "-m", "add utf16 fixture")
+
+        driver = repo / ".git" / "utf16_textconv.py"
+        driver.write_text(
+            "from pathlib import Path\nimport sys\nsys.stdout.write(Path(sys.argv[1]).read_bytes().decode('utf-16'))\n",
+            encoding="utf-8",
+        )
+        textconv_cmd = f"{shlex.quote(Path(sys.executable).as_posix())} {shlex.quote(driver.as_posix())}"
+        _run_git(repo, "config", "diff.utf16.textconv", textconv_cmd)
+        return original_bytes
+
+    def test_extract_patch_ignores_textconv_for_binary_only_utf16_edit(self, tmp_path: Path) -> None:
+        repo = tmp_path / "repo"
+        _init_repo(repo)
+        self._configure_utf16_textconv(repo)
+        base_revision = get_git_revision(repo)
+        assert base_revision is not None
+
+        (repo / "note.utf16").write_bytes("line one\nline two\n".encode("utf-16"))
+
+        ordinary_diff = _run_git(repo, "diff").stdout
+        assert "+line two" in ordinary_diff
+        assert extract_patch(work_dir=repo, base_revision=base_revision) is None
+
+    def test_extract_patch_ignores_textconv_for_mixed_utf16_and_source_edit(self, tmp_path: Path) -> None:
+        repo = tmp_path / "repo"
+        _init_repo(repo)
+        original_bytes = self._configure_utf16_textconv(repo)
+        base_revision = get_git_revision(repo)
+        assert base_revision is not None
+
+        (repo / "note.utf16").write_bytes("line one\nline two\n".encode("utf-16"))
+        (repo / "foo.py").write_text("print('new')\n", encoding="utf-8")
+
+        ordinary_diff = _run_git(repo, "diff").stdout
+        assert "+line two" in ordinary_diff
+
+        patch = extract_patch(work_dir=repo, base_revision=base_revision)
+        assert patch is not None
+        assert "+print('new')" in patch
+        assert "note.utf16" not in patch
+        assert "line two" not in patch
+
+        clean_checkout = tmp_path / "clean"
+        subprocess.run(["git", "clone", str(repo), str(clean_checkout)], capture_output=True, text=True, check=True)
+        _run_git(clean_checkout, "checkout", base_revision)
+        patch_file = tmp_path / "pred.patch"
+        patch_file.write_text(patch, encoding="utf-8", newline="\n")
+        _run_git(clean_checkout, "apply", str(patch_file))
+
+        assert (clean_checkout / "foo.py").read_text(encoding="utf-8") == "print('new')\n"
+        assert (clean_checkout / "note.utf16").read_bytes() == original_bytes
+
+    def test_extract_patch_keeps_prefixes_with_noprefix_config(self, tmp_path: Path) -> None:
+        base_revision = _init_repo(tmp_path)
+        _run_git(tmp_path, "config", "diff.noprefix", "true")
+        (tmp_path / "foo.py").write_text("print('new')\n", encoding="utf-8")
+
+        result = extract_patch(work_dir=tmp_path, base_revision=base_revision)
+
+        assert result is not None
+        assert _SAMPLE_DIFF_FRAGMENT in result
+
+        clean_checkout = tmp_path / "clean"
+        subprocess.run(["git", "clone", str(tmp_path), str(clean_checkout)], capture_output=True, text=True, check=True)
+        _run_git(clean_checkout, "checkout", base_revision)
+        patch_file = tmp_path / "pred.patch"
+        patch_file.write_text(result, encoding="utf-8", newline="\n")
+        _run_git(clean_checkout, "apply", str(patch_file))
+
+        assert (clean_checkout / "foo.py").read_text(encoding="utf-8") == "print('new')\n"
+
+    def test_extract_patch_drops_root_helper_with_mnemonic_prefix_config(self, tmp_path: Path) -> None:
+        base_revision = _init_repo(tmp_path)
+        _run_git(tmp_path, "config", "diff.mnemonicPrefix", "true")
+        (tmp_path / "foo.py").write_text("print('new')\n", encoding="utf-8")
+        (tmp_path / "verify_local.py").write_text("print('temporary verification')\n", encoding="utf-8")
+
+        result = extract_patch(work_dir=tmp_path, base_revision=base_revision)
+
+        assert result is not None
+        assert _SAMPLE_DIFF_FRAGMENT in result
+        assert "verify_local.py" not in result

@@ -65,6 +65,31 @@ class HookParity(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertEqual(json.loads(proc.stdout), {})
 
+    def test_qoder_non_string_stdout_preserves_shell_envelope(self):
+        long_stderr = json.dumps(
+            [{"id": i, "message": "build warning"} for i in range(60)], indent=4
+        )
+        metadata = [{"id": i, "value": "structured information"} for i in range(300)]
+        for stdout in (
+            {}, {"stdout": None}, {"stdout": {"nested": "value"}},
+            {"stdout": ["value"]}, {"stdout": 0},
+        ):
+            for stderr in ("warning", long_stderr):
+                with self.subTest(stdout=stdout, stderr_length=len(stderr)):
+                    payload = {
+                        "tool_name": "Bash",
+                        "tool_input": {"command": "ls"},
+                        "tool_response": {
+                            **stdout, "stderr": stderr, "exit_code": 0, "metadata": metadata,
+                        },
+                    }
+                    proc = corpus.run_hook(
+                        corpus.RESPONSE_HOOK, json.dumps(payload),
+                        corpus.RESPONSE_AGENTS["qoder-cli"],
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual(json.loads(proc.stdout), {})
+
     def test_domain_compressors_receive_native_shell_content(self) -> None:
         cases = {
             "toon": json.dumps({"items": [{"id": i, "name": "repeated record"} for i in range(60)]}, indent=4),
@@ -87,13 +112,39 @@ class HookParity(unittest.TestCase):
             "diff_reduction": "diff --git a/f b/f\nindex 123..456 100644\n--- a/f\n+++ b/f\n"
             + "@@ -1,12 +1,12 @@\n" + (" " + "unchanged context " * 20 + "\n") * 10
             + "-old\n+new\n tail\n",
+            "vcs_status_reduction": (
+                "On branch feat/vcs-status\n"
+                "Your branch is ahead of 'origin/main' by 2 commits.\n"
+                '  (use "git push" to publish your local commits)\n\n'
+                "Changes not staged for commit:\n"
+                '  (use "git add <file>..." to update what will be committed)\n'
+                '  (use "git restore <file>..." to discard changes in working directory)\n'
+                "\tmodified:   crates/tokenless-runtime/src/entry.rs\n"
+                "\tmodified:   crates/tokenless-runtime/src/lib.rs\n"
+                "\tmodified:   crates/tokenless-runtime/src/tests.rs\n\n"
+                'no changes added to commit (use "git add" and/or "git commit -a")\n'
+            ),
+            "vcs_log_reduction": "\n".join(
+                f"commit {i:040x}\n"
+                "Author: Alice Developer <alice@example.com>\n"
+                f"Date:   Tue Dec {1 + i} 14:51:40 2026 +0800\n\n"
+                f"    feat(tokenless): commit summary number {i}\n"
+                "    \n"
+                "    Detailed commit message rationale describing invariants and verification.\n"
+                "    Signed-off-by: Alice Developer <alice@example.com>\n\n"
+                " crates/tokenless-compressors/src/vcs/log.rs | 40 +++++++++---\n"
+                " 1 file changed, 30 insertions(+), 10 deletions(-)\n"
+                for i in range(6)
+            ),
         }
         agents = {**corpus.RESPONSE_AGENTS, "qwenwork": {"TOKENLESS_AGENT_ID": "qwenwork"},
                   "codex": {"TOKENLESS_AGENT_ID": "codex"}}
         with tempfile.TemporaryDirectory() as data:
             env = {**os.environ, "TOKENLESS_DATA_DIR": data, "TOKENLESS_COMPRESSION_ENABLED": "1",
                    "TOKENLESS_STATS_ENABLED": "0", "TOKENLESS_SLS_ENABLED": "0",
-                   "TOKENLESS_DIFF_COMPRESSION_ENABLED": "", "TOKENLESS_HTML_EXTRACTION_ENABLED": "1",
+                   "TOKENLESS_DIFF_COMPRESSION_ENABLED": "", "TOKENLESS_VCS_STATUS_ENABLED": "",
+                   "TOKENLESS_VCS_LOG_ENABLED": "",
+                   "TOKENLESS_HTML_EXTRACTION_ENABLED": "1",
                    "TOKENLESS_SEARCH_PATH_SHARING_ENABLED": "1"}
             env.pop("TOKENLESS_STASH_DB", None)
             env.pop("TOKENLESS_STATS_DB", None)
@@ -133,10 +184,212 @@ class HookParity(unittest.TestCase):
                             replaced = json.loads(fields["updatedToolResponse"])
                         else:
                             replaced = fields["updatedToolOutput"]
-                        if agent == "opencode":
+                        if agent in {"opencode", "qwenwork"}:
                             self.assertEqual(replaced, expected["output"])
                         else:
                             self.assertEqual(replaced, {**shell, "stdout": expected["output"]})
+
+    def _assert_lossless_build_log_envelope(
+        self,
+        fixture_relpath: str,
+        command: str,
+        session_id: str,
+        expected_header: str,
+    ) -> None:
+        content = (Path(corpus.REPO_ROOT) / fixture_relpath).read_text()
+        for agent, agent_env in {**corpus.RESPONSE_AGENTS, "codex": {"TOKENLESS_AGENT_ID": "codex"}}.items():
+            for failed in (False, True):
+                with self.subTest(agent=agent, failed=failed):
+                    shell = {
+                        "stdout": content,
+                        # Qoder drops stderr on dict replacement, so only empty stderr replaces.
+                        "stderr": "" if agent == "qoder-cli" else "diagnostic field stays exact\n",
+                        "exit_code": int(failed),
+                        "duration_ms": 123,
+                    }
+                    response = shell
+                    if agent == "cosh-ng":
+                        response = {"llmContent": json.dumps(shell), "returnDisplay": "display-only"}
+                    elif agent == "opencode":
+                        if failed:
+                            continue  # This text-only wire shape carries no exit status.
+                        response = content
+                    payload = {"tool_name": "Bash", "tool_input": {"command": command},
+                               "tool_response": response, "session_id": session_id, "tool_use_id": session_id}
+                    actual = corpus.run_hook(corpus.RESPONSE_HOOK, json.dumps(payload), agent_env,
+                        extra_env={"TOKENLESS_COMPRESSION_ENABLED": "1", "TOKENLESS_STASH_ENABLED": "0"})
+                    self.assertEqual(actual.returncode, 0, actual.stderr)
+                    envelope = json.loads(actual.stdout)
+                    if agent in {"codex", "qwencode"}:
+                        self.assertEqual(envelope, {})
+                        continue
+                    fields = envelope["hookSpecificOutput"]
+                    self.assertNotIn("additionalContext", fields)
+                    if agent == "cosh-ng":
+                        replaced = json.loads(fields["updatedToolResponse"])
+                    else:
+                        replaced = fields["updatedToolOutput"]
+                    if agent == "opencode":
+                        compact = replaced
+                    else:
+                        compact = replaced["stdout"]
+                        self.assertEqual(replaced, {**shell, "stdout": compact})
+                    self.assertLess(len(compact), len(content))
+                    self.assertIn(expected_header, compact)
+                    self.assertNotIn("tokenless retrieve", compact)
+
+    def test_maven_keeps_shell_metadata_and_uses_existing_replacement_slots(self):
+        self._assert_lossless_build_log_envelope(
+            "crates/tokenless-compressors/tests/fixtures/build_logs/maven/jsoup_batch.txt",
+            "mvn --batch-mode clean package",
+            "maven",
+            "Maven templates",
+        )
+
+    def test_gradle_keeps_shell_metadata_and_uses_existing_replacement_slots(self):
+        self._assert_lossless_build_log_envelope(
+            "crates/tokenless-compressors/tests/fixtures/build_logs/gradle/resilience4j_incremental.txt",
+            "./gradlew build",
+            "gradle",
+            "Gradle templates",
+        )
+
+    def test_ctest_keeps_shell_metadata_and_uses_existing_replacement_slots(self):
+        self._assert_lossless_build_log_envelope(
+            "crates/tokenless-compressors/tests/fixtures/build_logs/ctest/brotli_serial.txt",
+            "ctest --output-on-failure",
+            "ctest",
+            "CTest templates",
+        )
+
+    def test_cmake_build_keeps_shell_metadata_and_uses_existing_replacement_slots(self):
+        self._assert_lossless_build_log_envelope(
+            "crates/tokenless-compressors/tests/fixtures/build_logs/cmake_build/brotli_ninja_cold.txt",
+            "cmake --build /work/build-ninja",
+            "cmake-build",
+            "CMake/Ninja templates",
+        )
+
+    def test_cc_compile_keeps_shell_metadata_and_uses_existing_replacement_slots(self):
+        self._assert_lossless_build_log_envelope(
+            "crates/tokenless-compressors/tests/fixtures/build_logs/cc_compile/brotli_make_verbose.txt",
+            "cmake --build /work/build-make -- VERBOSE=1",
+            "cc-compile-cmake",
+            "C/C++ compile templates",
+        )
+        self._assert_lossless_build_log_envelope(
+            "crates/tokenless-compressors/tests/fixtures/build_logs/cc_compile/zstd_make_lib_v1_gcc.txt",
+            "make -C /work/source/lib V=1 libzstd.a",
+            "cc-compile-make",
+            "C/C++ compile templates",
+        )
+
+    def test_opencode_failing_bash_json_object_compresses_as_toon(self) -> None:
+        records = [
+            {"id": i, "status": "failed", "message": "assertion failed"}
+            for i in range(25)
+        ]
+        samples = [
+            {"records": records},
+            # Verify command text keys named like envelope fields do not fool OpenCode's text slot.
+            {"stdout": "command data", "exit_code": 0, "records": records},
+        ]
+        for index, doc in enumerate(samples):
+            raw_json = json.dumps(doc, indent=2)
+            with self.subTest(case=index):
+                payload = {
+                    "tool_name": "bash",
+                    "tool_input": {"command": "pytest --json-report"},
+                    "tool_response": raw_json,
+                    "exit_code": 1,
+                    "is_error": True,
+                    "session_id": f"opencode-err-json-{index}",
+                    "tool_use_id": f"opencode-err-json-{index}",
+                }
+                actual = corpus.run_hook(
+                    corpus.RESPONSE_HOOK,
+                    json.dumps(payload),
+                    corpus.RESPONSE_AGENTS["opencode"],
+                    extra_env={
+                        "TOKENLESS_COMPRESSION_ENABLED": "1",
+                        "TOKENLESS_STASH_ENABLED": "0",
+                    },
+                )
+                self.assertEqual(actual.returncode, 0, actual.stderr)
+                envelope = json.loads(actual.stdout)
+                fields = envelope["hookSpecificOutput"]
+                replaced = fields["updatedToolOutput"]
+                self.assertIsInstance(replaced, str)
+                self.assertLess(len(replaced), len(raw_json))
+                self.assertIn("assertion failed", replaced)
+                self.assertNotIn("additionalContext", fields)
+
+    def test_failing_compressible_build_log_compresses_without_additional_context(self) -> None:
+        cargo_error = (
+            "$ cargo build\n"
+            + "".join(
+                f"   Compiling package-{idx:03} v0.1.{idx} (/workspace/crates/pkg-{idx:03})\n"
+                for idx in range(30)
+            )
+            + "error[E0308]: mismatched types\n"
+            + "error: could not compile `pkg-029` (lib) due to 1 previous error\n"
+        )
+        for agent, agent_env in corpus.RESPONSE_AGENTS.items():
+            with self.subTest(agent=agent):
+                shell = {
+                    "stdout": cargo_error,
+                    "stderr": "" if agent == "qoder-cli" else "warning: build finished with errors\n",
+                    "exit_code": 1,
+                }
+                if agent == "cosh-ng":
+                    payload = {
+                        "tool_name": "run_shell_command",
+                        "tool_input": {"command": "cargo build"},
+                        "tool_response": {"llmContent": json.dumps(shell), "returnDisplay": "cargo build failed"},
+                    }
+                elif agent == "opencode":
+                    payload = {
+                        "tool_name": "bash",
+                        "tool_input": {"command": "cargo build"},
+                        "tool_response": cargo_error,
+                        "exit_code": 1,
+                        "is_error": True,
+                    }
+                else:
+                    payload = {
+                        "tool_name": "Bash",
+                        "tool_input": {"command": "cargo build"},
+                        "tool_response": shell,
+                        "is_error": True,
+                    }
+                payload["session_id"] = f"failing-build-log-{agent}"
+                payload["tool_use_id"] = f"failing-build-log-{agent}"
+                actual = corpus.run_hook(
+                    corpus.RESPONSE_HOOK,
+                    json.dumps(payload),
+                    agent_env,
+                    extra_env={
+                        "TOKENLESS_COMPRESSION_ENABLED": "1",
+                        "TOKENLESS_STASH_ENABLED": "0",
+                    },
+                )
+                self.assertEqual(actual.returncode, 0, actual.stderr)
+                envelope = json.loads(actual.stdout)
+                if agent in {"codex", "qwencode"}:
+                    self.assertEqual(envelope, {})
+                    continue
+                fields = envelope["hookSpecificOutput"]
+                self.assertNotIn("additionalContext", fields)
+                if agent == "cosh-ng":
+                    replaced = json.loads(fields["updatedToolResponse"])
+                    compact = replaced["stdout"]
+                elif agent in ("opencode", "qwenwork"):
+                    compact = fields["updatedToolOutput"]
+                else:
+                    compact = fields["updatedToolOutput"]["stdout"]
+                self.assertLess(len(compact), len(cargo_error))
+                self.assertIn("error[E0308]: mismatched types", compact)
+                self.assertIn("could not compile", compact)
 
 
 @unittest.skipUnless(os.path.exists(corpus.DEBUG_TOKENLESS_BIN), "tokenless debug binary not built")
@@ -198,11 +451,38 @@ class PathListHooks(unittest.TestCase):
             "duration_ms": 123,
             "metadata": {"source": "native-find", "count": 60},
         }
-        for agent in ("qwenwork", "qoder-cli"):
-            output = self.replacement(self.run_response(source, agent=agent))
-            self.assertIsInstance(output, dict)
-            self.assertEqual(self.restore(output["stdout"]), source["stdout"])
-            self.assertEqual({**output, "stdout": source["stdout"]}, source)
+        # Qoder drops stderr on dict replacement, so non-empty stderr passes through.
+        self.assertEqual(self.run_response(source, agent="qoder-cli"), {})
+        qoder_clean = {**source, "stderr": ""}
+        output = self.replacement(self.run_response(qoder_clean, agent="qoder-cli"))
+        self.assertIsInstance(output, dict)
+        self.assertEqual(self.restore(output["stdout"]), qoder_clean["stdout"])
+        self.assertEqual({**output, "stdout": qoder_clean["stdout"]}, qoder_clean)
+
+        qwenwork_with_meta = self.replacement(self.run_response(source, agent="qwenwork"))
+        self.assertIsInstance(qwenwork_with_meta, str)
+        qwenwork_stdout, qwenwork_stderr = qwenwork_with_meta.split("\n[stderr]\n", 1)
+        self.assertEqual(self.restore(qwenwork_stdout), source["stdout"])
+        self.assertEqual(qwenwork_stderr, source["stderr"])
+
+        qwencode_shell = {
+            "kind": "completed",
+            "stdout": self.paths(),
+            "stderr": "",
+            "exitCode": 0,
+            "signal": None,
+            "interrupted": False,
+            "telemetryExecutionId": "exec-1",
+            "noOutputExpected": False,
+        }
+        qwenwork_output = self.replacement(self.run_response(qwencode_shell, agent="qwenwork"))
+        self.assertIsInstance(qwenwork_output, str)
+        self.assertEqual(self.restore(qwenwork_output), qwencode_shell["stdout"])
+
+        self.assertEqual(
+            self.run_response({**qwencode_shell, "signal": "SIGTERM"}, agent="qwenwork"),
+            {},
+        )
 
     def test_files_disabled_domain_and_mixed_results_are_not_replaced(self):
         source = self.paths()
@@ -264,6 +544,25 @@ class PathListHooks(unittest.TestCase):
                     self.assertEqual(len(restored.splitlines()), 60)
                     for path in restored.splitlines():
                         self.assertEqual(Path(path).read_text(), Path(path).stem.split()[-1])
+
+
+    def test_mcp_40_block_record_reduction_wraps_notice_end_to_end(self):
+        blocks = [{"type": "text", "text": f"entry {i}: payload_{i}"} for i in range(40)]
+        for agent, expect_newline in (
+            ("claude-code", False),
+            ("qoder-cli", True),
+            ("qwenwork", True),
+        ):
+            with self.subTest(agent=agent):
+                envelope = self.run_response(blocks, agent=agent, tool="mcp__demo__list")
+                self.assertEqual("suppressOutput" in envelope, agent == "claude-code")
+                updated = self.replacement(envelope)
+                self.assertIsInstance(updated, list)
+                self.assertEqual(len(updated), 33)
+                self.assertTrue(all(isinstance(item, dict) and item.get("type") == "text" for item in updated))
+                notice = updated[-1]["text"]
+                self.assertIn("8 of 40 records omitted.", notice)
+                self.assertEqual(notice.startswith("\n"), expect_newline)
 
 
 if __name__ == "__main__":

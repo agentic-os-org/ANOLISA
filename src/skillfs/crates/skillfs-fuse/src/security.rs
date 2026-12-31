@@ -192,7 +192,7 @@ pub use notify::{
     RECONCILE_RETRY_BASE_MS, RECONCILE_RETRY_MAX_MS, ScriptedNotifyClient, ScriptedNotifyFailure,
     SlowNotifyClient, UnixSocketNotifyClient,
 };
-pub use path::{SKILL_META_DIR, is_skill_meta_path};
+pub use path::{SKILL_META_DIR, is_skill_meta_path, skill_meta_subpath};
 pub use policy::{
     PathPolicy, PermissivePolicy, PolicyDecision, SecurityPolicy, SkillMetaProtectionPolicy,
 };

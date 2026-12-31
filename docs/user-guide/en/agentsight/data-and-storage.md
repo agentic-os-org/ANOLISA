@@ -47,6 +47,12 @@ active external exporters keep the existing session-resolution wait before deliv
 Output gates are checked for each call, so enabling or resuming Logtail restores that wait for
 subsequent calls.
 
+The optional [AW audit importer](integrations.md#aw-execution-audit) keeps public
+execution objects and chain checkpoints in `aw-audit/audit.db`. Its database
+file is private to the importing user and capped at 64 MiB, with SQLite WAL
+sidecars. At capacity the importer retains existing checkpoints and reports
+write failures. The normal retention sweep leaves this projection intact.
+
 ## Retention and size limits
 
 `trajectories.db` keeps Hermes scan fingerprints in `source_session_states`, keyed by collected
@@ -113,10 +119,13 @@ Maintenance yields before starting another delete batch while capture writes or 
 need the writer, and resumes on a later scheduled pass.
 
 When periodic maintenance is enabled, the trace process delegates primary and GenAI WAL checkpoints
-to that worker instead of triggering them on capture commits. Passive checkpoints run about once a
-second between retention/capacity checks; `check_interval_secs` still controls cleanup. SQLite's
-synchronous durability setting is unchanged. Disabling periodic maintenance retains automatic WAL
-checkpointing on capture connections.
+to that worker instead of triggering them on capture commits. With `runtime_limits.cpu_budget_percent=0`,
+passive checkpoints run about once a second between retention/capacity checks. With a nonzero CPU budget,
+the worker polls every 20 ms and requests a passive checkpoint after 1 MiB of WAL growth or 50 ms since
+the previous checkpoint, including while a cleanup pass is yielding between bounded operations.
+`check_interval_secs` still controls cleanup. A capacity pass attempts WAL truncation only at its boundary,
+after the live-page target is reached or no eligible rows remain. SQLite's synchronous durability setting
+is unchanged. Disabling periodic maintenance retains automatic WAL checkpointing on capture connections.
 
 With `runtime_limits.cpu_budget_percent` enabled, primary and GenAI cleanup yield between bounded
 operations and continue on later worker ticks. They share CPU admission with capture delivery;
@@ -134,6 +143,9 @@ Every pass follows the same lifecycle:
 2. If age deletion changed the database, require a successful WAL checkpoint before continuing.
 3. Trigger capacity pruning only when physical allocation (database, WAL, and SHM) exceeds the limit.
 4. Delete the oldest eligible records and checkpoint between rounds until logical usage reaches 90% of the limit.
+
+The 90% target counts live pages only, so WAL and SHM are not included; physical usage can exceed
+`max_db_size_mb` by roughly their size until the boundary checkpoint truncates the WAL.
 
 The combined-budget ranking also includes WAL and SHM. A WAL-heavy database can therefore rank first
 for one pass; its maintenance checkpoints before pruning, and subsequent passes rebalance using the
@@ -196,6 +208,72 @@ Removing the directory also removes the Dashboard token, so a new one is generat
 start. To keep the history instead, copy the directory somewhere safe and browse it later with
 `agentsight serve --db /path/to/genai_events.db`.
 
+## Resource anomalies
+
+On Linux and macOS, enable `features.resource_sampling` and `features.sqlite_storage.enabled` in the
+[configuration](configuration.md) and restart trace. Linux uses the usual eBPF privileges. macOS samples accessible processes using native resource counters.
+Sampling defaults to off. Verify that Agent auto-discovery covers the writer. For Antigravity CLI,
+add `{"rule":["agy"],"agent_name":"Antigravity"}` or `{"rule":["*/agy"],"agent_name":"Antigravity"}`
+to your existing `cmdline.allow` according to the first argument. Keep the other rules. Check the
+actual service process separately for desktop deployments. Disable sampling and restart to stop.
+
+The detector reads each process every second. After the initial discovery point, ordinary CPU, RSS and write rates are stored as sample means for each UTC minute. `sample_count` and `window_start_ms` identify each summary in the trend API; missing write counters leave its rate null. A transition or manual capture commits the preceding 30 seconds and the event immediately, then retains individual points for 30 seconds. Overlapping windows share points. A sampling gap, exit or clean shutdown seals partial minutes. A forced stop can lose the in-memory lead-in and incomplete minute. Existing history remains readable.
+
+On macOS, a 15-second file capture inspects writable regular-file descriptors for the selected process. During capture, AgentSight checks for newly opened descriptors every few milliseconds and backs off when inspecting a busy descriptor table takes longer. This polling ends with the capture. The Dashboard lists candidate paths and observed modification-time changes. Other writers may change the same file, and a file opened and closed between snapshots may be missed. Linux uses VFS probes for per-file successful write counts and bytes.
+
+`GET /api/metrics/resource-anomalies` returns `observations` newest first, including background
+activity after the last model call. Optional filters are inclusive Unix nanoseconds `start_ns` and
+`end_ns` (default last 24 hours), positive `pid`, exact `agent_name` and `limit` (1–500, default 100).
+Each observation stores the timestamp, PID, process start ticks, Agent name and an `events` array
+in the GenAI resource history. The same retention policy applies.
+
+The [Resource alerts page](dashboard.md#resource-alerts) reads `GET /api/metrics/resource-trend`
+with the observation's `pid` and `process_start_ticks` and an inclusive `start_ns` to `end_ns`
+range of up to ten minutes. Its `points` contain Unix milliseconds (`time_ms`), `cpu_percent`
+and bytes written per second (`write_bps`). A null rate indicates missing coverage.
+
+| Event | Trigger |
+| --- | --- |
+| `sustained_disk_write` | At least 1 MiB/s averaged over each of three consecutive 10-second windows |
+| `disk_write_budget` | At least 1 GiB within the past hour, evaluated at completed window boundaries |
+| `sustained_cpu` | At least 95% of one CPU core across each of three consecutive 10-second windows |
+
+The sampler records `triggered` once and `recovered` when a completed window falls below the
+threshold. Process exit, lost counter access and sampling gaps can end coverage without recovery.
+Write events include changes in Linux process counters for storage writes (`write_bytes`),
+cancelled writeback, logical bytes and write calls. These may include reaped children. A build
+can legitimately cross a threshold. The counters cannot establish SSD wear.
+
+With `features.auto_file_diagnosis` enabled, when either disk rule triggers, refresh the same query after about 15 seconds. The original
+observation's `file_diagnosis.status` starts as `pending`. On Linux, inspect `file_diagnosis.top_files`
+for up to ten regular files ranked by successful logical write bytes (`written_bytes`).
+Each row identifies a device and inode, the first observed `basename` (up to 95 bytes) and a
+`path_suffix` with up to four parent directories (63 bytes each, within the filesystem).
+Treat the suffix as a hint. Names can be sensitive and share the resource history's retention.
+Compare `empty_starts` with `write_calls`. Frequent writes at offset zero to an empty file
+suggest repeated truncation. Confirm with [check-writes](cli-reference.md#agentsight-check-writes).
+
+For a manual capture, choose a recent process from `GET /api/metrics/resource-targets`.
+Send an authenticated JSON `POST /api/metrics/file-diagnosis` with its `pid` and `process_start_ticks`.
+A 202 response contains a string `request_id`. Match it to a `manual_file_diagnosis` event in the observations.
+A 409 indicates stale samples, a duplicate or a cooldown. Unclaimed requests expire after ten seconds.
+
+Manual requests and opted-in disk alerts load these temporary eBPF probes. They filter by process, aggregate in
+kernel memory and collect no file contents. The 15-second window covers subsequent
+`vfs_write` and, when available, `vfs_writev` calls. Even a `complete` result can be empty
+if writes stopped, came from children or bypassed those hooks (for example, memory mappings).
+`partial` indicates missing vector coverage or recorded drops (`map_drops`). Each window tracks
+up to 256 file identities and 256 concurrent threads. Two jobs may run at once (`busy` for excess).
+Triggers within 60 seconds for the same process report `cooldown` and the earlier `trigger_ns`.
+`unavailable` can indicate missing privileges, unsupported hooks or process exit. Collector
+shutdown can return `cancelled`.
+
+The VFS hooks are system-wide. During diagnosis, other processes that write frequently
+can also use more CPU, even though only the selected process contributes to the file totals.
+AgentSight prefers `fentry`/`fexit` to reduce this cost. If those hooks are unavailable for
+vector writes, it tries `kprobe`/`kretprobe` for vector writes alone. If the scalar hooks
+are unavailable, it tries the same fallback for both paths.
+
 ## HTTP API
 
 The server publishes its own route inventory, so you never have to guess:
@@ -218,12 +296,13 @@ Endpoint groups in 0.11:
 | Service | `GET /health`, `GET /metrics`, `GET /api/docs` | Liveness, Prometheus metrics, route list (`/health` and `/metrics` are loopback-only) |
 | Authentication | `GET /api/auth/status`, `GET /api/auth/verify`, `POST /api/auth/login` | Auth state, capability list, token → cookie exchange |
 | Sessions and traces | `GET /api/sessions`, `GET /api/sessions/{id}/traces`, `GET /api/sessions/{id}/resources`, `GET /api/traces/{id}`, `GET /api/conversations/{id}`, `POST /api/sessions/search` | Session list, per-session conversation summaries (keyed by `conversation_id`) and process resources, per-call detail by response id, semantic search |
-| Metrics | `GET /api/timeseries`, `GET /api/metrics/latency`, `GET /api/agent-names` | Token time series, latency percentiles, Agent filter values |
+| Metrics | `GET /api/timeseries`, `GET /api/metrics/latency`, `GET /api/metrics/cache`, `GET /api/agent-names` | Token time series, latency percentiles, prompt-cache hit rate and low-hit causes (same fields as `agentsight cache --json`), Agent filter values |
 | Interruptions | `GET /api/interruptions`, `/count`, `/stats`, `/session-counts`, `/conversation-counts`, `POST /api/interruptions/{id}/resolve` | Triage and resolution |
 | Agent health | `GET /api/agent-health`, `DELETE /api/agent-health/{pid}`, `POST /api/agent-health/{pid}/restart` | Live Agent state and recovery actions |
 | Tokenless records | `POST /api/tokenless/refresh`, `GET /api/tokenless/records`, `GET /api/tokenless/records/{cache_id}` | Refresh saved statistics, list metadata, and read details; content requires explicit `include_content=true`. All three routes require Dashboard credentials, including on loopback |
 | Token savings | `GET /api/token-savings`, `GET /api/token-savings/session/{id}` | Tokenless savings |
 | ATIF export | `GET /api/export/atif/session/{id}` (also `trace` and `conversation`) | Trajectory export |
+| Workspace snapshots | `GET /api/ws-ckpt/{kind}/{id}/snapshots`, `POST /api/ws-ckpt/diff`, `POST /api/ws-ckpt/restore/{prepare,execute,result}` | Local ws-ckpt queries and explicit guarded file restore; credentials required, including loopback |
 | Trajectories | `GET /api/trajectories`, `/filters`, `/steps`, `/{session_id}` | Collected trajectories. The list accepts optional `label`, `exclude_label`, and `human_backed` filters; `label` is comma-separated effective labels such as `good,bad` |
 | Reuse labels | `POST /api/reuse/triage`, `GET /api/reuse/sessions`, `POST /api/reuse/sessions/{session_id}/label`, `POST /api/reuse/sessions/labels:batch-confirm`, `GET /api/reuse/label-stats`, `POST /api/reuse/judge` | Rule triage and human label decisions. The judge requires `features.reuse_llm_judge=true` and configured LLM credentials; it makes billed model calls |
 | Preferences | `GET /api/preferences`, `/export`, `/turns` | User preference analysis, Markdown export, and source user turns for agent-side reasoning |
@@ -325,6 +404,62 @@ sudo systemctl start agentsight.service
 ```
 
 Stopping the service first ensures the WAL is checkpointed, so the archive is consistent.
+
+## Workspace snapshot API
+
+These Linux-only routes use local ws-ckpt storage and create no additional
+snapshot database. Reading snapshot data and restoring files require Dashboard
+credentials even on loopback.
+
+- `HEAD /api/ws-ckpt/{kind}/{id}/snapshots`: for `session` and `conversation`,
+  the Dashboard can check whether to prompt for a token. Returns an empty
+  `204` for a registered workspace that passes the ws-ckpt compatibility checks,
+  or `404` when unavailable. Normal trajectory
+  access rules apply, including read access on loopback.
+- `GET /api/ws-ckpt/{kind}/{id}/snapshots`: `kind` is `session`, `conversation`,
+  or `trajectory` (collected ATIF). Session queries prefer captured events, then
+  collected ATIF. A confirmed successful ws-ckpt operation selects the workspace;
+  omitted parameters use only an explicitly bound plugin configuration. The
+  response includes `trajectory`, `scope`, `step_snapshots`, `unassigned`,
+  `association` and `completeness`. An unresolved workspace returns `scope: null`.
+  If a compatibility check fails, the response keeps `trajectory`, sets
+  `scope: null` and `restore_enabled: false`, and returns an empty `step_snapshots`.
+  Pass `completeness.next_cursor` as `cursor` to continue; all pages retain the
+  same Step boundaries and `as_of` cutoff. A cursor for a changed snapshot page
+  returns `409` and requires a reload. An unsupported `kind` or malformed
+  `cursor` returns `400`. A missing trajectory returns `404`.
+  Snapshots before the first Step or at/after the cutoff appear only in
+  `unassigned` diagnostics, never as a Step action.
+- `POST /api/ws-ckpt/diff`: body `{"workspace":"<WS_ID>","snapshot_id":"<FULL_ID>"}`.
+  Returns existing file-level `changes`, authoritative `scope`, the snapshot ID
+  and comparison time. For read-only requests, Sight checks the full ID in the
+  snapshot list before running the CLI diff. When rollback is enabled, Sight
+  uses the guarded CLI preview and includes its `generation` and `diff_digest`
+  in `restore_preview`. No line-by-line contents are returned.
+- `POST /api/ws-ckpt/restore/prepare`: body contains the same `target`,
+  `writers_stopped: true` and `expected_preview` copied from `restore_preview`.
+  The operator must ensure there are no concurrent writes during rollback.
+  Sight obtains a fresh guarded preview of the same target and compares its
+  generation and diff digest with the values from the displayed preview. Both
+  must match before it returns a sealed `confirmation_token` and operation ID.
+  A mismatch returns `409` and requires a fresh preview.
+- `POST /api/ws-ckpt/restore/execute`: body `{"confirmation_token":"<TOKEN>"}`.
+  The daemon locks the workspace, verifies the exact target, generation, and diff,
+  then applies the rollback without creating a protection snapshot. Returns
+  `status: "succeeded"` or `"unknown"`. A refusal with `effect: "known_no_effect"`
+  lets the operator refresh and prepare a new confirmation if they choose to retry.
+  Keep the original token and query the result endpoint when the outcome is
+  uncertain, including when the CLI times out before returning a complete result.
+- `POST /api/ws-ckpt/restore/result`: accepts the same token and returns durable
+  `evidence` recorded by the daemon. This lookup remains available when the
+  snapshot compatibility checks fail. Missing evidence does not establish
+  that restore had no effect.
+
+Snapshots use `[Agent Step start, next Agent Step start)`, with the last interval
+ending at `as_of`. Association does not prove who created the snapshot; automatic
+hooks, independent CLI and other sessions' snapshots in that workspace are also
+included. Configure restore separately as described in
+[configuration](configuration.md#workspace-snapshot-backend-linux).
 
 ## Related pages
 

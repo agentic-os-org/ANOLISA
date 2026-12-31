@@ -1,7 +1,7 @@
 use regex::Regex;
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, LazyLock};
 use tokenless_ccr::{RecoveryMethod, StashStore, StashWrite, truncation_suffix_for};
 
@@ -26,11 +26,8 @@ pub struct SchemaCompressor {
     drop_titles: bool,
     drop_markdown: bool,
     max_depth: usize,
-    /// Optional reversible stash. When present, truncated descriptions are
-    /// stashed (verbatim original, including markdown) and a
-    /// recovery instruction is appended so the LLM can retrieve the
-    /// full original. When `None`, truncation is lossy — the pre-stash
-    /// behavior.
+    /// Optional store for the verbatim originals of over-limit descriptions
+    /// when a recovery instruction fits within the limit.
     stash_store: Option<Arc<dyn StashStore>>,
     /// Unique stash rows created this session, plus refreshes of keys this
     /// session did not create. CLI `compress-schema --batch` calls
@@ -46,6 +43,9 @@ pub struct SchemaCompressor {
     /// CLI `--batch` can roll back every discarded item. In-session refreshes
     /// update the generation only when the store reports an unbroken chain.
     stash_keys_created: RefCell<HashMap<String, u64>>,
+    // Candidate recovery references include refreshes even when another writer
+    // owns the stored row. Ownership alone cannot describe emitted artifacts.
+    stash_keys_referenced: RefCell<BTreeSet<String>>,
 }
 
 impl Default for SchemaCompressor {
@@ -70,6 +70,7 @@ impl Default for SchemaCompressor {
             stash_writes: Cell::new(0),
             stash_errors: Cell::new(0),
             stash_keys_created: RefCell::new(HashMap::new()),
+            stash_keys_referenced: RefCell::new(BTreeSet::new()),
         }
     }
 }
@@ -80,10 +81,8 @@ impl SchemaCompressor {
         Self::default()
     }
 
-    /// Attach a reversible stash store. When set, truncated descriptions
-    /// carry an entry-point-specific recovery instruction and the verbatim original is
-    /// stashed for retrieval; when unset (the default), truncation stays
-    /// lossy.
+    /// Attach a store to enable reversible truncation when recovery is
+    /// available, the suffix fits with room for text, and the write succeeds.
     pub fn with_stash_store(mut self, store: Arc<dyn StashStore>) -> Self {
         self.stash_store = Some(store);
         self
@@ -145,10 +144,25 @@ impl SchemaCompressor {
     }
 
     /// Keys of stash rows created this session, pending commit or rollback.
-    /// Each corresponds to a marker embedded in the compressed output, so on
-    /// an applied result these are exactly the emitted keys.
+    /// This ownership list excludes refreshed rows created by other sessions.
+    /// Use [`Self::referenced_stash_keys`] for output attribution instead.
     pub fn stash_keys(&self) -> Vec<String> {
         self.stash_keys_created.borrow().keys().cloned().collect()
+    }
+
+    /// Distinct recovery keys in sorted order for this session's compressed
+    /// candidates, including existing rows refreshed without rollback ownership.
+    ///
+    /// Take this snapshot before finalizing the acceptance or rollback decision:
+    /// [`Self::rollback_stash_writes`] and [`Self::clear_stash_session`] both clear
+    /// the references. The returned vector is independent of subsequent clearing.
+    /// Attribute the saved snapshot only if the candidate output is accepted.
+    pub fn referenced_stash_keys(&self) -> Vec<String> {
+        self.stash_keys_referenced
+            .borrow()
+            .iter()
+            .cloned()
+            .collect()
     }
 
     /// Delete stash entries created during this compressor session.
@@ -170,6 +184,7 @@ impl SchemaCompressor {
         let Some(store) = self.stash_store.as_ref() else {
             return 0;
         };
+        self.stash_keys_referenced.borrow_mut().clear();
         let writes = std::mem::take(&mut *self.stash_keys_created.borrow_mut());
         let mut removed = 0usize;
         for (key, generation) in &writes {
@@ -200,11 +215,15 @@ impl SchemaCompressor {
     /// touch the store.
     pub fn clear_stash_session(&self) {
         self.stash_keys_created.borrow_mut().clear();
+        self.stash_keys_referenced.borrow_mut().clear();
         self.stash_writes.set(0);
         self.stash_errors.set(0);
     }
 
     fn record_stash_success(&self, write: &StashWrite) {
+        self.stash_keys_referenced
+            .borrow_mut()
+            .insert(write.key.clone());
         let mut pending = self.stash_keys_created.borrow_mut();
         if write.created {
             self.stash_writes.set(self.stash_writes.get() + 1);
@@ -437,13 +456,13 @@ impl SchemaCompressor {
         }
     }
 
-    /// Intelligently truncate a description string. When a stash store is
-    /// attached, the verbatim original `desc` (including markdown, before
-    /// stripping) is stashed and a recovery instruction is appended so
-    /// the LLM can retrieve the full original; the stash suffix length is
-    /// reserved from `max_len` so the result still honors the limit. On stash
-    /// failure the suffix is dropped (lossy truncation, the pre-stash
-    /// behavior).
+    /// Normalize a description and truncate it only if it exceeds `max_len`
+    /// characters. Descriptions within the limit bypass Stash.
+    ///
+    /// When recovery is available and the suffix fits with room for text,
+    /// an attached store can save the verbatim original, including markdown.
+    /// A successful write reserves space for the recovery suffix within
+    /// `max_len`. Otherwise the full limit is used for lossy truncation.
     pub fn truncate_description(&self, desc: &str, max_len: usize) -> String {
         // Trim whitespace
         let mut text = desc.trim().to_string();
@@ -456,46 +475,36 @@ impl SchemaCompressor {
         text = WHITESPACE_RE.replace_all(&text, " ").to_string();
         text = text.trim().to_string();
 
-        // When stash is attached, reserve room for the retrievable suffix so
-        // the final string still fits `max_len`. Fit is checked before any
-        // stash call so a too-small `max_len` cannot orphan a stash entry
-        // whose marker never reaches the LLM.
-        let suffix_len = truncation_suffix_for("000000000000000000000000", &self.recovery)
-            .chars()
-            .count();
-        let stash_active =
-            self.stash_store.is_some() && self.recovery.is_available() && max_len > suffix_len;
-        let effective_max = if stash_active {
-            max_len - suffix_len
-        } else {
-            max_len
-        };
-
-        // If already within limit, return as-is (use char count, not byte length).
-        // No truncation → nothing stashed (markdown stripping's loss is
-        // pre-existing behavior, out of scope for the reversible-truncation path).
-        if text.chars().count() <= effective_max {
+        if text.chars().count() <= max_len {
             return text;
         }
 
-        // Truncation will happen. Stash the ORIGINAL desc (verbatim, with
-        // markdown) so retrieval yields the unredacted original verbatim.
-        let stash_key = if stash_active {
-            match self.stash_store.as_ref() {
-                Some(store) => match store.stash(desc) {
-                    Ok(write) => {
-                        self.record_stash_success(&write);
-                        Some(write.key)
-                    }
-                    Err(_) => {
-                        self.record_stash_error();
-                        None
-                    }
-                },
-                None => None,
+        let suffix_len = truncation_suffix_for("000000000000000000000000", &self.recovery)
+            .chars()
+            .count();
+        // Check the suffix fits before writing so every successful write can
+        // be referenced in the result. Save the original for verbatim recovery.
+        let stash_key = if let Some(store) = self.stash_store.as_ref()
+            && self.recovery.is_available()
+            && max_len > suffix_len
+        {
+            match store.stash(desc) {
+                Ok(write) => {
+                    self.record_stash_success(&write);
+                    Some(write.key)
+                }
+                Err(_) => {
+                    self.record_stash_error();
+                    None
+                }
             }
         } else {
             None
+        };
+        let effective_max = if stash_key.is_some() {
+            max_len - suffix_len
+        } else {
+            max_len
         };
 
         // Try to find a sentence boundary in the range [effective_max*0.5,
@@ -504,7 +513,7 @@ impl SchemaCompressor {
         // correct byte offsets even for multi-byte text (CJK, emoji, etc.).
         let min_target = (effective_max as f64 * 0.5) as usize;
         let min_pos = char_index(&text, min_target);
-        let max_pos = char_index(&text, effective_max.min(text.chars().count()));
+        let max_pos = char_index(&text, effective_max);
         let search_range = &text[min_pos..max_pos];
 
         // Look for sentence endings: . 。 ！ ？
@@ -518,13 +527,7 @@ impl SchemaCompressor {
             }
         }
 
-        let truncated = if let Some(pos) = best_pos {
-            text[..pos].trim().to_string()
-        } else {
-            // No sentence boundary found, hard truncate at effective_max.
-            let truncate_pos = char_index(&text, effective_max);
-            text[..truncate_pos].trim().to_string()
-        };
+        let truncated = text[..best_pos.unwrap_or(max_pos)].trim();
 
         match stash_key {
             Some(key) => format!(
@@ -532,13 +535,10 @@ impl SchemaCompressor {
                 truncated,
                 truncation_suffix_for(&key, &self.recovery)
             ),
-            None => truncated,
+            None => truncated.to_string(),
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    include!("tests/schema_compressor_tests.rs");
-}
+mod tests;

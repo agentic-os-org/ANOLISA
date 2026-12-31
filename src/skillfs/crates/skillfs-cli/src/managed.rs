@@ -30,7 +30,40 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use skillfs_core::startup_io::write_pid;
 use tracing::{info, warn};
+
+mod backing;
+pub(super) mod live;
+mod options;
+pub(super) use backing::setup as setup_backing;
+
+const FSNAME_ENV: &str = "SKILLFS_MANAGED_FSNAME";
+
+/// Mount source passed to the foreground worker by its managed supervisor.
+pub(super) fn worker_fsname() -> Option<String> {
+    std::env::var(FSNAME_ENV)
+        .ok()
+        .filter(|name| !name.is_empty())
+}
+
+/// Give a busy backing bind time to drain. The next stop can recover the
+/// recorded resources if a holder outlasts the worker.
+pub(super) async fn release_worker_backing(
+    root: Option<&skillfs_fuse::security::LedgerBackingRoot>,
+) {
+    let Some(root) = root.filter(|_| worker_fsname().is_some()) else {
+        return;
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while let Err(error) = root.try_cleanup() {
+        if error.raw_os_error() != Some(libc::EBUSY) || Instant::now() >= deadline {
+            warn!(%error, path = %root.path().display(), "backing cleanup deferred to stop");
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
 
 /// Schema version for the on-disk managed state file.
 pub const STATE_SCHEMA_VERSION: u32 = 1;
@@ -79,6 +112,9 @@ pub enum DesiredState {
 pub struct ManagedMountConfig {
     /// Canonical roots, deduplicated in precedence order.
     pub sources: Vec<PathBuf>,
+    /// Canonical paths and IDs are frozen for worker restarts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) packages: Vec<super::mount_file::PackageConfig>,
     /// Effective permission for users other than the mounter.
     pub allow_other: bool,
     /// Effective read-only setting, including the multi-source requirement.
@@ -95,9 +131,35 @@ pub struct ManagedState {
     /// Config-mode identity; absent for legacy positional managed mounts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mount_config: Option<ManagedMountConfig>,
+    /// Kernel mount source identifying this instance across worker restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fsname: Option<String>,
     pub worker_program: String,
+    /// Executable identity captured before launching the supervisor and worker.
+    /// Absent in legacy state, which verifies the current `worker_program` file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_identity: Option<ExecutableIdentity>,
     pub worker_args: Vec<String>,
     pub desired_state: DesiredState,
+}
+
+/// Filesystem identity of an executable, stable across links and unlinking.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExecutableIdentity {
+    device: u64,
+    inode: u64,
+}
+
+impl ExecutableIdentity {
+    fn read(path: impl AsRef<Path>) -> std::io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+
+        let metadata = std::fs::metadata(path)?;
+        Ok(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
 }
 
 /// Sequence that makes every staging path unique inside this process.
@@ -127,6 +189,7 @@ fn create_staging_file(
     path: &Path,
     counter: &AtomicU64,
 ) -> std::io::Result<(PathBuf, std::fs::File)> {
+    use std::os::unix::fs::OpenOptionsExt;
     let dir = path.parent().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::Unsupported,
@@ -149,6 +212,8 @@ fn create_staging_file(
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
+            // FUSE workers clear their umask; managed records belong to the mounting user.
+            .mode(0o600)
             .open(&candidate)
         {
             Ok(file) => return Ok((candidate, file)),
@@ -198,6 +263,13 @@ fn write_staged(path: &Path, raw: &str, counter: &AtomicU64) -> Result<(), Box<d
     result.map_err(Into::into)
 }
 
+/// Only the supervisor's frozen mount file can carry package identity aliases.
+pub(super) fn is_worker_config(path: &Path, mountpoint: &Path) -> bool {
+    let id = instance_id_for(mountpoint);
+    std::env::var(live::INSTANCE_ENV).as_deref() == Ok(id.as_str())
+        && ManagedPaths::new(&id).mount_config == path
+}
+
 fn save_mount_config(
     config: &ManagedMountConfig,
     mountpoint: &Path,
@@ -205,6 +277,7 @@ fn save_mount_config(
 ) -> Result<(), Box<dyn Error>> {
     let file = super::mount_file::MountFile {
         mountpoint: mountpoint.to_path_buf(),
+        packages: config.packages.clone(),
         sources: config.sources.clone(),
     };
     write_staged(path, &toml::to_string(&file)?, &STATE_STAGING_SEQUENCE)
@@ -221,9 +294,56 @@ pub struct ManagedPaths {
     pub mount_config: PathBuf,
 }
 
+struct ManagedClaim(std::fs::File);
+
+impl Drop for ManagedClaim {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+
+        // A child may still hold a reference to this open file description.
+        // Release the lock now instead of waiting for its last reference.
+        // SAFETY: This guard still owns the descriptor and flock retains no pointer.
+        if unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) } != 0 {
+            let error = std::io::Error::last_os_error();
+            warn!(%error, "could not unlock managed instance claim");
+        }
+    }
+}
+
 impl ManagedPaths {
+    // Every client opens the same inode. Leave the empty lock file in place
+    // so concurrent callers cannot acquire locks on two generations of it.
+    fn claim(&self) -> Result<ManagedClaim, Box<dyn Error>> {
+        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+        let path = self.state.with_extension("lock");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)?;
+        // SAFETY: flock operates on this open descriptor and retains no pointer.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(format!(
+                "could not claim managed instance '{}': {err}",
+                path.display()
+            )
+            .into());
+        }
+        Ok(ManagedClaim(file))
+    }
+
+    fn listing(&self) -> PathBuf {
+        self.state.with_extension("runtime.json")
+    }
+
     fn new(instance_id: &str) -> Self {
-        let dir = runtime_dir();
+        Self::in_directory(&runtime_dir(), instance_id)
+    }
+
+    fn in_directory(dir: &Path, instance_id: &str) -> Self {
         ManagedPaths {
             state: dir.join(format!("{instance_id}.state.json")),
             supervisor_pid: dir.join(format!("{instance_id}.supervisor.pid")),
@@ -407,7 +527,7 @@ pub fn build_worker_args(raw_args: &[String]) -> Vec<String> {
 /// Replay the frozen mount file and effective options, preserving other args.
 fn build_config_worker_args(
     raw_args: &[String],
-    config: &ManagedMountConfig,
+    config: Option<&ManagedMountConfig>,
     path: &Path,
 ) -> Result<Vec<String>, Box<dyn Error>> {
     let path = path
@@ -426,6 +546,7 @@ fn build_config_worker_args(
     } else {
         out[config_index] = format!("--config={path}");
     }
+    let Some(config) = config else { return Ok(out) };
     for (enabled, flag) in [
         (config.allow_other, "--allow-other"),
         (config.read_only, "--read-only"),
@@ -452,35 +573,19 @@ fn pid_alive(pid: i32) -> bool {
 /// A managed pid file can outlive its process: once the kernel recycles the
 /// pid for an unrelated same-uid process, a liveness-only check would make
 /// `skillfs stop` / `--managed` SIGTERM/SIGKILL that process (issue #5065).
-/// `/proc/<pid>/exe` is compared against the recorded program by basename,
-/// tolerating the `" (deleted)"` suffix a replaced binary carries and the
-/// merged-/usr prefix. Unresolvable identity (process gone, permission,
-/// non-Linux) returns `false` so the caller spares the pid and falls back
-/// to unmount-only reclaim — failing spare, never failing kill.
+/// Following `/proc/<pid>/exe` identifies the running executable even after
+/// unlinking. Comparing device/inode also accepts hard links and merged-/usr
+/// aliases without trusting a shared basename. Unresolvable identity returns
+/// `false` so the caller spares the pid and falls back to unmount-only reclaim.
 fn pid_matches_program(pid: i32, recorded_program: &str) -> bool {
-    let exe = match std::fs::read_link(format!("/proc/{pid}/exe")) {
-        Ok(exe) => exe,
-        Err(_) => return false,
-    };
-    let exe = exe.to_string_lossy();
-    let exe = exe.strip_suffix(" (deleted)").unwrap_or(&exe);
-    let recorded = Path::new(recorded_program)
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| recorded_program.to_string());
-    Path::new(exe)
-        .file_name()
-        .map(|n| n.to_string_lossy() == recorded)
-        .unwrap_or(false)
+    ExecutableIdentity::read(recorded_program)
+        .is_ok_and(|expected| pid_matches_identity(pid, expected))
 }
 
-/// Load `worker_program` from the instance state, or `None` when the state
-/// cannot be read. `None` disables direct signaling: without a recorded
-/// program there is no way to distinguish a recycled pid from a real one.
-fn recorded_worker_program(paths: &ManagedPaths) -> Option<String> {
-    ManagedState::load(&paths.state)
-        .ok()
-        .map(|state| state.worker_program)
+fn pid_matches_identity(pid: i32, expected: ExecutableIdentity) -> bool {
+    pid > 0
+        && ExecutableIdentity::read(format!("/proc/{pid}/exe"))
+            .is_ok_and(|actual| actual == expected)
 }
 
 /// Live AND identity-verified. A pid whose exe cannot be matched to the
@@ -488,16 +593,18 @@ fn recorded_worker_program(paths: &ManagedPaths) -> Option<String> {
 /// and its identity verification is retried on each wait tick so a slow
 /// start (exe link not yet readable) is not permanently mistaken for a
 /// mismatch.
-fn process_live(_paths: &ManagedPaths, pid: i32, worker_program: Option<&str>) -> bool {
-    pid_alive(pid) && matches_program(pid, worker_program)
+fn process_live(pid: i32, state: Option<&ManagedState>) -> bool {
+    pid_alive(pid) && matches_program(pid, state)
 }
 
-fn matches_program(pid: i32, worker_program: Option<&str>) -> bool {
-    match worker_program {
-        Some(program) => pid_matches_program(pid, program),
+fn matches_program(pid: i32, state: Option<&ManagedState>) -> bool {
+    match state {
+        Some(state) => match state.worker_identity {
+            Some(identity) => pid_matches_identity(pid, identity),
+            None => pid_matches_program(pid, &state.worker_program),
+        },
         // No readable state: the recorded program is unknown, so no pid can
-        // be verified. Direct signaling is disabled, but the pid still counts
-        // as alive for the wait/timeout logic.
+        // be verified. Direct signaling and process waiting are disabled.
         None => false,
     }
 }
@@ -514,11 +621,6 @@ fn read_pid(path: &Path) -> Option<i32> {
     std::fs::read_to_string(path)
         .ok()
         .and_then(|s| s.trim().parse::<i32>().ok())
-}
-
-fn write_pid(path: &Path, pid: u32) -> Result<(), Box<dyn Error>> {
-    std::fs::write(path, format!("{pid}\n"))?;
-    Ok(())
 }
 
 /// Observed state of a managed mountpoint.
@@ -568,49 +670,77 @@ fn is_mount_ready(mountpoint: &Path) -> bool {
     classify_mount(mountpoint) == MountState::Ready
 }
 
-/// Attempt a single unmount pass: `fusermount3 -u`, then `umount` as a
-/// fallback. Returns `true` if the mountpoint is gone afterward.
-///
-/// The mountpoint is passed as the raw OS string, matching the byte-exact
-/// `is_mounted` probe: `to_string_lossy()` would turn an invalid-byte
-/// mountpoint into a different (nonexistent) path, so fusermount3 would
-/// fail and only the `umount` fallback would address the real mount.
-fn unmount_once(mountpoint: &Path) -> bool {
-    let _ = std::process::Command::new("fusermount3")
-        .arg("-u")
-        .arg(mountpoint.as_os_str())
-        .output();
-    if !is_mounted(mountpoint) {
-        return true;
-    }
-    let _ = std::process::Command::new("umount")
-        .arg(mountpoint.as_os_str())
-        .output();
-    !is_mounted(mountpoint)
+// A legacy worker's executable identity cannot identify an unnamed FUSE mount.
+fn owned_mount_present(
+    mountpoint: &Path,
+    state: Option<&ManagedState>,
+) -> Result<bool, Box<dyn Error>> {
+    let state = state.filter(|s| {
+        Path::new(&s.mountpoint) == mountpoint && s.instance_id == instance_id_for(mountpoint)
+    });
+    owned_mount_in(
+        &std::fs::read("/proc/mounts")?,
+        mountpoint,
+        state.and_then(|s| s.fsname.as_deref()),
+    )
 }
 
-/// Unmount a (possibly stale/dead) FUSE endpoint, retrying within a bounded
-/// window. Succeeds immediately if nothing is mounted. Errors only if the
-/// endpoint is still present after both `fusermount3 -u` and `umount` over the
-/// retry window.
-fn clear_mount(mountpoint: &Path) -> Result<(), Box<dyn Error>> {
+fn owned_mount_in(
+    mounts: &[u8],
+    mountpoint: &Path,
+    fsname: Option<&str>,
+) -> Result<bool, Box<dyn Error>> {
+    let mut mounts =
+        skillfs_fuse::proc_mounts::sources_at(mounts, mountpoint.as_os_str().as_encoded_bytes());
+    let Some((source, ty)) = mounts.next() else {
+        return Ok(false);
+    };
+    // A path-based unmount cannot choose a particular layer of a stack.
+    if mounts.next().is_none()
+        && ty == b"fuse"
+        && fsname.is_some_and(|name| source == name.as_bytes())
+    {
+        return Ok(true);
+    }
+    Err(format!(
+        "cannot establish ownership of the filesystem at '{}'; verify the mount in its namespace before retiring it manually",
+        mountpoint.display()
+    )
+    .into())
+}
+
+/// Authorize signal-triggered unmount against this worker's kernel source.
+pub(super) fn worker_may_unmount(mountpoint: &Path) -> bool {
+    let Some(name) = worker_fsname() else {
+        return true;
+    };
+    let normalized = normalize_mountpoint(mountpoint);
+    std::fs::read("/proc/mounts")
+        .is_ok_and(|table| owned_mount_in(&table, &normalized, Some(&name)).unwrap_or(false))
+}
+
+fn unmount_once(mountpoint: &Path, state: Option<&ManagedState>) -> Result<bool, Box<dyn Error>> {
+    for (program, args) in [("fusermount3", &["-u"][..]), ("umount", &[][..])] {
+        if !owned_mount_present(mountpoint, state)? {
+            return Ok(true);
+        }
+        let _ = std::process::Command::new(program)
+            .args(args)
+            .arg(mountpoint)
+            .output();
+    }
+    Ok(!owned_mount_present(mountpoint, state)?)
+}
+
+fn clear_mount(mountpoint: &Path, state: Option<&ManagedState>) -> Result<(), Box<dyn Error>> {
     let deadline = Instant::now() + Duration::from_millis(UNMOUNT_TIMEOUT_MS);
-    loop {
-        if !is_mounted(mountpoint) {
-            return Ok(());
-        }
-        if unmount_once(mountpoint) {
-            return Ok(());
-        }
+    while !unmount_once(mountpoint, state)? {
         if Instant::now() >= deadline {
-            return Err(format!(
-                "failed to unmount '{}' via fusermount3 and umount",
-                mountpoint.display()
-            )
-            .into());
+            return Err(format!("failed to unmount '{}'", mountpoint.display()).into());
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -639,20 +769,25 @@ pub fn run_client(
     source: &Path,
     mountpoint: &Path,
     mount_config: Option<ManagedMountConfig>,
+    security_path: Option<&Path>,
 ) -> Result<(), Box<dyn Error>> {
     // Fast, client-side validation so operators get an immediate error
     // instead of a readiness timeout when the source is wrong. Deeper
     // validation still happens in the worker.
-    if !source.exists() {
+    let stale_in_place = source == mountpoint
+        && source
+            .metadata()
+            .is_err_and(|e| e.raw_os_error() == Some(libc::ENOTCONN));
+    if !stale_in_place && !source.exists() {
         return Err(format!("Source directory does not exist: {}", source.display()).into());
     }
-    if !source.is_dir() {
+    if !stale_in_place && !source.is_dir() {
         return Err(format!("Source is not a directory: {}", source.display()).into());
     }
 
     // Create the mountpoint up front (mirrors the compat-mode mount UX) so it
     // can be canonicalized into a stable instance id.
-    if !mountpoint.exists() {
+    if mountpoint.try_exists().is_ok_and(|exists| !exists) {
         std::fs::create_dir_all(mountpoint).map_err(|e| {
             format!(
                 "failed to create mount point '{}': {e}",
@@ -663,19 +798,36 @@ pub fn run_client(
 
     let normalized = normalize_mountpoint(mountpoint);
     let source_norm = normalize_mountpoint(source);
+    super::validate_source_location(&source_norm, &normalized)?;
     let instance_id = instance_id_for(&normalized);
     let paths = ManagedPaths::new(&instance_id);
 
     // Create/validate the private runtime dir before reading or writing any
     // pid/state files it holds.
     secure_runtime_dir()?;
+    let _claim = paths.claim()?;
+    let security = security_path
+        .map(skillfs_core::startup_io::read_config)
+        .transpose()?;
+    let worker_args = if mount_config.is_some() || security.is_some() {
+        build_config_worker_args(raw_args, mount_config.as_ref(), &paths.mount_config)?
+    } else {
+        build_worker_args(raw_args)
+    };
 
     // A live supervisor PID owns this instance, even if the mount is
     // momentarily down during remount/backoff recovery. Never spawn a second
     // supervisor for the same instance: it would overwrite state and race the
     // incumbent over the mountpoint.
-    if let Some(pid) = read_pid(&paths.supervisor_pid) {
-        if pid_alive(pid) {
+    if let Some(pid) = read_pid(&paths.supervisor_pid)
+        .filter(|pid| Path::new(&format!("/proc/{pid}/exe")).exists())
+    {
+        let cwd = match std::fs::read_link(format!("/proc/{pid}/cwd")) {
+            Ok(cwd) => Some(cwd),
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => None,
+            Err(e) => return Err(format!("cannot read managed supervisor {pid} cwd: {e}").into()),
+        };
+        if let Some(cwd) = cwd {
             // The instance id is derived from the mountpoint, so a second
             // `--managed` request for the same mountpoint but a different
             // source resolves to this instance. Reporting it as "already
@@ -694,7 +846,21 @@ pub fn run_client(
                     normalized.display()
                 )
             })?;
-            if !active_instance_matches(&active, &source_norm, &normalized, mount_config.as_ref()) {
+            if active.desired_state != DesiredState::Mounted
+                || !active_instance_matches(
+                    &active,
+                    &source_norm,
+                    &normalized,
+                    mount_config.as_ref(),
+                )
+                || !options::matches(
+                    &active,
+                    &cwd,
+                    &worker_args,
+                    security.as_deref(),
+                    &paths.mount_config,
+                )?
+            {
                 return Err(format!(
                     "managed mount '{}' is already active from source '{}' (requested '{}'); \
                      source order, input mode, or effective options may differ; \
@@ -706,7 +872,7 @@ pub fn run_client(
                 )
                 .into());
             }
-            if is_mount_ready(&normalized) {
+            if owned_mount_present(&normalized, Some(&active))? && is_mount_ready(&normalized) {
                 info!(
                     mountpoint = %normalized.display(),
                     supervisor_pid = pid,
@@ -725,7 +891,7 @@ pub fn run_client(
                 if !pid_alive(pid) {
                     break; // incumbent died; fall through to (re)start below
                 }
-                if is_mount_ready(&normalized) {
+                if owned_mount_present(&normalized, Some(&active))? && is_mount_ready(&normalized) {
                     println!(
                         "skillfs: managed mount ready at {} (stop with: skillfs stop {})",
                         normalized.display(),
@@ -755,8 +921,8 @@ pub fn run_client(
     // recycled pid is not an orphan worker.
     if let Some(pid) = read_pid(&paths.worker_pid) {
         if pid_alive(pid)
-            && recorded_worker_program(&paths)
-                .is_some_and(|program| pid_matches_program(pid, &program))
+            && ManagedState::load(&paths.state)
+                .is_ok_and(|state| matches_program(pid, Some(&state)))
         {
             warn!(
                 worker_pid = pid,
@@ -769,25 +935,28 @@ pub fn run_client(
 
     let worker_program = std::env::current_exe()
         .map_err(|e| format!("failed to resolve current executable: {e}"))?;
-    let worker_args = match &mount_config {
-        Some(config) => build_config_worker_args(raw_args, config, &paths.mount_config)?,
-        None => build_worker_args(raw_args),
-    };
-
-    if let Some(config) = &mount_config {
-        save_mount_config(config, &normalized, &paths.mount_config)?;
-    }
-
+    let worker_identity = ExecutableIdentity::read("/proc/self/exe")
+        .map_err(|e| format!("failed to identify current executable: {e}"))?;
     let state = ManagedState {
         schema_version: STATE_SCHEMA_VERSION,
         instance_id: instance_id.clone(),
         mountpoint: normalized.to_string_lossy().to_string(),
         source: source_norm.to_string_lossy().to_string(),
         mount_config,
+        fsname: Some(format!(
+            "skillfs-{}",
+            std::fs::read_to_string("/proc/sys/kernel/random/uuid")?.trim()
+        )),
         worker_program: worker_program.to_string_lossy().to_string(),
+        worker_identity: Some(worker_identity),
         worker_args,
         desired_state: DesiredState::Mounted,
     };
+    if let Some(config) = &state.mount_config {
+        save_mount_config(config, &normalized, &paths.mount_config)?;
+    } else if let Some(raw) = security {
+        write_staged(&paths.mount_config, &raw, &STATE_STAGING_SEQUENCE)?;
+    }
     if let Err(error) = state.save(&paths.state) {
         let _ = std::fs::remove_file(&paths.mount_config);
         return Err(error);
@@ -802,18 +971,29 @@ pub fn run_client(
     // Wait for readiness.
     let deadline = Instant::now() + Duration::from_millis(READY_TIMEOUT_MS);
     loop {
-        if is_mount_ready(&normalized) {
-            info!(
-                mountpoint = %normalized.display(),
-                instance = %instance_id,
-                "managed mount ready"
-            );
-            println!(
-                "skillfs: managed mount ready at {} (stop with: skillfs stop {})",
-                normalized.display(),
-                normalized.display()
-            );
-            return Ok(());
+        match owned_mount_present(&normalized, Some(&state)) {
+            Err(error) => {
+                // The supervisor also verifies the endpoint before spawning a
+                // replacement. Clear its desired state without touching the occupant.
+                let mut stopped = state;
+                stopped.desired_state = DesiredState::Stopped;
+                stopped.save(&paths.state)?;
+                return Err(error);
+            }
+            Ok(true) if is_mount_ready(&normalized) => {
+                info!(
+                    mountpoint = %normalized.display(),
+                    instance = %instance_id,
+                    "managed mount ready"
+                );
+                println!(
+                    "skillfs: managed mount ready at {} (stop with: skillfs stop {})",
+                    normalized.display(),
+                    normalized.display()
+                );
+                return Ok(());
+            }
+            Ok(_) => {}
         }
         // If the supervisor died before the mount came up, surface the
         // worker log so the failure is diagnosable.
@@ -952,6 +1132,16 @@ pub fn run_supervisor(instance_id: &str) -> Result<(), Box<dyn Error>> {
             break;
         }
 
+        // Only start a replacement on a free endpoint. The previous worker's
+        // stale mount is removed below before the next iteration.
+        if owned_mount_present(&mountpoint, Some(&state))? {
+            return Err(format!(
+                "managed mountpoint '{}' is still occupied",
+                mountpoint.display()
+            )
+            .into());
+        }
+        backing::recover(&paths, &mountpoint)?;
         let worker_out = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -965,6 +1155,8 @@ pub fn run_supervisor(instance_id: &str) -> Result<(), Box<dyn Error>> {
         let start = Instant::now();
         let mut child = std::process::Command::new(&state.worker_program)
             .args(&state.worker_args)
+            .env(live::INSTANCE_ENV, instance_id)
+            .env(FSNAME_ENV, state.fsname.as_deref().unwrap_or(""))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::from(worker_out))
             .stderr(std::process::Stdio::from(worker_err))
@@ -995,16 +1187,20 @@ pub fn run_supervisor(instance_id: &str) -> Result<(), Box<dyn Error>> {
                     worker_pid,
                     "stopping managed worker (desired state cleared)"
                 );
+                let mut stopped = state.clone();
+                stopped.desired_state = DesiredState::Stopped;
+                stopped.save(&paths.state)?;
                 send_signal(worker_pid as i32, libc::SIGTERM);
-                if let Err(e) = wait_for_shutdown(&mountpoint, || {
+                if let Err(e) = wait_for_shutdown(&mountpoint, Some(&state), || {
                     child.try_wait().map(|status| status.is_some())
                 }) {
-                    warn!(error = %e, "managed worker shutdown failed");
-                }
-                if matches!(child.try_wait(), Ok(None)) {
-                    warn!(worker_pid, "managed worker shutdown timed out; forcing");
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    // The worker owns the backing root. Keep it and its PID
+                    // available to a later stop until the FUSE session exits.
+                    warn!(error = %e, "managed worker awaiting a stop retry");
+                    // A retry can signal this worker directly from its retained
+                    // PID. Drop the child handle without terminating the owner.
+                    std::fs::remove_file(&paths.supervisor_pid)?;
+                    return Err(e);
                 }
                 let _ = std::fs::remove_file(&paths.worker_pid);
                 finish(&paths, &mountpoint);
@@ -1042,7 +1238,7 @@ pub fn run_supervisor(instance_id: &str) -> Result<(), Box<dyn Error>> {
                     mountpoint = %mountpoint.display(),
                     "detected stale FUSE mount after worker exit; clearing before remount"
                 );
-                if let Err(e) = clear_mount(&mountpoint) {
+                if let Err(e) = clear_mount(&mountpoint, Some(&state)) {
                     warn!(
                         error = %e,
                         "failed to clear stale mount; remount may fail this cycle"
@@ -1111,7 +1307,7 @@ pub fn run_supervisor(instance_id: &str) -> Result<(), Box<dyn Error>> {
 
     // No worker is alive on this path (shutdown during backoff or crash-loop
     // exhaustion), so only a stale endpoint can need cleanup.
-    if let Err(e) = clear_mount(&mountpoint) {
+    if let Err(e) = clear_mount(&mountpoint, Some(&state)) {
         warn!(error = %e, "failed to unmount during supervisor cleanup");
     }
     finish(&paths, &mountpoint);
@@ -1130,6 +1326,7 @@ fn current_desired_state(state_path: &Path) -> DesiredState {
 // unmount, wait only for its exit; never unmount after forcing that owner out.
 fn wait_for_shutdown(
     mountpoint: &Path,
+    state: Option<&ManagedState>,
     mut exited: impl FnMut() -> std::io::Result<bool>,
 ) -> Result<(), Box<dyn Error>> {
     let deadline = Instant::now() + Duration::from_millis(STOP_TIMEOUT_MS);
@@ -1137,11 +1334,19 @@ fn wait_for_shutdown(
     loop {
         let processes_gone = exited()?;
         if !unmounted {
-            unmounted = !is_mounted(mountpoint) || unmount_once(mountpoint);
+            unmounted = unmount_once(mountpoint, state)?;
         }
-        if (unmounted && processes_gone) || Instant::now() >= deadline {
+        if unmounted && processes_gone {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
             return if unmounted {
-                Ok(())
+                Err(format!(
+                    "FUSE at '{}' is unmounted but worker shutdown is still in progress; \
+                     inspect the worker log for a busy backing root, release its holders and retry stop",
+                    mountpoint.display()
+                )
+                .into())
             } else {
                 Err(format!(
                     "failed to unmount '{}' via fusermount3 and umount",
@@ -1154,7 +1359,7 @@ fn wait_for_shutdown(
     }
 }
 
-/// Remove runtime files only when config-mode unmount is confirmed.
+/// Remove runtime files only after the mount table confirms unmount.
 /// The mount-table read is explicit so unreadable tables cannot mean absence.
 fn remove_instance_files(
     paths: &ManagedPaths,
@@ -1162,36 +1367,28 @@ fn remove_instance_files(
     mounts: std::io::Result<Vec<u8>>,
 ) -> Result<(), Box<dyn Error>> {
     use std::os::unix::ffi::OsStrExt;
-    let state = ManagedState::load(&paths.state).ok();
-    let config_mode = paths.mount_config.try_exists().unwrap_or(true)
-        || state
-            .as_ref()
-            .is_some_and(|state| state.mount_config.is_some());
-    if config_mode {
-        let unmounted = mounts.map(|mounts| {
-            !skillfs_fuse::proc_mounts::mounts_contain_target(
-                &mounts,
-                mountpoint.as_os_str().as_bytes(),
-            )
-        });
-        if !matches!(unmounted, Ok(true)) {
-            // Retain a stopped record and its frozen specification so a later
-            // stop can retry; an uncertain mount must never lose its snapshot.
-            if let Some(mut state) = state {
-                state.desired_state = DesiredState::Stopped;
-                let _ = state.save(&paths.state);
-            }
-            return Err(format!(
-                "cannot confirm unmount of '{}'; managed config state retained",
-                mountpoint.display()
-            )
-            .into());
+    if !mounts.is_ok_and(|mounts| {
+        !skillfs_fuse::proc_mounts::mounts_contain_target(
+            &mounts,
+            mountpoint.as_os_str().as_bytes(),
+        )
+    }) {
+        if let Ok(mut state) = ManagedState::load(&paths.state) {
+            state.desired_state = DesiredState::Stopped;
+            state.save(&paths.state)?;
         }
+        return Err(format!(
+            "cannot confirm unmount of '{}'; managed state retained",
+            mountpoint.display()
+        )
+        .into());
     }
+    backing::recover(paths, mountpoint)?;
     let _ = std::fs::remove_file(&paths.worker_pid);
-    let _ = std::fs::remove_file(&paths.supervisor_pid);
     let _ = std::fs::remove_file(&paths.state);
     let _ = std::fs::remove_file(&paths.mount_config);
+    let _ = std::fs::remove_file(paths.listing());
+    let _ = std::fs::remove_file(&paths.supervisor_pid);
     Ok(())
 }
 
@@ -1215,10 +1412,12 @@ fn finish(paths: &ManagedPaths, mountpoint: &Path) {
 /// Shared by `stop` and by the client's startup-abort path so neither has to
 /// duplicate the signal/unmount/wait sequence.
 fn teardown_instance(paths: &ManagedPaths, mountpoint: &Path) -> Result<(), Box<dyn Error>> {
+    let state = ManagedState::load(&paths.state).ok();
+    owned_mount_present(mountpoint, state.as_ref())?;
     teardown_instance_with_shutdown(
         paths,
         mountpoint,
-        |processes_gone| wait_for_shutdown(mountpoint, || Ok(processes_gone())),
+        |processes_gone| wait_for_shutdown(mountpoint, state.as_ref(), || Ok(processes_gone())),
         || std::fs::read("/proc/mounts"),
     )
 }
@@ -1235,16 +1434,15 @@ fn teardown_instance_with_shutdown(
     // remount races with our signal.
     if let Ok(mut state) = ManagedState::load(&paths.state) {
         state.desired_state = DesiredState::Stopped;
-        let _ = state.save(&paths.state);
+        state.save(&paths.state)?;
     }
 
     // Prefer signaling the supervisor: it owns the worker and unmounts it
     // cleanly. Fall back to signaling the worker directly. Recorded pids are
     // only signaled when their /proc identity still matches the recorded
     // worker program — a recycled pid belongs to an unrelated process.
-    let worker_program = recorded_worker_program(paths);
-    let signaled =
-        |pid: i32| -> bool { pid_alive(pid) && matches_program(pid, worker_program.as_deref()) };
+    let state = ManagedState::load(&paths.state).ok();
+    let signaled = |pid: i32| -> bool { process_live(pid, state.as_ref()) };
     let sup_pid = read_pid(&paths.supervisor_pid);
     let worker_pid = read_pid(&paths.worker_pid);
 
@@ -1256,9 +1454,8 @@ fn teardown_instance_with_shutdown(
     }
     // The fallback keys on the verified-supervisor predicate, not raw
     // liveness: an identity-mismatched (recycled) supervisor pid counts as
-    // absent, so the worker still gets its graceful TERM instead of
-    // waiting out the timeout for a SIGKILL that bypasses cleanup.
-    if sup_pid.is_none_or(|p| !process_live(paths, p, worker_program.as_deref())) {
+    // absent, so the worker still gets its graceful TERM.
+    if sup_pid.is_none_or(|p| !process_live(p, state.as_ref())) {
         if let Some(pid) = worker_pid {
             if signaled(pid) {
                 info!(worker_pid = pid, "stopping managed worker directly");
@@ -1268,29 +1465,11 @@ fn teardown_instance_with_shutdown(
     }
 
     let processes_gone = || {
-        sup_pid.is_none_or(|p| !process_live(paths, p, worker_program.as_deref()))
-            && worker_pid.is_none_or(|p| !process_live(paths, p, worker_program.as_deref()))
+        sup_pid.is_none_or(|p| !process_live(p, state.as_ref()))
+            && worker_pid.is_none_or(|p| !process_live(p, state.as_ref()))
     };
-    let unmount_result = shutdown(&processes_gone);
-    if !processes_gone() {
-        warn!("teardown timed out waiting for clean shutdown; forcing");
-        for p in [sup_pid, worker_pid].into_iter().flatten() {
-            if process_live(paths, p, worker_program.as_deref()) {
-                send_signal(p, libc::SIGKILL);
-            }
-        }
-    }
-
-    // Config state must survive a failed stop, including an unreadable mount
-    // table. Positional instances retain their existing best-effort cleanup.
-    let config_mode = paths.mount_config.try_exists().unwrap_or(true)
-        || ManagedState::load(&paths.state).is_ok_and(|state| state.mount_config.is_some());
-    if config_mode && unmount_result.is_err() {
-        return unmount_result;
-    }
-    remove_instance_files(paths, mountpoint, read_mounts())?;
-
-    unmount_result
+    shutdown(&processes_gone)?;
+    remove_instance_files(paths, mountpoint, read_mounts())
 }
 
 /// Entry point for `skillfs stop`. Clears the desired state, terminates the
@@ -1301,32 +1480,14 @@ pub fn run_stop(mountpoint: &Path) -> Result<(), Box<dyn Error>> {
     let instance_id = instance_id_for(&normalized);
     let paths = ManagedPaths::new(&instance_id);
     secure_runtime_dir()?;
-
-    let had_state = paths.state.exists();
-
-    // No managed instance recorded for this mountpoint. `stop` is still a
-    // reliable teardown, so unmount immediately instead of waiting the full
-    // stop timeout on processes that do not exist (handles stale or
-    // non-managed dead mounts).
-    if !had_state {
-        if matches!(paths.mount_config.try_exists(), Ok(false)) {
-            // Preserve the legacy no-state PID cleanup even if unmount fails.
-            let _ = std::fs::remove_file(&paths.worker_pid);
-            let _ = std::fs::remove_file(&paths.supervisor_pid);
-        }
-        let was_mounted = classify_mount(&normalized) != MountState::NotMounted;
-        if was_mounted {
-            clear_mount(&normalized)?;
-        }
+    let _claim = paths.claim()?;
+    if !paths.state.try_exists()? {
+        owned_mount_present(&normalized, None)?;
         remove_instance_files(&paths, &normalized, std::fs::read("/proc/mounts"))?;
-        if was_mounted {
-            println!("skillfs: unmounted {}", normalized.display());
-        } else {
-            println!(
-                "skillfs: no managed mount at {} (already stopped)",
-                normalized.display()
-            );
-        }
+        println!(
+            "skillfs: no managed mount at {} (already stopped)",
+            normalized.display()
+        );
         return Ok(());
     }
 
@@ -1384,7 +1545,7 @@ mod tests {
         std::fs::write(&paths.supervisor_pid, std::process::id().to_string())
             .expect("write supervisor pid");
 
-        let err = run_client(&[], source.path(), mountpoint.path(), None)
+        let err = run_client(&[], source.path(), mountpoint.path(), None, None)
             .expect_err("a missing state file must fail the request");
         let msg = err.to_string();
         assert!(
@@ -1395,7 +1556,7 @@ mod tests {
         // Corrupt state fails the same way, without touching the
         // incumbent.
         std::fs::write(&paths.state, "{not json").expect("write corrupt state");
-        let err = run_client(&[], source.path(), mountpoint.path(), None)
+        let err = run_client(&[], source.path(), mountpoint.path(), None, None)
             .expect_err("a corrupt state file must fail the request");
         assert!(
             err.to_string().contains("state cannot be read"),
@@ -1528,6 +1689,7 @@ mod tests {
     #[test]
     fn config_worker_args_freeze_both_config_forms_and_effective_options() {
         let config = ManagedMountConfig {
+            packages: vec![],
             sources: vec![PathBuf::from("/a"), PathBuf::from("/b")],
             allow_other: true,
             read_only: true,
@@ -1545,7 +1707,7 @@ mod tests {
             .into_iter()
             .map(String::from)
             .collect();
-            let args = build_config_worker_args(&raw, &config, Path::new("/resolved.toml"))
+            let args = build_config_worker_args(&raw, Some(&config), Path::new("/resolved.toml"))
                 .expect("resolved worker args");
             assert!(!args.iter().any(|arg| arg.contains("original.toml")));
             assert!(args.iter().any(|arg| arg.contains("/resolved.toml")));
@@ -1569,6 +1731,7 @@ mod tests {
         let resolved = dir.path().join("resolved.toml");
         let input = super::super::mount_file::MountFile {
             mountpoint: dir.path().join("mount"),
+            packages: vec![],
             sources: vec![source.clone(), source],
         };
         std::fs::write(&original, toml::to_string(&input).expect("input TOML"))
@@ -1580,6 +1743,7 @@ mod tests {
             .expect("validated config");
         assert_eq!(file.sources.len(), 1, "canonical duplicates collapse");
         let config = ManagedMountConfig {
+            packages: vec![],
             sources: file.sources.clone(),
             allow_other: false,
             read_only: false,
@@ -1609,7 +1773,12 @@ mod tests {
             mountpoint: "/mnt/skillfs".to_string(),
             source: "/srv/skills".to_string(),
             mount_config: None,
+            fsname: None,
             worker_program: "/usr/bin/skillfs".to_string(),
+            worker_identity: Some(ExecutableIdentity {
+                device: 1,
+                inode: 2,
+            }),
             worker_args: vec![
                 "mount".to_string(),
                 "--foreground".to_string(),
@@ -1623,6 +1792,7 @@ mod tests {
         assert_eq!(loaded.instance_id, state.instance_id);
         assert_eq!(loaded.desired_state, DesiredState::Mounted);
         assert_eq!(loaded.worker_args, state.worker_args);
+        assert_eq!(loaded.worker_identity, state.worker_identity);
     }
 
     #[test]
@@ -1640,7 +1810,9 @@ mod tests {
             mountpoint: "/mnt/skillfs".to_string(),
             source: "/srv/skills".to_string(),
             mount_config: None,
+            fsname: None,
             worker_program: "/usr/bin/skillfs".to_string(),
+            worker_identity: None,
             worker_args: vec![
                 "mount".to_string(),
                 "--foreground".to_string(),
@@ -1652,13 +1824,71 @@ mod tests {
     }
 
     #[test]
+    fn managed_claim_excludes_clients_until_drop() {
+        let runtime = tempfile::tempdir().unwrap();
+        let paths = ManagedPaths::in_directory(runtime.path(), "mount");
+        let claim = paths.claim().unwrap();
+        assert!(paths.claim().is_err());
+        drop(claim);
+        assert!(paths.claim().is_ok());
+    }
+
+    #[test]
+    fn managed_claim_releases_lock_with_an_inherited_descriptor() {
+        let runtime = tempfile::tempdir().unwrap();
+        let paths = ManagedPaths::in_directory(runtime.path(), "mount");
+        let claim = paths.claim().unwrap();
+        // A duplicate shares the open file description just like a forked child.
+        let inherited = claim.0.try_clone().unwrap();
+        assert!(paths.claim().is_err());
+        drop(claim);
+        let next = paths
+            .claim()
+            .expect("claim released while descriptor is open");
+        drop(inherited);
+        assert!(
+            paths.claim().is_err(),
+            "closing the old descriptor unlocked a new claim"
+        );
+        drop(next);
+        assert!(paths.claim().is_ok());
+    }
+
+    #[test]
+    fn managed_ownership_requires_state_and_the_matching_fuse_source() {
+        let path = Path::new("/mnt/skillfs");
+        let own = b"skillfs-instance /mnt/skillfs fuse rw 0 0\n";
+        let name = Some("skillfs-instance");
+        assert!(owned_mount_in(own, path, name).unwrap());
+        assert!(owned_mount_in(own, path, None).is_err());
+        assert!(!owned_mount_in(b"", path, name).unwrap());
+        let legacy = b"/dev/fuse /mnt/skillfs fuse rw 0 0\n";
+        assert!(owned_mount_in(legacy, path, None).is_err());
+        assert!(owned_mount_in(legacy, path, name).is_err());
+        for other in [
+            b"tmpfs /mnt/skillfs tmpfs rw 0 0\n".as_slice(),
+            b"other /mnt/skillfs fuse rw 0 0\n",
+        ] {
+            for stack in [
+                [own.as_slice(), other].concat(),
+                [other, own.as_slice()].concat(),
+            ] {
+                assert!(owned_mount_in(&stack, path, name).is_err());
+            }
+            assert!(owned_mount_in(other, path, None).is_err());
+        }
+    }
+
+    #[test]
     fn legacy_state_without_config_identity_remains_positional() {
         let mut legacy = sample_state("legacy");
         let json = serde_json::to_string(&legacy).expect("legacy JSON");
         assert!(!json.contains("mount_config"));
+        assert!(!json.contains("worker_identity"));
         legacy = serde_json::from_str(&json).expect("read old state shape");
         assert!(legacy.mount_config.is_none());
-        // Legacy request matching intentionally does not compare worker options.
+        assert!(legacy.worker_identity.is_none());
+        // The source/mount identity is independent of positional worker options.
         legacy.worker_args.push("--allow-other".to_string());
         legacy.worker_args.push("--read-only".to_string());
         assert!(active_instance_matches(
@@ -1668,6 +1898,7 @@ mod tests {
             None,
         ));
         let config = ManagedMountConfig {
+            packages: vec![],
             sources: vec![PathBuf::from("/srv/skills")],
             allow_other: false,
             read_only: false,
@@ -1684,6 +1915,7 @@ mod tests {
     fn config_identity_includes_order_mode_and_effective_options() {
         let mut state = sample_state("config");
         let config = ManagedMountConfig {
+            packages: vec![],
             sources: vec![PathBuf::from("/srv/skills"), PathBuf::from("/srv/extra")],
             allow_other: false,
             read_only: true,
@@ -1731,6 +1963,7 @@ mod tests {
         let mut state = sample_state("instance");
         state.mountpoint = normalized.to_string_lossy().to_string();
         state.mount_config = Some(ManagedMountConfig {
+            packages: vec![],
             sources: vec![PathBuf::from("/srv/skills")],
             allow_other: false,
             read_only: false,
@@ -1788,6 +2021,7 @@ mod tests {
         };
         let mut state = sample_state("instance");
         state.mount_config = Some(ManagedMountConfig {
+            packages: vec![],
             sources: vec![PathBuf::from("/srv/skills")],
             allow_other: false,
             read_only: false,
@@ -1875,28 +2109,154 @@ mod tests {
 
     // ---- signaling identity gate (#5065) ----
 
-    /// A live process must match when the recorded program is its own exe
-    /// (basename comparison, absolute vs canonical path differences are
-    /// irrelevant), and must not match under a different recorded program.
     #[test]
-    fn pid_identity_matches_own_exe_basename_only() {
+    fn pid_identity_requires_the_same_executable() {
         let me = std::process::id() as i32;
         let my_exe = std::env::current_exe().expect("current exe");
         assert!(
             pid_matches_program(me, &my_exe.to_string_lossy()),
             "a live process must match its own exe"
         );
-        // The merged-/usr and relative-path variants of the same program
-        // resolve to the same basename.
+        let other = tempfile::tempdir().expect("different executable directory");
         let basename = my_exe.file_name().expect("exe basename");
-        assert!(pid_matches_program(
-            me,
-            &Path::new("/usr/bin").join(basename).to_string_lossy()
-        ));
+        let same_name = other.path().join(basename);
+        std::fs::copy("/usr/bin/sleep", &same_name).expect("copy different executable");
+        assert!(!pid_matches_program(me, &same_name.to_string_lossy()));
         assert!(
             !pid_matches_program(me, "/usr/bin/definitely-not-this-binary"),
             "a live unrelated program must not match the recorded skillfs path"
         );
+    }
+
+    struct StandIn(std::process::Child);
+
+    impl StandIn {
+        fn spawn(program: &Path) -> Self {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let child = loop {
+                match std::process::Command::new(program).arg("30").spawn() {
+                    Ok(child) => break child,
+                    // Parallel forks can briefly inherit the copy's writable fd.
+                    Err(error)
+                        if error.raw_os_error() == Some(libc::ETXTBSY)
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("spawn stand-in: {error}"),
+                }
+            };
+            let stand_in = Self(child);
+            wait_until_program_matches(stand_in.0.id() as i32, &program.to_string_lossy());
+            stand_in
+        }
+    }
+
+    impl Drop for StandIn {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn pid_identity_accepts_hard_links_and_symlinks() {
+        let dir = tempfile::tempdir().expect("executable directory");
+        let program = dir.path().join("skillfs");
+        let hard_link = dir.path().join("hard-link");
+        let symlink = dir.path().join("symlink");
+        std::fs::copy("/usr/bin/sleep", &program).expect("copy executable");
+        std::fs::hard_link(&program, &hard_link).expect("hard link");
+        std::os::unix::fs::symlink(&program, &symlink).expect("symlink");
+        let child = StandIn::spawn(&hard_link);
+        for path in [&program, &hard_link, &symlink] {
+            assert!(pid_matches_program(
+                child.0.id() as i32,
+                &path.to_string_lossy()
+            ));
+        }
+    }
+
+    #[test]
+    fn recorded_identity_survives_executable_deletion_and_replacement() {
+        let dir = tempfile::tempdir().expect("executable directory");
+        let program = dir.path().join("skillfs");
+        std::fs::copy("/usr/bin/sleep", &program).expect("copy executable");
+        let child = StandIn::spawn(&program);
+        let pid = child.0.id() as i32;
+        let mut state = sample_state("instance");
+        state.worker_program = program.to_string_lossy().into_owned();
+        state.worker_identity = Some(ExecutableIdentity::read(&program).expect("identity"));
+        assert!(matches_program(pid, Some(&state)));
+
+        std::fs::remove_file(&program).expect("unlink running executable");
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe")).expect("deleted executable");
+        assert!(exe.as_os_str().as_encoded_bytes().ends_with(b" (deleted)"));
+        assert!(matches_program(pid, Some(&state)));
+        // Legacy state cannot prove identity once its executable is gone.
+        assert!(!pid_matches_program(pid, &state.worker_program));
+
+        std::fs::copy("/usr/bin/sleep", &program).expect("replace executable");
+        let replacement = StandIn::spawn(&program);
+        assert!(matches_program(pid, Some(&state)));
+        assert!(!matches_program(replacement.0.id() as i32, Some(&state)));
+    }
+
+    #[test]
+    fn teardown_spares_same_named_executables_in_both_pid_slots() {
+        for legacy in [false, true] {
+            for supervisor in [false, true] {
+                let runtime = tempfile::tempdir().expect("runtime directory");
+                let mountpoint = tempfile::tempdir().expect("mountpoint directory");
+                let paths = ManagedPaths {
+                    state: runtime.path().join("instance.state.json"),
+                    supervisor_pid: runtime.path().join("instance.supervisor.pid"),
+                    worker_pid: runtime.path().join("instance.worker.pid"),
+                    supervisor_log: runtime.path().join("instance.supervisor.log"),
+                    worker_log: runtime.path().join("instance.worker.log"),
+                    mount_config: runtime.path().join("instance.mount.toml"),
+                };
+                let recorded = runtime.path().join("recorded/skillfs");
+                let unrelated = runtime.path().join("unrelated/skillfs");
+                std::fs::create_dir(recorded.parent().expect("recorded parent")).expect("mkdir");
+                std::fs::create_dir(unrelated.parent().expect("unrelated parent")).expect("mkdir");
+                std::fs::copy(std::env::current_exe().expect("test executable"), &recorded)
+                    .expect("copy recorded executable");
+                std::fs::copy("/usr/bin/sleep", &unrelated).expect("copy unrelated executable");
+                let mut child = StandIn::spawn(&unrelated);
+                let mut state = sample_state("instance");
+                state.worker_program = recorded.to_string_lossy().into_owned();
+                state.worker_identity = if legacy {
+                    None
+                } else {
+                    Some(ExecutableIdentity::read(&recorded).expect("recorded identity"))
+                };
+                state.save(&paths.state).expect("save state");
+                let pid_path = if supervisor {
+                    &paths.supervisor_pid
+                } else {
+                    &paths.worker_pid
+                };
+                write_pid(pid_path, child.0.id()).expect("write recycled pid");
+                teardown_instance_with_shutdown(
+                    &paths,
+                    mountpoint.path(),
+                    |processes_gone| {
+                        assert!(
+                            processes_gone(),
+                            "unrelated process must not delay shutdown"
+                        );
+                        // Keep the retry record even when a bystander PID exists.
+                        Err("injected shutdown failure".into())
+                    },
+                    || Ok(Vec::new()),
+                )
+                .expect_err("injected shutdown failure is surfaced");
+                assert!(child.0.try_wait().expect("child status").is_none());
+                assert!(paths.state.exists());
+                assert!(pid_path.exists());
+            }
+        }
     }
 
     /// A pid that cannot be resolved (dead, or not ours) is a mismatch:
@@ -1911,11 +2271,14 @@ mod tests {
         child.wait().expect("reap child");
         assert!(!pid_alive(pid), "reaped pid must be dead");
         assert!(!pid_matches_program(pid, "/usr/bin/skillfs"));
+        let mut state = sample_state("instance");
+        state.worker_identity = Some(ExecutableIdentity::read("/proc/self/exe").expect("identity"));
+        assert!(!matches_program(pid, Some(&state)));
     }
 
     /// The recorded program from state gates teardown signaling: a live
     /// child that is NOT the recorded program must survive `stop` —
-    /// SIGTERM and the SIGKILL-forcing path included — while cleanup
+    /// including SIGTERM — while cleanup
     /// proceeds as if the pid were gone. Regression for #5065: a stale
     /// managed pid file must not kill a recycled-pid process.
     #[test]
@@ -1995,6 +2358,8 @@ mod tests {
         // observe that teardown's TERM was actually delivered (exit status
         // = signal SIGTERM), not merely that the process disappeared.
         state.worker_program = "/usr/bin/sleep".to_string();
+        state.worker_identity =
+            Some(ExecutableIdentity::read(&state.worker_program).expect("worker identity"));
         state.save(&paths.state).expect("save state");
 
         let mut child = std::process::Command::new("sleep")
@@ -2369,7 +2734,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // Not a mountpoint, so clear_mount must succeed immediately without
         // invoking any unmount tooling.
-        clear_mount(dir.path()).unwrap();
+        clear_mount(dir.path(), None).unwrap();
     }
 
     #[test]
@@ -2420,7 +2785,9 @@ mod tests {
             mountpoint: "/mnt/skills".to_string(),
             source: "/srv/src-a".to_string(),
             mount_config: None,
+            fsname: None,
             worker_program: "/usr/bin/skillfs".to_string(),
+            worker_identity: None,
             worker_args: vec![],
             desired_state: DesiredState::Mounted,
         };

@@ -2,7 +2,7 @@
 
 [English](../../en/agentsight/cli-reference.md)
 
-本页所有参数均取自 Linux 上的 `agentsight 0.13.0 --help`。示例输出保留真实排版，但其中的 ID 全是占位
+示例输出保留真实排版，但其中的 ID 全是占位
 值、数字全是整数，均非真实采集结果。
 
 ## 通用约定
@@ -11,10 +11,10 @@
 |---|---|
 | 权限 | `trace` 需要 root（或 `CAP_BPF` + `CAP_PERFMON`）。查询类命令需要读取 `/var/log/sysak/.agentsight`，该目录归服务所有，请加 `sudo`。 |
 | 配置文件 | 需要读取规则的命令支持 `--config`，默认 `/etc/agentsight/config.json`。`discover` 读取与 `trace` 相同的文件，因此会反映你的自定义规则。 |
-| 数据位置 | 固定为 `/var/log/sysak/.agentsight`。`serve`、`dashboard`、`skill-metrics`、`audit`、`metrics`、`summary`、`interruption`、`token` 支持用 `--db` 指定其他数据库文件。 |
-| 机器可读输出 | `discover`、`token`、`metrics`、`audit`、`summary`、`interruption *`、`skill-metrics *` 都支持 `--json`。 |
-| 输出语言 | `summary`、`metrics`、`interruption` 输出英文；`discover`、`token` 无论 locale 都输出中文。需要稳定文本时请用 `--json`。 |
-| 平台 | macOS 上只有 `trace`（轨迹采集）和 `serve`。 |
+| 数据位置 | 固定为 `/var/log/sysak/.agentsight`。`serve`、`dashboard`、`skill-metrics`、`audit`、`metrics`、`summary`、`interruption`、`token`、`cache` 支持用 `--db` 指定其他数据库文件。 |
+| 机器可读输出 | `discover`、`token`、`cache`、`metrics`、`audit`、`summary`、`interruption *`、`skill-metrics *` 都支持 `--json`。 |
+| 输出语言 | `summary`、`metrics`、`cache`、`interruption` 输出英文；`discover`、`token` 无论 locale 都输出中文。需要稳定文本时请用 `--json`。 |
+| 平台 | macOS 支持 `trace`（轨迹采集）、`serve` 和 `check-writes`。 |
 | 示例 ID | 示例里的会话、对话、调用、中断 ID 都是占位值，请替换成你自己输出里的实际 ID。 |
 
 ```
@@ -24,6 +24,7 @@ AI Agent observability tool - trace processes, SSL traffic, and LLM API calls vi
 
 SUBCOMMANDS:
     audit            Query audit events
+    aw-audit         Query the private projection of AW public execution audit
     dashboard        Display dashboard URL and ECS console access guide
     discover         Discover running AI agents on the system
     interruption     Query and manage session interruption events detected during agent conversations
@@ -75,7 +76,7 @@ FLAGS:
     -v, --verbose             Enable verbose/debug output
 
 OPTIONS:
-    -c, --config <config>        Path to JSON configuration file (Linux only) [default: /etc/agentsight/config.json]
+    -c, --config <config>        Path to JSON configuration file (Linux default: /etc/agentsight/config.json)
         --pid-file <pid-file>    PID file path for daemon mode (Linux only) [default: /tmp/agentsight.pid]
 ```
 
@@ -124,10 +125,12 @@ JSONL 默认扫描 `/root` 和 `/home/*`，并识别 AgentSight 进程继承的 
 
 ```
 OPTIONS:
-        --config <config>    Path to JSON configuration file (Linux only) [default: /etc/agentsight/config.json]
-        --db <db>            Custom database path (Linux only)
-        --host <host>        Host to bind to [default: 127.0.0.1]
-        --port <port>        Port to bind to [default: 7396]
+        --aw-audit-state-dir <aw-audit-state-dir>    Existing private AW service state directory to import (Linux only)
+        --aw-binary <aw-binary>                      Absolute path to the trusted AW executable that owns audit export (Linux only)
+        --config <config>                            Path to JSON configuration file (Linux default: /etc/agentsight/config.json)
+        --db <db>                                    Custom database path (Linux only)
+        --host <host>                                Host to bind to [default: 127.0.0.1]
+        --port <port>                                Port to bind to [default: 7396]
 ```
 
 ```bash
@@ -142,6 +145,14 @@ agentsight serve --db /backup/genai_events.db
 ```
 
 `serve` 要用和 `trace` 相同的用户运行，否则两者解析到的数据目录不一致。
+
+Linux 的 `serve` 同时指定 `--aw-audit-state-dir <ABS_DIR>` 和
+`--aw-binary <ABS_FILE>` 时，以服务的有效用户身份导入 AW 公共审计。
+
+## agentsight aw-audit
+
+按来源和 RFC 3339 时间范围查询已导入的执行对象，可用 `--instance-id` 筛选。
+参见 [AW 执行审计示例](integrations.md#aw-执行审计)。
 
 ## agentsight dashboard
 
@@ -266,6 +277,111 @@ $ sudo agentsight token --json
 sudo agentsight token --period week --compare
 ```
 
+## agentsight cache
+
+按 Agent、提供方和模型给出提示词缓存命中率、低命中原因以及对应成本。账单或延迟上涨、需要知道请求的
+哪一部分不再复用缓存时使用；修复前后各取一个窗口对比，即可验证修复效果。
+
+```
+FLAGS:
+        --compare    Compare with the preceding window of the same length
+        --json       Output as JSON
+
+OPTIONS:
+        --agent <agent>                            Only calls of this agent (case-insensitive)
+        --baseline-until <baseline-until>          Compare with the window of the same length ending at this RFC 3339 time
+        --db <db>                                  Override the database path
+        --last <last>                              Window length in hours [default: 24]
+        --low-hit-rate <low-hit-rate>              Conservative hit rate below which a well-sampled group needs review [default: 0.5]
+        --price-cache-read <price-cache-read>      Price per million tokens read from the cache
+        --price-cache-write <price-cache-write>    Price per million tokens written to the cache
+        --price-input <price-input>                Price per million uncached input tokens (all four prices go together)
+        --price-output <price-output>              Price per million output tokens
+        --session <session>                        Only calls of this session
+        --ttl-secs <ttl-secs>                      Gap in seconds after which a cache entry is assumed expired [default: 300]
+        --until <until>                            End of the window as RFC 3339 (default: now)
+```
+
+```bash
+$ sudo agentsight cache --agent profiling --compare
+Prompt cache, 2026-01-01 08:00 → 2026-01-02 08:00
+
+Profiling · openai · qwen3.8-max — needs review
+  Hit rate: 20.0% conservative, 20.0% with complete fields (baseline 90.0%, -70.0 pp, regressed)
+  Calls: 40 (40 with usage, 40 with cache-read counter, 4 explicit zero, 0 duplicates, 0 failed)
+  Tokens: input 2,000,000 · read 400,000 · write 100,000 · uncached 1,500,000 · output 5,000
+  Latency p50, TTFT / end-to-end: hit 1000 ms / 5000 ms (4 calls, median input 20,000) · miss 2000 ms / 10000 ms (36 calls, median input 60,000)
+  [suspected] fixed_prefix_plateau: calls 30, missed 1,000,000 of 1,200,000 unread tokens, latency p50 2000 ms / 10000 ms
+      Cache reads stay at one fixed size while the input grows, so only a static prefix is cached. Move the cache breakpoint forward with the history, for example onto the latest tool result.
+      e.g. trace 00000000-0000-0000-0000-000000000001 (session 00000000-0000-0000-0000-000000000002): input 100,000, read 10,000, previous input 90,000
+  [expected] cold_start: calls 4, missed 0 of 40,000 unread tokens, latency p50 2000 ms / 10000 ms
+      The first call of a session writes the cache. Longer sessions or a shared static prefix amortize it.
+      e.g. trace 00000000-0000-0000-0000-000000000003 (session 00000000-0000-0000-0000-000000000002): input 10,000, read 0, previous input -
+```
+
+解读方式：
+
+- **命中率**按 Token 加权：缓存读取量除以输入量，不对单次调用的比例取平均。保守口径把缺少缓存读取
+  字段的调用按 0 计入；字段完整口径不统计这类调用。缺少字段不等于确认未命中，因此整组都没有该字段时
+  显示 `cannot judge`，而不是 0%。
+- **状态**只有在该组至少有 20 条带用量的调用、累计 200,000 个输入 Token，并且满足以下任一条件时，
+  才显示 `needs review`：保守命中率低于 `--low-hit-rate`；疑似缺陷类原因漏用的输入占总输入 20% 以上；
+  比基线下降 15 个百分点以上。样本更少的组显示 `too few samples to judge`。
+- **Latency p50** 分别给出命中调用（从缓存读取了至少 `--low-hit-rate` 比例输入，hit）与其余调用（miss）
+  的首 token 时间和端到端耗时。`n/a` 表示这些调用没有对应的时间数据。输入规模同样影响延迟，请结合每项
+  旁边的输入中位数比较。
+- **Findings** 把每次调用与同一会话的上一次调用比较。`missed` 是上一次调用中本可从缓存读取却没读到
+  的输入；`unread` 是所有没有从缓存读取的输入，包含缓存写入。排序时疑似缺陷在前，再按 missed Token 数。
+
+| 原因 | 类别 | 含义 |
+|---|---|---|
+| `fixed_prefix_plateau` | suspected | 历史增长时读取量保持不变：只缓存了静态前缀 |
+| `prefix_not_reused` | suspected | 上一次未变化的输入没有被读取，且没有其他原因能解释 |
+| `system_prompt_changed` | suspected | 系统提示词与上一次调用不同 |
+| `tools_changed` | suspected | 工具定义与上一次调用不同 |
+| `model_switched` | suspected | 会话内切换了模型；缓存按模型和路由隔离 |
+| `history_rewritten` | expected | 请求的消息数少于上一次（压缩或截断） |
+| `cache_expired` | expected | 上一次调用结束距今超过 `--ttl-secs` |
+| `cold_start` | expected | 会话的第一次调用 |
+| `new_input_dominant` | expected | 上一次的输入已被复用，比例偏低来自新增内容 |
+| `cache_fields_missing` | undeterminable | 响应没有缓存读取字段 |
+| `failed_calls` | undeterminable | HTTP 错误或已记录的中断 |
+| `no_session_context` | undeterminable | 没有会话或对话 ID，无法比较 |
+
+价格按每百万 Token 计，并随提供方、模型、地域和合同变化，因此命令不会假设价格。四个价格同时传入时
+才输出成本行：输入成本为 `(uncached × input + read × cache read + write × cache write) / 1,000,000`，
+其中 `uncached = input − read − write`，缓存写入不会再按普通输入重复计费。读取与写入之和超过输入的
+调用使用了不相容的计数口径，不计入成本。`missed` 估算的是这些 Token 若从缓存读取还能再省下的费用。
+
+```bash
+# 2026-01-02 12:00 上线修复，对比修复前一天与修复后一天
+sudo agentsight cache --last 24 --until 2026-01-03T12:00:00+08:00 \
+  --baseline-until 2026-01-02T12:00:00+08:00 \
+  --price-input 12 --price-cache-read 1 --price-cache-write 15 --price-output 36 --json
+```
+
+限制：
+
+- 原因由 Token 计数，以及系统提示词、工具定义和消息数的指纹推断。AgentSight 不记录 `cache_control`
+  这类显式缓存标记挂在哪条消息上，因此标记放错位置会表现为 `fixed_prefix_plateau` 或
+  `prefix_not_reused`，需要在实际发出的请求里确认。
+- 单个窗口最多读取最新的 20,000 次已完成调用；窗口内调用更多时输出会注明。
+- 传入价格时，JSON 输出会给出两个窗口的 `input_cost_per_mtok`，便于比较负载不同的窗口，但工作负载
+  不同仍会改变命中率。请对比运行相同工作的窗口。
+
+同样的诊断也通过 `GET /api/metrics/cache` 提供，并显示在 Dashboard 的 Agent 看板页。
+
+## agentsight check-writes
+
+收到[写入告警](data-and-storage.md#资源异常)后，可在 Linux 或 macOS 上运行
+`agentsight check-writes <file> [--seconds 15]` 核查指定日志。目标必须是已存在的普通文件，
+需要有查看文件元数据的权限。命令不读取正文，无需启动采集器。路径末尾是符号链接时拒绝检查，
+文件消失、设备号或 inode 变化时以错误退出。
+
+命令约每 5 毫秒读取一次元数据，持续 1–60 秒（默认 15 秒），输出 JSON。`observed_refills` 统计
+文件从非零大小清零、再恢复到原大小至少 90% 的次数。达到三次时，`repeated_refills` 为 `true`。
+对比 `initial_bytes` 和 `final_bytes` 可判断净增长。轮询可能漏掉短暂截断，无法单独确定写入进程。
+
 ## agentsight audit
 
 查询审计流水：LLM 调用与进程动作。
@@ -346,7 +462,7 @@ $ sudo agentsight discover
 总计: 1 个 Agent
 
 $ sudo agentsight discover --list-known | head -12
-已知 AI Agent（共 35 条规则）:
+已知 AI Agent（共 36 条规则）:
 ============================================================
 
   Hermes (custom)
@@ -637,11 +753,13 @@ Dashboard 的 Skill 指标页展示的是同一批数字，其热度图也支持
 
 ## 在本地批量导出 ATIF
 
-从源码仓库的 `src/agentsight` 目录运行：
+先用模拟会话试跑，无需提供自己的聊天记录。示例中的 `lookup_tile` 是记录里的工具调用，无需安装这个工具。从源码仓库的 `src/agentsight` 目录运行：
 
 ```bash
-python3 scripts/batch-analyze.py --file session.jsonl --export-atif ./atif-export --min-steps 1
+python3 scripts/batch-analyze.py --file examples/batch-export/session.jsonl --export-atif ./atif-export --min-steps 1
 ```
+
+打开标准输出中 `_atif_file` 指向的文件。在 `steps` 中，这次工具调用及其返回值 `blue` 位于同一步，下一步是助手的最终回复。要查看其他会话，将示例路径替换为自己的 JSONL 文件。
 
 `--export-atif DIRECTORY` 保存转换后的文档，不启动分析器，也不发起模型请求。
 它与 `--dim` 互斥，并拒绝 `--binary`。文件选择沿用分析模式：`--file`、可重复的
@@ -655,6 +773,11 @@ python3 scripts/batch-analyze.py --file session.jsonl --export-atif ./atif-expor
 不会混淆；再次导出同一路径会原子替换其旧产物。移动源文件后产物名会变化。
 源文件和目标目录中的其他文件保持不变，目标目录按需创建。标准输出按文件生成一行
 JSON 记录，包含 `_atif_file`、`_source_file`、`_session_id` 和 `_steps`。
+
+对于 Claude 会话，导出和成本分析按消息 ID 与请求 ID 的组合归集用量。
+每项计数分别取该组内最后一次有效测量值，因此仅更新输出时会保留先前的输入和缓存计数。
+两个请求即使使用相同的消息 ID，也分别计入用量。如果旧产物合并了这两个请求，
+请用原始 JSONL 重新导出，再进行成本分析。
 
 产物使用 UTF-8，沿用转换器已有的过滤和截断规则，不是原始日志的无损备份。
 产物包含会话内容，应放在适合保存这些数据的本地目录。写入失败会记入标准错误的
@@ -699,5 +822,7 @@ python3 scripts/batch-analyze.py --dir /path/to/sessions --dim perf --binary tar
 [benchmark 使用指南](../../../../src/agentsight/scripts/docs/BENCHMARK_USAGE_zh.md)。
 
 运行 `scripts/benchmark/campaign/aggregate_report.py --campaign <campaign.json> --results <results>` 时还会导出 UTF-8 `run-inventory.csv`。清单包含 `runs/**/run-result.json` 下发现的 smoke、capacity、matrix、soak、recovery 和 fault 正式运行，按相对证据路径排序。列包含运行参数、harness 退出码、结论、缺失及失败门槛的 JSON 数组和 `result_path`；未提供的可选值留空。归档的不完整运行不在此清单内。既有汇总报告和原始证据保持不变。
+
+A/A 校准中，CPU 平均占用下降只反映两次测量的波动，不能据此认定优化有效。旧清单缺少 `frozen.comparison_mode` 时，报告沿用测试配置中的模式，默认是 A/B。若用 A/B 模板运行 A/A 校准，报告以清单记录的 A/A 为准。清单中的模式无效，或清单记录为 A/B 而配置指定 A/A 时，报告保留测量值，并在 `final-summary.json` 中将 `verdict` 设为 `INCONCLUSIVE`，将 `optimization_claim_allowed` 设为 `false`。
 
 资源报告可通过 `render_report.py --metrics <file.csv.gz>` 读取普通 CSV 或 gzip CSV。Campaign 恢复证据优先使用 `measurement/metrics.csv`，仅在普通文件缺失时使用 `measurement/metrics.csv.gz`。压缩文件沿用相同列和计算方式；损坏的压缩输入仍会报错。

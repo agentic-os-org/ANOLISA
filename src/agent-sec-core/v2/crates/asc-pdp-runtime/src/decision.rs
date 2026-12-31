@@ -1,12 +1,13 @@
 //! Coordinates five-state outcomes while preserving every matching requirement.
 
 use asc_daemon_protocol::authorization::{
-    ApprovalRequirement, ApprovalTarget, AuthorizationRequest, CommandRequest, Decision,
-    DecisionVerdict, Validate,
+    ApprovalRequirement, ApprovalTarget, CommandRequest, Decision, DecisionVerdict,
+    OsAuthorizationRequest, Validate,
 };
 use asc_policy_cedar::advice::{Advice, AdviceVerdict, Transform};
+use asc_policy_types::denial::Denial;
 
-use crate::{PdpError, PdpRuntime, os_permissions::Projection, request};
+use crate::{PdpError, PdpRuntime, cedar::forbidden, os_permissions::Projection, request};
 
 pub(crate) type ScopedAdvice = (ApprovalTarget, Advice);
 
@@ -22,30 +23,50 @@ struct Requirements {
 impl PdpRuntime {
     pub(crate) fn evaluate_request(
         &self,
-        input: &AuthorizationRequest,
+        input: &OsAuthorizationRequest,
         now: u64,
-    ) -> Result<Decision, PdpError> {
+    ) -> Result<(Decision, Option<Denial>), PdpError> {
         let mut decision = self.base_decision(input, now)?;
         if let Err(error) = self.evaluate_final(input, &mut decision) {
+            // SDK errors can contain policy internals, paths or command arguments.
+            let (denial, message) = match error {
+                PdpError::Denied(denial, message) => (denial, message),
+                PdpError::Unsupported(_) | PdpError::Validation(_) => (
+                    Denial::UnsupportedProjection,
+                    "The sandbox cannot enforce the requested permissions.".into(),
+                ),
+                PdpError::Evaluation(_) | PdpError::Cedar(_) | PdpError::Configuration(_) => (
+                    Denial::EvaluationError {
+                        failed_rules: Vec::new(),
+                        omitted_rules: 0,
+                    },
+                    "Policy evaluation failed.".into(),
+                ),
+            };
             decision.verdict = DecisionVerdict::Deny;
             decision.effective_permissions = None;
-            decision.reason = error.to_string();
+            decision.reason = message;
+            return Ok((decision, Some(denial)));
         }
-        Ok(decision)
+        Ok((decision, None))
     }
 
     fn evaluate_final(
         &self,
-        input: &AuthorizationRequest,
+        input: &OsAuthorizationRequest,
         decision: &mut Decision,
     ) -> Result<(), PdpError> {
         let mut current = input.clone();
+        if !input.context.additional_permissions.is_empty() {
+            current.context.requested_permissions = input.context.combined_permissions()?;
+        }
         let (mut projection, advice) = self.authorize(&current)?;
         let mut requirements = Requirements::collect(advice)?;
         if let Some(transform) = requirements.transform.take() {
-            let mut candidate = transform_candidate(&current.launch, &transform)?;
-            let program_changed = candidate.program != current.launch.program;
-            if (program_changed || candidate.cwd != current.launch.cwd)
+            let mut candidate = transform_candidate(&current.context.launch, &transform)
+                .map_err(|_| invalid_transform())?;
+            let program_changed = candidate.program != current.context.launch.program;
+            if (program_changed || candidate.cwd != current.context.launch.cwd)
                 && !candidate.program.starts_with('/')
             {
                 decision.verdict = DecisionVerdict::Defer;
@@ -56,9 +77,14 @@ impl PdpRuntime {
             if program_changed {
                 candidate.resolved_program.clone_from(&candidate.program);
             }
-            candidate.validate()?;
-            if candidate != current.launch {
-                current.launch = candidate;
+            candidate.validate().map_err(|_| invalid_transform())?;
+            if candidate != current.context.launch {
+                current.context.launch = candidate;
+                current
+                    .resource
+                    .id
+                    .clone_from(&current.context.launch.program);
+                current.validate().map_err(|_| invalid_transform())?;
                 let (final_projection, final_advice) = self.authorize(&current)?;
                 projection = final_projection;
                 let final_requirements = Requirements::collect(final_advice)?;
@@ -68,6 +94,7 @@ impl PdpRuntime {
                     .is_some_and(|next| next != &transform)
                 {
                     return Err(PdpError::Denied(
+                        Denial::InvalidTransform,
                         "a second distinct transform is unsupported".into(),
                     ));
                 }
@@ -87,18 +114,29 @@ impl PdpRuntime {
                     .extend(final_requirements.approval_reasons);
             }
         }
+        decision.permission_removals = std::mem::take(&mut projection.removals);
+        for target in &input.context.additional_permissions {
+            if !projection.permits_extra(target) {
+                return Err(self.extra_denial(&current, target, &decision.permission_removals));
+            }
+            requirements.approval = true;
+            requirements.approval_items.push(ApprovalRequirement {
+                target: target.clone(),
+                message: Some("Additional permission for this command".into()),
+            });
+        }
         requirements.warnings.sort();
         requirements.warnings.dedup();
         decision.warnings = requirements.warnings;
         decision.verdict = if requirements.approval {
             DecisionVerdict::StepUp
-        } else if current.launch != input.launch || projection.narrowed {
+        } else if current.context.launch != input.context.launch || projection.narrowed {
             DecisionVerdict::Modify
         } else {
             DecisionVerdict::Allow
         };
-        decision.launch = current.launch;
-        decision.require_files = projection.require_files;
+        decision.launch = current.context.launch;
+        decision.require_files = projection.require_files.into_keys().collect();
         decision.effective_permissions = Some(projection.permissions);
         requirements.approval_items.sort();
         requirements.approval_items.dedup();
@@ -119,57 +157,65 @@ impl PdpRuntime {
 
     fn authorize(
         &self,
-        input: &AuthorizationRequest,
+        input: &OsAuthorizationRequest,
     ) -> Result<(Projection, Vec<ScopedAdvice>), PdpError> {
-        let command = request::invocation(input, &self.schema, true)?;
-        let executable = request::invocation(input, &self.schema, false)?;
+        let command = request::invocation(input, self.schema, true)?;
+        let executable = request::invocation(input, self.schema, false)?;
         let mut advice = Vec::new();
-        for layer in &self.layers {
-            let command = layer.evaluate(&command)?;
-            let executable = layer.evaluate(&executable)?;
-            if command.forbidden || executable.forbidden {
-                return Err(PdpError::Denied("an invocation view matched forbid".into()));
-            }
-            if !command.allowed && !executable.allowed {
-                return Err(PdpError::Denied(
-                    "neither process.spawn nor file.exec is permitted".into(),
-                ));
-            }
-            advice.extend(
-                command
-                    .advice
-                    .into_iter()
-                    .chain(executable.advice)
-                    .map(|value| {
-                        (
-                            ApprovalTarget::Execution {
-                                original_request: false,
-                            },
-                            value,
-                        )
-                    }),
-            );
+        let command = self.policy.evaluate(&command)?;
+        let executable = self.policy.evaluate(&executable)?;
+        let mut forbids = command.forbids;
+        forbids.extend(executable.forbids);
+        if !forbids.is_empty() {
+            return Err(forbidden(forbids, None));
         }
+        if !command.allowed && !executable.allowed {
+            return Err(PdpError::Denied(
+                Denial::MissingPermission {
+                    actions: &["process.spawn", "file.exec"],
+                },
+                "neither process.spawn nor file.exec is permitted".into(),
+            ));
+        }
+        advice.extend(
+            command
+                .advice
+                .into_iter()
+                .chain(executable.advice)
+                .map(|value| {
+                    (
+                        ApprovalTarget::Execution {
+                            original_request: false,
+                        },
+                        value,
+                    )
+                }),
+        );
         let permissions = self.permissions(input, &mut advice)?;
         Ok((permissions, advice))
     }
 
-    fn base_decision(&self, input: &AuthorizationRequest, now: u64) -> Result<Decision, PdpError> {
+    fn base_decision(
+        &self,
+        input: &OsAuthorizationRequest,
+        now: u64,
+    ) -> Result<Decision, PdpError> {
         let expires_at = now
-            .checked_add(self.snapshot.ttl_seconds)
+            .checked_add(crate::DECISION_TTL_SECONDS)
             .ok_or_else(|| PdpError::Configuration("decision expiry overflow".into()))?;
         Ok(Decision {
             decision_id: uuid::Uuid::new_v4().to_string(),
             request_id: input.request_id.clone(),
-            execution_id: input.execution_id.clone(),
+            execution_id: input.context.execution_id.clone(),
             request_digest: input.digest()?,
-            policy_version: self.snapshot.version.clone(),
+            policy_version: self.version.clone(),
             expires_at,
-            principal: input.principal.clone(),
-            launch: input.launch.clone(),
+            principal: input.context.agent.clone(),
+            launch: input.context.launch.clone(),
             verdict: DecisionVerdict::Deny,
             effective_permissions: None,
             reason: String::new(),
+            permission_removals: vec![],
             approval_requirements: Vec::new(),
             warnings: Vec::new(),
             require_files: Vec::new(),
@@ -211,6 +257,7 @@ impl Requirements {
                         .is_some_and(|other| other != &transform)
                     {
                         return Err(PdpError::Denied(
+                            Denial::InvalidTransform,
                             "conflicting transform requirements".into(),
                         ));
                     }
@@ -220,6 +267,13 @@ impl Requirements {
         }
         Ok(requirements)
     }
+}
+
+fn invalid_transform() -> PdpError {
+    PdpError::Denied(
+        Denial::InvalidTransform,
+        "The policy replacement is not a valid command.".into(),
+    )
 }
 
 fn transform_candidate(

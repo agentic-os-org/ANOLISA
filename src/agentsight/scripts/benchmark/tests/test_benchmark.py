@@ -209,16 +209,23 @@ def test_token_accuracy_requires_a_complete_record_with_the_expected_tokens(
     assert report["token_correct"] == 0
 
 
-def test_report_token_total_uses_the_same_correct_complete_observation() -> None:
+def test_report_excludes_conflicting_totals_and_keeps_consistent_requests() -> None:
+    requests = {"bench-1", "bench-2"}
     report = validate_results.make_report(
-        {"bench-1"},
-        {"bench-1"},
-        {"bench-1": [("complete", 19), ("pending", 21), ("complete", 20)]},
+        requests,
+        requests,
+        {
+            "bench-1": [("complete", 19), ("pending", 21), ("complete", 20)],
+            "bench-2": [("pending", 21), ("complete", 20)],
+        },
         20,
     )
-    assert report["token_accuracy"] == 1
     assert report["completeness_ratio"] == 1
+    assert report["conflicts"] == 1
+    assert report["token_correct"] == 1
+    assert report["token_accuracy"] == 0.5
     assert report["captured_total_tokens"] == 20
+    assert not validate_results._validation_passed(report, 0.5)
 
 
 def test_validate_results_matches_token_and_event_records(tmp_path: Path) -> None:
@@ -1365,7 +1372,11 @@ def test_runner_shell_contract_is_valid() -> None:
     assert 'gzip -1 <"$K6_PIPE"' in runner_text
     assert 'BENCHMARK_MAX_VUS="$MAX_K6_VUS"' in runner_text
     assert '--safety-output "$OUTPUT_DIR/safety-stop.json"' in runner_text
-    marker_cleanup = runner_text.index('rm -f "$OUTPUT_DIR/safety-stop.json"')
+    helper_start = runner_text.index("clear_stale_run_artifacts() {")
+    helper_body = runner_text[helper_start : runner_text.index("}", helper_start)]
+    for artifact in ("safety-stop.json", "report.json", "metrics.csv"):
+        assert artifact in helper_body
+    marker_cleanup = runner_text.index('clear_stale_run_artifacts "$OUTPUT_DIR"')
     assert marker_cleanup < runner_text.index("collect_metrics.py")
     assert marker_cleanup < runner_text.index('wait "$LOAD_PID"')
     assert runner_text.index("VALIDATOR_PID=$!") < runner_text.index("k6 run")

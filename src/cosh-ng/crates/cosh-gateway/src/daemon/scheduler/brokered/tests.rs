@@ -933,6 +933,88 @@ fn conclusive_scheduler(
 }
 
 #[test]
+fn post_acknowledgement_task_reload_failure_keeps_pending_brokered_approval() {
+    let root = TempDir::new().unwrap();
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let database_path = root.path().join("gateway.db");
+    let installation = InstallationId::new();
+    let mut coordinator =
+        TaskCoordinator::open(&database_path, Some(installation.clone())).unwrap();
+    let actor_id = actor_id_for_uid(&installation, 1000).unwrap();
+    coordinator
+        .submit(&actor_id, submission("post-ack-reload-fault"))
+        .unwrap();
+    let writes = Arc::new(Mutex::new(RuntimeWrites::default()));
+    let target_calls = Arc::new(Mutex::new(0));
+    let resolve_calls = Arc::new(Mutex::new(0));
+    let started_at = now_ms().unwrap().saturating_add(1);
+    let mut scheduler = TaskScheduler::open(
+        &database_path,
+        Some(installation),
+        BoundedOpaque::new("worker-post-ack-reload-fault").unwrap(),
+        BrokeredFactory {
+            writes: Arc::clone(&writes),
+            expires_at_ms: started_at + 10_000,
+            fail_acknowledgement: false,
+            fail_result: false,
+        },
+    )
+    .unwrap()
+    .with_brokered_execution_driver(Box::new(ConclusiveDriver {
+        target_calls: Arc::clone(&target_calls),
+        resolve_calls: Arc::clone(&resolve_calls),
+        mode: ConclusiveDriverMode::CompletionUnknownAfterCommit,
+    }));
+    assert!(matches!(
+        scheduler.tick(started_at).unwrap(),
+        SchedulerTick::Started(_)
+    ));
+
+    scheduler.fail_next_brokered_post_ack_task_load = true;
+    let err = scheduler.tick(started_at + 1).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("injected post-acknowledgement load_task failure"),
+        "unexpected error: {err}"
+    );
+    assert!(!scheduler.fail_next_brokered_post_ack_task_load);
+    assert_eq!(writes.lock().unwrap().acknowledgements.len(), 1);
+    let approval_id = scheduler
+        .active
+        .as_ref()
+        .unwrap()
+        .pending_brokered
+        .as_ref()
+        .expect("pending_brokered must remain installed after post-ack load_task failure")
+        .approval
+        .approval_id
+        .clone();
+
+    let resolved = scheduler
+        .resolve_approval(
+            &actor_id,
+            IdempotencyKey::new("approve-after-reload-fault").unwrap(),
+            &approval_id,
+            ApprovalDecision::Approve,
+            started_at + 750,
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            resolved,
+            SchedulerTick::Progressed(TaskView {
+                state: TaskState::Running,
+                ..
+            })
+        ),
+        "unexpected approval resolution tick: {resolved:?}"
+    );
+    assert_eq!(*target_calls.lock().unwrap(), 1);
+    assert_eq!(*resolve_calls.lock().unwrap(), 1);
+    assert_eq!(writes.lock().unwrap().results.len(), 1);
+}
+
+#[test]
 fn completion_unknown_after_commit_recovers_durable_success_without_retry() {
     let ConclusiveSchedulerFixture {
         _root,
@@ -1171,6 +1253,94 @@ fn fabricated_success_for_failed_execution_is_rejected_before_runtime_write() {
     assert_eq!(*target_calls.lock().unwrap(), 1);
     assert_eq!(*resolve_calls.lock().unwrap(), 1);
     assert!(writes.lock().unwrap().results.is_empty());
+}
+
+#[test]
+fn transient_result_prepare_failure_resumes_cached_resolution_without_re_resolve() {
+    let ConclusiveSchedulerFixture {
+        _root,
+        mut scheduler,
+        actor_id,
+        approval_id,
+        started_at,
+        writes,
+        target_calls,
+        resolve_calls,
+    } = conclusive_scheduler(
+        ConclusiveDriverMode::CompletionUnknownAfterCommit,
+        "cached-resolution-prepare-retry",
+    );
+    let request_id = scheduler
+        .active
+        .as_ref()
+        .unwrap()
+        .pending_brokered
+        .as_ref()
+        .unwrap()
+        .brokered
+        .request_id
+        .clone();
+    let key = IdempotencyKey::new("approve-cached-resolution-retry").unwrap();
+    scheduler.fail_next_brokered_result_prepare = true;
+
+    let first = scheduler.resolve_approval(
+        &actor_id,
+        key.clone(),
+        &approval_id,
+        ApprovalDecision::Approve,
+        started_at + 750,
+    );
+    assert!(
+        matches!(
+            &first,
+            Err(GatewayDaemonError::Protocol(message))
+                if message == "injected transient brokered result prepare failure"
+        ),
+        "unexpected first prepare failure: {first:?}"
+    );
+    assert!(!scheduler.fail_next_brokered_result_prepare);
+    assert_eq!(*target_calls.lock().unwrap(), 1);
+    assert_eq!(*resolve_calls.lock().unwrap(), 1);
+    assert!(writes.lock().unwrap().results.is_empty());
+    assert!(scheduler
+        .active
+        .as_ref()
+        .unwrap()
+        .pending_brokered
+        .as_ref()
+        .unwrap()
+        .resolution
+        .is_some());
+    assert!(matches!(
+        scheduler
+            .coordinator
+            .store
+            .load_brokered_runtime_dispatch_record(
+                &request_id,
+                BrokeredRuntimeDispatchKind::Result,
+            ),
+        Err(StoreError::LedgerNotFound { .. })
+    ));
+
+    let tick = scheduler
+        .resolve_approval(
+            &actor_id,
+            key,
+            &approval_id,
+            ApprovalDecision::Approve,
+            started_at + 751,
+        )
+        .unwrap();
+    assert!(matches!(
+        tick,
+        SchedulerTick::Progressed(TaskView {
+            state: TaskState::Running,
+            ..
+        })
+    ));
+    assert_eq!(*target_calls.lock().unwrap(), 1);
+    assert_eq!(*resolve_calls.lock().unwrap(), 1);
+    assert_eq!(writes.lock().unwrap().results.len(), 1);
 }
 
 #[test]
@@ -1545,6 +1715,340 @@ fn assert_uncertain_result_failure(fail_result: bool, fail_completion: bool) {
         .is_err());
     assert_eq!(writes.lock().unwrap().results.len(), 1);
     assert_eq!(*target_calls.lock().unwrap(), 1);
+}
+
+#[test]
+fn brokered_ack_pre_dispatch_lease_expiry_prevents_started_and_write() {
+    let root = TempDir::new().unwrap();
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let database_path = root.path().join("gateway.db");
+    let installation = InstallationId::new();
+    let mut coordinator =
+        TaskCoordinator::open(&database_path, Some(installation.clone())).unwrap();
+    let actor_id = actor_id_for_uid(&installation, 1000).unwrap();
+    coordinator
+        .submit(&actor_id, submission("brokered-ack-pre-dispatch-expired"))
+        .unwrap();
+    let writes = Arc::new(Mutex::new(RuntimeWrites::default()));
+    let target_calls = Arc::new(Mutex::new(0));
+    let resolve_calls = Arc::new(Mutex::new(0));
+    let started_at = now_ms().unwrap().saturating_add(1);
+    let mut scheduler = TaskScheduler::open(
+        &database_path,
+        Some(installation),
+        BoundedOpaque::new("worker-brokered-ack-pre-dispatch").unwrap(),
+        BrokeredFactory {
+            writes: Arc::clone(&writes),
+            expires_at_ms: started_at + 10_000,
+            fail_acknowledgement: false,
+            fail_result: false,
+        },
+    )
+    .unwrap()
+    .with_brokered_execution_driver(Box::new(ConclusiveDriver {
+        target_calls,
+        resolve_calls,
+        mode: ConclusiveDriverMode::CompletionUnknownAfterCommit,
+    }));
+    assert!(matches!(
+        scheduler.tick(started_at).unwrap(),
+        SchedulerTick::Started(_)
+    ));
+    let run_id = scheduler.active.as_ref().unwrap().scheduled.run_id.clone();
+    scheduler.expire_lease_before_brokered_dispatch_start = true;
+
+    assert!(matches!(
+        scheduler.tick(started_at + 1),
+        Err(GatewayDaemonError::Store(
+            StoreError::GenerationFenced { .. }
+        ))
+    ));
+    assert!(!scheduler.expire_lease_before_brokered_dispatch_start);
+    assert!(
+        writes.lock().unwrap().acknowledgements.is_empty(),
+        "stale lease must not write brokered acknowledgement"
+    );
+    let conn = rusqlite::Connection::open(&database_path).unwrap();
+    let state: String = conn
+        .query_row(
+            "SELECT state FROM brokered_runtime_dispatches WHERE run_id = ?1 AND dispatch_kind = 'acknowledgement'",
+            [run_id.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "prepared", "stale lease must not enter started");
+}
+
+#[test]
+fn brokered_ack_post_write_lease_expiry_settles_unknown_and_clears_active() {
+    assert_brokered_ack_post_write_unknown_cleanup(true);
+}
+
+#[test]
+fn brokered_ack_post_write_clock_failure_settles_unknown_and_clears_active() {
+    assert_brokered_ack_post_write_unknown_cleanup(false);
+}
+
+fn assert_brokered_ack_post_write_unknown_cleanup(expire_lease: bool) {
+    let root = TempDir::new().unwrap();
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let database_path = root.path().join("gateway.db");
+    let installation = InstallationId::new();
+    let mut coordinator =
+        TaskCoordinator::open(&database_path, Some(installation.clone())).unwrap();
+    let actor_id = actor_id_for_uid(&installation, 1000).unwrap();
+    coordinator
+        .submit(
+            &actor_id,
+            submission(&format!("brokered-ack-post-write-{expire_lease}")),
+        )
+        .unwrap();
+    let writes = Arc::new(Mutex::new(RuntimeWrites::default()));
+    let target_calls = Arc::new(Mutex::new(0));
+    let resolve_calls = Arc::new(Mutex::new(0));
+    let started_at = now_ms().unwrap().saturating_add(1);
+    let mut scheduler = TaskScheduler::open(
+        &database_path,
+        Some(installation),
+        BoundedOpaque::new(format!("worker-brokered-ack-post-write-{expire_lease}")).unwrap(),
+        BrokeredFactory {
+            writes: Arc::clone(&writes),
+            expires_at_ms: started_at + 10_000,
+            fail_acknowledgement: false,
+            fail_result: false,
+        },
+    )
+    .unwrap()
+    .with_brokered_execution_driver(Box::new(ConclusiveDriver {
+        target_calls,
+        resolve_calls,
+        mode: ConclusiveDriverMode::CompletionUnknownAfterCommit,
+    }));
+    assert!(matches!(
+        scheduler.tick(started_at).unwrap(),
+        SchedulerTick::Started(_)
+    ));
+    let (run_id, task_id) = {
+        let active = scheduler.active.as_ref().unwrap();
+        (
+            active.scheduled.run_id.clone(),
+            active.scheduled.task_id.clone(),
+        )
+    };
+    if expire_lease {
+        scheduler.expire_lease_after_brokered_dispatch_write = true;
+    } else {
+        scheduler.fail_brokered_post_write_clock = true;
+    }
+
+    let settled = scheduler.tick(started_at + 1).unwrap();
+    assert!(
+        matches!(
+            settled,
+            SchedulerTick::Settled(TaskView {
+                state: TaskState::Failed,
+                ..
+            })
+        ),
+        "expected terminal Failed settlement, got {settled:?}"
+    );
+    assert!(
+        scheduler.active.is_none(),
+        "forced brokered ack cleanup must clear active run"
+    );
+    let request_id = writes.lock().unwrap().acknowledgements[0]
+        .request_id
+        .clone();
+    assert_eq!(
+        scheduler
+            .coordinator
+            .store
+            .load_brokered_runtime_dispatch_record(
+                &request_id,
+                BrokeredRuntimeDispatchKind::Acknowledgement,
+            )
+            .unwrap()
+            .state,
+        BrokeredRuntimeDispatchState::Unknown
+    );
+    assert_eq!(
+        scheduler
+            .coordinator
+            .store
+            .load_task(&task_id)
+            .unwrap()
+            .state(),
+        TaskState::Failed
+    );
+    assert!(
+        scheduler
+            .coordinator
+            .store
+            .load_run_lease(&run_id)
+            .unwrap()
+            .expires_at_ms
+            <= started_at.saturating_add(5_000),
+        "run lease must be released during forced unknown settlement"
+    );
+}
+
+#[test]
+fn brokered_result_pre_dispatch_lease_expiry_prevents_started_and_write() {
+    let ConclusiveSchedulerFixture {
+        _root,
+        mut scheduler,
+        actor_id,
+        approval_id,
+        started_at,
+        writes,
+        ..
+    } = conclusive_scheduler(
+        ConclusiveDriverMode::CompletionUnknownAfterCommit,
+        "brokered-result-pre-dispatch-expired",
+    );
+    let request_id = scheduler
+        .active
+        .as_ref()
+        .unwrap()
+        .pending_brokered
+        .as_ref()
+        .unwrap()
+        .brokered
+        .request_id
+        .clone();
+    scheduler.expire_lease_before_brokered_dispatch_start = true;
+
+    assert!(matches!(
+        scheduler.resolve_approval(
+            &actor_id,
+            IdempotencyKey::new("approve-brokered-result-pre-dispatch").unwrap(),
+            &approval_id,
+            ApprovalDecision::Approve,
+            started_at + 750,
+        ),
+        Err(GatewayDaemonError::Store(
+            StoreError::GenerationFenced { .. }
+        ))
+    ));
+    assert!(!scheduler.expire_lease_before_brokered_dispatch_start);
+    assert!(
+        writes.lock().unwrap().results.is_empty(),
+        "stale lease must not deliver brokered result"
+    );
+    assert_eq!(
+        scheduler
+            .coordinator
+            .store
+            .load_brokered_runtime_dispatch_record(
+                &request_id,
+                BrokeredRuntimeDispatchKind::Result,
+            )
+            .unwrap()
+            .state,
+        BrokeredRuntimeDispatchState::Prepared,
+        "stale lease must not enter started"
+    );
+}
+
+#[test]
+fn brokered_result_post_write_lease_expiry_settles_unknown_and_clears_active() {
+    assert_brokered_result_post_write_unknown_cleanup(true);
+}
+
+#[test]
+fn brokered_result_post_write_clock_failure_settles_unknown_and_clears_active() {
+    assert_brokered_result_post_write_unknown_cleanup(false);
+}
+
+fn assert_brokered_result_post_write_unknown_cleanup(expire_lease: bool) {
+    let ConclusiveSchedulerFixture {
+        _root,
+        mut scheduler,
+        actor_id,
+        approval_id,
+        started_at,
+        writes,
+        ..
+    } = conclusive_scheduler(
+        ConclusiveDriverMode::CompletionUnknownAfterCommit,
+        &format!("brokered-result-post-write-{expire_lease}"),
+    );
+    let (request_id, run_id, task_id) = {
+        let active = scheduler.active.as_ref().unwrap();
+        (
+            active
+                .pending_brokered
+                .as_ref()
+                .unwrap()
+                .brokered
+                .request_id
+                .clone(),
+            active.scheduled.run_id.clone(),
+            active.scheduled.task_id.clone(),
+        )
+    };
+    if expire_lease {
+        scheduler.expire_lease_after_brokered_dispatch_write = true;
+    } else {
+        scheduler.fail_brokered_post_write_clock = true;
+    }
+
+    let settled = scheduler
+        .resolve_approval(
+            &actor_id,
+            IdempotencyKey::new(format!("approve-brokered-result-post-write-{expire_lease}"))
+                .unwrap(),
+            &approval_id,
+            ApprovalDecision::Approve,
+            started_at + 750,
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            settled,
+            SchedulerTick::Settled(TaskView {
+                state: TaskState::Failed,
+                ..
+            })
+        ),
+        "expected terminal Failed settlement, got {settled:?}"
+    );
+    assert!(
+        scheduler.active.is_none(),
+        "forced brokered result cleanup must clear active run"
+    );
+    assert_eq!(
+        scheduler
+            .coordinator
+            .store
+            .load_brokered_runtime_dispatch_record(
+                &request_id,
+                BrokeredRuntimeDispatchKind::Result,
+            )
+            .unwrap()
+            .state,
+        BrokeredRuntimeDispatchState::Unknown
+    );
+    assert_eq!(writes.lock().unwrap().results.len(), 1);
+    assert_eq!(
+        scheduler
+            .coordinator
+            .store
+            .load_task(&task_id)
+            .unwrap()
+            .state(),
+        TaskState::Failed
+    );
+    assert!(
+        scheduler
+            .coordinator
+            .store
+            .load_run_lease(&run_id)
+            .unwrap()
+            .expires_at_ms
+            <= started_at.saturating_add(5_000),
+        "run lease must be released during forced unknown settlement"
+    );
 }
 
 fn submission(key: &str) -> SubmitTask {

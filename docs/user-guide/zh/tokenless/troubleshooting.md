@@ -65,6 +65,7 @@ Linux npm 二进制只支持 glibc；Alpine 等 musl 系统需要在 Linux 上�
 | `No input provided` | 未传 `--file`，stdin 也是终端 | 使用 `-f <path>` 或管道 |
 | `Input exceeds 64 MiB limit` | 单次输入超过上限 | 拆分输入，不要提高系统内存限制绕过 |
 | `JSON parse error` | 输入不是合法 JSON | 先运行 `jq . < input.json` |
+| `Failed to save config: ... is not a valid JSON object` | `stats enable` / `stats disable` 发现 `config.json` 非法，未改动文件 | 运行 `jq . ~/.tokenless/config.json` 并修复文件 |
 | `Expected a JSON array for --batch mode` | `--batch` 输入不是数组 | 移除 `--batch` 或修正输入结构 |
 | 输出仍是原文 | 压缩后没有估算收益 | 属正常行为，查看 stderr 提示 |
 
@@ -190,6 +191,14 @@ anolisa adapter enable tokenless openclaw \
 ```
 
 npm/手动安装脚本的区别在于“如何同意”而非“是否同意”：在安装器仍声明该参数有效时（旧版宿主），脚本会自动附加 `--dangerously-force-unsafe-install`，因为 Plugin 会启动固定的 `tokenless` 子进程。将该参数标记为 deprecated no-op 的宿主（OpenClaw 2026.6.5+）不会收到该参数——此时安全扫描由 `security.installPolicy` 决定，安装被拒时应由运维放宽该策略解决，而不是重跑脚本。应先审查 Adapter 和安全策略；策略禁止该覆盖参数时不要启用。
+
+## RPM 卸载时提示缺少 QwenPaw 卸载脚本
+
+如果缺少 QwenPaw 卸载脚本，卸载 `tokenless-plugins` 时会保留插件目录。
+空目录也会保留。只有 RPM 脚本按环境变量或自身主目录（通常为 root 的主目录）
+找到非空插件目录时才会告警。各用户应自行检查安装目录，如有
+`qwenpaw/scripts/uninstall.sh`，请在卸载软件包前运行。
+请检查警告中的路径，保留自己的文件后再清理残留的插件文件。
 
 ## QwenPaw 安装提示 SDK wheel 不可用
 

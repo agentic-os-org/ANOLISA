@@ -7,6 +7,14 @@ mod cases;
 #[path = "checkout/context.rs"]
 mod context;
 
+fn private_git_config(source: &std::path::Path) {
+    fs::set_permissions(
+        source.join(".git/config"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+}
+
 fn check_hermes_checkout(states: &[&str]) {
     let (fixture, profile) = hermes_fixture();
     let source = profile.parent().unwrap().join("source");
@@ -36,17 +44,7 @@ fn check_hermes_checkout(states: &[&str]) {
     fs::write(source.join("native.py"), "original\n").unwrap();
     fs::set_permissions(source.join("native.py"), fs::Permissions::from_mode(0o600)).unwrap();
     git(&["add", "native.py"]);
-    git(&[
-        "-c",
-        "user.name=kongche-jbw",
-        "-c",
-        "user.email=kongche.jbw@alibaba-inc.com",
-        "-c",
-        "commit.gpgsign=false",
-        "commit",
-        "-qm",
-        "fixture",
-    ]);
+    git(&git_commit(&[], "fixture"));
     let original_revision = String::from_utf8(git(&["rev-parse", "HEAD"])).unwrap();
     let original_revision = original_revision.trim();
     fs::set_permissions(source.join(".git"), fs::Permissions::from_mode(0o700)).unwrap();
@@ -75,11 +73,7 @@ fn check_hermes_checkout(states: &[&str]) {
         fs::set_permissions(&source, fs::Permissions::from_mode(0o700)).unwrap();
         fs::set_permissions(source.join(".git"), fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(source.join(".git/config"), &original_git_config).unwrap();
-        fs::set_permissions(
-            source.join(".git/config"),
-            fs::Permissions::from_mode(0o600),
-        )
-        .unwrap();
+        private_git_config(&source);
         for name in ["version-started", "writer-started", "index-before-native"] {
             let marker = fixture.root.join(name);
             if marker.exists() {
@@ -226,11 +220,7 @@ fn check_hermes_checkout(states: &[&str]) {
                 source.join(".git/config")
             } else {
                 git(&["config", "include.path", included.to_str().unwrap()]);
-                fs::set_permissions(
-                    source.join(".git/config"),
-                    fs::Permissions::from_mode(0o600),
-                )
-                .unwrap();
+                private_git_config(&source);
                 included.clone()
             };
             let mut contents = fs::read(&config).unwrap_or_default();
@@ -250,11 +240,7 @@ fn check_hermes_checkout(states: &[&str]) {
                     "false"
                 },
             ]);
-            fs::set_permissions(
-                source.join(".git/config"),
-                fs::Permissions::from_mode(0o600),
-            )
-            .unwrap();
+            private_git_config(&source);
             fs::set_permissions(&monitor, fs::Permissions::from_mode(0o777)).unwrap();
         }
         if matches!(state, "stat-dirty" | "stat-clean") {
@@ -270,11 +256,7 @@ fn check_hermes_checkout(states: &[&str]) {
             };
             git(&["config", "core.trustctime", "false"]);
             git(&["config", "core.checkStat", "minimal"]);
-            fs::set_permissions(
-                source.join(".git/config"),
-                fs::Permissions::from_mode(0o600),
-            )
-            .unwrap();
+            private_git_config(&source);
             stamp(old);
             git(&["update-index", "--refresh"]);
             if state == "stat-dirty" {
@@ -293,17 +275,7 @@ fn check_hermes_checkout(states: &[&str]) {
         }
         if state == "replace-objects" {
             git(&["add", "native.py"]);
-            git(&[
-                "-c",
-                "user.name=kongche-jbw",
-                "-c",
-                "user.email=kongche.jbw@alibaba-inc.com",
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "-qm",
-                "replacement",
-            ]);
+            git(&git_commit(&[], "replacement"));
             git(&["replace", original_revision, "HEAD"]);
             git(&["reset", "--hard", "-q", original_revision]);
             fs::set_permissions(source.join("native.py"), fs::Permissions::from_mode(0o600))
@@ -366,11 +338,7 @@ cache.write_bytes(importlib.util.MAGIC_NUMBER + struct.pack('<III', 0, int(path.
                 "filter.aw.process"
             };
             git(&["config", key, monitor.to_str().unwrap()]);
-            fs::set_permissions(
-                source.join(".git/config"),
-                fs::Permissions::from_mode(0o600),
-            )
-            .unwrap();
+            private_git_config(&source);
             fs::write(source.join(".git/info/attributes"), "native.py filter=aw\n").unwrap();
             fs::set_permissions(&monitor, fs::Permissions::from_mode(0o777)).unwrap();
         }

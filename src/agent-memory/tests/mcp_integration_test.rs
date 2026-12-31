@@ -149,6 +149,131 @@ fn extract_text(resp: &Value) -> String {
 }
 
 #[tokio::test]
+async fn import_overwrite_replaces_markdown_file_ancestors_with_directories() {
+    let source = tempfile::tempdir().unwrap();
+    let (mut source_child, mut source_reader, mut source_stdin) =
+        spawn_with_dir(source.path()).await;
+    handshake(&mut source_reader, &mut source_stdin).await;
+    let source_root = source.path().join("user-tester");
+    for path in ["notes/old.md/new.md", "tasks/old.md/deep/new.md"] {
+        let file = source_root.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "NEW\n").unwrap();
+    }
+    let exported = call_tool(
+        &mut source_reader,
+        &mut source_stdin,
+        2,
+        "mem_export",
+        json!({}),
+    )
+    .await;
+    source_child.kill().await.unwrap();
+    source_child.wait().await.unwrap();
+    assert_ne!(exported["result"]["isError"], true, "{exported}");
+
+    let target = tempfile::tempdir().unwrap();
+    let (mut child, mut reader, mut stdin) = spawn_with_dir(target.path()).await;
+    handshake(&mut reader, &mut stdin).await;
+    let root = target.path().join("user-tester");
+    for path in ["notes/old.md", "tasks/old.md", "notes/keep.md"] {
+        let file = root.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "ORIGINAL\n").unwrap();
+    }
+    let preview = call_tool(
+        &mut reader,
+        &mut stdin,
+        2,
+        "mem_import",
+        json!({
+            "json_data": extract_text(&exported), "strategy": "overwrite", "dry_run": true
+        }),
+    )
+    .await;
+    let old_after_preview = std::fs::read(root.join("notes/old.md"));
+    let imported = call_tool(
+        &mut reader,
+        &mut stdin,
+        3,
+        "mem_import",
+        json!({"json_data": extract_text(&exported), "strategy": "overwrite"}),
+    )
+    .await;
+    child.kill().await.unwrap();
+    child.wait().await.unwrap();
+
+    assert!(extract_text(&preview).contains("0 errors"), "{preview}");
+    assert_eq!(old_after_preview.unwrap(), b"ORIGINAL\n");
+    let text = extract_text(&imported);
+    assert!(text.contains("3 imported"), "{imported}");
+    assert!(text.contains("0 errors"), "{imported}");
+    assert!(text.contains("Backup:"), "{imported}");
+    for path in ["notes/old.md/new.md", "tasks/old.md/deep/new.md"] {
+        assert_eq!(std::fs::read(root.join(path)).unwrap(), b"NEW\n");
+    }
+    assert!(!root.join("notes/keep.md").exists());
+}
+
+#[tokio::test]
+async fn import_overwrite_preserves_old_memories_on_invalid_tasks_and_backup_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut child, mut reader, mut stdin) = spawn_with_dir(tmp.path()).await;
+    handshake(&mut reader, &mut stdin).await;
+    let root = tmp.path().join("user-tester");
+    std::fs::create_dir_all(root.join("notes")).unwrap();
+    std::fs::write(root.join("notes/keep.md"), "ORIGINAL\n").unwrap();
+    let mut archive = json!({
+        "version": "1.0", "format": "anolisa-memory-archive",
+        "exported_at": "2026-11-11T00:00:00Z", "agent_id": "tester", "user_id": "tester",
+        "total_memories": 2,
+        "memories": [{"path": "notes/legal.md", "frontmatter": {}, "content": "NEW\n"}],
+        "tasks": [{"path": "../escape.md", "frontmatter": {}, "content": "invalid"}],
+        "stats": {"by_category": {}, "by_source": {}, "total_bytes": 0}
+    });
+    let mixed = call_tool(
+        &mut reader,
+        &mut stdin,
+        2,
+        "mem_import",
+        json!({"json_data": archive.to_string(), "strategy": "overwrite"}),
+    )
+    .await;
+    let original_after_mixed = std::fs::read(root.join("notes/keep.md"));
+    let legal_after_mixed = std::fs::read(root.join("notes/legal.md"));
+
+    archive["tasks"] = json!([]);
+    archive["total_memories"] = json!(1);
+    std::fs::write(root.join("notes/invalid-utf8.md"), b"\xff").unwrap();
+    let failed_backup = call_tool(
+        &mut reader,
+        &mut stdin,
+        3,
+        "mem_import",
+        json!({"json_data": archive.to_string(), "strategy": "overwrite"}),
+    )
+    .await;
+    child.kill().await.unwrap();
+
+    let text = extract_text(&mixed);
+    assert!(text.contains("1 imported"), "{text}");
+    assert!(text.contains("1 errors"), "{text}");
+    assert!(text.contains("../escape.md"), "{text}");
+    assert_eq!(original_after_mixed.unwrap(), b"ORIGINAL\n");
+    assert_eq!(legal_after_mixed.unwrap(), b"NEW\n");
+    assert_eq!(failed_backup["result"]["isError"], true, "{failed_backup}");
+    assert!(extract_text(&failed_backup).contains("backup"));
+    assert_eq!(
+        std::fs::read(root.join("notes/keep.md")).unwrap(),
+        b"ORIGINAL\n"
+    );
+    assert_eq!(
+        std::fs::read(root.join("notes/invalid-utf8.md")).unwrap(),
+        b"\xff"
+    );
+}
+
+#[tokio::test]
 async fn lists_ten_tier_a_tools() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut child, mut reader, mut stdin) = spawn_with_dir(tmp.path()).await;
@@ -178,6 +303,143 @@ async fn lists_ten_tier_a_tools() {
 
     drop(stdin);
     let _ = child.kill().await;
+}
+
+#[tokio::test]
+async fn grep_returns_matches_after_invalid_utf8_over_mcp() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut child, mut reader, mut stdin) = spawn_with_dir(tmp.path()).await;
+    handshake(&mut reader, &mut stdin).await;
+    let notes = tmp.path().join("user-tester/notes");
+    std::fs::create_dir_all(&notes).unwrap();
+    std::fs::write(
+        notes.join("mixed.md"),
+        b"alpha first\n\xff\xfe alpha bad\nomega last\n",
+    )
+    .unwrap();
+
+    let resp = call_tool(
+        &mut reader,
+        &mut stdin,
+        2,
+        "mem_grep",
+        json!({"pattern": "alpha|omega", "dir": "notes"}),
+    )
+    .await;
+    drop(stdin);
+    let _ = child.kill().await;
+
+    assert_ne!(resp["result"]["isError"], true, "{resp}");
+    let hits: Value = serde_json::from_str(&extract_text(&resp)).unwrap();
+    assert_eq!(
+        hits,
+        json!([
+            {"path": "notes/mixed.md", "line": 1, "text": "alpha first"},
+            {"path": "notes/mixed.md", "line": 3, "text": "omega last"}
+        ])
+    );
+}
+
+#[tokio::test]
+async fn search_reports_index_failure_and_recovers_without_file_changes() {
+    for startup in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut child, mut reader, mut stdin) = spawn_with_dir(tmp.path()).await;
+        handshake(&mut reader, &mut stdin).await;
+        let mount = tmp.path().join("user-tester");
+        let conn = rusqlite::Connection::open(mount.join(".anolisa/index/bm25.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_note BEFORE INSERT ON files
+             WHEN NEW.path = 'missed.md'
+             BEGIN SELECT RAISE(ABORT, 'controlled index failure'); END;",
+        )
+        .unwrap();
+        if startup {
+            child.kill().await.unwrap();
+            child.wait().await.unwrap();
+        }
+        std::fs::write(mount.join("missed.md"), "quartzretry").unwrap();
+        if startup {
+            (child, reader, stdin) = spawn_with_dir(tmp.path()).await;
+            handshake(&mut reader, &mut stdin).await;
+        }
+
+        let mut id = 10;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            id += 1;
+            let response = call_tool(
+                &mut reader,
+                &mut stdin,
+                id,
+                "memory_search",
+                json!({"query": "quartzretry", "mode": "bm25"}),
+            )
+            .await;
+            if response["result"]["isError"] == true {
+                let text = extract_text(&response);
+                assert!(text.contains("index is incomplete"), "{response}");
+                assert!(text.contains("mem_grep"), "{response}");
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "failure was hidden: {response}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // The first retry must not clear the incomplete signal while the file still fails.
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        id += 1;
+        let response = call_tool(
+            &mut reader,
+            &mut stdin,
+            id,
+            "memory_search",
+            json!({"query": "quartzretry", "mode": "hybrid"}),
+        )
+        .await;
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        id += 1;
+        let read = call_tool(
+            &mut reader,
+            &mut stdin,
+            id,
+            "mem_read",
+            json!({"path": "missed.md"}),
+        )
+        .await;
+        assert_ne!(read["result"]["isError"], true, "{read}");
+        assert!(extract_text(&read).contains("quartzretry"));
+
+        // Changing the internal DB does not generate a watched filesystem event.
+        conn.execute_batch("DROP TRIGGER fail_note").unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            id += 1;
+            let response = call_tool(
+                &mut reader,
+                &mut stdin,
+                id,
+                "memory_search",
+                json!({"query": "quartzretry", "mode": "bm25"}),
+            )
+            .await;
+            if response["result"]["isError"] != true {
+                let hits: Value = serde_json::from_str(&extract_text(&response)).unwrap();
+                assert_eq!(hits[0]["path"], "missed.md", "{response}");
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "retry did not recover: {response}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        child.kill().await.unwrap();
+        child.wait().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -477,6 +739,37 @@ async fn spawn_with_env(
     let stdin = child.stdin.take().unwrap();
     let reader = BufReader::new(stdout).lines();
     (child, reader, stdin)
+}
+
+#[tokio::test]
+async fn malformed_agent_scope_is_not_an_omitted_mcp_argument() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut child, mut reader, mut stdin) =
+        spawn_with_env(tmp.path(), &[("MEMORY_INDEX_ENABLED", "true")]).await;
+    handshake(&mut reader, &mut stdin).await;
+    let omitted = call_tool(
+        &mut reader,
+        &mut stdin,
+        2,
+        "memory_search",
+        json!({"query":"private"}),
+    )
+    .await;
+    assert_ne!(omitted["result"]["isError"], true, "{omitted}");
+    for (id, bad) in [(3, ""), (4, "isolated"), (5, " isolated:alpha")] {
+        let reply = call_tool(
+            &mut reader,
+            &mut stdin,
+            id,
+            "memory_search",
+            json!({"query":"private", "agent_scope":bad}),
+        )
+        .await;
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert!(extract_text(&reply).contains("agent_scope"), "{reply}");
+    }
+    drop(stdin);
+    assert!(child.wait().await.unwrap().success());
 }
 
 #[tokio::test]
@@ -1022,4 +1315,84 @@ async fn auto_capture_defaults_to_allow_when_consent_is_missing() {
         .expect("missing consent must retain default allow");
     let note = std::fs::read_to_string(tmp.path().join("user-tester").join(path)).unwrap();
     assert!(note.contains("source: auto-capture"));
+}
+
+#[tokio::test]
+async fn invalid_requests_leave_stdio_usable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut child, mut reader, mut stdin) = spawn_with_dir(dir.path()).await;
+    handshake(&mut reader, &mut stdin).await;
+
+    for (id, method, params, code) in [
+        (json!(91), "unsupported/method", json!({}), -32601),
+        (json!(92), "tools/call", json!({}), -32602),
+        (
+            json!("bad-args"),
+            "tools/call",
+            json!({"name":"mem_read","arguments":"not-an-object"}),
+            -32602,
+        ),
+    ] {
+        let request = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+        send(&mut stdin, &request).await;
+        let response = recv(&mut reader).await;
+        assert_eq!(response["id"], id);
+        assert_eq!(response["error"]["code"], code);
+    }
+
+    let list = json!({"jsonrpc":"2.0","id":93,"method":"tools/list","params":{}});
+    send(&mut stdin, &list).await;
+    assert!(
+        !recv(&mut reader).await["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    child.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn pipelined_error_does_not_block_replies_or_shutdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut child, mut reader, mut stdin) = spawn_with_dir(dir.path()).await;
+    handshake(&mut reader, &mut stdin).await;
+    let burst = br#"{"jsonrpc":"2.0","id":70,"method":"ping"}
+{"jsonrpc":"2.0","id":71,"method":"nope/nope","params":{}}
+"#;
+    stdin.write_all(burst).await.unwrap();
+    let mut replies = [recv(&mut reader).await, recv(&mut reader).await];
+    replies.sort_by_key(|r| r["id"].as_u64());
+    assert_eq!(replies[0]["id"], 70);
+    assert!(replies[0]["result"].is_object());
+    assert_eq!(replies[1]["id"], 71);
+    assert_eq!(replies[1]["error"]["code"], -32601);
+
+    stdin
+        .write_all(
+            br#"{not json
+{"jsonrpc":"2.0","id":72}
+{"jsonrpc":"2.0","method":"notifications/cancelled","params":{}}
+{"jsonrpc":"2.0","id":73,"result":{}}
+{"jsonrpc":"2.0","id":74,"error":{"code":-32600,"message":"invalid"}}
+{"jsonrpc":"2.0","id":75,"method":"tools/list","params":{}}
+"#,
+        )
+        .await
+        .unwrap();
+    let parse = recv(&mut reader).await;
+    assert_eq!(parse["error"]["code"], -32700);
+    assert_eq!(parse["id"], Value::Null);
+    let invalid = recv(&mut reader).await;
+    assert_eq!(invalid["error"]["code"], -32600);
+    assert_eq!(invalid["id"], 72);
+    let list = recv(&mut reader).await;
+    assert_eq!(list["id"], 75);
+    assert!(list["result"]["tools"].is_array());
+
+    drop(stdin);
+    let status = timeout(Duration::from_secs(10), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.success());
 }

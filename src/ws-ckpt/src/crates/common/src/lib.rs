@@ -1,5 +1,8 @@
 use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, Utc};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -10,6 +13,20 @@ pub mod migration;
 pub mod persist;
 
 use backend::BackendType;
+
+/// Render a data field as a single line of terminal text.
+pub fn escape_terminal_text(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        // Backslashes distinguish literal escape text from encoded controls.
+        if character.is_control() || character == '\\' {
+            escaped.extend(character.escape_default());
+        } else {
+            escaped.push(character);
+        }
+    }
+    escaped
+}
 
 // ── Constants ──
 
@@ -39,8 +56,11 @@ pub const GUARDED_CHECKPOINT_PROTOCOL_VERSION_V2: u16 = 2;
 /// Maximum UTF-8 byte length accepted for a guarded checkpoint identifier.
 pub const GUARDED_CHECKPOINT_ID_MAX_BYTES_V2: usize = 128;
 
-/// Maximum guarded-operation evidence records retained for one workspace.
-pub const GUARDED_CHECKPOINT_EVIDENCE_LIMIT_V2: usize = 256;
+/// Maximum guarded checkpoint receipts retained per workspace.
+pub const GUARDED_CHECKPOINT_EVIDENCE_LIMIT_V2: usize = 1000;
+
+/// Maximum guarded rollback receipts retained per workspace, independent of checkpoints.
+pub const GUARDED_ROLLBACK_EVIDENCE_LIMIT_V2: usize = 256;
 
 /// Snapshot advisory threshold; strict-greater filter shared by daemon and CLI.
 pub const ADVISORY_SNAPSHOT_LIMIT: u32 = 1000;
@@ -226,6 +246,64 @@ pub enum Request {
     /// positionally, so inserting a field would break older clients and
     /// the cosh-ng mirror of the status layout.
     WatcherHealth,
+    /// Read a page in descending (created_at, workspace ID, snapshot ID) order.
+    /// Keep this variant appended so existing bincode request layouts stay valid.
+    ListPageReverse {
+        /// Restrict the page to recovered orphan snapshots.
+        orphans_only: bool,
+        /// Workspace path or ID; absent means all registered workspaces.
+        workspace: Option<String>,
+        /// Maximum entries to return; must be greater than zero.
+        limit: u32,
+        /// Opaque continuation token returned by the previous reverse page.
+        cursor: Option<String>,
+    },
+    /// Create an independent writable workspace from a snapshot of an
+    /// already registered workspace, then register it at `destination`.
+    Fork {
+        /// Source workspace path or ID.
+        workspace: String,
+        /// Source snapshot ID or unique prefix.
+        snapshot: String,
+        /// New workspace path; it must be absent and its parent must exist.
+        destination: String,
+    },
+    /// Read the fork provenance tree around `workspace`.
+    WorkspaceTree {
+        /// Workspace path or ID.
+        workspace: String,
+        /// Walk up to the root and include every descendant.
+        all: bool,
+    },
+    /// List registrations with provenance and retention information.
+    WorkspaceList,
+    /// Inspect a local checkpoint lineage.
+    SnapshotTree {
+        /// Registered workspace selector.
+        workspace: String,
+        /// Snapshot ID or unique prefix.
+        snapshot: String,
+        /// Include the entire connected component.
+        all: bool,
+    },
+    /// Preview a workspace operation or execute an unchanged preview.
+    ManageWorkspace {
+        /// Registered workspace selector.
+        workspace: String,
+        /// Operation explicitly requested by the caller.
+        action: WorkspaceAction,
+        /// Digest of the preview, absent for a read-only request.
+        confirmation: Option<String>,
+    },
+    /// Report which snapshots [`Request::Cleanup`] would remove, without
+    /// removing any. This is a separate request rather than a `Cleanup` field
+    /// so that an older daemon rejects it instead of running the cleanup.
+    CleanupPreview {
+        /// Workspace path or ID.
+        workspace: String,
+        /// Same meaning and default as in `Cleanup`.
+        keep: Option<u32>,
+    },
 }
 
 /// Field-level patch op: `Unchanged` (default) / `Set(v)`.
@@ -385,7 +463,8 @@ pub enum Response {
     RecoverWithWarning {
         /// Restored workspace path.
         workspace: String,
-        /// Locations and reason for retaining additional data.
+        /// Locations and reason for retaining additional data. A leading newline
+        /// marks a formatted warning whose interpolated fields are already escaped.
         warning: String,
     },
     /// Registration removed without restoring data or deleting snapshots.
@@ -414,10 +493,152 @@ pub enum Response {
         workspaces_without_watcher: Vec<String>,
         /// Cumulative inotify queue overflows observed on the shared
         /// watcher instance. Each one interrupted event delivery; the
-        /// daemon treats every watched workspace as actively written
+        /// daemon treats every workspace as actively written
         /// across an overflow until quiescence is re-observed.
         watcher_queue_overflows: u64,
     },
+    /// A forked workspace is published, registered and has its initial
+    /// read-only checkpoint.
+    ForkOk {
+        /// Fresh workspace ID, allocated by the same history as `init`.
+        ws_id: String,
+        /// Registered workspace path (the `destination` the caller asked for).
+        path: String,
+        /// Workspace the content was forked from.
+        source_ws_id: String,
+        /// Snapshot the content was forked from.
+        source_snapshot_id: String,
+        /// Read-only checkpoint created from the forked content.
+        initial_snapshot_id: String,
+        /// Conditions that left the workspace usable but not fully durable.
+        ///
+        /// Empty on a clean fork. A non-empty entry means the workspace works
+        /// now but its registration is not guaranteed to survive a daemon
+        /// restart, so the caller must not treat it as permanent.
+        warnings: Vec<String>,
+    },
+    /// Fork provenance tree, ordered so parents precede their children.
+    WorkspaceTreeOk {
+        /// Workspace the query named.
+        target_ws_id: String,
+        /// Title of the displayed tree (the root workspace ID).
+        root_ws_id: String,
+        /// Nodes in display order; `depth` is the distance from the root.
+        nodes: Vec<WorkspaceTreeNode>,
+        /// Provenance records that could not be read or no longer resolve.
+        warnings: Vec<String>,
+    },
+    /// Registered workspaces with lineage.
+    WorkspaceListOk {
+        /// Entries ordered by workspace ID.
+        nodes: Vec<WorkspaceTreeNode>,
+    },
+    /// Local checkpoint tree, parents before children.
+    SnapshotTreeOk {
+        /// Workspace that owns all the returned checkpoints.
+        ws_id: String,
+        /// Checkpoints in display order.
+        nodes: Vec<SnapshotTreeNode>,
+    },
+    /// The preview or the exact plan executed after confirmation.
+    WorkspacePlanOk {
+        /// Scope of the requested change.
+        plan: Box<WorkspacePlan>,
+        /// Whether the caller submitted a matching confirmation.
+        applied: bool,
+    },
+    /// Reply to [`Request::CleanupPreview`].
+    CleanupPreviewOk {
+        /// Selection at the time of the request.
+        preview: CleanupPreview,
+    },
+}
+
+/// Operation included in a workspace confirmation digest.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceAction {
+    /// Replace the preferred fork in a tree.
+    Promote,
+    /// Rebind the selected fork and remove the others.
+    Prune,
+    /// Delete one fork and reconnect its children.
+    Delete,
+}
+
+/// Scope of one workspace mutation.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct WorkspacePlan {
+    /// Operation being confirmed.
+    pub action: WorkspaceAction,
+    /// Explicitly selected workspace.
+    pub target: WorkspaceTreeNode,
+    /// Original path and root identity.
+    pub root: WorkspaceTreeNode,
+    /// Previously selected workspace, if any.
+    pub previous: Option<String>,
+    /// Registrations and their checkpoints to remove, in execution order.
+    pub remove: Vec<WorkspaceTreeNode>,
+    /// Opaque digest covering identities, provenance and snapshot inventory.
+    pub digest: String,
+}
+
+/// An edge retained after removal of an intermediate fork.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ForkHop {
+    /// Former source workspace.
+    pub ws_id: String,
+    /// Snapshot used in that workspace.
+    pub snapshot_id: String,
+}
+
+/// One checkpoint of a single workspace.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotTreeNode {
+    /// Local snapshot ID.
+    pub id: String,
+    /// Parent snapshot, if any.
+    pub parent_id: Option<String>,
+    /// Relative depth within this result.
+    pub depth: u32,
+    /// Selected checkpoint.
+    pub target: bool,
+    /// Current live parent.
+    pub head: bool,
+    /// Fork baseline.
+    pub initial: bool,
+    /// Whether the indexed subvolume is present.
+    pub available: bool,
+}
+
+/// A snapshot named in a preview.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotRef {
+    /// Complete snapshot ID.
+    pub id: String,
+    /// Creation time, which decides the cleanup order.
+    pub created_at: DateTime<Utc>,
+}
+
+/// What a manual cleanup would do. A later cleanup selects snapshots again.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct CleanupPreview {
+    /// Resolved workspace ID.
+    pub ws_id: String,
+    /// Number of unpinned snapshots to keep, after applying the default.
+    pub keep: u32,
+    /// Number of snapshots that cleanup would remove.
+    pub remove_count: u64,
+    /// The oldest of them; shorter than `remove_count` for a long history.
+    pub remove: Vec<SnapshotRef>,
+    /// Number of unpinned snapshots that `keep` retains.
+    pub retain_count: u64,
+    /// The oldest retained snapshot. Every older eligible one would be removed.
+    pub oldest_retained: Option<SnapshotRef>,
+    /// Number of pinned snapshots, which cleanup never removes.
+    pub pinned_count: u64,
+    /// Number of unpinned entries skipped because their subvolume is missing.
+    pub missing_count: u64,
 }
 
 /// Daemon-resolved recovery target; execution revalidates it under lifecycle locks.
@@ -450,6 +671,8 @@ pub enum ErrorCode {
     CwdScanFailed,
     /// A diff path cannot be represented as UTF-8; fix the filename before retrying.
     UnsupportedWorkspacePath,
+    /// Caller lacks permission (for example peer UID does not own workspace or is not root).
+    PermissionDenied,
 }
 
 /// Opaque identity for one live writable-subvolume generation of a workspace.
@@ -824,6 +1047,10 @@ pub struct SnapshotIndex {
     /// Snapshot IDs adopted from disk without their original metadata.
     #[serde(default)]
     pub recovered_orphans: HashSet<String>,
+    /// Recorded Unix owner UID of the registered workspace so authorization
+    /// survives a missing live subvolume target or daemon restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_uid: Option<u32>,
 }
 
 /// Repairs made while pruning parent cycles from a snapshot index.
@@ -868,6 +1095,7 @@ impl SnapshotIndex {
             governed_evidence: HashMap::new(),
             guarded_rollbacks: HashMap::new(),
             recovered_orphans: HashSet::new(),
+            owner_uid: None,
         }
     }
 }
@@ -1021,8 +1249,16 @@ impl SnapshotIndex {
 pub enum AncestorError {
     InvalidAncestors,
     NoHead,
-    BrokenChain { depth: usize },
-    NotFound { at_id: String },
+    BrokenChain {
+        depth: usize,
+    },
+    NotFound {
+        at_id: String,
+    },
+    /// Traversal encountered a repeated snapshot ID forming a parent cycle.
+    CycleDetected {
+        at_id: String,
+    },
 }
 
 impl std::fmt::Display for AncestorError {
@@ -1042,29 +1278,47 @@ impl std::fmt::Display for AncestorError {
             Self::NotFound { at_id } => {
                 write!(f, "parent snapshot '{at_id}' not found in index")
             }
+            Self::CycleDetected { at_id } => {
+                write!(f, "lineage cycle detected at snapshot '{at_id}'")
+            }
         }
     }
 }
 
 impl SnapshotIndex {
-    /// Traverse the ancestor chain: n=1 returns head itself, n=2 returns head's parent, etc.
+    /// Traverse the ancestor chain: `n=1` returns `head` itself without walking
+    /// `parent_id`, `n=2` returns `head`'s parent, etc.
+    ///
+    /// # Errors
+    /// Returns [`AncestorError::CycleDetected`] immediately if `n > 1` encounters
+    /// a repeated snapshot ID before reaching depth `n`, alongside `NoHead`,
+    /// `NotFound`, `BrokenChain`, and `InvalidAncestors`.
     pub fn ancestor(&self, n: usize) -> Result<(&String, &SnapshotMeta), AncestorError> {
         if n < 1 {
             return Err(AncestorError::InvalidAncestors);
         }
         let head_id = self.head.as_ref().ok_or(AncestorError::NoHead)?;
         let mut current_id = head_id;
-        for depth in 1..n {
-            let meta = self
-                .snapshots
-                .get(current_id)
-                .ok_or_else(|| AncestorError::NotFound {
-                    at_id: current_id.clone(),
-                })?;
-            current_id = meta
-                .parent_id
-                .as_ref()
-                .ok_or(AncestorError::BrokenChain { depth })?;
+        if n > 1 {
+            let mut visited: HashSet<&str> = HashSet::new();
+            visited.insert(current_id.as_str());
+            for depth in 1..n {
+                let meta =
+                    self.snapshots
+                        .get(current_id)
+                        .ok_or_else(|| AncestorError::NotFound {
+                            at_id: current_id.clone(),
+                        })?;
+                current_id = meta
+                    .parent_id
+                    .as_ref()
+                    .ok_or(AncestorError::BrokenChain { depth })?;
+                if !visited.insert(current_id.as_str()) {
+                    return Err(AncestorError::CycleDetected {
+                        at_id: current_id.clone(),
+                    });
+                }
+            }
         }
         let meta = self
             .snapshots
@@ -1138,6 +1392,39 @@ pub struct WorkspaceInfo {
     pub path: String,
     pub snapshot_count: u32,
 }
+
+/// One node of the workspace fork provenance tree.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceTreeNode {
+    /// The daemon has reserved this workspace for a confirmed operation.
+    #[serde(default)]
+    pub recovery_pending: bool,
+    /// Stable registration identity.
+    pub ws_id: String,
+    /// Public workspace entry.
+    pub path: String,
+    /// Source snapshot is still available.
+    pub source_available: bool,
+    /// First removed parent, preserved across further reconnections.
+    pub reconnected_from: Option<ForkHop>,
+    /// Time this workspace was selected, if it is still preferred.
+    pub retained_at: Option<DateTime<Utc>>,
+    /// Number of local indexed snapshots.
+    pub snapshot_count: usize,
+    /// Distance from the root of the displayed tree.
+    pub depth: u32,
+    /// Workspace this one was forked from, when a provenance record exists.
+    pub source_ws_id: Option<String>,
+    /// Snapshot this workspace was forked from.
+    pub source_snapshot_id: Option<String>,
+    /// Whether the source workspace is still registered.
+    pub source_registered: bool,
+    /// Whether this is the workspace the query named.
+    pub target: bool,
+}
+
+/// Schema identifier for `ws-ckpt tree -w --format json`.
+pub const WORKSPACE_TREE_JSON_SCHEMA: &str = "ws-ckpt/tree/v1";
 
 /// Status report for the daemon and its managed workspaces.
 ///
@@ -1450,17 +1737,17 @@ pub struct FileConfig {
     pub backend: BackendConfig,
 }
 
-/// Load config from a TOML file. Returns `FileConfig::default()` when the file
-/// does not exist.
+/// Load and validate config from a TOML file (`backend.type`, mount pins, and
+/// numeric ranges). Returns `FileConfig::default()` when the file does not exist.
 pub fn load_config_file(path: &Path) -> Result<FileConfig, WsCkptError> {
     let fc = load_config_file_unvalidated(path)?;
     validate_file_config(&fc, path)?;
     Ok(fc)
 }
 
-/// Parses the config without range validation so an update can overwrite an
-/// out-of-range value; [`save_config_file`] validates before writing. TOML
-/// syntax and field-type errors are still returned.
+/// Parses the config without value or `backend.type` validation so an update
+/// can overwrite an out-of-range field or unknown backend; [`save_config_file`]
+/// validates before writing. TOML syntax and field-type errors are still returned.
 pub fn load_config_file_unvalidated(path: &Path) -> Result<FileConfig, WsCkptError> {
     match std::fs::read_to_string(path) {
         Ok(content) => toml::from_str(&content)
@@ -1470,10 +1757,21 @@ pub fn load_config_file_unvalidated(path: &Path) -> Result<FileConfig, WsCkptErr
     }
 }
 
-/// Validate absolute mount pins and numeric ranges so downstream consumers
-/// (e.g. bootstrap's `f64 -> u64` cast on `avail * img_max_percent / 100.0`)
-/// never see NaN/Infinity/out-of-range values.
+/// Validate backend selection, absolute mount pins, and numeric ranges so
+/// downstream consumers (e.g. `parse_backend_type` or bootstrap's `f64 -> u64`
+/// cast on `avail * img_max_percent / 100.0`) never see unknown backend types
+/// or NaN/Infinity/out-of-range values.
 fn validate_file_config(fc: &FileConfig, path: &Path) -> Result<(), WsCkptError> {
+    match fc.backend.r#type.as_str() {
+        "auto" | "btrfs-base" | "btrfs-loop" => {}
+        other => {
+            return Err(WsCkptError::Config(format!(
+                "backend.type in {}: expected one of \"auto\", \"btrfs-base\", \"btrfs-loop\" (got {:?})",
+                path.display(),
+                other
+            )));
+        }
+    }
     if let Some(mount) = fc
         .backend
         .btrfs_base
@@ -1510,16 +1808,176 @@ fn validate_file_config(fc: &FileConfig, path: &Path) -> Result<(), WsCkptError>
     Ok(())
 }
 
-/// Validates and saves config to a TOML file, creating parent directories as
-/// needed. Nothing is created or written when validation fails.
-pub fn save_config_file(path: &Path, config: &FileConfig) -> Result<(), WsCkptError> {
-    validate_file_config(config, path)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+fn config_target(path: &Path) -> io::Result<PathBuf> {
+    let mut target = path.to_owned();
+    for hops in 0..=40 {
+        if target.file_name().is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "missing config filename",
+            ));
+        }
+        match fs::symlink_metadata(&target) {
+            Ok(meta) if meta.is_symlink() => {
+                if hops == 40 {
+                    break;
+                }
+                let link = fs::read_link(&target)?;
+                target.pop();
+                target.push(link);
+            }
+            Ok(_) => return Ok(target),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(target),
+            Err(e) => return Err(e),
+        }
     }
+    Err(io::Error::other("too many symlinks in config path"))
+}
+
+struct ConfigTemp {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for ConfigTemp {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn restore_ownership(file: &fs::File, target_uid: u32, target_gid: u32) -> io::Result<()> {
+    restore_ownership_with(file, target_uid, target_gid, |f, uid, gid| {
+        std::os::unix::fs::fchown(f, uid, gid)
+    })
+}
+
+#[cfg(unix)]
+fn restore_ownership_with<F>(
+    file: &fs::File,
+    target_uid: u32,
+    target_gid: u32,
+    mut fchown_fn: F,
+) -> io::Result<()>
+where
+    F: FnMut(&fs::File, Option<u32>, Option<u32>) -> io::Result<()>,
+{
+    use std::os::unix::fs::MetadataExt;
+
+    let temp_meta = file.metadata()?;
+    let want_uid = (target_uid != temp_meta.uid()).then_some(target_uid);
+    let want_gid = (target_gid != temp_meta.gid()).then_some(target_gid);
+    if want_uid.is_some() || want_gid.is_some() {
+        fchown_fn(file, want_uid, want_gid)?;
+    }
+    Ok(())
+}
+
+/// Validates and atomically replaces the config TOML, following config
+/// symlinks. On Unix, staged files are created with mode `0o600` (so new
+/// configs default to `0o600` and staged writes are never briefly exposed);
+/// when replacing an existing target, original owner, group, and mode are
+/// restored on the open descriptor via `fchown` and `fchmod` before
+/// `sync_all`/`rename`.
+pub fn save_config_file(path: &Path, config: &FileConfig) -> Result<(), WsCkptError> {
+    #[cfg(unix)]
+    {
+        save_config_file_with(path, config, restore_ownership, |src, dst| {
+            fs::rename(src, dst)
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        save_config_file_with(
+            path,
+            config,
+            |_, _, _| Ok(()),
+            |src, dst| fs::rename(src, dst),
+        )
+    }
+}
+
+fn save_config_file_with<C, R>(
+    path: &Path,
+    config: &FileConfig,
+    chown_fn: C,
+    rename_fn: R,
+) -> Result<(), WsCkptError>
+where
+    C: FnOnce(&fs::File, u32, u32) -> io::Result<()>,
+    R: FnOnce(&Path, &Path) -> io::Result<()>,
+{
+    validate_file_config(config, path)?;
     let content = toml::to_string_pretty(config)
         .map_err(|e| WsCkptError::Config(format!("serialize config: {}", e)))?;
-    std::fs::write(path, content)?;
+    let target = config_target(path)?;
+    let dir = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(dir)?;
+    let existing = match fs::metadata(&target) {
+        Ok(meta) => Some(meta),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Stage privately so serialized config bytes are never world-readable
+        // before ownership and final permissions are applied.
+        options.mode(0o600);
+    }
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let (mut file, mut temp) = loop {
+        let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        // A fixed prefix also fits when the destination name is already NAME_MAX bytes.
+        let path = dir.join(format!(".ws-ckpt.{}.{seq}.tmp", std::process::id()));
+        if path.file_name() == target.file_name() {
+            continue;
+        }
+        match options.open(&path) {
+            Ok(file) => break (file, ConfigTemp { path, armed: true }),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    };
+    file.write_all(content.as_bytes())?;
+    if let Some(meta) = existing {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // Restore ownership on the open descriptor before setting mode so
+            // fchown cannot clear mode bits and restricted targets never change
+            // owner or group silently.
+            chown_fn(&file, meta.uid(), meta.gid())?;
+        }
+        #[cfg(not(unix))]
+        let _ = chown_fn;
+        file.set_permissions(meta.permissions())?;
+    } else {
+        let _ = chown_fn;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    file.sync_all()?;
+    drop(file);
+    rename_fn(&temp.path, &target)?;
+    temp.armed = false;
+    if let Err(e) = persist::fsync_dir(dir) {
+        tracing::warn!(
+            "renamed config {} but parent directory fsync failed: {e:#}",
+            target.display()
+        );
+    }
     Ok(())
 }
 
@@ -2253,6 +2711,7 @@ mod tests {
             ErrorCode::CwdOccupied,
             ErrorCode::CwdScanFailed,
             ErrorCode::UnsupportedWorkspacePath,
+            ErrorCode::PermissionDenied,
         ];
         for code in codes {
             let resp = Response::Error {
@@ -2505,6 +2964,169 @@ mod tests {
         assert_eq!(err, AncestorError::BrokenChain { depth: 2 });
     }
 
+    #[test]
+    fn ancestor_self_loop_returns_cycle_detected() {
+        let mut idx = SnapshotIndex::new(PathBuf::from("/ws"));
+        idx.snapshots
+            .insert("snap-a".into(), meta(Some("snap-a"), vec![LIVE_CHILD]));
+        idx.head = Some("snap-a".into());
+
+        let (id, _) = idx.ancestor(1).unwrap();
+        assert_eq!(id, "snap-a");
+
+        let err = idx.ancestor(2).unwrap_err();
+        assert_eq!(
+            err,
+            AncestorError::CycleDetected {
+                at_id: "snap-a".to_string(),
+            }
+        );
+        assert_eq!(
+            err.to_string(),
+            "lineage cycle detected at snapshot 'snap-a'"
+        );
+
+        // Large n must abort immediately at the cycle instead of spinning.
+        assert_eq!(
+            idx.ancestor(usize::MAX).unwrap_err(),
+            AncestorError::CycleDetected {
+                at_id: "snap-a".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn ancestor_two_node_cycle_returns_cycle_detected() {
+        let mut idx = SnapshotIndex::new(PathBuf::from("/ws"));
+        idx.snapshots
+            .insert("snap-a".into(), meta(Some("snap-b"), vec!["snap-b"]));
+        idx.snapshots.insert(
+            "snap-b".into(),
+            meta(Some("snap-a"), vec!["snap-a", LIVE_CHILD]),
+        );
+        idx.head = Some("snap-b".into());
+
+        assert_eq!(idx.ancestor(1).unwrap().0, "snap-b");
+        assert_eq!(idx.ancestor(2).unwrap().0, "snap-a");
+        assert_eq!(
+            idx.ancestor(3).unwrap_err(),
+            AncestorError::CycleDetected {
+                at_id: "snap-b".to_string(),
+            }
+        );
+        assert_eq!(
+            idx.ancestor(usize::MAX).unwrap_err(),
+            AncestorError::CycleDetected {
+                at_id: "snap-b".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn ancestor_stem_into_cycle_returns_cycle_detected() {
+        // snap-c -> snap-b -> snap-a -> snap-b
+        let mut idx = SnapshotIndex::new(PathBuf::from("/ws"));
+        idx.snapshots
+            .insert("snap-a".into(), meta(Some("snap-b"), vec!["snap-b"]));
+        idx.snapshots
+            .insert("snap-b".into(), meta(Some("snap-a"), vec!["snap-c"]));
+        idx.snapshots
+            .insert("snap-c".into(), meta(Some("snap-b"), vec![LIVE_CHILD]));
+        idx.head = Some("snap-c".into());
+
+        assert_eq!(idx.ancestor(1).unwrap().0, "snap-c");
+        assert_eq!(idx.ancestor(2).unwrap().0, "snap-b");
+        assert_eq!(idx.ancestor(3).unwrap().0, "snap-a");
+        assert_eq!(
+            idx.ancestor(4).unwrap_err(),
+            AncestorError::CycleDetected {
+                at_id: "snap-b".to_string(),
+            }
+        );
+        assert_eq!(
+            idx.ancestor(usize::MAX).unwrap_err(),
+            AncestorError::CycleDetected {
+                at_id: "snap-b".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn ancestor_deep_valid_chain_succeeds() {
+        let mut idx = SnapshotIndex::new(PathBuf::from("/ws"));
+        let depth = 200;
+        for i in 0..depth {
+            let id = format!("snap-{i}");
+            let parent = if i == 0 {
+                None
+            } else {
+                Some(format!("snap-{}", i - 1))
+            };
+            let children = if i + 1 == depth {
+                vec![LIVE_CHILD.to_string()]
+            } else {
+                vec![format!("snap-{}", i + 1)]
+            };
+            idx.snapshots.insert(
+                id,
+                SnapshotMeta {
+                    message: None,
+                    metadata: None,
+                    pinned: false,
+                    created_at: chrono::Utc::now(),
+                    missing: false,
+                    parent_id: parent,
+                    child_ids: children,
+                },
+            );
+        }
+        idx.head = Some(format!("snap-{}", depth - 1));
+
+        assert_eq!(idx.ancestor(1).unwrap().0, "snap-199");
+        assert_eq!(idx.ancestor(depth).unwrap().0, "snap-0");
+        assert_eq!(
+            idx.ancestor(depth + 1).unwrap_err(),
+            AncestorError::BrokenChain { depth }
+        );
+    }
+
+    #[test]
+    fn ancestor_not_found_preserved() {
+        let mut missing_head = SnapshotIndex::new(PathBuf::from("/ws"));
+        missing_head.head = Some("missing-head".into());
+        assert_eq!(
+            missing_head.ancestor(1).unwrap_err(),
+            AncestorError::NotFound {
+                at_id: "missing-head".to_string(),
+            }
+        );
+        assert_eq!(
+            missing_head.ancestor(2).unwrap_err(),
+            AncestorError::NotFound {
+                at_id: "missing-head".to_string(),
+            }
+        );
+
+        let mut missing_parent = SnapshotIndex::new(PathBuf::from("/ws"));
+        missing_parent.snapshots.insert(
+            "child".into(),
+            meta(Some("missing-parent"), vec![LIVE_CHILD]),
+        );
+        missing_parent.head = Some("child".into());
+        assert_eq!(
+            missing_parent.ancestor(2).unwrap_err(),
+            AncestorError::NotFound {
+                at_id: "missing-parent".to_string(),
+            }
+        );
+        assert_eq!(
+            missing_parent.ancestor(3).unwrap_err(),
+            AncestorError::NotFound {
+                at_id: "missing-parent".to_string(),
+            }
+        );
+    }
+
     // ── DaemonConfig::default() tests ──
 
     #[test]
@@ -2587,6 +3209,18 @@ mod tests {
             orphans_only: false,
             workspace: Some(ws), limit: 10, cursor: Some(cursor),
         } if ws == "/ws" && cursor == "opaque"));
+        let reverse = Request::ListPageReverse {
+            orphans_only: false,
+            workspace: Some("/ws".into()),
+            limit: 20,
+            cursor: Some("reverse".into()),
+        };
+        assert!(
+            matches!(round_trip_request(&reverse), Request::ListPageReverse {
+            orphans_only: false,
+            workspace: Some(ws), limit: 20, cursor: Some(cursor),
+        } if ws == "/ws" && cursor == "reverse")
+        );
 
         // A bincode string has an eight-byte length prefix.
         let mut payload = "x".repeat(MAX_FRAME_SIZE as usize - 8);
@@ -2598,6 +3232,112 @@ mod tests {
             size, max: MAX_FRAME_SIZE,
         }) if size == u64::from(MAX_FRAME_SIZE) + 1)
         );
+    }
+
+    #[test]
+    fn fork_request_and_response_round_trip() {
+        let request = Request::Fork {
+            workspace: "/tmp/source".to_string(),
+            snapshot: "snap-1".to_string(),
+            destination: "/tmp/forked".to_string(),
+        };
+        assert!(matches!(
+            round_trip_request(&request),
+            Request::Fork { workspace, snapshot, destination }
+                if workspace == "/tmp/source"
+                    && snapshot == "snap-1"
+                    && destination == "/tmp/forked"
+        ));
+
+        let response = Response::ForkOk {
+            ws_id: "ws-forked".to_string(),
+            path: "/tmp/forked".to_string(),
+            source_ws_id: "ws-source".to_string(),
+            source_snapshot_id: "snap-1".to_string(),
+            initial_snapshot_id: "fork-initial".to_string(),
+            warnings: vec!["state manifest write failed".to_string()],
+        };
+        let frame = encode_frame(&response).expect("encode_frame failed");
+        let decoded: Response = decode_payload(&frame[4..]).expect("decode_payload failed");
+        assert!(matches!(
+            decoded,
+            Response::ForkOk { ws_id, path, source_ws_id, source_snapshot_id,
+                               initial_snapshot_id, warnings }
+                if ws_id == "ws-forked"
+                    && path == "/tmp/forked"
+                    && source_ws_id == "ws-source"
+                    && source_snapshot_id == "snap-1"
+                    && initial_snapshot_id == "fork-initial"
+                    && warnings == ["state manifest write failed"]
+        ));
+    }
+
+    #[test]
+    fn workspace_tree_round_trip() {
+        let request = Request::WorkspaceTree {
+            workspace: "/tmp/forked".to_string(),
+            all: true,
+        };
+        assert!(matches!(
+            round_trip_request(&request),
+            Request::WorkspaceTree { workspace, all }
+                if workspace == "/tmp/forked" && all
+        ));
+
+        let response = Response::WorkspaceTreeOk {
+            target_ws_id: "ws-forked".to_string(),
+            root_ws_id: "ws-source".to_string(),
+            nodes: vec![
+                WorkspaceTreeNode {
+                    recovery_pending: false,
+                    retained_at: None,
+                    reconnected_from: None,
+                    source_available: false,
+                    snapshot_count: 0,
+                    ws_id: "ws-source".to_string(),
+                    path: "/tmp/source".to_string(),
+                    depth: 0,
+                    source_ws_id: None,
+                    source_snapshot_id: None,
+                    source_registered: false,
+                    target: false,
+                },
+                WorkspaceTreeNode {
+                    recovery_pending: false,
+                    retained_at: None,
+                    reconnected_from: None,
+                    source_available: false,
+                    snapshot_count: 0,
+                    ws_id: "ws-forked".to_string(),
+                    path: "/tmp/forked".to_string(),
+                    depth: 1,
+                    source_ws_id: Some("ws-source".to_string()),
+                    source_snapshot_id: Some("snap-1".to_string()),
+                    source_registered: true,
+                    target: true,
+                },
+            ],
+            warnings: vec!["ws-gone: forked from ws-gone, which is not registered".to_string()],
+        };
+        let frame = encode_frame(&response).expect("encode_frame failed");
+        let decoded: Response = decode_payload(&frame[4..]).expect("decode_payload failed");
+        match decoded {
+            Response::WorkspaceTreeOk {
+                target_ws_id,
+                root_ws_id,
+                nodes,
+                warnings,
+            } => {
+                assert_eq!(target_ws_id, "ws-forked");
+                assert_eq!(root_ws_id, "ws-source");
+                assert_eq!(nodes.len(), 2);
+                assert_eq!(nodes[1].depth, 1);
+                assert_eq!(nodes[1].source_snapshot_id.as_deref(), Some("snap-1"));
+                assert!(nodes[1].target);
+                assert_eq!(warnings.len(), 1);
+            }
+            other => panic!("expected WorkspaceTreeOk, got {other:?}"),
+        }
     }
 
     #[test]
@@ -3215,6 +3955,327 @@ mod tests {
         };
         save_config_file(&path, &fc).unwrap();
         assert!(path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_config_write_preserves_original() {
+        const CHILD: &str = "WS_CKPT_TEST_LIMIT_CONFIG_SIZE";
+        let path = Path::new("config.toml");
+        if std::env::var_os(CHILD).is_some() {
+            use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
+
+            let mut config = FileConfig::default();
+            config.backend.btrfs_base = Some(BtrfsBaseConfig {
+                btrfs_mount: Some(Path::new("/").join("x".repeat(4096))),
+            });
+            assert!(toml::to_string_pretty(&config).unwrap().len() > 2048);
+            // Restore the soft limit before LLVM writes the child's coverage profile.
+            let original = getrlimit(Resource::Fsize);
+            let limit = Rlimit {
+                current: Some(1024),
+                ..original
+            };
+            setrlimit(Resource::Fsize, limit).unwrap();
+            let result = save_config_file(path, &config);
+            setrlimit(Resource::Fsize, original).unwrap();
+            assert!(matches!(
+                result,
+                Err(WsCkptError::Io(e)) if e.kind() == io::ErrorKind::FileTooLarge
+            ));
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join(path);
+        let original = b"# retain this comment too\nauto_cleanup = true\n";
+        fs::write(&target, original).unwrap();
+        let expected = load_config_file(&target).unwrap();
+        let output = std::process::Command::new("bash")
+            .args(["-c", r#"trap "" XFSZ && exec "$@""#, "bash"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::failed_config_write_preserves_original"])
+            .env(CHILD, "1")
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        assert_eq!(fs::read(&target).unwrap(), original);
+        assert_eq!(load_config_file(&target).unwrap(), expected);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_save_follows_live_and_dangling_symlinks() {
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("link.toml");
+        let target = dir.path().join("real.toml");
+        symlink("real.toml", &link).unwrap();
+        fs::write(&target, "").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        let before = fs::metadata(&target).unwrap();
+        let config = FileConfig {
+            auto_cleanup: Some(true),
+            ..Default::default()
+        };
+        save_config_file(&link, &config).unwrap();
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("real.toml"));
+        assert_eq!(load_config_file(&target).unwrap(), config);
+        let after = fs::metadata(&target).unwrap();
+        assert_eq!(after.uid(), before.uid());
+        assert_eq!(after.gid(), before.gid());
+        assert_eq!(after.permissions().mode() & 0o7777, 0o640);
+
+        fs::remove_file(&target).unwrap();
+        symlink("nested/config.toml", &target).unwrap();
+        save_config_file(&link, &config).unwrap();
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("real.toml"));
+        assert_eq!(
+            fs::read_link(&target).unwrap(),
+            Path::new("nested/config.toml")
+        );
+        let dangling_target = dir.path().join("nested/config.toml");
+        assert_eq!(load_config_file(&dangling_target).unwrap(), config);
+        assert_eq!(
+            fs::metadata(&dangling_target).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+
+        let loop_a = dir.path().join("loop-a.toml");
+        let loop_b = dir.path().join("loop-b.toml");
+        symlink("loop-b.toml", &loop_a).unwrap();
+        symlink("loop-a.toml", &loop_b).unwrap();
+        assert!(matches!(
+            save_config_file(&loop_a, &config),
+            Err(WsCkptError::Io(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_save_preserves_ownership_and_stages_privately() {
+        use std::os::unix::fs::{fchown, MetadataExt, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = dir.path().join("fresh.toml");
+        let config = FileConfig {
+            auto_cleanup: Some(true),
+            ..Default::default()
+        };
+        save_config_file(&fresh, &config).unwrap();
+        assert_eq!(
+            fs::metadata(&fresh).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+
+        let target = dir.path().join("restricted.toml");
+        let original = b"auto_cleanup = false\n";
+        fs::write(&target, original).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+
+        // If the process runs as root, verify real uid/gid preservation and
+        // kernel-enforced group-reader access (member can read, outsider
+        // gets EACCES). Otherwise, if the process belongs to a supplementary
+        // group distinct from its primary gid, exercise real `fchown` group
+        // preservation end-to-end.
+        let before = fs::metadata(&target).unwrap();
+        if before.uid() == 0 {
+            use std::os::unix::process::CommandExt;
+
+            let reader_dir = tempfile::tempdir_in("/tmp").unwrap();
+            fs::set_permissions(reader_dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+            let restricted = reader_dir.path().join("config.toml");
+            fs::write(&restricted, original).unwrap();
+            let f = fs::File::open(&restricted).unwrap();
+            fchown(&f, Some(0), Some(65534)).unwrap();
+            fs::set_permissions(&restricted, fs::Permissions::from_mode(0o640)).unwrap();
+
+            save_config_file(&restricted, &config).unwrap();
+            let after = fs::metadata(&restricted).unwrap();
+            assert_eq!(after.uid(), 0);
+            assert_eq!(after.gid(), 65534);
+            assert_eq!(after.permissions().mode() & 0o7777, 0o640);
+
+            let mut member_cmd = std::process::Command::new("cat");
+            member_cmd.arg(&restricted).uid(65533).gid(65534);
+            let member_out = member_cmd.output().unwrap();
+            assert!(
+                member_out.status.success(),
+                "group member should still read saved 0640 config: {member_out:?}"
+            );
+            assert_eq!(
+                toml::from_str::<FileConfig>(&String::from_utf8(member_out.stdout).unwrap())
+                    .unwrap(),
+                config
+            );
+
+            let mut outsider_cmd = std::process::Command::new("cat");
+            outsider_cmd.arg(&restricted).uid(65533).gid(65533);
+            let outsider_out = outsider_cmd.output().unwrap();
+            assert!(
+                !outsider_out.status.success(),
+                "non-member should not read saved 0640 config: {outsider_out:?}"
+            );
+        } else if let Some(supp_gid) =
+            fs::read_to_string("/proc/self/status")
+                .ok()
+                .and_then(|status| {
+                    status
+                        .lines()
+                        .find_map(|line| line.strip_prefix("Groups:"))
+                        .and_then(|groups| {
+                            groups
+                                .split_whitespace()
+                                .filter_map(|g| g.parse::<u32>().ok())
+                                .find(|&g| g != before.gid())
+                        })
+                })
+        {
+            let f = fs::File::open(&target).unwrap();
+            fchown(&f, None, Some(supp_gid)).unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+            save_config_file(&target, &config).unwrap();
+            let after = fs::metadata(&target).unwrap();
+            assert_eq!(after.uid(), before.uid());
+            assert_eq!(after.gid(), supp_gid);
+            assert_eq!(after.permissions().mode() & 0o7777, 0o640);
+            assert_eq!(load_config_file(&target).unwrap(), config);
+            // Reset original content and mode for the failure checks below.
+            fs::write(&target, original).unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        }
+
+        // Verify `restore_ownership_with` calls fchown only for differing uid/gid.
+        let probe = fs::File::open(&target).unwrap();
+        let probe_meta = probe.metadata().unwrap();
+        let mut called = false;
+        restore_ownership_with(&probe, probe_meta.uid(), probe_meta.gid(), |_, _, _| {
+            called = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!called);
+
+        let mut recorded_gid = None;
+        restore_ownership_with(
+            &probe,
+            probe_meta.uid(),
+            probe_meta.gid().wrapping_add(1),
+            |_file, uid, gid| {
+                recorded_gid = Some((uid, gid));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            recorded_gid,
+            Some((None, Some(probe_meta.gid().wrapping_add(1))))
+        );
+
+        let mut recorded = None;
+        restore_ownership_with(
+            &probe,
+            probe_meta.uid().wrapping_add(1),
+            probe_meta.gid().wrapping_add(2),
+            |_file, uid, gid| {
+                recorded = Some((uid, gid));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            recorded,
+            Some((
+                Some(probe_meta.uid().wrapping_add(1)),
+                Some(probe_meta.gid().wrapping_add(2))
+            ))
+        );
+
+        // Verify temp file stays mode 0600 during write and an fchown EPERM
+        // aborts the save without altering the live file or leaving temp files.
+        let before_err = fs::metadata(&target).unwrap();
+        let mut staged_mode_before_chown = None;
+        let err = save_config_file_with(
+            &target,
+            &config,
+            |file, uid, gid| {
+                assert_eq!((uid, gid), (before_err.uid(), before_err.gid()));
+                staged_mode_before_chown = Some(file.metadata()?.permissions().mode() & 0o7777);
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "simulated CAP_CHOWN failure",
+                ))
+            },
+            |src, dst| fs::rename(src, dst),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, WsCkptError::Io(ref e) if e.kind() == io::ErrorKind::PermissionDenied),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(staged_mode_before_chown, Some(0o600));
+        assert_eq!(fs::read(&target).unwrap(), original);
+        let after_err = fs::metadata(&target).unwrap();
+        assert_eq!(
+            (
+                after_err.uid(),
+                after_err.gid(),
+                after_err.permissions().mode() & 0o7777
+            ),
+            (before_err.uid(), before_err.gid(), 0o640)
+        );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_failure_after_sync_preserves_original_and_cleans_temp() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("config.toml");
+        let original = b"# keep original intact\nauto_cleanup = false\n";
+        fs::write(&target, original).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        let before = fs::metadata(&target).unwrap();
+
+        let updated = FileConfig {
+            auto_cleanup: Some(true),
+            ..Default::default()
+        };
+        let mut saw_staged = false;
+        let err = save_config_file_with(&target, &updated, restore_ownership, |tmp, dst| {
+            assert_eq!(dst, target);
+            assert_eq!(load_config_file(tmp).unwrap(), updated);
+            let tmp_meta = fs::metadata(tmp).unwrap();
+            assert_eq!(tmp_meta.uid(), before.uid());
+            assert_eq!(tmp_meta.gid(), before.gid());
+            assert_eq!(tmp_meta.permissions().mode() & 0o7777, 0o640);
+            assert_eq!(fs::read(dst).unwrap(), original);
+            saw_staged = true;
+            Err(io::Error::other("injected rename failure"))
+        })
+        .unwrap_err();
+        assert!(saw_staged);
+        assert!(matches!(err, WsCkptError::Io(_)), "unexpected: {err:?}");
+        assert_eq!(fs::read(&target).unwrap(), original);
+        let after = fs::metadata(&target).unwrap();
+        assert_eq!(
+            (
+                after.uid(),
+                after.gid(),
+                after.permissions().mode() & 0o7777
+            ),
+            (before.uid(), before.gid(), 0o640)
+        );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
@@ -3951,6 +5012,75 @@ mod tests {
             bincode::serialize(&responses[0]).unwrap(),
             bincode::serialize(&(12_u32, "/ws")).unwrap()
         );
+    }
+
+    #[test]
+    fn cleanup_preview_is_appended_to_the_wire_layout() {
+        // Clients and daemons without preview support still exchange these bytes.
+        assert_eq!(
+            bincode::serialize(&Request::Cleanup {
+                workspace: "/ws".into(),
+                keep: Some(5),
+            })
+            .unwrap(),
+            bincode::serialize(&(7_u32, "/ws", Some(5_u32))).unwrap()
+        );
+        assert_eq!(
+            bincode::serialize(&Response::CleanupOk {
+                removed: vec!["s1".into()],
+            })
+            .unwrap(),
+            bincode::serialize(&(8_u32, ["s1"].as_slice())).unwrap()
+        );
+        // The previous last variants keep their tags, so an older daemon has no
+        // request with the new tag and rejects the frame.
+        let last_request = Request::ManageWorkspace {
+            workspace: "/ws".into(),
+            action: WorkspaceAction::Promote,
+            confirmation: None,
+        };
+        assert_eq!(
+            bincode::serialize(&last_request).unwrap()[..4],
+            36_u32.to_le_bytes()
+        );
+
+        let request = bincode::serialize(&Request::CleanupPreview {
+            workspace: "/ws".into(),
+            keep: Some(5),
+        })
+        .unwrap();
+        assert_eq!(
+            request,
+            bincode::serialize(&(37_u32, "/ws", Some(5_u32))).unwrap()
+        );
+        assert!(matches!(
+            bincode::deserialize(&request).unwrap(),
+            Request::CleanupPreview { workspace, keep: Some(5) } if workspace == "/ws"
+        ));
+
+        let snapshot = SnapshotRef {
+            id: "s1".into(),
+            created_at: Utc::now(),
+        };
+        let expected = CleanupPreview {
+            ws_id: "ws-abc123".into(),
+            keep: 5,
+            remove_count: 1,
+            remove: vec![snapshot.clone()],
+            retain_count: 5,
+            oldest_retained: Some(snapshot),
+            pinned_count: 2,
+            missing_count: 3,
+        };
+        let response = bincode::serialize(&Response::CleanupPreviewOk {
+            preview: expected.clone(),
+        })
+        .unwrap();
+        assert_eq!(response[..4], 36_u32.to_le_bytes());
+        assert!(matches!(
+            bincode::deserialize(&response).unwrap(),
+            Response::CleanupPreviewOk { preview } if preview == expected
+        ));
     }
 
     #[test]

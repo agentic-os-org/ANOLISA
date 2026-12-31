@@ -272,21 +272,22 @@ fn raw_cli_session_multi_clear_requires_confirmation_and_cancel_is_safe() {
 #[test]
 fn raw_cli_session_clear_all_skips_active_session_in_request() {
     let fixture = SessionFixture::new("clear-protected", FixtureMode::Ready);
-    let output = fixture.run(
+    let output = fixture.run_marker(
         &[],
-        vec![
-            (b"/session\n".to_vec(), Duration::from_millis(400)),
-            (b"\n".to_vec(), Duration::from_millis(300)),
+        &[
+            ("cosh-osc$", "/session\n".to_string()),
+            ("/ Agent sessions", "\n".to_string()),
             (
-                b"?? activate selected session\n".to_vec(),
-                Duration::from_millis(1_200),
+                "/ Session selected",
+                "?? activate selected session\n".to_string(),
             ),
+            ("resumed provider session", "/session status\n".to_string()),
             (
-                b"/session status\n/session clear --all\n".to_vec(),
-                Duration::from_millis(300),
+                "recovery state: active",
+                "/session clear --all\n".to_string(),
             ),
-            (b"y".to_vec(), Duration::from_millis(300)),
-            (b"exit\n".to_vec(), Duration::from_millis(200)),
+            ("Enter or y confirms", "y".to_string()),
+            ("Skipped 1 protected", "exit\n".to_string()),
         ],
     );
     let request = fs::read_to_string(&fixture.clear_log).expect("protected clear request");

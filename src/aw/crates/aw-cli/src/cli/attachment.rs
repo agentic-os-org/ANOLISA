@@ -1,7 +1,7 @@
 //! Explicit registration of a caller-owned, quiescent native process.
 
 pub(super) mod confirm;
-mod process;
+pub(super) mod process;
 
 use super::{adapter::HookBinding, read_file, readiness, run, Arguments, Exit, Result};
 use aw_adapter::{
@@ -68,10 +68,7 @@ fn claim(path: &Path, create: bool) -> Result<File> {
     }
     let metadata = file.metadata()?;
     let current = fs::symlink_metadata(path)?;
-    // SAFETY: the descriptor is owned here and geteuid only reads user identity.
-    if !metadata.is_file()
-        || metadata.uid() != unsafe { libc::geteuid() }
-        || metadata.mode() & 0o7777 != 0o600
+    if !super::private_regular_file(&metadata)
         || metadata.nlink() != 1
         || metadata.dev() != current.dev()
         || metadata.ino() != current.ino()
@@ -85,8 +82,11 @@ fn claim(path: &Path, create: bool) -> Result<File> {
 }
 
 pub(super) fn install(args: &Arguments) -> Result<Exit> {
-    args.check(&["--config", "--agent", "--pid", "--remove"], false)?;
-    let bytes = read_file(args.required("--config")?, aw_config::MAX_DOCUMENT_BYTES)?;
+    args.check(
+        &["--config", "--agent", "--binding", "--pid", "--remove"],
+        false,
+    )?;
+    let bytes = super::state_paths::launch(args)?;
     let config = aw_config::Validator::new()?.parse(&bytes)?;
     let target = args.required("--agent")?;
     let agent = &config.as_value()["spec"]["agents"][target];
@@ -148,23 +148,22 @@ fn attach(
     prepared.validate_steps(&steps)?;
     let executable = std::env::current_exe()?;
     let deadline = Instant::now() + Duration::from_secs(30);
-    let existing = super::connection::selected(source.1, deadline, true)?;
-    let service = if existing.is_none() {
-        Some(launch_service::ensure_service(
-            source.0,
-            &executable,
-            deadline,
-        )?)
-    } else {
-        None
-    };
-    let (client, socket) = match (&existing, &service) {
-        (Some((client, socket)), _) => (client, socket),
-        (_, Some(service)) => (&service.client, &service.paths.socket),
-        _ => unreachable!("an existing or ensured service is always selected"),
-    };
+    let service = super::connection::connect_or_start(
+        source.1,
+        source.0,
+        deadline,
+        || {
+            Ok(launch_service::ensure_service_cancellable(
+                source.0,
+                &executable,
+                deadline,
+                &run::CANCELLED,
+            )?)
+        },
+        |_| Ok(()),
+    )?;
+    let (client, socket) = service.parts();
     let state_dir = socket.parent().ok_or("service socket has no parent")?;
-    super::connection::remember(source.1, socket, client)?;
     let directory = tempfile::Builder::new()
         .prefix("attach-")
         .tempdir_in(state_dir)?;
@@ -225,11 +224,12 @@ fn attach(
         files.write(
             "binding.json",
             &serde_json::to_vec(&HookBinding {
+                registration: None,
                 adapter: name.into(),
                 reloadable: true,
                 resident_policy_reload: false,
                 binding,
-                socket: socket.clone(),
+                socket: aw_config::service_paths::semantic_socket(socket),
                 cwd: native.command.cwd.clone(),
                 events: aw_adapter::reload::routes(),
             })?,
@@ -342,7 +342,7 @@ fn attach(
             let released = call(client, Operation::ReleaseInstance { instance_id });
             if removed.is_err() || released.is_err() {
                 let _ = directory.keep();
-                return Err(format!("{error}; attachment cleanup incomplete; retry aw install --remove with the same config, target and PID; native={removed:?}, binding={released:?}").into());
+                return Err(format!("{error}; attachment cleanup incomplete; retry aw disconnect --config FILE --agent TARGET --pid PID using the original config, target and PID; native={removed:?}, binding={released:?}").into());
             }
             if let Err(cleanup) = confirm::cleanup(directory.path()) {
                 let _ = directory.keep();

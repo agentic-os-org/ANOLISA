@@ -39,4 +39,10 @@ description: 编辑代码文件后自动运行对应格式化工具，保持代�
 echo "/path/to/file.rs" | python3 develop-skills/agentsight-auto-format/post-edit-format.py
 ```
 
+stdin 解析规则：
+
+- 支持 hook JSON 或纯文本（每行一个路径）。
+- 无法解码的输入（超长整数、嵌套过深）同样回退为按行解析，不会中断 hook。
+- `file_path` 不是非空字符串时（数组、数字、空字符串）跳过该条，不会传给 `os.path.isfile`。
+
 各 agent 的 hook 配置方式不同，请参考对应 agent 文档将脚本挂在 PostToolUse（Edit/Write）事件上。hook 配置属于开发者本地设置，不提交仓库。

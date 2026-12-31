@@ -97,8 +97,11 @@ in-place mount 模式：
 
 - 当存在 secondary views 时，`skill-discover/SKILL.md` 会列出这些 view 中的技能。
 - 列表里包含 `source_path`，供上层 agent 直接打开技能。
-- 默认输出物理 source path。设置 `--skill-discover-root` 后，输出改为
-  `<root>/<skill-name>/SKILL.md`，用于只共享 FUSE view 的独立 mount namespace。
+- 未指定发现根目录且未启用激活时，路径取自物理源目录。
+- 设置 `--skill-discover-root` 后，顶层 Skill 的路径为 `<root>/<skill-name>/SKILL.md`。
+  Hermes 布局下，分类中的 Skill 使用 `<root>/<category>/<skill-name>/SKILL.md`。
+- Hermes 的顶层虚拟目录 `skill-discover` 只提供生成的 `SKILL.md`。
+  同名物理目录下的条目不参与发现，也不能通过挂载点直接读取。
 - Secondary skill 不出现在 `/skills` 的目录枚举中，但配置为 view root 的路径
   仍可直接 lookup 和读取。
 - 当没有 views 配置时，`skill-discover` 退化为简单的全部技能列表。

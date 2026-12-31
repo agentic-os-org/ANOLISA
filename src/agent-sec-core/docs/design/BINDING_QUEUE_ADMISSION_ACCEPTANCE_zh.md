@@ -36,8 +36,8 @@ mutation 的 wire fixtures 只验证底层兼容能力，不开放手动 Binding
    保留具体调度原因并明确“无法确认请求终止，后台仍可能执行”。不伪称已停止。
 5. 补偿扫描保留。队列项只是 ID 唤醒；worker 重读状态并 CAS 认领。先扫描后写 Failed
    产生的旧队列项不执行 Failed，不需要记录 queued 标志或删除队列项。
-6. BindingView.status 为 `{phase, error?: {kind, code}}`；没有错误时省略 error。
-   对 code 做边界校验，非法码投影为 RECONCILE_INTERNAL_ERROR，不暴露远端正文。
+6. `BindingView.status` 包含 `phase`、可选的 `error` 和每个 PEP 的部署明细。
+   顶层及路由的 `error.code` 遵循 [Binding 查询协议](DAEMON_PROTOCOL_V1_zh.md)，非法码统一返回 `RECONCILE_INTERNAL_ERROR`。
    调度拒绝使用 REJECTED 与 RECONCILE_QUEUE_FULL/RECONCILE_QUEUE_STOPPED。
    显式请求恢复 Pending 并清除旧错误；worker 认领进入 Applying/Deleting 也清除旧错误。
    移除 Repository RuntimeState；WorkQueue 持有 AttemptSchedule（次数、deadline），

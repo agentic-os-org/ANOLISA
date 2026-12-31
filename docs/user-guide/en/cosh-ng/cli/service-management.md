@@ -27,6 +27,9 @@ cosh-cli svc list --state failed
 
 `status` and `list` return fields such as active/enabled state, PID, uptime, memory, description, and recent logs when the system provides them. See [Output format](../output-format.md) for the response envelope.
 
+Service lists omit systemd's decorative bullet markers so failed or masked
+entries retain their service names, states, and descriptions.
+
 ## Change a service
 
 Preview a state change first:
@@ -39,5 +42,11 @@ cosh-cli svc enable nginx --dry-run
 The same `--dry-run` flag is available on `start`, `stop`, `restart`, `enable`, and `disable`. Remove it to execute the operation.
 
 ## States and errors
+
+`cosh-cli svc list` returns `ok: false` and exits with code `1` when the
+`systemctl` query fails. The error includes the backend diagnostic, or its exit
+status if no diagnostic is available; partial output is not returned as a
+successful list. A successful query with no matching services still returns
+`ok: true` and an empty list with exit code `0`.
 
 The `state` field can be `Running`, `Stopped`, `Failed`, `Activating`, `Deactivating`, or an `Unknown` value supplied by systemd. Common failures are `SvcNotFound`, `SvcStartFailed`, `SvcStopFailed`, `UnsupportedDistro`, and `PermissionDenied`; use `error.hint` for recovery guidance.

@@ -400,6 +400,7 @@ fn broken_sql_trajectory() -> AtifTrajectory {
         extra: None,
         llm_call_count: None,
         is_copied_context: None,
+        message_is_content_parts: false,
     };
 
     let acting = Step {
@@ -553,6 +554,7 @@ fn an_outcome_variant_still_marks_the_round_as_failed() {
         extra: None,
         llm_call_count: None,
         is_copied_context: None,
+        message_is_content_parts: false,
     };
     // A round with no tool calls, no user turn (the shape real Qoder
     // transcripts take: they record only the tool loop), and a clean final
@@ -741,6 +743,39 @@ fn schema_probe_does_not_create_a_missing_database() {
 }
 
 #[test]
+fn primary_http_database_is_not_a_trajectory_source() {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system time should follow Unix epoch")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "agentsight-causal-primary-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&dir).expect("create sibling database directory");
+    let path = dir.join("agentsight.db");
+    let payload = serde_json::to_string(&broken_sql_trajectory()).expect("serialize ATIF fixture");
+    {
+        let conn = rusqlite::Connection::open(&path).expect("create primary database");
+        conn.execute_batch("CREATE TABLE http_records(response_body TEXT)")
+            .expect("create HTTP records table");
+        conn.execute(
+            "INSERT INTO http_records(response_body) VALUES (?1)",
+            [payload],
+        )
+        .expect("insert ATIF-shaped HTTP response");
+    }
+
+    let result = load_trajectory(&dir.join("genai_events.db"), "s", None, None, None);
+    assert!(
+        result.is_err(),
+        "the primary HTTP database must not supply causal-attribution trajectories"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn probe_requires_a_session_match_in_an_unscoped_table() {
     // The sibling table has no session_id column, so the probe scans it
     // unscoped. A row whose document has no top-level session_id must not be
@@ -783,6 +818,9 @@ fn probe_requires_a_session_match_in_an_unscoped_table() {
 // ---------------------------------------------------------------------------
 // id_kind gate
 // ---------------------------------------------------------------------------
+
+#[path = "causal_freshness_tests.rs"]
+mod freshness_tests;
 
 fn test_app_state() -> actix_web::web::Data<AppState> {
     use crate::config::ServerAuthConfig;
@@ -1010,6 +1048,7 @@ fn partial_move_trajectory() -> AtifTrajectory {
         extra: None,
         llm_call_count: None,
         is_copied_context: None,
+        message_is_content_parts: false,
     };
 
     AtifTrajectory {
@@ -1132,6 +1171,7 @@ fn message_and_result_trajectory() -> AtifTrajectory {
         extra: None,
         llm_call_count: None,
         is_copied_context: None,
+        message_is_content_parts: false,
     };
 
     let mut speaking = step(
@@ -1216,6 +1256,7 @@ fn heartbeat_terminated_trajectory() -> AtifTrajectory {
         extra: None,
         llm_call_count: None,
         is_copied_context: None,
+        message_is_content_parts: false,
     };
 
     let mut heartbeat = step(3, StepSource::Agent, "");
@@ -1392,4 +1433,255 @@ fn empty_agent_only_round_still_anchors() {
         case_.nodes.iter().any(|n| n.step == Some(3)),
         "the fallback must still anchor a round with no agent message"
     );
+}
+
+/// `serve --db` selects the GenAI database to serve. The causal resolver
+/// receives that same path, but looked the trace id up in
+/// `<dirname>/genai_events.db` — the default name — instead of the file the
+/// server actually opened. A trace from a custom database therefore resolved
+/// to nothing and the request fell through to a 404.
+#[test]
+fn trace_id_resolves_in_the_database_being_served() {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system time should follow Unix epoch")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "agentsight-causal-served-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&dir).expect("create served database directory");
+    let path = dir.join("snapshot-2026.db");
+    {
+        let conn = rusqlite::Connection::open(&path).expect("create served database");
+        conn.execute_batch("CREATE TABLE genai_events(trace_id TEXT, session_id TEXT)")
+            .expect("create genai_events table");
+        conn.execute(
+            "INSERT INTO genai_events(trace_id, session_id) VALUES (?1, ?2)",
+            ["trace-custom", "session-custom"],
+        )
+        .expect("insert trace mapping");
+    }
+
+    assert_eq!(
+        resolve_to_session_id(&path, "trace-custom").as_deref(),
+        Some("session-custom"),
+        "the served database itself must answer the trace id"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn slice_round_ignores_mid_round_and_trailing_injected_user_steps() {
+    use agentsight_atif::{ATIF_SCHEMA_VERSION, Agent};
+
+    let step = |step_id: usize, source: StepSource, message: &str| Step {
+        step_id,
+        source,
+        message: message.to_string(),
+        timestamp: None,
+        model_name: None,
+        reasoning_effort: None,
+        reasoning_content: None,
+        tool_calls: None,
+        observation: None,
+        metrics: None,
+        extra: None,
+        llm_call_count: None,
+        is_copied_context: None,
+        message_is_content_parts: false,
+    };
+
+    let doc = AtifTrajectory {
+        schema_version: ATIF_SCHEMA_VERSION.into(),
+        agent: Agent {
+            name: "test".into(),
+            version: "0".into(),
+            model_name: None,
+            tool_definitions: None,
+            extra: None,
+        },
+        steps: vec![
+            step(1, StepSource::User, "第一轮任务"),
+            step(2, StepSource::Agent, "第一轮答复"),
+            step(
+                3,
+                StepSource::User,
+                "<system-reminder>ctx</system-reminder>\n第二轮任务",
+            ),
+            step(4, StepSource::Agent, "第二轮过程"),
+            step(
+                5,
+                StepSource::User,
+                "<system-reminder>file changed</system-reminder>",
+            ),
+            step(6, StepSource::Agent, "第二轮最终答复"),
+            step(
+                7,
+                StepSource::User,
+                "<command-message>clear</command-message>",
+            ),
+        ],
+        session_id: None,
+        trajectory_id: None,
+        notes: None,
+        final_metrics: None,
+        continued_trajectory_ref: None,
+        subagent_trajectories: None,
+        extra: None,
+    };
+
+    assert_eq!(slice_round(&doc, None), Ok(2..7));
+    assert_eq!(slice_round(&doc, Some(0)), Ok(0..2));
+    assert_eq!(slice_round(&doc, Some(1)), Ok(2..7));
+    assert!(slice_round(&doc, Some(2)).is_err());
+}
+
+#[test]
+fn extract_task_and_build_case_strip_system_context_and_ignore_trailing_injected_user() {
+    let mut doc = partial_move_trajectory();
+    let long_ctx = "x".repeat(500);
+    doc.steps[0].message =
+        format!("<system-reminder>{long_ctx}</system-reminder>\n把甲、乙、丙三个文件移到归档目录");
+    doc.steps.push(Step {
+        step_id: 3,
+        source: StepSource::User,
+        message: "<command-message>clear</command-message>".to_string(),
+        timestamp: None,
+        model_name: None,
+        reasoning_effort: None,
+        reasoning_content: None,
+        tool_calls: None,
+        observation: None,
+        metrics: None,
+        extra: None,
+        llm_call_count: None,
+        is_copied_context: None,
+        message_is_content_parts: false,
+    });
+
+    assert_eq!(extract_task(&doc.steps), "把甲、乙、丙三个文件移到归档目录");
+
+    let round = slice_round(&doc, None).expect("single genuine round");
+    assert_eq!(round, 0..3);
+    let steps = &doc.steps[round.clone()];
+    let index = grounding::evidence::build_index(&doc, round);
+    let verdicts: Verdicts =
+        serde_json::from_value(serde_json::json!({"verdicts": []})).expect("verdicts fixture");
+    let attr: Attribution = serde_json::from_value(serde_json::json!({
+        "outcome": "success",
+        "verdict": "已完成",
+        "root_one": "",
+        "attrib": "none"
+    }))
+    .expect("attribution fixture");
+    let req = CausalRequest {
+        session_id: "s".into(),
+        round_index: None,
+        complaint: "这一轮完成了吗".into(),
+        force: true,
+        id_kind: None,
+    };
+
+    let case_ = build_case(&doc, steps, &req, &verdicts, &attr, &index).expect("case builds");
+    assert_eq!(case_.task, "把甲、乙、丙三个文件移到归档目录");
+
+    let user_node = case_
+        .nodes
+        .iter()
+        .find(|n| n.step == Some(1))
+        .expect("genuine user step anchors the request");
+    assert_eq!(user_node.kind, "user");
+    assert!(user_node.plain.contains("把甲、乙、丙三个文件移到归档目录"));
+    assert!(!user_node.plain.contains("<system-reminder>"));
+
+    let outcome_node = case_
+        .nodes
+        .iter()
+        .find(|n| n.step == Some(2))
+        .expect("substantive agent step anchors the outcome");
+    assert_eq!(outcome_node.kind, "good");
+    assert_eq!(outcome_node.tag, "最终结论");
+    assert!(
+        case_.nodes.iter().all(|n| n.step != Some(3)),
+        "trailing injected user step must not become a node"
+    );
+
+    let contra = case_.contra.expect("contra panel built");
+    assert!(contra.saw.contains("把甲、乙、丙三个文件移到归档目录"));
+    assert!(!contra.saw.contains("<system-reminder>"));
+}
+
+#[test]
+fn injected_only_user_step_is_not_mistaken_for_task_or_contra_intent() {
+    let mut doc = partial_move_trajectory();
+    doc.steps[0].message = "<system-reminder>only context</system-reminder>".to_string();
+
+    assert_eq!(extract_task(&doc.steps), "(未找到用户指令)");
+
+    let index = grounding::evidence::build_index(&doc, 0..doc.steps.len());
+    let verdicts: Verdicts =
+        serde_json::from_value(serde_json::json!({"verdicts": []})).expect("verdicts fixture");
+    let attr: Attribution = serde_json::from_value(serde_json::json!({
+        "outcome": "success",
+        "verdict": "已完成",
+        "root_one": "",
+        "attrib": "none"
+    }))
+    .expect("attribution fixture");
+    let req = CausalRequest {
+        session_id: "s".into(),
+        round_index: None,
+        complaint: "这一轮完成了吗".into(),
+        force: true,
+        id_kind: None,
+    };
+
+    let case_ = build_case(&doc, &doc.steps, &req, &verdicts, &attr, &index).expect("case builds");
+    assert_eq!(case_.task, "(未找到用户指令)");
+    assert!(case_.nodes.iter().all(|n| n.step != Some(1)));
+    assert!(case_.contra.is_none());
+}
+
+#[test]
+fn rendered_user_step_keeps_authored_request_after_long_context() {
+    let mut doc = partial_move_trajectory();
+    let step = &mut doc.steps[0];
+    let prefix = format!("<system-reminder>{}</system-reminder>", "文".repeat(2100));
+    step.message = format!("{prefix}\nExplain 这段日志");
+    let steps = std::slice::from_ref(step);
+    assert_eq!(extract_task(steps), "Explain 这段日志");
+    assert!(render_steps(steps).starts_with("step1 [user] Explain 这段日志\n"));
+
+    step.message = prefix.clone();
+    let rendered = render_steps(std::slice::from_ref(step));
+    assert!(rendered.contains(&truncate(&prefix, 2000)));
+
+    step.message = "<system-reminder>short</system-reminder> request".to_string();
+    assert!(render_steps(std::slice::from_ref(step)).contains(&step.message));
+
+    step.message = format!("{prefix}{}", "问".repeat(2100));
+    let rendered = render_steps(std::slice::from_ref(step));
+    assert!(rendered.contains(&truncate(&"问".repeat(2100), 2000)));
+}
+
+#[test]
+fn rendered_user_step_joins_authored_text_in_long_content_parts() {
+    let mut doc = partial_move_trajectory();
+    let step = &mut doc.steps[0];
+    step.message_is_content_parts = true;
+    step.message = serde_json::json!([
+        {"type": "text", "text": format!("<system-reminder>{}</system-reminder>Explain", "文".repeat(2100))},
+        {"type": "image", "url": "example.png"},
+        {"type": "text", "text": "these logs"},
+    ])
+    .to_string();
+    let steps = std::slice::from_ref(step);
+    assert_eq!(extract_task(steps), "Explain\nthese logs");
+    assert!(render_steps(steps).starts_with("step1 [user] Explain\nthese logs\n"));
+
+    step.message = serde_json::json!([{"type": "image", "url": "a".repeat(2100)}]).to_string();
+    let rendered = render_steps(std::slice::from_ref(step));
+    assert!(rendered.contains(&truncate(&step.message, 2000)));
 }

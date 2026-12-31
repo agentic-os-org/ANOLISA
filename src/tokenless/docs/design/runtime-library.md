@@ -25,8 +25,9 @@ Tool Ready is product-wide hard-disabled and is not part of this API.
 Python hook integrations keep host protocol rules in
 `adapters/tokenless/<host>/hook_adapter.py`: payload parsing, capability checks,
 and replacement envelopes belong to that host. For example, Cosh-NG serializes
-shell replacements as text, while Claude Code and QwenWork preserve structured
-slots; Qoder preserves its native Bash stdout object. `common/hooks` contains
+shell replacements as text, Claude Code preserves structured slots, QwenWork
+replaces eligible native shell slots as text while preserving non-shell
+structured MCP slots, and Qoder preserves its native Bash stdout object. `common/hooks` contains
 Protocol v2 transport, normalized result transformations, and lifecycle state.
 Its historical command files remain bootstrap entrypoints; host selection lives
 in `adapters/tokenless/hook_dispatch.py`. Cosh extensions bundle their adapters,
@@ -39,6 +40,13 @@ Adapters translate framework objects into four immutable request/response pairs:
 requires agent and session identifiers; PreTool and ordinary PostTool requests also require a
 tool-use identifier. OpenAI Function Calling JSON is the normalized schema representation, but the
 lifecycle operations are Tokenless contracts rather than OpenAI requests.
+
+The CLI envelope remains Protocol v2. BuildLog layout compaction and progress
+reduction share the existing `AppliedOperation::BuildLogReduction` /
+`build_log_reduction` label; no wire upgrade or new SDK enum is required.
+PyO3 calls bypass the envelope and retain `AppliedOperation.BUILD_LOG_REDUCTION`.
+Recoverability remains a separate result field: layout-only output is semantically
+`lossless`, while output containing progress omissions is `retrievable`.
 
 `tokenless-runtime` owns one SQLite Stash and statistics recorder. Schema and response compression
 share that Stash and roll back keys whenever a candidate is discarded. TOON is linked as a Rust
@@ -70,8 +78,23 @@ that parser for `command_output` searches and routes them, like the native `Grep
 `SearchResultsCompressor`. Its unified entry recognizes numbered path matches and path lists;
 format recognition and savings checks stay inside the compressor. Disabled search compression
 or no candidate returns the original, including with `force_json`, without trying another domain.
-Qoder's native Bash adapter sends only `stdout` to Core, even when it is short or empty or
-`stderr` is larger, and preserves every other field when rewrapping the result.
+Qoder's native Bash adapter selects string `stdout` (including short or empty values)
+and keeps object replacement only when `kind` is absent or `"completed"`, `stderr` is
+empty, and no auxiliary or failure field (`returnCodeInterpretation`,
+`staleReadFileStateHint`, `persistedOutput`, `persistedOutputPath`,
+`persistedOutputSize`, `backgroundTaskId`, `errorMessage`, `signal`, `error`,
+`interrupted`, `timedOut`, `isError`, `isImage`, or multimodal blocks) is set, because
+`qodercli` extracts only `stdout` from an object `updatedToolOutput` while CodeMode expects
+`toolUseResult` to remain a completed object. A missing or non-string `stdout`, non-empty
+`stderr`, or any of those fields disables replacement. Clean replacements rewrap the
+object preserving every other field. Qoder's `PowerShell` renders eligible replacements as
+plain text (`stdout:`, `stderr:`, and any `returnCodeInterpretation`) when net benefit
+holds while failing open on nonzero exit codes (using the same envelope, nested `process`,
+and payload sources as `result_utils.extract_exit_code`) and the same auxiliary/failure
+blockers, lazy `mcp_call` keeps bare names under the `mcp__` namespace on `api_response`,
+and text-only MCP content-block arrays return raw JSON arrays with bare omission notices
+wrapped as text blocks. Both Qoder and QwenWork omit `suppressOutput` from `PostToolUse`
+responses.
 
 This protection covers the complete output of any compound command containing a recognized
 search. For example, `grep -q needle Cargo.toml && cargo build` also keeps its build log
@@ -95,16 +118,24 @@ in that set. Host applications
 retain raw tool values for UI and business logic and pass only copied, final model-visible text to
 `post_tool`. Retrieve output never enters PostTool again.
 
-QwenWork's hook adapter normalizes recognized workspace Shell MCP names to `Bash`
-before either lifecycle request. It unwraps only an exact single plain text block;
-unknown block arrays pass through without compression. The workspace event's
-absolute `cwd` anchors `.tokenless` state for both hooks and the RTK command.
-Native Bash keeps the existing state location and structured response handling.
-Plugin-private binaries are resolved by the adapter. On macOS, a verified PreTool
-bridge anchors standalone recovery commands to that binary and the same state,
-Stash selection and attribution. Without that bridge, private runtime paths declare
-`recovery.kind = none`. The bridge and exact recovery recognition belong to the
-QwenWork adapter, independently of other hosts.
+On macOS, QwenWork registers PostToolUse and a PreToolUse hook for recovery commands.
+PostTool normalizes recognized
+workspace Shell MCP names to `Bash` and unwraps an exact single plain text block.
+Unknown block arrays pass through. Native Bash selects the dominant string stream (`stdout` or `stderr`) in the
+host's text slot and composes any non-empty sibling stream or non-zero exit
+code, without rejecting extra host metadata or telemetry keys. It passes
+through interrupted, signal-terminated (`signal` non-null), image,
+error-flagged, multimodal, conflicting-exit-code, or non-string-stream shell
+envelopes. The adapter checks net savings on the delivered text.
+
+PostTool uses the configured Tokenless data directory and can run the bundled
+binary. For standalone recovery commands on macOS, PreTool supplies the bundled
+executable and the same data directory. Other commands pass through. Workspace
+Shell and plugin-private runtimes declare no recovery when the bridge is
+unavailable. A native Shell using a separately installed CLI can recover through
+its PATH. Retrieval opens the existing
+Stash read-only. Writers preserve the SQLite WAL sidecars for those readers
+and clean up expired entries.
 
 Invalid inputs, a missing packaged `tokenless` executable, lifecycle operation failures, attachment failures, and
 tool-name collisions fail fast. Normal Core dispositions such as passthrough, no savings, and
@@ -125,7 +156,7 @@ No separate persistence hook reprocesses the result. Adapter failures retain the
 host result; the adapter catches them because the host treats thrown middleware errors as
 tool failures. Legacy middleware preprocessing can already have clipped text or metadata.
 Tokenless neither rejects such hosts above the API minimum nor reconstructs missing content.
-Only `applied` compression replaces text; tool-error diagnostics may still append context.
+Only `applied` compression replaces text; environment-error `additional_context` is retired and remains `None`.
 See the [host compatibility boundary](../../../../docs/user-guide/en/tokenless/framework-integration.md#openclaw).
 
 After building the CLI and OpenClaw adapter, run the optional container regression from
@@ -144,10 +175,45 @@ requires full native input at middleware entry and lossless JSON candidate deliv
 checks transport behavior, not model answer quality or billing savings.
 
 The Python lifecycle configuration reads the global, search, HTML, and Diff environment switches
-at construction time. Explicit `TokenlessConfig` arguments win over environment defaults, and
-the resolved flags are passed to the in-process Runtime. This also covers QwenPaw and AgentScope;
-the direct Runtime constructor remains explicit. Diff is enabled by default, and disabling global
-compression selects dry-run without disabling PreTool RTK.
+as well as `~/.tokenless/config.json` / environment `rtk_rollout` and `exclude_commands` policy
+at construction time. Explicit `TokenlessConfig` arguments win over file/environment defaults:
+resolved flags and `exclude_commands` are passed to the in-process Runtime, and `rtk_rollout` /
+`exclude_commands` are forwarded to the `pre_tool` child process so CLI and SDK stay aligned.
+This also covers QwenPaw and AgentScope; the direct Runtime constructor remains explicit. Diff is
+enabled by default, and disabling global compression selects dry-run without disabling PreTool RTK.
+
+## Build-log layout and progress
+
+BuildLog handles pnpm within the existing PostTool content route, without command
+parsing or new PreTool ownership. `pnpm install` is not added to the native-command
+exemption list; RTK-owned results retain their existing bypass/receipt rules.
+After SGR cleanup, pnpm plans non-overlapping layout edits and progress roles on
+original line coordinates, then renders once. Recognized update notifications,
+dependency lists and exact count-matched decorative bars can be compacted under
+`build_log_reduction` with semantic `lossless` recoverability and zero Stash writes,
+even with recovery `none`. Borders and padding need not be byte-reconstructible;
+notification text, all dependency facts and completion information remain intact.
+
+Only complete LF records are eligible. Non-SGR controls, CRLF, bare CR and TAB
+suppress new pnpm transformations. Warnings, script headers and unknown bodies
+protect the entire remaining suffix after SGR cleanup; later blank/progress lines
+do not restart parsing. Progress runs require at least nine records and retain two
+at either end; any decreasing counter splits the run. `done`, package totals,
+notification/category boundaries and final duration/version remain visible, and
+layout changes cannot merge previously separate runs.
+
+Progress omissions can coexist with layout compaction and use the same
+`build_log_reduction` label, with `retrievable` recoverability, Stash and the host's
+actual recovery method. Every omission must independently save characters and estimated
+tokens including its marker; layout savings cannot subsidize it. The compressor falls
+back to layout when omission is unavailable, unprofitable, over budget or fails,
+returning all tentative writes and Stash errors. Entry still promotes Stash errors to
+Runtime errors, so a host may retain the original rather than apply layout. The single
+Pipeline arbitration and `StashLedger` retain dry-run, timeout, rollback and generation
+ownership. Both transformations use internal `BuildLogOperation::Reduction`, mapped to
+`AppliedOperation::BuildLogReduction`. Accepted operations are ordered `terminal_cleanup`,
+`build_log_reduction`, each reported at most once and only when reflected in the result.
+See [pnpm output boundaries](../../../../docs/user-guide/en/tokenless/index.md#pnpm-install-output).
 
 ## Search path sharing
 

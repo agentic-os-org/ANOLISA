@@ -24,6 +24,8 @@ Automatic compaction is enabled by default. It normally starts after model-visib
 
 These limits affect only what the model receives; the saved conversation remains complete. Lowering the model output limit can reserve more room for history, but it also shortens the longest reply.
 
+ECS instance-identity Auto uses a 1,000,000-token context window by default. Eligible resumable sessions can compact in the background after a completed Auto run.
+
 ## Configuration
 
 ```toml

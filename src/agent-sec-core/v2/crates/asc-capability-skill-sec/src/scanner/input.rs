@@ -2,11 +2,11 @@
 
 use crate::filesystem::{READ_FLAGS, open_directory};
 use crate::{SkillSecError, check_deadline, io_error};
-use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, statat};
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, readlinkat, statat};
 use std::fs::File;
 use std::io::Read as _;
 use std::os::unix::fs::MetadataExt as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Instant;
 
 pub(crate) const SKIP: &[&str] = &[
@@ -61,7 +61,6 @@ pub(crate) struct ScanTree {
     /// Relative paths of scan-only skipped directories (bounded by
     /// [`MAX_SKIPPED_DIRS`]); empty when coverage and content agree.
     pub skipped: Vec<String>,
-    pub root: PathBuf,
     visited: usize,
     file_count: usize,
     total_bytes: u64,
@@ -91,7 +90,6 @@ impl ScanTree {
             entries: Vec::new(),
             errors: Vec::new(),
             skipped: Vec::new(),
-            root: root.into(),
             visited: 0,
             file_count: 0,
             total_bytes: 0,
@@ -171,11 +169,7 @@ impl ScanTree {
                 }
                 FileType::Symlink => {
                     // Only classify the target; never read bytes through the link or expose its path.
-                    let target = match self.root.join(&path).canonicalize() {
-                        Ok(target) if target.starts_with(&self.root) => "inside-root",
-                        Ok(_) => "outside-root",
-                        Err(_) => "unresolved",
-                    };
+                    let target = classify_link(&self.directory, &path);
                     EntryKind::Link {
                         target: target.into(),
                     }
@@ -319,6 +313,47 @@ impl ScanTree {
     }
 }
 
+fn classify_link(root: &File, path: &str) -> &'static str {
+    let push = |steps: &mut Vec<Vec<u8>>, raw: &[u8]| {
+        steps.extend(raw.ends_with(b"/").then(|| b".".to_vec()));
+        for p in raw.split(|&b| b == b'/').rev().filter(|p| !p.is_empty()) {
+            steps.push(p.to_vec());
+        }
+    };
+    (|| {
+        let (mut stack, mut steps, mut hops) = (Vec::new(), Vec::new(), 0);
+        push(&mut steps, path.as_bytes());
+        while let Some(step) = steps.pop() {
+            match step.as_slice() {
+                b".." if stack.pop().is_none() => return Some("outside-root"),
+                b"." | b".." => {}
+                name => {
+                    let cur = stack.last().unwrap_or(root);
+                    let st = statat(cur, name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+                    match FileType::from_raw_mode(st.st_mode) {
+                        FileType::Symlink => {
+                            let raw = (hops < 40).then(|| readlinkat(cur, name, []).ok())??;
+                            if raw.to_bytes().starts_with(b"/") {
+                                return Some("outside-root");
+                            }
+                            (!raw.to_bytes().is_empty()).then_some(())?;
+                            hops += 1;
+                            push(&mut steps, raw.to_bytes());
+                        }
+                        FileType::Directory if !steps.is_empty() => {
+                            let flags = READ_FLAGS | OFlags::DIRECTORY;
+                            stack.push(File::from(openat(cur, name, flags, Mode::empty()).ok()?));
+                        }
+                        _ => return steps.is_empty().then_some("inside-root"),
+                    }
+                }
+            }
+        }
+        Some("inside-root")
+    })()
+    .unwrap_or("unresolved")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -386,5 +421,30 @@ mod tests {
         assert_eq!(result.exit_code, 1);
         assert_eq!(result.data["coverage_complete"], false);
         assert_eq!(result.data["errors"][0]["code"], "entry-count-limit");
+    }
+
+    #[test]
+    fn symlink_classification_stays_confined_to_root_descriptor() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().canonicalize().unwrap().join("skill");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("safe.txt"), "safe").unwrap();
+        symlink("skill/safe.txt", root.parent().unwrap().join("bounce_out")).unwrap();
+        let cases = [
+            ("abs_root", "/root", "outside-root"),
+            ("abs_missing", "/nonexistent-asc-probe", "outside-root"),
+            ("bounce", "../bounce_out", "outside-root"),
+            ("sub/valid", "../safe.txt", "inside-root"),
+            ("broken", "missing.txt", "unresolved"),
+            ("loop_a", "loop_a", "unresolved"),
+        ];
+        for (link, target, _) in cases {
+            symlink(target, root.join(link)).unwrap();
+        }
+        let tree = ScanTree::open(&root, deadline()).unwrap();
+        for (path, _, expected) in cases {
+            let found = tree.entries.iter().find(|e| e.path == path).unwrap();
+            assert!(matches!(&found.kind, EntryKind::Link { target } if target == expected));
+        }
     }
 }

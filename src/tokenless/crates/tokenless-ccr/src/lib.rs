@@ -27,7 +27,7 @@ pub mod store;
 
 pub use backends::in_memory::InMemoryStore;
 #[cfg(feature = "sqlite")]
-pub use backends::sqlite::SqliteStore;
+pub use backends::sqlite::{SqliteStore, WalCheckpoint};
 pub use key::compute_key;
 pub use marker::{
     MARKER_PREFIX, MARKER_SUFFIX, extract_hash, is_valid_hash, marker_for, parse_marker,
@@ -45,6 +45,7 @@ pub use tokenless_protocol::RecoveryMethod;
 /// The write errors are discarded: there is no fallback channel to
 /// report a failed warning on, and failing the command here is exactly
 /// the regression to avoid.
+#[cfg(feature = "sqlite")]
 pub(crate) fn warn_soft(message: &str) {
     use std::io::Write;
     let mut stderr = std::io::stderr();

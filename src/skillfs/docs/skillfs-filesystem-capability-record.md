@@ -62,7 +62,7 @@ for the security-provider integration path.
 | opendir/readdir | Supported | Directory handles and stable snapshots are covered. |
 | mkdir/rmdir/unlink/rename | Supported | Includes store sync for skill-level changes and rename flags where supported. |
 | PATH_MAX fallback | Supported | Uses parent-fd `*at` fallbacks for long physical paths. |
-| readlink / symlink identity | Supported | Physical symlink identity and raw target are preserved. |
+| readlink / symlink identity | Supported with policy | Physical links retain their identity. The mount returns the original bytes of confined relative targets, including dangling links. |
 | symlink creation | Supported with policy | Allows relative same-skill targets; rejects absolute, cross-skill, outside-source, `.skill-meta`, lifecycle, and virtual targets. |
 | hardlink creation | Supported with policy | Allows same-skill regular-file links; rejects cross-skill, virtual, sensitive, directory, symlink, FIFO, and special-file sources. |
 | FIFO creation | Supported | `mknod` accepts FIFO only. |
@@ -110,7 +110,15 @@ and write the resulting activation state.
 
 ## Symlink Policy
 
-Symlink creation is intentionally conservative.
+When following any link in the mount, the kernel interprets its target in the
+caller's mount namespace. SkillFS returns a relative target verbatim if any
+parent steps (`..`) occur at the start and stay within the link's skill, inbox
+candidate, or Hermes passthrough subtree. A named component can itself be a
+link, so SkillFS rejects subsequent parent steps. Absolute targets and targets
+that fail this check return `EACCES` on both `readlink` and traversal. This also
+applies to links already present in the source or active snapshot.
+
+Symlink creation in the mount additionally checks the destination namespace.
 
 Allowed by default:
 
@@ -128,6 +136,16 @@ Rejected by default:
 - lifecycle reserved roots;
 - `skill-discover`;
 - virtual paths.
+
+Mounted file reads, passthrough directory listings and manifest parsing open
+each directory below the selected source or snapshot without following links.
+Discovery, write and rename refreshes, and compiled reads require a regular
+`SKILL.md`. Its metadata supplies `skill-discover`. A linked `_category.yaml`
+uses the default category.
+
+Namespace and attribute changes such as `mkdir`, `unlink`, `rename` and
+`chmod` can still resolve intermediate directories by pathname, including
+in their long-path fallbacks.
 
 The absolute-target rejection is important for non-in-place mounts. An
 absolute symlink target can point at the physical source path; when userspace
@@ -207,7 +225,7 @@ being written.
 
 The installer staging compatibility layer allows a small, configured set of
 root-level staging patterns, such as `.openclaw-install-stage-*`, to bypass
-normal skill parsing and notify until the install is complete. Staging roots
+normal skill parsing and notify until the install is complete. A staging or pending-install root must itself be a directory. Staging roots
 are hidden from the `/skills` parent listing and agent discovery view but
 remain fully accessible for exact-path access: lookup, stat, opendir, readdir,
 read, write, create, mkdir, rename, unlink, rmdir, and setattr all follow

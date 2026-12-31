@@ -44,9 +44,6 @@ pub enum CheckpointCommands {
         /// JSON metadata string
         #[arg(long)]
         metadata: Option<String>,
-        /// Pin this snapshot (prevent auto-cleanup)
-        #[arg(long, default_value_t = false)]
-        pin: bool,
         /// Custom daemon socket path
         #[arg(long, default_value = DEFAULT_SOCKET_PATH)]
         socket: String,
@@ -124,6 +121,67 @@ pub enum CheckpointCommands {
     },
 }
 
+/// Resolve a relative workspace path in the caller's directory.
+///
+/// The daemon would resolve it in its own working directory. Symlinks are kept,
+/// because a registered workspace path can be one. Generated workspace IDs are
+/// not paths, except for `init`, which always takes a directory. Blank values
+/// are left for the daemon to reject.
+fn resolve_workspace(action: &mut CheckpointCommands) -> Result<(), CoshError> {
+    use CheckpointCommands::*;
+    let accepts_id = !matches!(action, Init { .. });
+    let workspace = match action {
+        Init { workspace, .. }
+        | Recover { workspace, .. }
+        | Create { workspace, .. }
+        | Restore { workspace, .. }
+        | Diff { workspace, .. }
+        | Cleanup { workspace, .. } => workspace,
+        List { workspace, .. } | Status { workspace, .. } | Delete { workspace, .. } => {
+            match workspace {
+                Some(workspace) => workspace,
+                None => return Ok(()),
+            }
+        }
+    };
+    if workspace.trim().is_empty()
+        || Path::new(workspace).is_absolute()
+        || (accepts_id && is_generated_workspace_id(workspace))
+    {
+        return Ok(());
+    }
+    let resolved = std::path::absolute(&*workspace)
+        .ok()
+        .and_then(|path| path.into_os_string().into_string().ok());
+    match resolved {
+        Some(path) => {
+            *workspace = path;
+            Ok(())
+        }
+        None => Err(CoshError::new(
+            ErrorCode::InvalidInput,
+            format!("cannot resolve relative workspace '{workspace}' in the current directory"),
+            "checkpoint",
+        )
+        .with_hint("pass an absolute workspace path")
+        .recoverable(false)),
+    }
+}
+
+/// Matches the daemon's `ws-<6 hex digits>[-<number>]` workspace IDs. The number
+/// is its `u32` collision counter: at least 2, without leading zeros.
+fn is_generated_workspace_id(workspace: &str) -> bool {
+    let Some(rest) = workspace.strip_prefix("ws-") else {
+        return false;
+    };
+    let (hash, suffix) = rest.split_once('-').unwrap_or((rest, "2"));
+    hash.len() == 6
+        && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && suffix.bytes().all(|b| b.is_ascii_digit())
+        && !suffix.starts_with('0')
+        && suffix.parse::<u32>().is_ok_and(|counter| counter >= 2)
+}
+
 /// Validate that the workspace path exists on the local filesystem.
 /// Returns a CheckpointNotFound error if the path does not exist.
 fn validate_workspace_exists(workspace: &str) -> Result<(), CoshError> {
@@ -144,8 +202,11 @@ fn validate_workspace_exists(workspace: &str) -> Result<(), CoshError> {
     Ok(())
 }
 
-pub fn run(action: CheckpointCommands, distro: &Distro, start: Instant) -> i32 {
+pub fn run(mut action: CheckpointCommands, distro: &Distro, start: Instant) -> i32 {
     let dry_run = false;
+    if let Err(e) = resolve_workspace(&mut action) {
+        return print_failure(e, build_meta("checkpoint", distro, start, dry_run));
+    }
 
     match action {
         CheckpointCommands::Init { workspace, socket } => {
@@ -180,7 +241,6 @@ pub fn run(action: CheckpointCommands, distro: &Distro, start: Instant) -> i32 {
             id,
             message,
             metadata,
-            pin,
             socket,
         } => {
             if let Err(e) = validate_workspace_exists(&workspace) {
@@ -192,7 +252,7 @@ pub fn run(action: CheckpointCommands, distro: &Distro, start: Instant) -> i32 {
                 &id,
                 message.as_deref(),
                 metadata.as_deref(),
-                pin,
+                false,
             ) {
                 Ok(result) => {
                     print_success(result, build_meta("checkpoint", distro, start, dry_run))

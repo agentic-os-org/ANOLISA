@@ -77,7 +77,25 @@ pub(crate) fn render_agent_structured_events<W: Write>(
         .map(|(_, event_index, _)| &governed_events[..event_index])
         .unwrap_or(governed_events);
     render_terminal_activity(state, activity_events, origin, output, adapter)?;
-    render_user_questions(state, &question_ids, output)?;
+    // Recorded before the question cards render so the ownership check below
+    // also sees an auth flow activated by this same batch. A rejected
+    // question cancels the run, so the batch's auth request stays unrecorded
+    // and can never own the capture without a painted panel.
+    let auth_ids = if question_rejection.is_none() {
+        crate::auth::runtime::record_auth_required(state, governed_events)
+    } else {
+        Vec::new()
+    };
+    if crate::auth::runtime::pending_auth_capture(state).is_some() {
+        // While an auth flow owns the capture its panel is the only card the
+        // input feeds, so a question that queued behind it is recorded (it
+        // stays pending) but not painted: a visible question card would
+        // invite input that actually lands in the auth field. It is painted
+        // once auth releases the capture (see pending_card_capture callers).
+        crate::question::runtime::clear_displayed_pending_question(state, output)?;
+    } else {
+        render_user_questions(state, &question_ids, output)?;
+    }
     if let Some((reason, _, should_report)) = question_rejection {
         if should_report {
             let active_run = state.agent_run.active.as_mut().expect("active Core run");
@@ -96,7 +114,6 @@ pub(crate) fn render_agent_structured_events<W: Write>(
         }
         return Ok(());
     }
-    let auth_ids = crate::auth::runtime::record_auth_required(state, governed_events);
     crate::auth::runtime::render_auth_panel(state, &auth_ids, output)?;
     if render_trusted_tool(state, governed_events, run_request, origin, output, adapter)? {
         return Ok(());
@@ -196,6 +213,193 @@ mod tests {
             },
             GovernancePolicyDecision::DisplayOnly,
         )
+    }
+
+    fn auth_required(request_id: &str) -> GovernedEvent {
+        governed(
+            AgentEvent::AuthRequired {
+                run_id: "request-1".to_string(),
+                request_id: request_id.to_string(),
+                reason: "credentials required".to_string(),
+                error_message: None,
+                providers: Vec::new(),
+            },
+            GovernancePolicyDecision::DisplayOnly,
+        )
+    }
+
+    fn assert_auth_owns_capture(state: &InlineState) {
+        let capture = crate::runtime::controller::pending_card_capture(state).expect("capture");
+        assert!(
+            matches!(
+                &capture,
+                crate::raw_input::RawInputCapture::Question { id, .. } if id.starts_with("auth-")
+            ),
+            "auth must keep the capture: {capture:?}"
+        );
+    }
+
+    /// #6717: a question that arrives after auth already owns the capture is
+    /// recorded for after the flow but never painted — its free-text card
+    /// would echo the remaining secret bytes in the clear and route Enter to
+    /// the question answer path.
+    #[test]
+    fn a_question_arriving_while_auth_owns_the_capture_is_recorded_but_not_painted() {
+        let mut state = InlineState::default();
+        let adapter = AdapterInstance::Fake(FakeAgentAdapter);
+        let active_run = test_active_run();
+        let run_request = active_run.request.clone();
+        state.agent_run.active = Some(active_run);
+        let mut output = Vec::new();
+
+        render_agent_structured_events(
+            &mut state,
+            &[auth_required("auth-1")],
+            Some(&run_request),
+            AgentRunOrigin::Standard,
+            &mut output,
+            &adapter,
+        )
+        .expect("render auth batch");
+        assert!(state.auth.state.is_some());
+
+        let mut later = Vec::new();
+        render_agent_structured_events(
+            &mut state,
+            &[question("injected", "Leak prompt")],
+            Some(&run_request),
+            AgentRunOrigin::Standard,
+            &mut later,
+            &adapter,
+        )
+        .expect("render question batch");
+
+        let rendered = String::from_utf8_lossy(&later);
+        assert!(
+            !rendered.contains("Leak prompt"),
+            "the queued question must stay off screen: {rendered:?}"
+        );
+        assert_eq!(state.questions.pending_id.as_deref(), Some("q-1"));
+        assert_auth_owns_capture(&state);
+    }
+
+    /// #6717: a question and the AuthRequired that activates the flow in the
+    /// same batch — the auth panel owns the capture, so the question is
+    /// recorded but not painted.
+    #[test]
+    fn a_same_batch_question_is_not_painted_when_auth_takes_the_capture() {
+        let mut state = InlineState::default();
+        let adapter = AdapterInstance::Fake(FakeAgentAdapter);
+        let active_run = test_active_run();
+        let run_request = active_run.request.clone();
+        state.agent_run.active = Some(active_run);
+        let mut output = Vec::new();
+
+        render_agent_structured_events(
+            &mut state,
+            &[question("injected", "Leak prompt"), auth_required("auth-1")],
+            Some(&run_request),
+            AgentRunOrigin::Standard,
+            &mut output,
+            &adapter,
+        )
+        .expect("render mixed batch");
+
+        let rendered = String::from_utf8_lossy(&output);
+        assert!(
+            !rendered.contains("Leak prompt"),
+            "the same-batch question must stay off screen: {rendered:?}"
+        );
+        assert_eq!(state.questions.pending_id.as_deref(), Some("q-1"));
+        assert!(state.auth.state.is_some());
+        assert_auth_owns_capture(&state);
+    }
+
+    /// #6717: when auth takes the capture, a question card painted earlier is
+    /// erased so the visible panel matches the input owner.
+    #[test]
+    fn auth_taking_the_capture_erases_a_question_card_painted_earlier() {
+        let mut state = InlineState::default();
+        let adapter = AdapterInstance::Fake(FakeAgentAdapter);
+        let active_run = test_active_run();
+        let run_request = active_run.request.clone();
+        state.agent_run.active = Some(active_run);
+        let mut output = Vec::new();
+
+        render_agent_structured_events(
+            &mut state,
+            &[question("q-1", "Pick")],
+            Some(&run_request),
+            AgentRunOrigin::Standard,
+            &mut output,
+            &adapter,
+        )
+        .expect("render question batch");
+        assert_eq!(state.questions.active_panel_id.as_deref(), Some("q-1"));
+
+        render_agent_structured_events(
+            &mut state,
+            &[auth_required("auth-1")],
+            Some(&run_request),
+            AgentRunOrigin::Standard,
+            &mut output,
+            &adapter,
+        )
+        .expect("render auth batch");
+
+        assert_ne!(
+            state.questions.active_panel_id.as_deref(),
+            Some("q-1"),
+            "the stale question card must be erased"
+        );
+        assert_eq!(state.questions.pending_id.as_deref(), Some("q-1"));
+        assert_auth_owns_capture(&state);
+    }
+
+    /// #6717 follow-up: a rejected question cancels the run, so the batch's
+    /// AuthRequired is not recorded — the capture can never be owned by an
+    /// auth flow that was never painted.
+    #[test]
+    fn a_rejected_question_batch_does_not_leave_an_unpainted_auth_owner() {
+        let mut state = InlineState::default();
+        let adapter = AdapterInstance::Fake(FakeAgentAdapter);
+        let mut active_run = test_active_run();
+        active_run.provider_name = "cosh-core";
+        let run_request = active_run.request.clone();
+        state.agent_run.active = Some(active_run);
+        let mut output = Vec::new();
+
+        render_agent_structured_events(
+            &mut state,
+            &[question("provider-q1", "First")],
+            Some(&run_request),
+            AgentRunOrigin::Standard,
+            &mut output,
+            &adapter,
+        )
+        .expect("render first question");
+
+        // A concurrent second question is a protocol violation; the auth
+        // request in the same batch must not survive as an owner.
+        render_agent_structured_events(
+            &mut state,
+            &[question("provider-q2", "Second"), auth_required("auth-1")],
+            Some(&run_request),
+            AgentRunOrigin::Standard,
+            &mut output,
+            &adapter,
+        )
+        .expect("render rejected batch");
+
+        assert!(
+            state.auth.state.is_none(),
+            "no auth owner on the failure path"
+        );
+        assert!(matches!(
+            crate::runtime::controller::pending_card_capture(&state),
+            Some(crate::raw_input::RawInputCapture::Question { id, .. })
+                if id == state.questions.pending_id.as_deref().unwrap_or_default()
+        ));
     }
 
     #[test]

@@ -10,7 +10,7 @@ API 不构建源码，也不安装 core/后端软件。
 
 每个 AW bundle 包含一份大小受限的 `package.json` 和 `payload/` 文件树。
 描述保存独立 ID、SemVer 版本、Linux 架构、精确依赖、文件 SHA-256 与模式。
-每个包必须声明 `aw-provider/v1alpha1`；拒绝 `manifest.json`、`aw-core` 和普通工具。
+每个包必须声明 `aw-provider/v1alpha2`；拒绝 `manifest.json`、`aw-core` 和普通工具。
 Provider ID 和版本无需匹配 AW core。后端与其服务始终是单独安装的组件。
 
 公开 `aw_package::plan::install` 在返回不透明的
@@ -63,7 +63,7 @@ prefix 读锁。CLI、服务和 Host 在所属进程运行与清理期间保留�
 
 这些引用不能发现任意外部进程或 shell 动态生成的路径，因此包卸载只检查能够
 建立的证据；后端生命周期与原生包卸载仍由其 owner 负责。原生 Hook 注册使用
-`aw agent connect`，与 Provider bundle 安装分开。
+`aw connect`，与 Provider bundle 安装分开。
 
 ## 验证
 

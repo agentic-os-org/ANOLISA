@@ -2,41 +2,56 @@
 
 [English](AGENTSIGHT_CEDAR_TRANSLATION.md)
 
-本文是 AgentSight Adapter 的专属契约，涵盖 Translator、Deployment Client 与后端防护边界。
+下文的 HTTP 下发流程和能力字段适用于进程树。[cgroup Scope](../../v2/README.md#cgroup-file-policies)
+使用 schema 3 的目标计划，由 daemon 直连 enforcer 私有 Unix socket。两条路径共用 Cedar 结构化文件策略。
+容器客户端按所请求的操作检查 `cgroup.read`、`cgroup.write`、`cgroup.delete`。
+只要有读或普通写规则，`cgroup.coverage_modes` 就须包含 `file_syscalls`，且整版显式指定
+`coverage_mode=file_syscalls`。该模式不保证覆盖已有内存映射、异步 I/O 和已获授权的在途操作。
+仅删除时沿用默认的 `full`。每个删除目标还须检查对应的精确文件或目录树防删除能力。
 
-AgentSecCore 将 Cedar 的文件删除和普通写入限制翻译成 AgentSight 结构化文件防护策略。
-本实现基于 `af1bc18a9` 已有的 Cedar 准入与持久化，原生 JSON 策略继续使用原有 DSL 路径。
+AgentSecCore 将 Cedar 的文件删除、普通写入和文件禁读限制翻译成 AgentSight 结构化文件防护策略。
+本实现基于 `af1bc18a9` 已有的 Cedar 准入与持久化。原生 JSON 策略在进程树路径沿用 DSL，在容器路径翻译为结构化删除目标。
 生产 daemon 已注册 `AgentSightTranslator` 和 `AgentSightClientFactory`，两种前端共用既有部署生命周期。
 
 ## 1. 接口、版本与决策语义
 
 | 边界 | 契约 |
 |---|---|
-| Cedar 源码 | `seccore.system` revision `1`；Policy 与 Scope/Binding 快照保存原文 |
+| Cedar 源码 | 进程和 cgroup 规则共用 `seccore.system` revision 3。Policy 与 Scope/Binding 快照保留原文和版本 |
 | Translator 输入 | `PreparedBinding`；通过 `asc_policy_cedar::pst` 检查并生成 PST |
-| 部署计划 | `agentsight.actplane.binding.v2`，`schemaVersion: 2` |
+| 部署计划 | `agentsight.actplane.binding.v2`，进程树使用 `schemaVersion: 2`，已核验的 cgroup 使用 `3` |
 | 结构化策略 | `application/vnd.agentsight.file-protection.v1+json`；`content` 是 JSON 文本 |
 | Sight HTTP 请求 | `POST /api/enforcement/bindings`；`policy_mode: "enforce"`，`file_protection_policy.version: 1` |
-| 准备后的请求 | 既有 `agentsight.enforcement.apply.v2`；保存准确请求字节和进程身份 |
+| 准备后的请求 | HTTP 使用 `agentsight.enforcement.apply.v2`。容器使用 `agentsight.cgroup.apply.v2`，保存文件策略，并在目标引用中记录覆盖模式供重放校验。 |
 
-v2 部署计划与 version 1 文件防护策略是不同的版本。本次不引入原生策略 `specVersion: "0.2"`，
-不修改 SQLite 版本。Client 明确支持文件防护 payload version 1。
-其类型、版本和 media type 统一定义在 SecCore 的 `asc-agentsight-protocol`，供 Translator 和
+进程树和 cgroup 的部署计划分别使用 schema 版本 2 和 3，两者都使用版本 1 的文件防护载荷。
+原生策略沿用 `specVersion: "0.1"`，Cedar 沿用修订版 3。策略数据库的 SQLite schema 升至版本 4，用于持久化 cgroup 身份。
+文件防护载荷的类型、版本和 media type 统一定义在 SecCore 的 `asc-agentsight-protocol`，供 Translator 和
 Client 共用。该 crate 只依赖 `serde`，固定 JSON 样例用于检查序列化契约。
 增加 payload 版本需要显式修改 Translator/Client，并验证与目标发布版本的兼容性。
 结构化请求不发送 `policy_dsl`；旧 DSL 请求保持原有序列化和重放字节。
+可选的 `protections.read` 默认为 false，为 false 时不序列化，保持原有 version 1 载荷兼容。
+进程树客户端对精确文件检查 `file_read_protection`，对目录树检查
+`directory_tree_read_protection`。能力缺失时在清理旧目标前拒绝下发。
 
 此目标接收**附加 forbid 限制**：命中时阻止对应操作，未命中时本策略不增加限制。
-这里不执行 Cedar Authorizer 的默认拒绝算法。Translator 拒绝 permit，包括混合策略集中的
-permit；通用前端仍保留 permit 供其他消费者使用。不补隐含 permit-all，不把 permit 转成
-排除项，也不在此链路实现通用 Cedar 请求授权服务。
+这里不执行 Cedar Authorizer 的默认拒绝算法。Translator 记录跳过的已校验文件 permit，计划至少需要一条有效禁令。
+revision 3 源码还可包含 HTTP 凭据 permit；`project_pst(&syntax, PolicyDomain::File)`
+保留独立文件 forbid 的完整条件，network PST 交给 Gateway lowering。
+组合层只调用一次 `pst(source)?`，将 file 视图传给 `AgentSightTranslator::translate_cedar_pst`，
+保留规范 Binding 的元数据。
+未知语句或文件条件不能被忽略。
+不补隐含 permit-all，不把 permit 转成排除项，也不在此链路实现通用 Cedar 请求授权服务。
 
 ## 2. 字段和表达式支持范围
 
 | 输入 | 映射 |
 |---|---|
-| 无约束 principal | Scope/Binding 选择进程实例及进程树 |
+| 无约束 `principal` 或 `principal is SecCore::Subject` | Scope/Binding 选择进程实例及进程树。 |
+| `principal is SecCore::Cgroup` | Scope/Binding 为 `file.read` 或 `file.write` 选择本机 cgroup 或 Kubernetes 容器。 |
+| 非空 `@id("label")` 和 `forbid` 上经过校验的 `@message` | 在策略快照中保留为源数据，不影响文件保护。 |
 | `action == SecCore::Action::"file.write"` | 支持；`action in [...]` 必须非空且只包含该 action |
+| `action == SecCore::Action::"file.read"` | 精确文件或目录树的 `read: true`。`action in [...]` 只能包含该 action。读写限制通过独立语句组合。 |
 | 无约束 resource 或 `resource is SecCore::File` | 支持 |
 | `context.input.operation == SecCore::WriteOperation::"delete"` | `delete: true` |
 | `context.input.operation == SecCore::WriteOperation::"write"` | `ordinary_write: true` |
@@ -47,6 +62,9 @@ permit；通用前端仍保留 permit 供其他消费者使用。不补隐含 pe
 | 有界范围内的 `!=`、`!`、`unless` | 能表达时转为条目或子目录树排除项 |
 | `&&`、`||`、布尔常量 | 有界布尔转换，保留交集、并集及操作与路径关系 |
 
+手工 Scope 只选择使用裸 `principal` 且没有主体谓词的文件语句。自动部署需要可核验的进程
+匹配条件，例如精确的 `agentType`。单独声明 `Subject` 类型无法确定目标进程。
+
 等号两侧、目录树表达式的两个分支可以交换。根路径相等与子路径 like 必须组成一个 OR
 子树；本实现只识别这个明确子集，不承诺识别所有逻辑等价写法。根目录使用
 `path == "/" || path like "/*"`。operation 的否定条件只有在最终范围仍限制为 write/delete
@@ -55,7 +73,8 @@ permit；通用前端仍保留 permit 供其他消费者使用。不补隐含 pe
 路径必须是绝对字面路径，不能包含 NUL、`* ? [ ] { } \\`、重复分隔符、`.`、`..`，除 `/`
 外不能有末尾斜杠。不补 cwd，不做 shell 展开或大小写折叠，不在 PAP 主机解析文件系统。
 路径相等不代表整个目录树，也不等于 Cedar 实体 ID 相等。
-部署沿用现有进程树 Scope；Translator 拒绝 `CgroupId` selector。
+部署使用进程树或已核验的 cgroup。`SecCore::Cgroup` 可按 Host ID 或本 Pod 的业务容器名选择目标。
+只有容器登记携带 Kubernetes 扩展属性。单独一个 ID 无法生成 Binding，Host 拦截还需要 Sight 提供对应后端。
 
 排除项只属于所在目标，其他目标仍可以保护该条目。相同目标及相同排除项可合并操作开关；
 相同路径的目标类型或排除列表不同时直接拒绝，不引入隐含优先级。只排除目录根、保留其
@@ -67,19 +86,23 @@ permit；通用前端仍保留 permit 供其他消费者使用。不补隐含 pe
 
 ## 3. 拒绝规则与允许的语义降低
 
-以下输入被拒绝：permit；未限制 action；read/exec/network；未限制 operation 的 file.write；
+以下 forbid 被拒绝：未限制 action 或混合读写 action；exec/network；未限制 operation 的 file.write；
 create/rename/setattr；`context.input` 下的 `program`、`mode`、`ownerUid`、`ownerGid`、
 `cwd`、`arg_count`、`args` 条件；resource 身份或层级条件；
 任意 like 模式；无界补集；未支持的函数或表达式。常量 false 分支中的不支持条件也拒绝。
-AgentSight 拒绝带主体约束、主体引用或注解的策略。共享前端校验 schema 版本，拒绝模板槽位，并校验支持的注解。
+AgentSight 拒绝主体身份、层级约束以及仍引用主体的条件。自动部署先通过进程发现核验受支持的
+`agentType` 和 `ownerUid` 条件，再转换剩余的文件规则。共享前端校验 schema 版本，拒绝模板槽位，
+并校验支持的注解。转换文件 `forbid` 时将 `@id` 和 `@message` 视为元数据。
 
 本目标只接受以下固定的后端语义差异：
 
 | 映射 | 后端边界 |
 |---|---|
 | delete → 删除保护 | 还包含保持目标及祖先路径稳定、阻止移入未保护范围、覆盖和部分交换的限制；不是只拦 unlink，也不是禁止全部 rename |
-| write → 普通写保护 | 使用结构化 `file_permission / MAY_WRITE` 检查；不能承诺完整防篡改，truncate、mmap 等修改途径不由该检查完整覆盖 |
-| 路径范围 → 文件系统目标 | Sight 在目标进程的文件系统视图解析条目、目录身份和相关别名；精确文件保护不代表保护该 inode 的全部硬链接 |
+| write → 普通写保护 | 通过 `file_permission` / `MAY_WRITE` 阻止 `write` 和 `pwrite`。[截断与共享映射的保护范围](../../../../docs/user-guide/zh/agentsight/integrations.md#结构化文件保护一期边界)取决于目标类型、内核 hook 和当前模式。 |
+| read → 精确文件禁读 | 保护 Apply 时持有的普通文件身份，包括别名、已有只读 FD 和新建映射。已有映射会导致 Apply 拒绝；外部替换文件或轮换密钥后须重新下发。 |
+| read → 目录树禁读 | 保护通过树内路径访问的文件内容，覆盖新增、替换和移入的文件。仍可列目录和查询元数据。参见 [AgentSight 目录树禁读边界](../../../../docs/user-guide/zh/agentsight/integrations.md#禁止读取目录树)。 |
+| 路径范围 → 文件系统目标 | Sight 在目标进程的文件系统视图中解析目标。精确文件的普通写保护覆盖同一 inode 的硬链接。目录树的普通写保护和所有删除保护按目录项判断。 |
 | `static_at_apply` | 下发时解析挂载拓扑；目录树覆盖后续新增文件，但不保证自动适配后续任意挂载变化 |
 
 分类结果为 UNKNOWN 时，当前后端拒绝删除及相关 rename，普通写检查则放行。
@@ -91,7 +114,7 @@ AgentSight 拒绝带主体约束、主体引用或注解的策略。共享前端
 不得把当前 glob 匹配文件枚举成长期规则；不得在失败后回退旧 DSL 或 audit 模式。
 多拦截也属于语义变化，不能作为上述固定契约之外的默认处理。
 
-## 4. 防误删和禁止写入流程
+## 4. 文件防护流程
 
 防误删策略如下：
 
@@ -136,24 +159,31 @@ unless {
 只禁止普通写入时两个开关为 false/true，同时保护时为 true/true。不同操作对应不同路径时，
 保持独立目标，不将所有操作扩大到所有路径。
 
-两条流程共用以下步骤：
+禁读策略及其可执行的[源码封装 fixture](../../v2/fixtures/adapters/agentsight/cedar-file-protection/prevent-read.json)：
+
+```cedar
+forbid(principal, action == SecCore::Action::"file.read", resource is SecCore::File)
+when { resource.path == "/workspace/secret" };
+```
+
+它生成 `exact_file` 目标，开关为 `{"delete":false,"ordinary_write":false,"read":true}`，
+不隐含禁止写入或删除。独立的读／写／删除语句仅在目标范围相同时合并开关。
+组合根路径相等和后代路径匹配可生成 `directory_tree` 目标。
+`unless` 可从该目标排除指定条目和子树。
+后端要求 `agent-file-guard`、已启用的 BPF LSM 和对应禁读 hook，目录树禁读还要求硬链接 hook。
+Apply 期间须保持目标访问及进程树稳定；并发下发、io_uring/AIO、进程内存访问及动态挂载
+不在保证范围内。已经读取到内存中的内容无法撤回。
+
+各项防护共用以下步骤：
 
 1. CLI/RPC 提交源码封装；PAP 校验后保存 Policy revision，语法或 schema 不合法不会生成新版本。
 2. Scope 固定引用 Policy revision；发现进程实例后生成 Binding 快照。更新 Policy 不隐式更新已有绑定。
 3. Reconciler 调用 Translator，将 PST 条件转为结构化计划；任意不支持内容使整个 Binding 翻译失败。
 4. Client 检查 boot ID、PID namespace、进程 start time，准备准确 HTTP 字节；既有生命周期在修改目标前登记目标身份。
-5. Preflight 检查 ready/ActPlane、静态拓扑及所需的精确文件删除、目录树删除、普通写能力。缺少字段视为无能力，在清理旧目标和 POST 前拒绝。POST 前再次检查身份，回执必须匹配请求且为带 domain 的 enforced 状态，才确认 Present。
+5. Preflight 检查 ready/ActPlane、静态拓扑及所需的精确文件删除、目录树删除、普通写和对应目标的禁读能力。缺少字段视为无能力，在清理旧目标和 POST 前拒绝。POST 前再次检查身份，回执必须匹配请求且为带 domain 的 enforced 状态，才确认 Present。
 6. Sight 校验目标存在性、类型、拓扑及实际容量并安装保护；删除 Scope 时使用已保存的目标引用撤销。
 
-V2 daemon 与 Sight 已配置时，在 `src/agent-sec-core/v2` 下运行：
-
-```sh
-agent-sec-cli policy create --name prevent-delete --file fixtures/adapters/agentsight/cedar-file-protection/prevent-delete.json
-agent-sec-cli policy create --name prevent-write --file fixtures/adapters/agentsight/cedar-file-protection/prevent-write.json
-agent-sec-cli scope create --pid <PID> --policy-id <POLICY_ID> --policy-revision <REVISION>
-agent-sec-cli binding list
-agent-sec-cli scope delete --scope-id <SCOPE_ID>
-```
+发布含已配置 Agent 类别的文件策略，通过 Binding 查询实际下发状态，撤回来源 Policy 即可解除对应保护。详见[Policy CLI 指南](../../../../docs/user-guide/zh/agent-sec-core/policy-cli.md#指定下发目标并发布候选)。
 
 每个 Scope 使用选定的 Policy；同一进程需要两种保护时将条件合入一个 Policy。
 创建 Policy 成功仅表示准入成功，应检查生成的 Binding 状态。部署前路径必须存在于目标进程的文件系统视图。
@@ -180,18 +210,31 @@ cargo test -p asc-policy-translator-agentsight -p asc-agentsight-client -p asc-p
 Translator 测试在显式 permit 基线下，对照 Cedar 决策检查已支持的路径和操作条件，并覆盖
 不支持输入和超限拒绝。Client 测试检查固定 version 1 JSON 请求、未知 payload 版本和字段拒绝、
 准确字节重试、更新清理前的能力拒绝、无效策略及回执不匹配。
-PCP 的 `cedar_delete_and_write_flow_through_pap_sqlite_reconciler_and_http` 对两份 fixture
+PCP 的 `cedar_file_protections_flow_through_pap_sqlite_reconciler_and_http` 对删除、写入和禁读 fixture
 覆盖 PAP、SQLite、实例准入、真实 Translator/Client/Ureq、HTTP 回执、Binding Ready 与撤销。
-实例发现和远端 PEP 使用受控替身；这些测试不证明真实内核防护或完整文件防篡改。
+实例发现和远端 PEP 使用受控替身。
 
-回滚到不支持 Cedar 翻译的二进制前，应先撤销结构化部署。原有 DSL 请求字节兼容；
-Cedar 源码及快照保留[整体设计](POLICY_FRONTEND_AST_AND_TRANSLATION_zh.md)所述兼容边界。
-本次没有数据库迁移或策略源码转换。
+[真实内核测试](../../tests/v2/e2e/test_agentsight_directory_read_live.py)
+用 V2 CLI 和 daemon 连接专用的 AgentSight server 与 enforcer。使用启用 BPF LSM 的
+隔离 Linux 虚拟机，以 root 运行。将 V2 二进制加入 `PATH`，启动启用
+Dashboard 认证的 AgentSight，使用默认本地接口、默认 token 路径和
+`agent-file-guard` profile。pytest 临时目录须位于非 overlay 文件系统。从 SecCore 组件根目录执行。
+
+```sh
+ASC_TEST_AGENTSIGHT_LIVE=1 python3 -m pytest tests/v2/e2e/test_agentsight_directory_read_live.py
+```
+
+测试核对内核返回值、匹配的拦截事件及删除 Scope 后恢复访问，也覆盖精确文件禁读和目录防删除、防写入。
+
+回滚前先撤销旧版本无法翻译的部署。回滚到仅支持精确文件禁读的版本时，先撤销目录树禁读部署。
+回滚到不支持 Cedar 翻译的版本时，先撤销所有 Cedar 部署。Cedar 源码和快照的兼容边界见
+[整体设计](POLICY_FRONTEND_AST_AND_TRANSLATION_zh.md)。
 
 ## 6. 原有 JSON 策略的翻译边界
 
-`AgentSightTranslator::translate` 读取完整 Binding 快照，校验全部输入，将规则降低为
-ActPlane DSL，再包装为目标计划。它不查询最新模板，不执行请求求值，也不进行目标 I/O。
+`AgentSightTranslator::translate` 读取完整 Binding 快照，校验全部输入并生成目标计划。
+下表中的 DSL 限制适用于进程树路径。Kubernetes 容器路径将支持的删除规则转换为结构化目标。
+翻译过程不查询最新模板，不执行请求求值，也不进行目标 I/O。
 
 | AST 要素 | Translator 接受范围 | 超出范围时 |
 |---|---|---|
@@ -202,7 +245,7 @@ ActPlane DSL，再包装为目标计划。它不查询最新模板，不执行�
 | 路径模式 | 字面路径，或字面前缀后接 `/**` | 拒绝不支持的 glob |
 | 规模 | 最多 128 条；降低后的路径模式最多 63 bytes | 明确的上限错误 |
 | DSL 字面量 | 路径/理由不含引号、反斜杠或控制字符 | 明确的路径/理由错误 |
-| 挂载范围 | 以 Binding 固定实例为根的进程树 | 拒绝 cgroup selector |
+| 挂载范围 | 进程树或已核验的 cgroup | 选择器和发现的实例必须一致 |
 
 任意一条合法规则不受支持，整个 Binding 转换失败，不会静默下发其中一部分。规则顺序
 决定稳定生成的名称，不表示通用 first-match/last-match 判定。多条受支持的 block 规则

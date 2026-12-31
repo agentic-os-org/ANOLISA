@@ -19,6 +19,14 @@ pub(crate) fn mask(line: &str) -> String {
 
 pub(crate) fn generic_progress_template(line: &str) -> Option<String> {
     let trimmed = line.trim();
+    if trimmed.contains('\r')
+        || trimmed.starts_with("Progress (")
+        || super::maven::is_download_line(trimmed)
+        || super::gradle::is_task_line(trimmed)
+        || super::ctest::is_ctest_line(trimmed)
+    {
+        return None;
+    }
     if !trimmed.bytes().any(|byte| byte.is_ascii_digit()) {
         return None;
     }
@@ -39,7 +47,4 @@ pub(crate) fn generic_progress_template(line: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    include!("../tests/template_tests.rs");
-}
+mod tests;

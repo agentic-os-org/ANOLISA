@@ -15,8 +15,8 @@
 //!   * mkdir, create, open(write/trunc), unlink, rmdir, rename
 //!     (from-side and to-side), and setattr on a reserved namespace
 //!     return EACCES without touching the source;
-//!   * neighbour names like `.staging2` are not reserved and continue
-//!     to behave like ordinary skill paths;
+//!   * neighbour names like `.staging2` follow the ordinary rule for
+//!     dot-prefixed names;
 //!   * nested paths like `<skill>/docs/.staging` (where `.staging` sits
 //!     deeper than the top-level skill segment) are not reserved.
 //!
@@ -463,27 +463,10 @@ fn test_neighbour_name_staging2_is_not_reserved() {
     let fx = MountFixture::normal(|_| {});
 
     let path = fx.skills_root().join(".staging2");
-    // The store loader skips hidden top-level directories at load time, so
-    // mkdir of a `.staging2` skill creates the placeholder but the listing
-    // hides it (consistent with `.foo` behavior). What the S3 boundary
-    // must not do is reject the mkdir with EACCES — that's reserved for
-    // the four canonical names only.
-    match std::fs::create_dir(&path) {
-        Ok(()) => {
-            assert!(
-                fx.source().join(".staging2").exists(),
-                ".staging2 must land on disk"
-            );
-        }
-        Err(e) => {
-            let raw = e.raw_os_error().unwrap_or(0);
-            assert_ne!(
-                raw,
-                libc::EACCES,
-                ".staging2 must not be rejected as reserved (got EACCES); err={e}"
-            );
-        }
-    }
+    // Discovery excludes dot-prefixed skills. Only the exact lifecycle
+    // names receive EACCES from the reservation gate.
+    let err = std::fs::create_dir(&path).unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
 }
 
 #[test]

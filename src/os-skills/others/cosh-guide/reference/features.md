@@ -30,42 +30,65 @@ I need to refactor our auth system to use OAuth2. Create a detailed migration pl
 
 ## Headless Mode
 
-Run Copilot Shell programmatically without interactive UI.
+Check which client runs the task. Copilot Shell 2.8.0 (`co --version`)
+combines piped input with a prompt argument. In cosh-ng 0.31.0
+(`cosh-cli --version`), `cosh --headless` takes either a prompt argument
+or `-` to read stdin. A prompt argument leaves piped data unread.
 
 ### Basic Usage
 
 ```bash
-# Direct prompt
-co --prompt "What is machine learning?"
-co -p "query"
+# Copilot Shell
+co "What is machine learning?"
+printf 'Explain this code\n' | co
 
-# Stdin input
-echo "Explain this code" | co
+# cosh-ng
+cosh --headless "What is machine learning?"
+printf 'Explain this code\n' | cosh --headless -
+```
 
+For a small text file, finish reading it before starting the client.
+In `cat README.md | co -p "Summarize this documentation"`, a failed
+`cat` can still send the instruction alone. The Bash example below
+sends the instruction and document together. For cosh-ng, use the second
+`client` assignment instead and keep the combined prompt within 1 MiB.
+
+```bash
 # File input
-cat README.md | co -p "Summarize this documentation"
+(
+    client=(co --output-format json)
+    # client=(cosh --headless --output json -)
+    if [[ ! -f README.md ]] || ! doc=$(cat -- README.md) || [[ ! $doc =~ [^[:space:]] ]]; then
+        echo "Expected a readable README.md with text" >&2
+        exit 1
+    fi
+    printf 'Summarize this documentation.\n\n%s\n' "$doc" | "${client[@]}"
+)
 ```
 
 ### Output Formats
 
-| Format | Flag | Description |
+| Format | Copilot Shell (`co`) | [cosh-ng public headless mode](https://github.com/agentic-os-org/ANOLISA/blob/main/docs/user-guide/en/cosh-ng/core/headless-mode.md) |
 |---|---|---|
-| Text (default) | `--output-format text` | Human-readable |
-| JSON | `--output-format json` | Structured, buffered |
-| Stream-JSON | `--output-format stream-json` | Real-time streaming |
+| Text (default) | `--output-format text` | `--output text` |
+| JSON | `--output-format json` returns an event array | `--output json` returns an object with `status` and `answer` |
+| Streaming | `--output-format stream-json` | `--output jsonl` |
 
-### Resume Sessions
+### Resume Sessions in Copilot Shell
+
+Use `--continue` for the latest session in this project, or set
+`SESSION_ID` to a saved session ID before using `--resume`.
 
 ```bash
-co --continue -p "Run the tests again"
-co --resume <session-id> -p "Apply the refactor"
+co --continue "Run the tests again"
+co --resume "$SESSION_ID" "Apply the refactor"
 ```
 
-### Key Options
+### Copilot Shell Options
 
 | Option | Description |
 |---|---|
-| `--prompt`, `-p` | Run headless |
+| `--prompt`, `-p` | Deprecated in 2.8.0. Use a positional prompt. |
 | `--output-format`, `-o` | Output format (text/json/stream-json) |
 | `--yolo`, `-y` | Auto-approve all |
 | `--approval-mode` | Set approval mode |
@@ -78,9 +101,35 @@ co --resume <session-id> -p "Apply the refactor"
 
 ## MCP (Model Context Protocol)
 
-Connect Copilot Shell to external tools and data sources.
+Both CLIs can be installed as `cosh`. Check `cosh-cli --version` for cosh-ng
+or `co --version` for Copilot Shell. If both are installed, use the section
+for the client where you want the tools to appear.
 
-### Quick Start
+### cosh-ng 0.31.0
+
+Put the server definition in
+`~/.copilot-shell/config.toml` or ask the administrator to configure it in
+`/etc/copilot-shell/config.toml`. Project TOML cannot add servers, and
+cosh-ng does not read MCP entries from `settings.json`.
+
+```toml
+[mcp.servers.pythonTools]
+command = "python"
+args = ["-m", "my_mcp_server"]
+```
+
+Replace the example command and arguments with those for your server.
+Start a new session and run `/mcp list`. If the name is missing, check the
+file location and table name. If a local server needs trust, the entry
+was loaded. Inspect it with `/mcp show pythonTools` before deciding whether
+to trust it. See the [cosh-ng MCP guide](https://github.com/agentic-os-org/ANOLISA/blob/main/docs/user-guide/en/cosh-ng/mcp.md).
+
+### Copilot Shell 2.8.0
+
+The following `co mcp` commands and JSON settings apply to Copilot Shell.
+Listing servers can probe them. A disconnected server is still configured.
+
+#### Quick Start
 
 ```bash
 # Add HTTP server
@@ -96,7 +145,7 @@ co mcp list
 co mcp remove my-server
 ```
 
-### Transport Types
+#### Transport Types
 
 | Transport | When to Use | Config Field |
 |---|---|---|
@@ -104,7 +153,7 @@ co mcp remove my-server
 | `sse` | Legacy SSE servers | `url` |
 | `stdio` | Local processes | `command`, `args` |
 
-### Configuration via settings.json
+#### Configuration via settings.json
 
 ```json
 {
@@ -119,12 +168,12 @@ co mcp remove my-server
 }
 ```
 
-### Scopes
+#### Scopes
 
 - **Project** (default): `.copilot-shell/settings.json`
 - **User**: `~/.copilot-shell/settings.json` (use `--scope user`)
 
-### Safety
+#### Safety
 
 - `trust: true` bypasses confirmations (use sparingly)
 - `includeTools` / `excludeTools` to filter tools per server
@@ -312,30 +361,64 @@ Automatic API cost optimization for API key users.
 
 ## Language / i18n
 
-### UI Language
+### UI language in cosh-ng
 
-```bash
-/language ui zh-CN    # Chinese
-/language ui en-US    # English
+In a cosh-ng 0.31.0 session, run `/config language` to open the picker.
+To switch directly to Chinese, enter the following command at the Cosh prompt.
+
+```text
+/config language zh-CN
 ```
 
-### LLM Output Language
+Select **Save** and press Enter. The interface changes immediately and the
+setting persists across sessions. Use `/config language en-US` for English
+or `/config language auto` to restore automatic selection.
 
-```bash
+This setting controls the interface. The agent follows the language of your
+message when replying.
+
+### Language settings in Copilot Shell 2.8.0
+
+Use `/language` to inspect the current settings. To change the interface,
+choose one of these commands (the aliases `zh` and `en` also work).
+
+```text
+/language ui zh-CN
+/language ui en-US
+```
+
+To set the model's output language separately, choose one of these commands.
+
+```text
 /language output Chinese
 /language output English
 ```
 
-Stored at `~/.copilot-shell/output-language.md`. Restart required after change.
+Copilot Shell writes the output language rule to
+`~/.copilot-shell/output-language.md`. Restart Copilot Shell to apply it.
 
 ### Custom Language Packs
 
-Create files in `~/.copilot-shell/locales/`:
+Copilot Shell 2.8.0 loads custom translations from `~/.copilot-shell/locales/`.
+cosh-ng 0.31.0 uses its built-in interface languages and does not load these files.
+
+For example, create the directory if needed and save this module as
+`~/.copilot-shell/locales/es.js`. Use only trusted files because Copilot Shell
+imports them as JavaScript.
 
 ```javascript
-// ~/.coplit-shell/locales/es.js
 export default {
-  Hello: 'Hola',
-  Settings: 'Configuracion',
+  'Get started': 'Empezar',
+  'Continue to Bash': 'Continuar en Bash',
 };
 ```
+
+Start Copilot Shell from a terminal with the filename stem as the language
+code. This selects the pack for one invocation.
+
+```bash
+QWEN_CODE_LANG=es co
+```
+
+On the initial setup screen, look for **Empezar** and **Continuar en Bash**.
+The `/language ui` command only selects built-in languages.

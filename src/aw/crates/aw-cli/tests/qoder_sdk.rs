@@ -22,11 +22,21 @@ mod shutdown;
 #[path = "qoder_sdk/submission.rs"]
 mod submission;
 
+#[path = "qoder_sdk/remote_mcp.rs"]
+mod remote_mcp;
+
+fn node_test(script: &str) -> Command {
+    let mut command = Command::new("node");
+    command.args(["--test", "--test-reporter=tap"]).arg(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/qoder_sdk")
+            .join(script),
+    );
+    command
+}
+
 fn setup(f: &Fixture) -> Value {
-    let node = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .map(|p| p.join("node"))
-        .find(|p| p.is_file())
-        .expect("SDK fixtures require Node");
+    let node = Fixture::node();
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qoder_sdk");
     let app = f.root.join("app.mjs");
     fs::copy(source.join("synthetic.mjs"), &app).unwrap();
@@ -40,12 +50,31 @@ fn setup(f: &Fixture) -> Value {
     document
 }
 fn launch(f: &Fixture) -> Command {
-    let mut command = f.command();
-    command
-        .args(["run", "--config"])
-        .arg(f.root.join("aw.json"))
-        .args(["--agent", "sdk"]);
-    command
+    f.agent_command("run", "sdk")
+}
+
+#[test]
+fn pre_compact_reaches_the_provider_without_instructions_or_tool_state() {
+    let f = Fixture::new();
+    let mut document = setup(&f);
+    f.compact_observers(&mut document);
+    let service = Service::start(&f, &document);
+    assert_eq!(f.successful(launch(&f))["denied"], false);
+    let mut events = f.compact_events();
+    events.sort_by_key(|event| event["compaction"]["trigger"].to_string());
+    assert_eq!(events.len(), 4);
+    events.dedup();
+    assert_eq!(events.len(), 2);
+    for (event, trigger) in events.iter().zip(["automatic", "manual"]) {
+        assert_eq!(event["name"], "compact.before");
+        assert_eq!(event["session_id"], "session-1");
+        assert_eq!(event["compaction"]["trigger"], trigger);
+        assert_eq!(event["native"], json!({}));
+        assert!(event.get("compaction_context").is_none());
+        assert!(!event.to_string().contains("private"));
+    }
+    assert_ne!(events[0]["compaction"]["id"], events[1]["compaction"]["id"]);
+    service.released(&f);
 }
 
 #[test]
@@ -162,13 +191,8 @@ fn invalid_metadata_and_launch_overrides_are_rejected() {
 #[test]
 fn callback_composition_preserves_vetoes_isolation_and_cancellation() {
     let f = Fixture::new();
-    let mut command = Command::new("node");
-    command
-        .current_dir(&f.root)
-        .args(["--test", "--test-reporter=tap"])
-        .arg(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qoder_sdk/bridge.test.mjs"),
-        );
+    let mut command = node_test("bridge.test.mjs");
+    command.current_dir(&f.root);
     // The bridge suite includes deliberate deadline waits.
     let output = support::Process::spawn(&f, command).finish_with_timeout(Duration::from_secs(45));
     assert!(
@@ -177,7 +201,30 @@ fn callback_composition_preserves_vetoes_isolation_and_cancellation() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("# pass 132"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("# pass 133"));
+}
+
+#[test]
+fn callback_deadlines_preserve_late_denials_and_cleanup_diagnostics() {
+    let f = Fixture::new();
+    let mut command = node_test("deadline.test.mjs");
+    command
+        .current_dir(&f.root)
+        .env("AW_DEADLINE_TEST_EXECUTABLE", env!("CARGO_BIN_EXE_aw"));
+    let output = support::Process::spawn(&f, command).finish_with_timeout(Duration::from_secs(30));
+    let evidence = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "{evidence}");
+    assert!(evidence.contains("# pass 2"), "{evidence}");
+    assert_eq!(
+        evidence.matches("AW event cleanup failed").count(),
+        2,
+        "{evidence}"
+    );
+    assert!(!evidence.contains("callback_timeout"), "{evidence}");
 }
 
 #[test]
@@ -311,10 +358,7 @@ fn missing_native_query_interface_rejects_other_releases_before_execution() {
 #[test]
 fn skill_catalog_resolution_matches_native_names_and_rejects_ambiguity() {
     let f = Fixture::new();
-    let mut command = Command::new("node");
-    command.args(["--test", "--test-reporter=tap"]).arg(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qoder_sdk/skills.test.mjs"),
-    );
+    let command = node_test("skills.test.mjs");
     let output = support::Process::spawn(&f, command).finish_with_timeout(Duration::from_secs(15));
     assert!(
         output.status.success(),
@@ -323,4 +367,25 @@ fn skill_catalog_resolution_matches_native_names_and_rejects_ambiguity() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("# pass 17"));
+}
+
+#[test]
+fn final_legacy_gate_binds_plaintext_and_foreground_readiness() {
+    let f = Fixture::new();
+    let mut command = Command::new("node");
+    command.args(["--test", "--test-reporter=tap"]).arg(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../aw-adapter/native/qoder-sdk/final.test.mjs"),
+    );
+    command.arg(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/qoder_sdk/post-evidence.test.mjs"),
+    );
+    let output = support::Process::spawn(&f, command).finish_with_timeout(Duration::from_secs(45));
+    let evidence = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "{evidence}");
+    assert!(evidence.contains("# pass 10"), "{evidence}");
 }

@@ -4,7 +4,7 @@
 
 [设计索引](../README.md) · [架构总览](../architecture.md)
 
-`aw-host` 将已校验的配置和 `aw-provider/v1alpha1` 协议接到 Linux 命令执行层。
+`aw-host` 将已校验的配置和 `aw-provider/v1alpha2` 协议接到 Linux 命令执行层。
 它执行真实的 Provider 进程，返回已检查的候选效果与可关联的调用报告。
 Agent 启动、原生 Hook 安装、效果采用和审计持久化仍由接入方负责。
 
@@ -42,6 +42,8 @@ Core 的最终执行约束。
 独立调用方也可直接调用
 `Host::prepare(bytes, target, capabilities, context, deadline, cancelled)`，内部
 委托上述四个步骤。
+`Protocol::new` 在进程内共享已编译的不可变内置 schema。各 Host 独立保留策略、
+Provider 发现证据、安装文件锁和执行上下文；每次请求与响应仍分别校验并核对关联。
 `bytes` 是完整配置文档；每次调用保留的 SHA-256 修订摘要由这些原始字节确定。
 `target` 选择配置中的 Agent。调用方提供实际版本及入口对应的
 `AdapterCapabilities`，Provider 声明不能提供或扩展这份可信证据。
@@ -70,13 +72,14 @@ Provider 操作描述可用 `event_adapters` 约束各事件支持的 Adapter。
 准备成功表示本地协议交互通过，不代表原生 Hook 已安装、绑定进入 `Ready` 或
 Agent 已采用策略。准入范围仍为：
 
-| 事件 | 候选效果 | 失败动作 |
-| --- | --- | --- |
-| `input.submit` | `observe`、`block` | `report`，或 Adapter 支持的 `block` |
-| `tool.before` | `observe`、`block` | `report`，或在 Adapter 支持时使用 `block` |
-| `tool.after` | `observe`, `replace_result` | `report`，或 Adapter 显式提供失败动作能力时使用 `withhold_result` |
+| 事件 | 门禁类别 | 候选效果 | 失败动作 |
+| --- | --- | --- | --- |
+| `session.start`、`session.end` | Lifecycle | `observe` | `report` |
+| `input.submit`、`turn.stop`、`security.violation` | Decision | `observe`、`block` | `report`，或 Adapter 支持的 `block` |
+| `tool.before` | Mutation（`replace_input`） | `observe`、`block`、`replace_input` | `report`，或在 Adapter 支持时使用 `block` |
+| `tool.after` | Mutation（`replace_result`） | `observe`、`replace_result` | `report`，或 Adapter 显式提供失败动作能力时使用 `withhold_result` |
 
-启用但不受支持的事件、guard、`ask`、输入替换效果及超出
+启用但不受支持的事件、guard、`ask` 及超出
 `native_hook` 的保证均被拒绝。完整准入合同见[协议设计](../../../../../../docs/developer-guide/zh/aw/providers/protocol.md)。
 
 ## Adapter 执行语义
@@ -108,13 +111,13 @@ Fixture 通过本身不证明真实模型采用。
 
 ## 缺省只调用 invoke 的 Hook
 
-布尔 Hook 只使用 `invoke`，步骤中也可省略。Host 在内部绑定并校验调用，只将
-标准化事件交给命令，并要求退出码 0、stdin 完整交付以及一个 JSON 布尔值。
+命令 Hook 只使用 `invoke`，步骤中也可省略。Host 在内部绑定并校验调用，要求完整交付标准化事件。
+默认要求退出码 0 和一个 JSON 布尔值。仅在设置 `reply: decision` 时，Host 才按[命令 Hook 回复](../../../../../../docs/developer-guide/zh/aw/configuration.md#命令-hook-回复)解释空输出、决策对象和退出码 2。
 Hook 的大小和深度限制只作用于裸事件，内部封装不占用事件额度；结构化 Provider
 请求仍遵循完整消息限制。
 true 投影步骤准入的全部 effects 和可选 reason code，false 不请求效果，AW
-自行构造并校验关联 outcome。用户脚本无需协议字段或 effect 响应对象。布尔
-stdout 同时受 32 字节和配置上限约束，使用普通执行器立即清理进程组。共享
+自行构造并校验关联 outcome。用户脚本无需协议字段或 effect 响应对象。默认格式的
+stdout 同时受 32 字节和配置上限约束。Host 使用普通执行器立即清理进程组。共享
 deadline、取消、一次调用声明和失败处置沿用 Host 规则。显式结构化 Provider
 保留握手和响应校验；失败的握手不会当作缺省方法或重试为布尔 Hook。
 

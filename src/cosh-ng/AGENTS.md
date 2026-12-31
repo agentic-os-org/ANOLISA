@@ -84,17 +84,18 @@ and state directories; file installation never migrates them.
 
 ## RPM Package Ownership
 
-[packaging/rpm/cosh-ng.spec.in](packaging/rpm/cosh-ng.spec.in) is the authority
-for physical RPM products, dependencies, file ownership and scriptlets.
+The standard and portable specs define their RPM dependencies, file ownership,
+and scriptlets.
 
 | Package | Responsibility |
 |---------|----------------|
-| `cosh-ng` | Public CLI, shell launcher and switch command; private Core, Gateway and shell binaries; Gateway service unit, license, runtime documentation and the `manage-task-checkpoints` workflow skill. Retains `Provides: anolisa-component(cosh-ng)`. |
+| [`cosh-ng`](packaging/rpm/cosh-ng.spec.in) | CLI, Shell, Core, Gateway, the Gateway service unit, license, runtime documentation, and bundled `manage-task-checkpoints` skill. It alone provides `anolisa-component(cosh-ng)`. |
+| [`cosh-ng-portable`](packaging/rpm/cosh-ng-portable.spec.in) | CLI, interactive Shell, and Headless Core. It conflicts with `cosh-ng` and `copilot-shell`. Run `make rpm-portable` through [the portable builder](packaging/rpm/build-portable.sh) on native x86_64 or aarch64 with glibc 2.17. |
 
-The single `cosh-ng` RPM owns all runtime files and the bundled skill. Keep the
-service and login-shell scriptlets with this package and preserve the
-final-erase guards that protect active login shells and stop Gateway instances.
-Installing the service unit must not enable or start it.
+Keep Gateway service and login registration scriptlets in the standard package.
+Installing the Gateway unit must leave it inactive. Preserve both packages'
+final-erase guards for active login shells and the standard package's Gateway
+instance cleanup.
 
 When changing payloads, update [packaging/payload.sh](packaging/payload.sh) and
 the corresponding RPM `%install`/`%files` inventory together.
@@ -217,3 +218,10 @@ When consolidating many commits via `rebase -i`:
 - **`-X theirs` silently drops content** in reorder+squash scenarios. When commit A and a later commit B both touch overlapping regions, `theirs` may keep only one side. Prefer letting conflicts pause the rebase, or verify with `git diff <new> <backup> --stat` afterward.
 - When restoring lost content via `edit` + `git commit --amend`, target the **last commit that touches the file** in the new ordering, not the most thematically relevant commit. Earlier amends get re-overwritten by subsequent cherry-picks.
 - Fold matching test commits into their parent feat/fix so reviewers see code + tests as one unit.
+
+## Raw Binary Verification
+
+`packaging/raw/verify-binaries.py` validates prebuilt ELF files before raw
+packaging: they must be current 64-bit little-endian `ET_EXEC`/`ET_DYN`
+binaries with a 64-byte header, `e_version = 1`, and the requested machine.
+Test fixtures must set the same identification version, type, and header size.

@@ -14,17 +14,17 @@ Btrfs-based workspace snapshot system for AI Agents. ws-checkpoint is a runtime 
 - **Diff between snapshots** — view file changes between any two checkpoints
 - **Runtime status monitoring** — daemon and workspace health at a glance
 - **Auto-cleanup** — daemon-side scheduled cleanup by count or age retention
-- **TOML config hot-reload** — single config entry at `/etc/ws-ckpt/config.toml`, `ws-ckpt reload` applies instantly
+- **TOML config hot-reload** — `ws-ckpt reload` reloads global `config.toml` and workspace `policy.toml`; backend and image settings require a daemon restart
 - **Capacity alerting** — warns when any workspace exceeds 1000 snapshots or 90% filesystem usage
 
 Setting the health check interval to zero disables periodic diagnostics; the
-daemon still refreshes its advisory cache. See [CLI configuration](../../docs/user-guide/en/ws-ckpt/index.md#cli-based-configuration).
+daemon still refreshes its advisory cache. See [CLI configuration](../../docs/user-guide/en/ws-ckpt/configuration.md#cli-based-configuration).
 
 After a successful rollback through the OpenClaw or Hermes plugin, the next
 turn-end checkpoint is skipped only for the restored workspace, whether the
 rollback uses its ID or registered path. Other
 workspaces keep their automatic checkpoints; preview and failed rollbacks do
-not suppress them. OpenClaw keeps this state within the originating session,
+not suppress them. Both plugins keep this state within the originating session,
 so another session finishing first cannot consume it.
 
 ## Project Structure
@@ -51,7 +51,7 @@ ws-ckpt/
 
 - Linux (Alinux 4 recommended)
 - btrfs filesystem
-- Rust 1.70+
+- Rust 1.91+
 
 The workspace root must not be an active mount point. Initialization moves the
 original directory aside as a backup, and `rename(2)` fails with `EBUSY` on a
@@ -74,11 +74,15 @@ make build
 ./build-rpm.sh
 
 # Install
-sudo rpm -ivh ~/rpmbuild/RPMS/x86_64/ws-ckpt-*.rpm
+sudo yum install /absolute/path/to/matching-rpms/*.rpm
 
 # Start service
 sudo systemctl start ws-ckpt
 ```
+
+RPM outputs are under the component's `rpmbuild/RPMS/<arch>/`, not
+`~/rpmbuild/`. Replace the install path above with a directory containing only
+this build's matching version/release RPM set.
 
 ### Basic Usage
 
@@ -100,13 +104,32 @@ ws-ckpt rollback --workspace ~/my-workspace -s initial
 
 # Delete a snapshot
 ws-ckpt delete --workspace ~/my-workspace -s feature
+
+# Fork a snapshot into an independent workspace
+# (the parent directory must exist and the destination must be absent)
+ws-ckpt fork --workspace ~/my-workspace -s initial --destination ~/my-workspace-variant
+
+# Show the fork provenance tree
+ws-ckpt tree --workspace ~/my-workspace-variant
 ```
+
+`init` accepts directory paths only; relative paths are resolved from the
+caller's working directory. A bare `ws-*` name is a path, not a registry ID.
+An already registered path returns `AlreadyInitialized` without being migrated
+again.
+
+A forked workspace has its own writable subvolume and a pinned `fork-initial`
+checkpoint, so later writes in the source and the fork stay independent. The
+source is recorded in `fork-origin.json` beside the fork's snapshot index;
+`tree --all` shows the whole provenance tree. See the
+[user guide](../../docs/user-guide/en/ws-ckpt/cli-reference.md#creating-an-independent-workspace-from-a-snapshot).
 
 ### Snapshot Management
 
 The Hermes `ws-ckpt-list` tool also accepts `{"limit":20}` for one page and
-`{"limit":20,"cursor":"<next_cursor>"}` to continue. Stop only at `next_cursor:null`;
-`{}` still returns the complete table. See the [user guide](../../docs/user-guide/en/ws-ckpt/index.md#hermes-snapshot-list-pagination).
+`{"limit":20,"cursor":"<next_cursor>"}` to continue. Add `"reverse":true` to list
+newest snapshots first, and repeat it on every continuation request. Stop only at
+`next_cursor:null`; `{}` still returns the complete table. See the [user guide](../../docs/user-guide/en/ws-ckpt/framework-integration.md#hermes-snapshot-list-pagination).
 
 ```bash
 # List all snapshots
@@ -127,6 +150,9 @@ ws-ckpt diff --workspace ~/my-workspace --from msg1-step1 --to msg1-step2
 # Diff snapshot vs current working tree (omit --to)
 ws-ckpt diff --workspace ~/my-workspace --from msg1-step1
 
+# Machine-readable file changes (no line-by-line content diff)
+ws-ckpt diff --workspace ~/my-workspace --from msg1-step1 --format json
+
 # Cleanup old snapshots, keep latest 5
 ws-ckpt cleanup --workspace ~/my-workspace --keep 5
 ```
@@ -137,7 +163,7 @@ pins recovered orphans until explicitly deleted. Query them with
 IDs with `ws-ckpt delete -w <workspace> -s <complete-id> --force`. Delete no longer
 accepts prefixes. Missing pinned snapshots and guarded evidence remain unavailable;
 deleting an absent target returns `SnapshotNotFound`. Upgrade CLI and daemon together.
-See [snapshot recovery](../../docs/user-guide/en/ws-ckpt/index.md#snapshot-recovery-after-an-interrupted-cleanup).
+See [snapshot recovery](../../docs/user-guide/en/ws-ckpt/troubleshooting.md#snapshot-recovery-after-an-interrupted-cleanup).
 
 ### Recovering interrupted initialization
 
@@ -153,7 +179,7 @@ registered workspace's live subvolume was deleted externally, use
 `ws-ckpt unregister -w <workspace> --force` to remove its stale registration;
 this restores no data and preserves snapshots and backups. For both commands,
 `--force` only skips interactive confirmation. See the
-[recovery guide](../../docs/user-guide/en/ws-ckpt/index.md#recovering-interrupted-initialization-and-stale-registrations).
+[recovery guide](../../docs/user-guide/en/ws-ckpt/troubleshooting.md#recovering-interrupted-initialization-and-stale-registrations).
 
 ### Configuration
 
@@ -199,9 +225,10 @@ For BtrfsBase, set `[backend.btrfs-base] btrfs_mount = "/data"` to pin an
 existing writable btrfs mount; data lives at `/data/ws-ckpt-data`. Restart to apply
 backend settings. Without a pin, restarts reuse the persisted mount and fail if
 it is unavailable. Changing the pin deliberately switches roots: previous
-snapshots become invisible and startup can prune unpinned indexes. Back up state
-and data before changing it. `daemon --mount-path` applies only to BtrfsLoop.
-See [storage selection](../../docs/user-guide/en/ws-ckpt/index.md#storage-backend-selection).
+snapshots become invisible and startup can prune unpinned indexes. Switching
+back does not recover them; leftover subvolumes reappear as pinned recovered
+orphans. Back up state and data before changing it. `daemon --mount-path` applies only to BtrfsLoop.
+See [storage selection](../../docs/user-guide/en/ws-ckpt/configuration.md#storage-backend-selection).
 
 ## Command Reference
 
@@ -210,20 +237,20 @@ See [storage selection](../../docs/user-guide/en/ws-ckpt/index.md#storage-backen
 | `init` | Initialize a workspace |
 | `checkpoint` | Create a snapshot checkpoint |
 | `rollback` | Preview or rollback to a snapshot |
-| `delete` | Delete a workspace or a single snapshot |
+| `delete` | Delete a specific snapshot, not a workspace |
 | `list` | List all snapshots in a workspace |
 | `diff` | Show file changes between two snapshots |
 | `cleanup` | Manually clean old snapshots |
 | `status` | Show daemon and workspace status |
-| `config` | View or modify daemon configuration |
+| `config` | View the overview, or modify global settings with `-g` and workspace retention with `-w` |
 | `reload` | Notify daemon to reload `config.toml` |
 | `recover` | Restore a plain directory or an interrupted initialization backup |
 | `unregister` | Remove a missing-subvolume registration while preserving snapshots and backups |
 | `plugin` | Install/uninstall ws-ckpt Agent runtime plugins (openclaw/hermes) |
 
-The OpenClaw adapter requires OpenClaw >= 2026.2.13. Installation stops rather than leaving a partial integration when the detected version or config capabilities cannot update the tool allowlist safely.
+Installing the ws-ckpt plugin requires OpenClaw >= 2026.4.24 for end-of-turn auto-checkpoints. The standalone installer stops if it cannot safely update the tool allowlist. Its uninstall path can still write configuration on OpenClaw >= 2026.2.13 when the required write capabilities are available.
 
-Hermes plugin enable/disable calls have a timeout so an unresponsive runtime does not block local setup or cleanup indefinitely; see [Plugin Installation](../../docs/user-guide/en/ws-ckpt/index.md#plugin-installation) for recovery steps.
+Hermes plugin enable/disable calls have a timeout so an unresponsive runtime does not block local setup or cleanup indefinitely; see [Plugin Installation](../../docs/user-guide/en/ws-ckpt/framework-integration.md#plugin-installation) for recovery steps.
 
 ## Components
 
@@ -232,11 +259,13 @@ Hermes plugin enable/disable calls have a timeout so an unresponsive runtime doe
 | Daemon | Mostly complete | Runs as root and performs the actual filesystem operations |
 | CLI | Mostly complete | init / checkpoint / rollback / delete / list / diff / cleanup / status / config / plugin |
 | plugin | Mostly complete | OpenClaw / Hermes plugins with automatic checkpoint/rollback |
-| skills | Initial draft | `src/skills/ws-ckpt/SKILL.md` first draft; currently OpenClaw-only |
+| skills | Available | `src/skills/ws-ckpt/SKILL.md` uses the CLI and can be used by Agents supporting this format |
 
 ## OpenClaw Skill
 
-ws-ckpt ships a companion [OpenClaw](https://github.com/alibaba/anolisa) skill definition at `src/skills/ws-ckpt/SKILL.md`.
+ws-ckpt ships a companion skill definition at `src/skills/ws-ckpt/SKILL.md`.
+It uses the CLI and is not limited to OpenClaw; the Hermes installer can also
+install this skill when no plugin bundle is available.
 
 To install it manually from source, copy the directory into the OpenClaw skill path:
 

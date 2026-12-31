@@ -6,7 +6,7 @@ use std::{
     collections::BTreeMap,
     fs,
     os::unix::fs::PermissionsExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Output},
     sync::atomic::AtomicBool,
     time::{Duration, Instant},
@@ -23,10 +23,7 @@ pub(super) struct Fixture {
 
 impl Fixture {
     pub(super) fn new() -> Self {
-        let target =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/package-fixtures");
-        fs::create_dir_all(&target).unwrap();
-        let directory = tempfile::tempdir_in(target).unwrap();
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
         fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let root = directory.path().canonicalize().unwrap();
         let bundle = root.join("bundle");
@@ -53,7 +50,7 @@ impl Fixture {
                 "arch": std::env::consts::ARCH,
                 "files": files,
                 "dependencies": [],
-                "provider": {"protocol": "aw-provider/v1alpha1"}
+                "provider": {"protocol": "aw-provider/v1alpha2"}
             }))
             .unwrap(),
         )
@@ -86,14 +83,18 @@ impl Fixture {
     }
 
     pub(super) fn init(&self) -> Command {
+        self.init_at(&self.prefix, &self.config, &self.state)
+    }
+
+    pub(super) fn init_at(&self, prefix: &Path, config: &Path, state: &Path) -> Command {
         let mut command = self.command();
         command
             .args(["config", "init", "--prefix"])
-            .arg(&self.prefix)
+            .arg(prefix)
             .arg("--config")
-            .arg(&self.config)
+            .arg(config)
             .arg("--state-dir")
-            .arg(&self.state)
+            .arg(state)
             .args(["--qoder", "/bin/true"]);
         command
     }

@@ -29,10 +29,20 @@ class PythonSbomTest(unittest.TestCase):
             site = runtime / "lib/python3.11/site-packages"
             site.mkdir(parents=True)
             (runtime / "PROVENANCE.toml").write_text('python_version = "3.11.6"\n')
-            for name, version in (("pip", "23.2.1"), ("setuptools", "68.2.2")):
+            for name, version in (
+                ("pip", "23.2.1"),
+                ("setuptools", "68.2.2"),
+                ("zope.interface", "6.1"),
+            ):
                 metadata = site / f"{name}-{version}.dist-info/METADATA"
                 metadata.parent.mkdir()
                 metadata.write_text(f"Name: {name}\nVersion: {version}\nLicense: MIT\n")
+            metadata = site / "example-1.0.dist-info/METADATA"
+            metadata.parent.mkdir()
+            metadata.write_text(
+                "Metadata-Version: 2.4\nName: example\nVersion: 1.0\n"
+                "License-Expression: MIT OR Apache-2.0\n"
+            )
 
             artifacts = root / "artifacts"
             artifacts.mkdir()
@@ -104,6 +114,18 @@ class PythonSbomTest(unittest.TestCase):
                 or component.get("purl", "").startswith("pkg:pypi/")
             }
             self.assertEqual(actual, expected)
+            purls = {
+                component["purl"] for component in components
+                if component.get("purl", "").startswith("pkg:pypi/")
+            }
+            self.assertIn("pkg:pypi/zope-interface@6.1", purls)
+            licenses = {
+                item["name"]: item.get("licenses")
+                for item in components
+                if item.get("purl", "").startswith("pkg:pypi/")
+            }
+            self.assertEqual(licenses["example"], [{"expression": "MIT OR Apache-2.0"}])
+            self.assertEqual(licenses["pip"], [{"license": {"id": "MIT"}}])
             artifact_ref = sidecar["metadata"]["component"]["bom-ref"]
             root_edges = next(edge["dependsOn"] for edge in sidecar["dependencies"]
                               if edge["ref"] == artifact_ref)

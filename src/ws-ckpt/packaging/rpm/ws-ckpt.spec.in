@@ -13,8 +13,8 @@ URL:            https://github.com/alibaba/anolisa
 Source0:        %{name}-%{version}.tar.gz
 Source1:        %{name}-%{version}-vendor.tar.gz
 
-BuildRequires:  cargo >= 1.70
-BuildRequires:  rust >= 1.70
+BuildRequires:  cargo >= 1.91
+BuildRequires:  rust >= 1.91
 BuildRequires:  gcc
 BuildRequires:  make
 BuildRequires:  pkgconfig
@@ -283,6 +283,119 @@ if [ -f "$state_dir/state" ]; then
 fi
 
 %changelog
+* Wed Dec 23 2026 ziqi02 <ziqi02@alibaba-inc.com> - 0.8.1-1
+- Added `reverse: true` to Hermes `ws-ckpt-list` to show newest snapshots first. Keep the same direction when paging; the default order is unchanged
+- **Changes to user access permissions:** Non-root users can perform write operations, view diffs, preview rollbacks, and read guarded receipts and workspace policies only for workspaces they own. Reloading daemon configuration requires root; `list`, `status`, and global configuration reads are unaffected
+- Daemon startup normalizes legacy workspace paths when it can verify them. It leaves unexpected workspace paths untouched and explains how to repair them
+- The daemon rejects symlinks and non-regular files as lockfiles or operations logs. Shutdown no longer removes a successor daemon's lockfile, and guarded V2 rollbacks are recorded in the operations audit log
+- Daemon shutdown waits for cleanup and metadata writes, so slow storage can delay exit. An unregister already in progress can finish after the client times out, and cleanup sees committed policy changes even if the client times out before receiving a reply. Local connections have concurrency limits and I/O timeouts
+- `init` now takes directory paths, leaves healthy registrations intact on retry, and preserves recovery guidance for detached registrations. Hermes takes a session-start snapshot only for a confirmed live registration
+- The CLI treats directory names such as `ws-project` as paths, not workspace IDs. Both plugins resolve these relative paths when syncing scheduled checkpoints. Guarded checkpoint and rollback `--check` resolve relative paths correctly
+- Both plugins require an absolute path or a registered workspace ID when changing the default workspace
+- Manual `cleanup` exits non-zero and reports the actual deletion count if saving the index or manifest fails. `reload` applies valid settings and reports failures with a non-zero exit; workspace config views warn when showing a retained policy
+- Btrfs diffs and rollback previews show real file paths, including moves into new directories, and omit temporary paths from overwrite renames
+- `status` no longer panics when the output pipe closes early. `daemon --log-level` rejects unsupported values before startup
+- OpenClaw discovers ws-ckpt tools on hosts that require tool declarations. CLI warnings no longer corrupt JSON configuration reads during plugin installation or uninstallation
+- OpenClaw passes option values starting with `-` correctly, enforces workspace working-directory checks through nested symlinks, and reports invalid tool argument types
+- OpenClaw trims retention settings before validation, accepts padded `unset`, and reports that no workspace is configured instead of saying the daemon is unreachable
+- OpenClaw snapshot lists keep newest-first order across overlapping queries, show missing and pinned states, and ask for a retry if a deletion overlaps the query
+- Hermes handles UTF-8 CLI output in ASCII locales and option values starting with `-`. It reports invalid tool argument types and rejects non-decimal retention counts
+- Hermes rejects control characters in workspace settings and selectors. It reports the missing snapshot ID even if it contains `timeout`
+- Both plugins deduplicate schedules, remove all copies of a deleted schedule, and warn on invalid settings, including newline-padded expressions. Concurrent Hermes edits keep additions and do not reinstate removed jobs on session startup
+- Hermes syncs cron entries for UTF-8 workspace paths in ASCII locales without altering unrelated non-UTF-8 records or records containing carriage returns. Both plugins report cron lock obstructions accurately and quote paths in recovery commands
+
+* Thu Dec 17 2026 ziqi02 <ziqi02@alibaba-inc.com> - 0.8.0-1
+- Added ordinary `checkpoint --json` to return the actual snapshot ID and distinguish created, skipped and unknown results; no guarded flag or stdin operation is required
+- Added `checkpoint --guarded --json` to check a workspace before creation, create for the checked generation and query a receipt after a lost response; each workspace can retain up to 1000 guarded checkpoint receipts
+- Added `list --reverse` to show the newest snapshots first; repeat the option when paging. The default order is unchanged
+- Added Skill controls to inspect and change AW workspace bindings and automatic snapshots, with previews and readback. Ordinary sessions retain model-driven snapshots, not guaranteed per-turn execution
+- Documentation: Added an OpenClaw workspace compatibility warning for 2026.8.1 through 2026.9.3, which can reject turns after takeover, with guidance on separate directories and handling intended moves after upgrading
+- Documentation: Explained ordinary empty-workspace skips, guarded empty snapshots and how to confirm creation; corrected installation activation, configuration verification and recovery precautions
+- Included permission, ownership, extended-attribute and special-file changes in diff and rollback previews; files with content changes are no longer labeled metadata-only. Timestamp-only changes remain excluded
+- Showed deleted directories by their original paths, and stopped reporting unchanged file capabilities as modifications
+- Rejected workspace initialization that would affect an existing child registration, traverse a symlinked parent or encounter a changed parent path; stopped when the required atomic operation is unavailable
+- Preserved recovery evidence on state-write or recovery failures; checked and saved reconciled snapshot indexes before re-adopting workspaces
+- Retried failed watcher delivery-barrier startup so quiet checks can recover, while still requiring a full quiet interval
+- Resolved relative workspace paths against the CLI caller's directory and rejected selectors that cannot be resolved exactly instead of guessing a path
+- Distinguished known-no-effect and unknown rollback JSON results more accurately; path-resolution failures still return JSON, and receipts that do not match the request are rejected
+- Corrected rollback depth descriptions: 1 means the latest snapshot and 2 its parent. Cyclic parent chains now report an error; direct OpenClaw rollback calls also reject simultaneous target and depth arguments
+- Added a random suffix to automatic snapshot IDs to reduce concurrent collisions, with at most three attempts; explicit duplicate IDs are not retried
+- Reported invalid backend types instead of silently falling back to auto-detection
+- Accepted dash-prefixed snapshot messages in both plugins; OpenClaw automatic snapshots use the matching run's description instead of another run's message
+- Cleared stale OpenClaw bindings and caches after workspace setup failures; failed workspace ID lookups no longer initialize same-named local directories
+- Validated Hermes workspace configuration more strictly; configuration switches no longer redirect an in-progress automatic checkpoint, and the config view names the active workspace
+- Detected the OpenClaw CLI without external `which`, displayed large snapshot lists without hitting the argument limit, and returned clear command and cron failure diagnostics
+- Rejected invalid cron schedule types and normalized surrounding spaces and tabs so padded schedules remain removable and deduplicate; duration-based retention settings require a unit
+- Coordinated cron updates between both plugins and reported lock failures; anchored relative workspace paths when schedules are set so cron cannot select a different directory
+- Backed up existing Hermes plugin paths before replacement and attempted restoration after link failures, retaining backups if restoration fails; detected broken and incomplete plugins
+- Limited Hermes uninstall to supported ws-ckpt configuration entries, preserving unrelated configuration, ownership, permissions and extended attributes; stopped local removal with a manual-cleanup hint when cleanup or metadata preservation cannot be completed safely
+- Escaped control characters in unregister and recover confirmation paths to prevent forged terminal lines; operation targets are unchanged
+- Reported the correct OpenClaw cleanup removal count instead of always returning zero
+- Fixed Hermes cron module loading in RPM and installation-layout tests; plugin runtime behavior is unchanged
+
+* Wed Dec 09 2026 ziqi02 <ziqi02@alibaba-inc.com> - 0.7.6-1
+- Required OpenClaw >= 2026.4.24 for plugin installation; granted conversation hook access and verified the running gateway before restart
+- Rejected workspace recovery through symlinked parents or when parent paths or staging directories change during recovery
+- Reclaimed superseded successful guarded rollback receipts at capacity, protecting pending, unknown and current-generation receipts. Missing evidence does not prove a rollback never ran
+- Applied the daemon's seccomp restrictions to all existing daemon threads
+- Resolved standalone `-w .` and `-w ..` relative to the CLI caller's physical working directory
+- Included files overwritten by reflink copies in diff and rollback previews; guarded rollback rejects a changed diff when such a write occurs after preview
+- Rejected OpenClaw default checkpoint, rollback, preview and deletion requests while the configured workspace is unready, and skipped automatic checkpoints. Workspace setup supports registered IDs; concurrent configuration updates report retryable errors instead of using a stale workspace
+- Cleared the previous OpenClaw workspace binding and snapshot cache during a switch; list, diff and status report an unready default workspace when setup fails or is still running
+- Preserved the active OpenClaw snapshot cache when deleting a snapshot in another workspace; a later cache lookup failure no longer turns a successful deletion into an error
+- Preserved custom checkpoint cron jobs for the same workspace when synchronizing or removing OpenClaw and Hermes schedules
+- Applied OpenClaw cron updates in request order so a workspace move cannot overwrite newer schedules or recreate disabled jobs
+- Escaped `%` in scheduled workspace paths. Paths containing a backslash immediately before `%` reject new schedules but still allow removal; schedules containing line breaks or `%` are rejected. Previously installed unescaped `%` jobs remain for manual cleanup
+- Preserved the existing OpenClaw configuration file on permission and I/O read errors
+- Honored quoted Hermes `autoCheckpoint` opt-outs such as `"false"`
+- Scoped Hermes turn-end checkpoint messages to their originating session; missing or consumed messages use the existing default turn note
+
+* Thu Dec 03 2026 Yuanhong Peng <yummypeng@linux.alibaba.com> - 0.7.5-1
+- fix(ckpt): guard auto-cleanup sleep overflow
+- fix(ckpt): include subpath bind-mount aliases
+- fix(ckpt): fail on unexpected rollback preview replies
+- fix(ckpt): report recover manifest failure
+- fix(ckpt): fail closed if loop reconcile unmounts
+- fix(ckpt): keep workspace images sparse
+- fix(ckpt): drain snapshot diff diagnostics
+- fix(ckpt): stage recovery before publishing
+- fix(ckpt): preserve config on failed writes
+- fix(ckpt): persist index before updating head
+- fix(ckpt): use effective mounts for device points
+- fix(ckpt): stop daemon when listener fails
+- fix(ckpt): prune stale recovered_orphans entries
+- fix(ckpt): require a confirmed global reload
+
+* Thu Nov 26 2026 Yuanhong Peng <yummypeng@linux.alibaba.com> - 0.7.4-1
+- fix(ckpt): pass through identity rejection codes
+- fix(ckpt): defer legacy index removal
+- fix(ckpt): unlink stale tmp before create
+- fix(ckpt): preserve quoted cron workspace paths
+- fix(ckpt): raise Rust build requirement to 1.91
+
+* Fri Nov 20 2026 Yuanhong Peng <yummypeng@linux.alibaba.com> - 0.7.3-1
+- feat(ckpt): expose guarded rollback in the CLI
+- feat(ckpt): add JSON output for file diffs
+- fix(ckpt): escape status and command receipts
+- fix(ckpt): escape list fields and guard new IDs
+
+* Fri Nov 13 2026 ziqi02 <ziqi02@alibaba-inc.com> - 0.7.2-1
+- Recursive watching no longer follows directory symlinks inside a workspace; writes under a symlink target are detected only by a workspace registered on that target directory
+- Fixed rollback leaking one inotify watch per watched directory; rollback now releases the retired tree's watches before swapping and fails before the swap if they cannot be detached
+
+* Wed Nov 11 2026 ziqi02 <ziqi02@alibaba-inc.com> - 0.7.1-1
+- Documentation: Documented that switching `btrfs-base.btrfs_mount` back to a previous root does not recover pruned snapshot records; subvolumes still on that root are re-adopted as pinned recovered orphans to review with `list --orphans` and delete explicitly
+- Documentation: Updated the RPM packaging guide for split-package ownership and `/usr/bin` executables, distinguishing RPM installation from the default `/usr/local/bin` source-install layout
+- Fixed OpenClaw cron snapshots to use the installed `ws-ckpt` executable discovered from the plugin's PATH, including RPM's `/usr/bin/ws-ckpt`, instead of hardcoded `/usr/local/bin/ws-ckpt`; launcher symlinks remain stable across upgrades
+- Fixed Hermes plugin initialization with non-mapping `plugins.ws-ckpt` sections; invalid sections now fall back to defaults and environment overrides
+- Scoped Hermes rollback auto-checkpoint suppression to the originating session; hosts without session identity no longer arm suppression
+- Rejected blank or null Hermes rollback `preview` values and non-boolean OpenClaw `preview` values before executing rollback
+- Rejected fractional, boolean and string rollback depths in both plugins; positive integer-valued JSON numbers remain accepted
+- Removed Hermes `tests/` and `.coverage` from `make install` and `make install-plugins` outputs
+- Fixed overlapping writers being reported as quiet when one file closes; required a fresh 200 ms quiet interval after observed activity or watcher re-arming
+- Rejected quiet-window observations affected by recursive watcher registration instead of treating delayed file events as silence
+- Preserved Hermes checkpoint message truncation markers within the existing 80-character limit
+
 * Fri Nov 06 2026 ziqi02 <ziqi02@alibaba-inc.com> - 0.7.0-1
 - Added `limit` and `cursor` pagination to Hermes `ws-ckpt-list`
 - Added cached health advisory sampling; `health-check-interval=0` disables periodic diagnostics but retains advisory sampling; warnings are omitted when samples are incomplete or stale

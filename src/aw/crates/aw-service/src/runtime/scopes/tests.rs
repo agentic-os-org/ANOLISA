@@ -11,6 +11,9 @@ use std::{
     sync::{mpsc, TryLockError},
 };
 
+#[path = "observation_tests.rs"]
+mod observation;
+
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 struct Fixture {
@@ -68,6 +71,7 @@ impl Fixture {
             .call(Operation::Bind {
                 target: "qoder".into(),
                 capabilities: Capabilities {
+                    post_permission: false,
                     failure_actions: Default::default(),
                     adapter: "qoder".into(),
                     version: "fixture".into(),
@@ -272,12 +276,14 @@ fn owner_death_before_dispatch(during_audit: bool) {
         let rejected = thread::scope(|threads| {
             let worker = threads.spawn(|| {
                 runtime.event_loop(
-                    (&key, instance),
+                    (&key, instance, &json!({"name":"tool.after"})),
                     &event,
-                    (&cancelled, &context),
-                    receiver,
+                    (&cancelled, &context, None),
+                    (sender.clone(), receiver),
                     false,
                     true,
+                    None,
+                    false,
                 )
             });
             let result = if during_audit {
@@ -323,11 +329,14 @@ fn owner_death_before_dispatch(during_audit: bool) {
         assert!(records["records"].as_array().unwrap().iter().any(|record| {
             record["record"]["phase"] == "started" && record["record"]["step_id"] == "first"
         }));
-        runtime.maintain(false).unwrap();
-        assert_eq!(
-            fixture.call(Operation::Status).unwrap()["bindings"],
-            if root_dies { 0 } else { 1 }
-        );
+        // One maintenance pass can exhaust its budget after releasing the child.
+        // Drive the same bounded passes as the server until the expected owners remain.
+        let expected = if root_dies { 0 } else { 1 };
+        wait_for(|| {
+            runtime.maintain(false).unwrap();
+            fixture.call(Operation::Status).unwrap()["bindings"] == expected
+        });
+        assert!(!runtime.instances.lock().unwrap().contains_key(instance));
     }
 }
 
@@ -520,6 +529,20 @@ fn bridge_watch_rejects_wrong_worker_and_revision_without_reviving_old_scope() {
         .is_err());
 }
 
+impl Runtime {
+    pub(in crate::runtime) fn expire_scope_bridge(&self, id: &str) {
+        self.owners
+            .lock()
+            .unwrap()
+            .get_mut(id)
+            .unwrap()
+            .validity
+            .as_mut()
+            .unwrap()
+            .deadline = Instant::now();
+    }
+}
+
 #[test]
 fn expired_bridge_cannot_renew_or_reclaim_live_owner() {
     let fixture = Fixture::new();
@@ -529,17 +552,7 @@ fn expired_bridge_cannot_renew_or_reclaim_live_owner() {
         .runtime
         .watch_scope(&task.instance_id, std::process::id())
         .unwrap();
-    fixture
-        .runtime
-        .owners
-        .lock()
-        .unwrap()
-        .get_mut(&task.instance_id)
-        .unwrap()
-        .validity
-        .as_mut()
-        .unwrap()
-        .deadline = Instant::now();
+    fixture.runtime.expire_scope_bridge(&task.instance_id);
     let revision = watch["policy_revision"].as_str().unwrap();
     assert!(
         matches!(fixture.runtime.check_scope(&task.instance_id, std::process::id(), revision, true),
@@ -560,4 +573,40 @@ fn expired_bridge_cannot_renew_or_reclaim_live_owner() {
         .runtime
         .check_scope_cleanup(&task.instance_id)
         .unwrap();
+}
+
+#[test]
+fn maintenance_tracks_handoff_deadlines_and_omits_cancelled_exit_notifications() {
+    let fixture = Fixture::new();
+    let task = fixture.task(std::process::id(), std::process::id());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    {
+        let mut owners = fixture.runtime.owners.lock().unwrap();
+        owners.get_mut(&task.instance_id).unwrap().acknowledge_by = Some(deadline);
+    }
+    let pending = fixture.runtime.maintenance().unwrap();
+    assert_eq!(pending.deadline, Some(deadline));
+    assert_eq!(pending.exits.len(), 2);
+    {
+        let owners = fixture.runtime.owners.lock().unwrap();
+        owners[&task.instance_id]
+            .cancelled
+            .store(true, Ordering::Release);
+    }
+    let draining = fixture.runtime.maintenance().unwrap();
+    assert!(draining.deadline.is_none());
+    assert_eq!(draining.exits.len(), 1);
+    fixture.runtime.maintain(false).unwrap();
+    assert!(!fixture
+        .runtime
+        .owners
+        .lock()
+        .unwrap()
+        .contains_key(&task.instance_id));
+    assert!(!fixture
+        .runtime
+        .instances
+        .lock()
+        .unwrap()
+        .contains_key(&task.instance_id));
 }

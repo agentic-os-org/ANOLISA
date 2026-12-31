@@ -155,6 +155,17 @@ $(OUTPUT)/process-inode-only.bpf.o: process.bpf.c $(LIBBPF_OBJ) $(wildcard *.h) 
 		     -c $(filter %.c,$^) -o $(patsubst %.bpf.o,%.tmp.bpf.o,$@)
 	$(Q)$(BPFTOOL) gen object $@ $(patsubst %.bpf.o,%.tmp.bpf.o,$@)
 
+# Use a distinct object so the legacy profiles do not load PID-tree hooks.
+.PHONY: process-pid-tree
+process-pid-tree: $(OUTPUT)/process-pid-tree.bpf.o
+
+$(OUTPUT)/process-pid-tree.bpf.o: process.bpf.c $(LIBBPF_OBJ) $(wildcard *.h) $(VMLINUX) | $(OUTPUT)
+	$(call msg,BPF,$@)
+	$(Q)$(CLANG) -g -O2 -target bpf -D__TARGET_ARCH_$(ARCH) \
+		-DINODE_GUARD_ONLY -DACTPLANE_PID_TREE_ALLOC_PROBE \
+		-ffile-prefix-map=$(CURDIR)=. -fdebug-compilation-dir=. \
+		$(INCLUDES) $(CLANG_BPF_SYS_INCLUDES) -c $< -o $@
+
 # Generate BPF skeletons
 $(OUTPUT)/%.skel.h: $(OUTPUT)/%.bpf.o | $(OUTPUT) $(BPFTOOL)
 	$(call msg,GEN-SKEL,$@)

@@ -243,16 +243,33 @@ security-event 存储使用 system-owned 目录：daemon 只接受 systemd/Daemo
 目录必须由 daemon 有效用户拥有且为 `0700`，主 JSONL/SQLite 文件为 `0600`；SQLite
 WAL/SHM sidecar 受私有目录保护。绑定 UDS 前必须实际打开 JSONL、打开并初始化 SQLite：SQLite
 失败即非零退出；JSONL 失败只输出告警，daemon 仍启动并对该副本保持 best-effort 写入。成功
-启动后单侧瞬时写失败仍保持独立 fail-open，不改变 capability 的业务结果。
+启动后单侧瞬时写失败仍保持独立 fail-open，不改变 capability 的业务结果。JSONL 追加按
+`O_NOFOLLOW | O_NONBLOCK` 打开，并从根目录用目录描述符逐段校验父路径：首次解析时最终
+组件或任一祖先为符号链接即拒绝，无读端 FIFO 在 open 阶段快速失败；解析只要求中间目录
+可搜索（Linux 用 `O_PATH` 描述符），不要求可读。解析成功后缓存已验证目录，之后路径被
+替换不会把追加引向别处；备份枚举在目录不可读时只影响 best-effort 的保留与权限收紧。
 
-Policy 存储独立执行 DPROC-023 路径选择：显式非空 `AGENT_SEC_DATA_DIR` 为固定路径，
-否则候选 A 为 `/var/log/agent-sec/policy-state.db`，B 为
-`/var/lib/agent-sec/policy/policy-state.db`。先检查两处已有状态，再按目录安全性优先选择 A，
-A 的祖先不安全时选择安全的 B。祖先安全且已有叶目录归 daemon 所有时，先将叶目录修复为 `0700`；
-叶目录属主错误或修复失败直接报错。两处都有库，或选址会绕过另一处已有库时拒绝启动并列出路径与原因。
-不能把读取错误视为不存在，也不因数据库损坏、schema、锁或 I/O 错误换库。
+**[TARGET V2] DPROC-025 审计写连接页缓存。** daemon 启动时读取
+`AGENT_SEC_AUDIT_CACHE_KIB`，接受 1 到 65535 的整数，单位 KiB。未设置时沿用 SQLite
+默认值，非法值额外产生诊断。配置有效时，每次打开安全事件写连接均按负 KiB 设置
+`cache_size`，包括关闭后重连与损坏恢复。只读连接、策略库、可观测库及双写约定保持不变。
+验证见 `asc-daemon` 的 `audit_cache_accepts_only_positive_bounded_kib`、
+`asc-sqlite-kernel` 的 `a_corrupt_database_is_rebuilt_on_open` 和
+`asc-event-sink` 的 `cache_budget_follows_the_writer_across_reopens_and_leaves_other_connections_alone`。
+
+DPROC-023 将新 Policy 库放在 `/var/lib/agent-sec/policy/policy-state.db`。
+systemd 通过 `StateDirectory=agent-sec/skillsec agent-sec/policy` 创建两个 `0700` 目录。
+显式非空 `AGENT_SEC_DATA_DIR` 只选用该目录下的 `policy-state.db`。
+使用默认配置时，daemon 先检查新路径与旧路径 `/var/log/agent-sec/policy-state.db`。
+只有旧库时继续使用旧库。旧库路径不安全时拒绝启动，诊断给出停机迁移步骤。
+两处都有库时拒绝启动，要求管理员确认权威副本。只有新库或两处都没有库时选用新路径。
+对选定路径逐级验证祖先后，将 daemon 自有的叶目录修复为 `0700`。属主错误或修复失败直接报错。
+默认候选与显式路径都在创建主库前检查孤儿 sidecar（`-wal`、`-shm`、`-journal`）：主库不存在而
+对应 sidecar 存在时，在修复叶目录权限、取得 Policy 锁和初始化数据库之前拒绝启动并保留 sidecar；
+主库存在时的 `-journal` 由 SQLite 回滚恢复处理。显式路径没有第二候选，但同样适用。不能把读取
+错误视为不存在，也不因数据库损坏、schema、锁或 I/O 错误换库。
 预检查不创建文件、不改变祖先权限、不迁移数据；无冲突时才打开或初始化所选库，最终打开再次验证目录。
-`0700` 私有目录及 `0600` 文件要求保持不变，安全事件和可观测路径不随 Policy fallback 改变。
+`0700` 私有目录及 `0600` 文件要求保持不变，安全事件和可观测路径不随 Policy 默认路径改变。
 
 scan composition root 还注入共享 telemetry sink。`AGENT_SEC_TELEMETRY_LOG_PATH` 沿用 V1，
 默认 uploader-owned JSONL。路径中的 `~` 优先使用 `HOME`，未设置时查询当前 UID 的系统
@@ -422,6 +439,32 @@ Type=simple 不要求 READY 通知或 watchdog；systemd active 不作为应用 
 PAP 持久化、readiness/持续健康检查和 OTel 不在本次交付范围；
 SkillSec 持久化与激活恢复见第 11 节。
 
+**DPROC-V2-SANDBOX-TEMPLATE-1**：基于 ANOLISA
+`8b1c1c0bd040711f22ca86fbe8673d2af77aa1a1` 的全 shell 授权改动，由核心包交付
+`/etc/agent-sec/sandbox/permissions.json.template`（root:root 0644，目录 0755）。
+源码安装遵循 `CONFIGDIR` 并同步渲染 Hook 读取路径；RPM 标记 `%config(noreplace)`，
+源码重复安装保留管理员配置。raw 使用 `{etcdir}/sec-core/sandbox/permissions.json.template`
+（默认 `/etc/anolisa/sec-core/sandbox/permissions.json.template`），遵循安装器既有路径所有权，
+同步渲染独立的 `sandbox_paths.py`；不扩大 ANOLISA 可写目录范围。配置属于 CLI prepare 的权限来源，不成为 daemon 新参数、
+RPC 或 PAP 发布入口。仅 `AGENT_SEC_COSH_SANDBOX_ALL_SHELL=1/true` 选择默认模板；
+删除旧权限文件环境覆盖，关闭模式继续原有路径。原始命令（含 sudo）交给 PDP，模板错误
+或依赖失败阻断；finish 不依赖模板或开关状态且不重跑命令。配置修改影响后续 prepare，
+不改变已接受的决定。模板和父目录的信任校验、实际安装及升级保留分别由
+`asc-cli/src/sandbox/hook/template/tests.rs`、`tests/v2/packaging/test_delivery.py`、
+`tests/packaging/test-skillsec-install.sh` 和 Linux Host 集成测试验证；构建通过不代表
+真实 Cosh 验收通过。回退时恢复先前组件并关闭开关，保留管理员模板，不迁移 daemon 状态。
+
+Hook prepare 对固定和按命令生成的权限统一读取同目录下可选的 `landlock.conf`。
+文件缺失为 off，存在时采用与模板相同的所有者和权限要求。execute 只执行 daemon
+交接中固定的模式，配置修改影响后续 prepare。用 `tests/e2e/linux-sandbox/landlock_cli.sh`
+验证同一份 CLI 产物，第二个参数按内核环境选择 `enabled`（ABI 3 及以上）、
+`disabled`（LSM 未启用，EOPNOTSUPP）或 `no-syscall`（系统调用缺失，ENOSYS）。
+
+配套 Cosh NG 支持 Hook 元数据 `require_output_when_env`，将 sandbox-guard 的空输出
+检查绑定全 shell 开关。开启或非法值时空输出进入现有失败阻断流程；关闭时及未声明该
+字段的其他 extension 保持兼容。仅配置 `fail_open=false` 的旧 Cosh NG 仍将成功退出的
+extension 空输出视为透传，不能作为本功能的宿主验收版本。
+
 **DPROC-V2-SOURCE-BUILD-1（2026-09-29）**：仓库级
 `./scripts/build-all.sh --component sec-core` 源码安装改为 V2 交付。它构建 Rust
 `agent-sec-cli`、`agent-sec-daemon` 和 `linux-sandbox`，以 root 安装到
@@ -491,6 +534,47 @@ DPROC-011 和 DPROC-018 的 focused evidence 为 `asc-cli/tests/commands.rs` 的
 装配由 DPROC-021 验证，CLI/daemon 进程链路由上述 pytest E2E 验证。完整范围与命令见
 [生命周期契约的可执行验收](POLICY_SCOPE_BINDING_CONTRACT_zh.md#6-可执行验收)，不扩大其它 DPROC gate。
 
+### Lua-LSM 文件后端接线（DPROC-LUA-LSM-001）
+
+daemon 分别装配 `asc-policy-translator-lua-lsm`、`asc-lua-lsm-client`，通过
+`asc-lua-lsm-protocol` 共享内部产物和标准模板编码。Client 保留源码一致性校验，
+不依赖 Translator 或 Cedar；`asc-file-policy` 只包含共享数据类型，Cedar 文件
+策略翻译统一位于 `asc-policy-cedar::file_protection`。`asc-lua-lsm` 保留兼容
+导出及集成测试入口。
+
+`AGENT_SEC_FILE_BACKEND` 未设置或为 `agentsight` 时使用 AgentSight。
+只有启用了 `lua-lsm-testing` feature 的 Linux 测试构建接受 `lua-lsm`，为新文件 Binding
+使用直接访问 securityfs 的 Client。正式构建遇到此设置会拒绝启动。空值、大小写变体及未知值
+使启动失败。已有 TargetRef 的 route 保留，Gateway 路由不变，不自动迁移部署。
+选择 fixture 为 `v2/apps/asc-daemon/tests/fixtures/file-backends.json`，由 daemon 的
+`file_backend_selection_matches_the_deployment_contract_fixture` 执行。
+
+正式 daemon 不编入或注册原生 Client。已有 Lua-LSM 部署需要更新或撤回时，
+对应路由返回 `RECONCILE_TARGET_UNAVAILABLE` 并保留清理记录。macOS CI 用 `--exclude asc-lua-lsm-client`
+和 `--exclude asc-lua-lsm` 跳过原生 Client 及其集成测试包，继续检查 daemon、
+Translator 和协议。非 Linux 构建显式选择 `lua-lsm` 时，daemon 拒绝启动。
+
+默认 system unit 不增加权限。Lua-LSM 部署额外需要初始 user namespace 中的
+`CAP_MAC_ADMIN`、可写的 `/sys/kernel/security/lua` 和私有
+`/var/lib/agent-sec/lua-lsm` 状态目录。隔离测试构建使用的 drop-in 见
+[后端说明](../../v2/crates/asc-lua-lsm/README_zh.md)。目标 systemd 环境仍需实测。
+
+停止 daemon 时 Lua 模块继续运行。发现根进程退出或管理员删除 Scope 时，daemon 会调度
+Binding 清理。模块卸载后，仍存活的后代失去该 Binding 的保护。Policy Template 删除仍
+保留已有 Scope 快照。以上为 `[CURRENT]` 行为。`[TARGET]`：自动发现路径在根进程退出后，
+按既有 Binding 分别等待后端在同一实例上给出原子排空证明；成员仍在时保留该 Binding 的
+部署，显式删除 Scope 仍立即撤回。不支持该证明的后端维持上面的 `[CURRENT]` 自动清理，
+不声称满足该目标。尚未实现，见
+[文件 Binding 受管成员生命周期](FILE_BINDING_MEMBER_LIFECYCLE_zh.md)。
+同一 boot 内重启 daemon 保留 Ready 和各后端回执。等待中的工作继续执行，中断的
+apply/delete 按原重试预算恢复。重试 apply 时，Client 核对本次 boot 的部署记录、
+初始化结果和内核模块列表。缺失模块重下发，无法确认的模块保持 Unknown。
+daemon 的 `root_exit_cleans_up_mixed_lua_deployment` 和
+`restart_preserves_ready_mixed_binding_and_saved_file_route` 验证清理和恢复接线；
+专用内核用例默认忽略。旧版 inode 标签模板已在 Alibaba Cloud Linux 4 上通过 Translator/Client
+直连防护验收，当前路径匹配模板仍待实机复验。隔离 QEMU 客体已运行 daemon 场景；宿主完整 daemon 测试在模块开始
+卸载后遇到 Lua-LSM 负责人确认的已知内核问题，修复正在回移。修复版本及安装包的 systemd 部署尚未验证。
+
 ## 9. 验收矩阵
 
 ### 9.1 **[CURRENT]** V1 oracle
@@ -524,7 +608,7 @@ DPROC-011 和 DPROC-018 的 focused evidence 为 `asc-cli/tests/commands.rs` 的
 | DPROC-018 | CLI/TUI 不直读 SQLite；query 必须经过 daemon authorization |
 | DPROC-019 | raw/RPM/container/systemd/Helm 生成 checksum、SBOM 和 build metadata |
 | DPROC-024 | V2 分包回滚到旧 V2 `agent-sec-cli` 服务包时，保留事务前的服务启用策略和运行状态；`tests/test-component-rpm-rollback.py` 验证真实 RPM 事务顺序，`tests/v2/packaging/test_rpm_service_migration.py` 验证状态恢复。前者使用隔离 rpmdb 和模拟 systemd，不替代真实 daemon 就绪验收 |
-| DPROC-023 | Policy 默认目录安全性选择与已有状态冲突拒绝；已有自有叶目录修复为 `0700`，仅祖先不安全触发回退；显式数据根不回退，不修改已有数据库；fixture 为 `v2/crates/asc-policy-repository-sqlite/src/path/tests.rs` 和 `v2/apps/asc-daemon/tests/bootstrap.rs` 的同名测试及叶目录修复回归 |
+| DPROC-023 | 新库使用 StateDirectory，保留安全旧库，拒绝不安全旧库和双库冲突。修复自有叶目录权限，显式数据根固定。fixture 为 `v2/crates/asc-policy-repository-sqlite/src/path/tests.rs` 和 `v2/apps/asc-daemon/tests/bootstrap.rs` 的同名测试及叶目录修复回归 |
 
 每个 DPROC ID 必须映射到机器可执行 fixture 或真实部署证据。Rust unit test 不能代替安装后
 service/package、server-side admission 或真实 Kubernetes rollout 验证。
@@ -533,8 +617,13 @@ service/package、server-side admission 或真实 Kubernetes rollout 验证。
 
 daemon 的 `main.rs` 调用策略下发服务初始化入口；`reconciliation.rs` 内部通过
 `AgentSightClientFactory::default()` 注册首版 PEP，并启动 Binding 后台下发；注册没有凭据或网络 I/O。
-具体 PEP 的选择和装配由该初始化模块所有；未来的环境变量选择尚未实现。
-目标地址、默认 token 文件路径及凭据读取由 Client 封装，daemon/CLI 不暴露对应参数，
+具体 PEP 的选择和装配由该初始化模块负责。Kubernetes 容器文件策略使用独立的
+`agentsight-cgroup` 路由，直连 enforcer 私有 UDS。每次下发都完整登记并核验本次响应。
+daemon 不保存或复用登记回执，也不读取或删除历史回执文件。撤销时按持久化的 Binding UUID
+查询原登记及代际。首次 Apply 被拒绝且没有 Binding 时，客户端无法据此找回旧登记 ID。
+详见[换代条件](ACS_CGROUP_TRUSTED_SNAPSHOT_PROPOSAL_zh.md#四就绪与容器换代)。
+
+进程树 HTTP 路由的目标地址、默认 token 文件路径及凭据读取由 Client 封装，daemon/CLI 不暴露对应参数，
 CRUD request 不传递目标凭据。每次 reconcile 尝试创建 Client 并读取最新凭据；
 缺失或无效凭据进入该 Binding 的有界重试，不阻止 UDS 启动，错误不回显文件内容。Client 对非 literal loopback 的 HTTP 拒绝凭据传输，HTTPS 保留证书验证。
 授权仍来自 UDS peer credentials 与既有管理员配置。
@@ -557,6 +646,7 @@ READY 或暂时不可连接也不阻止 daemon 启动。shutdown 先停止 UDS �
 |---|---|---|
 | DPROC-020 | 默认凭据不参与 daemon 启动；PAP 读查询和信号退出可用；reconciliation 不可用时仅拒绝 Binding 写入，Policy/Scope CRUD 仍可完成 | `v2/apps/asc-daemon/tests/bootstrap.rs`；`tests/reconciliation.rs::unavailable_reconciliation_only_rejects_binding_writes` |
 | DPROC-021 | daemon 注入真实 Adapter/核心/Runtime，PAP 接受后下发，Delete 清理及 owned shutdown；真实 CLI/daemon 经生产 Client 发出完整 HTTP 请求 | `v2/apps/asc-daemon/tests/reconciliation.rs::configured_composition_delivers_pap_intent_and_joins_its_workers`；`tests/v2/e2e/test_policy_delivery_e2e.py::test_discovered_binding_delivers_saved_revision_and_cleans_up` |
+| DPROC-025 | 每次下发完整登记并使用当次核验的 ID，忽略历史回执文件。首次 Apply 失败后无法确认冲突归属时不得释放登记或解绑活动策略 | [v5 模拟测试](../../v2/crates/asc-agentsight-client/tests/cgroup.rs) 的 `replay_ignores_legacy_files_and_uses_the_fresh_registration_id`、`registration_conflict_after_a_failed_first_apply_never_authorizes_release`、`replayed_detach_cannot_release_an_active_or_unverified_registration` 和 [SQLite 重启测试](../../v2/crates/asc-policy-repository-sqlite/tests/contracts/container_cleanup.rs) |
 
 DPROC-021 的 Rust 组合测试使用 scripted Client；Python E2E 使用真实 CLI/daemon、SQLite、
 procfs、Adapter 和生产 Client，仅 AgentSight HTTP 服务端为 mock。mock 监听默认地址，
@@ -649,14 +739,35 @@ CLI/进程均支持显式 --socket 和非空 AGENT_SEC_DAEMON_SOCKET 覆盖；�
 
 领域状态默认 `/var/lib/agent-sec/skillsec`，root 所有、0700，当前 signing-key.pk8 为 0600。
 `/etc/agent-sec/skillsec.json` 或 --skillsec-config 可注入 stateDir、精确 managedSkillDirs、
-scanners 和 parsers，以及默认开启的 enableDefaultSkillDirs；配置要求 root 所有、不可被普通用户写入，不接受 HOME 配置覆盖。
+scanners、parsers 和 enableDefaultSkillDirs。配置要求 root 所有、不可被普通用户写入，不接受 HOME 配置覆盖。
+新装 V2 RPM 和首次创建 unit 与配置的核心源码安装显式关闭默认发现。升级保留已有配置。
+源码重装时，只有识别到沿用隐式默认路径的旧 unit 且默认文件缺失，才补写开启配置。
+显式配置丢失、仅有屏蔽链接或失效链接时，新生成的配置关闭默认发现。
+未指定配置且无默认文件、配置未写该字段时仍开启发现，兼容旧部署和 raw 包。
 公开 file-only `make install` / `make install-core` 生成的 system unit 使用
 `--skillsec-config CONFIGDIR/skillsec.json`，读取本次安装的配置；`DESTDIR` 只用于暂存，
 不进入服务参数。RPM/raw 原有 unit 继续使用 native 配置默认值，配置和状态的安全校验不变。
-默认授权包含系统目录及本地 `/etc/passwd` 的所有有效账户 HOME 下标准 Skill 目录，不按 UID 或
+开启默认发现后，授权包含系统目录及本地 `/etc/passwd` 的所有有效账户 HOME 下标准 Skill 目录，不按 UID 或
 登录 shell 排除账户，不采信客户端环境。禁用默认目录不影响显式配置或 SkillFS；账户变化重启后生效。
 DPROC-SG-007 的可执行边界为 `apps/asc-daemon/src/skill_sec/defaults.rs` 及 capability 的 `tests/scope.rs`。
 配置、状态与 runtime 路径校验不跟随符号链接。客户端有业务访问权限不意味着有密钥或配置权限。
+
+**[TARGET V2][IMPLEMENTED] DPROC-SG-008 所有权隔离（ownershipIsolation）**：
+`/etc/agent-sec/skillsec.json` 的有效 `ownershipIsolation` 为显式 opt-in，缺省或 false 保持既有
+授权行为不变（默认关闭兼容基线）；true 时按 UDS peer 身份执行以下契约：
+系统 daemon 以 root 运行，调用方内核检查不会代为发生，因此由 daemon 重新评估调用方身份。
+显式 Skill 请求要求调用者的 UID 等于已验证目录的 `st_uid`；SkillFS 挂载视图使用解析器认证的
+peer UID，没有认证所有者的挂载视图失败关闭。`check`/`status` 对非所有者但仍有目录读与搜索权限
+（mode 位或 POSIX access ACL）的调用者只返回最小共享裁决 `{canonicalSkillDir, skillName, status}`；
+ACL 缺失与 ACL 读取失败严格区分：确认无 ACL 时按 mode 位评估，`ERANGE`、截断、尺寸竞态或其他
+读取失败一律拒绝，不回退 mode 位。批量发现和 `--all` 聚合过滤其他所有者的目录与错误；
+显式请求被拒绝返回 `PermissionDenied`，发现项被拒绝则跳过。授权结论随请求带入执行：每次操作在
+等待 Skill 锁之后、读取或修改状态之前，在同一个已校验目录描述符上重新评估所有权或共享权限
+（仅 UID/ACL 变化，dev/inode 未变也会拒绝）；`analyze` 直接消费该已授权描述符，路径在预检后
+被替换不会改变实际读取对象。旧二进制对该配置键使用 `deny_unknown_fields` 严格解析，遇到
+`ownershipIsolation` 会拒绝启动而不是静默忽略管理员的隔离要求；升级后缺省配置仍可继续使用。
+可执行证据见下表 DPROC-SG-008/009；本节只声明源码进程 fixture 结果，Linux root 双真实账户、
+真实共享挂载 ACL 撤销、旧/新二进制配置对等安装态验收尚未执行，不能由本 fixture 代替。
 
 换钥不执行 DPROC-017 的 V1 state migration：本模块明确采用新信任域，不导入历史密钥和记录。
 旧部署回退须使用对应 V1 状态，不能混合两个写入者。启动恢复先完成私有换钥 intent，再 reconcile
@@ -690,6 +801,8 @@ RPM 安装套件通过 914 项，并单独通过修正后的 systemd 生命周�
 | DPROC-SG-005 | 安装后 CLI 核心流程、公共审计及进程退出 | `tests/v2/e2e/test_skillsec_cli_e2e.py`、`test_daemon_process_e2e.py` |
 | DPROC-SG-006 | 实际 RPM 安装、system unit 启停/重启、普通 UID 与用户/系统 Skill 操作 | 第七批独立 Linux 安装环境执行；staging 和进程 fixture 不替代此证据 |
 | DPROC-SG-007 | 默认目录、多账户 HOME、范围关闭及部分发现错误 | `apps/asc-daemon/src/skill_sec/defaults.rs`、capability `tests/scope.rs` |
+| DPROC-SG-008 | ownershipIsolation 授权、锁后复核、共享裁决与过滤发现 | `asc-capability-skill-sec/src/executor.rs` 测试（`ownership_isolation_limits_private_skills_to_the_object_owner`、`shared_scope_returns_only_a_minimal_verdict_and_filters_aggregates`）、`src/service/tests.rs` 锁等待所有权转移/共享撤销测试、`src/scanner/analyze.rs` 描述符交换测试 |
+| DPROC-SG-009 | ownershipIsolation 缺省关闭及旧二进制降级拒绝 | `apps/asc-daemon/src/skill_sec.rs` 的 `ownership_isolation_is_off_by_default_and_explicitly_opt_in`（当前 schema 缺省关闭、显式开启、null 拒绝）与冻结旧 schema fixture `frozen_pre_isolation_schema_accepts_baseline_and_rejects_the_new_key`（旧基线配置可解析，带 `ownershipIsolation` 的同等配置被拒绝）；`src/config.rs` 的严格配置测试 |
 
 ## [TARGET V2] 可观测采集存储接线（DPROC-022）
 
@@ -704,21 +817,7 @@ DPROC-022 的 executable fixture 为
 
 ## 13. [TARGET V2][IMPLEMENTED] 通过 Scope 启动 discovery
 
-对象语义见 [生命周期契约](POLICY_SCOPE_BINDING_CONTRACT_zh.md)（SCOPE-CR-002）：Policy
-保留 revision；Scope 无 revision，保存所选版本完整快照；系统自动创建并清理子 Binding。
-删除模板不撤销分配。Policy Administrator、可信 peer、UID/socket 和进程部署边界不变。
-
-```bash
-agent-sec-cli --socket "$SOCKET" scope create --process-name openclaw --policy-id "$POLICY_ID" --policy-revision 1
-agent-sec-cli --socket "$SOCKET" scope create --executable /opt/agent/bin/agent --policy-id "$POLICY_ID" --policy-revision 1
-agent-sec-cli --socket "$SOCKET" scope delete --scope-id "$SCOPE_ID"
-agent-sec-cli --socket "$SOCKET" scope retry --scope-id "$SCOPE_ID"
-```
-
-RPC 支持多策略，CLI 当前创建单策略 assignment。PID 也要求策略引用；cgroup 当前拒绝。
-Scope update、Scope revision 参数及手动 Binding mutation 已移除，应成套升级 CLI/daemon。
-新 Scope 要求 Reconciler readiness；Policy 操作、查询和 Scope 删除仍可受理。删除会关闭
-准入、join worker 并异步清理全部部署；响应 completed 为 true 才表示回收完成。
+daemon 按来源 Policy 派生 Scope、保存已准入的修订，并为匹配进程建立 Binding。用户通过 `policy create/update/delete` 管理下发和撤回，通过 `scope get/list` 与 `binding get/list` 查看部署状态。来源 Policy 删除后，daemon 继续清理所有尚未撤回的后端部署。详见[生命周期契约](POLICY_SCOPE_BINDING_CONTRACT_zh.md)。
 
 单进程 Scope/Binding 快照不构成 daemon 重启恢复证据。procfs/runtime/Adapter 的 scripted
 Client 组合验证自动 Binding 和清理；bootstrap SIGTERM 验证任务停止，CLI/UDS 验证权限与
@@ -757,7 +856,7 @@ DPROC-QRY-001 源码 fixture：
 不算该启动场景通过。QRY-001..011 的逐项 fixture 映射见查询设计 §8，验证范围见 §9.2。
 
 
-DPROC-QRY-001 查询身份补充：所有查询的授权范围由 UDS peer UID 决定；
+DPROC-QRY-001 查询身份补充：管理 socket 上的查询授权范围由 UDS peer UID 决定；
 root 为 All，普通用户固定 Own(peer_uid)。sec 按原始 session ID 筛选，root 返回所有
 UID 下的匹配记录；root 返回中的 `UID_session_id` 仅用于区分同名会话。
 obs 仍使用服务端解析的组合名称下钻；组合名称有歧义时拒绝。
@@ -767,35 +866,152 @@ obs 仍使用服务端解析的组合名称下钻；组合名称有歧义时拒�
 `v2/apps/asc-cli/tests/events_dual_uid.rs` 验证 sec 的真实 UDS UID、原始 session ID 查询与返回标签。
 以上不替代安装态不同 UID/systemd 验收。
 
+## [TARGET V2] 同一 Host PID 视图下的进程文件拒绝诊断（DPROC-PID-001）
+
+可直接按存活进程查询最近的文件拒绝，也可在一次工具失败后按执行区间查询。
+接口不需要 Hook、工具参数或错误信息。V1 没有对应接口。V2 的 AgentSight
+后端在设置 `AGENT_SEC_PROCESS_DIAGNOSTIC_DIR` 后启用独立的 `file-denial.sock`。
+该目录须使用规范绝对路径，由 daemon 所有且为空，沿用管理 socket 的目录和祖先安全检查。
+请使用 `0700` 或仅向受信查询组开放的 `0750`。不要将管理 socket 或 Sight 控制 socket 放在此目录。
+若绑定失败，daemon 记录告警，仍可进行策略下发。正常停止时删除诊断 socket，
+异常退出后需确认遗留文件无活动监听者再清理。去掉配置并重启 daemon 即可回退。
+策略部署、数据库结构和管理 RPC 的 UID 鉴权保持原样。
+
+**可达该 socket 的用户都可以指定进程跨 UID 查询拒绝事件，包括未经脱敏的 `reason`。**
+即使 `resource` 为 `null`，`reason` 仍可能包含完整路径或其他敏感信息。PID 是公开的查询条件。
+部署方须限制目录可达范围，不向业务暴露管理接口、enforcer socket 或 dashboard token。
+调用方、SecCore 和 Sight 必须处于同一 Host PID 视图，使用相同的内核单调时钟基准。
+不做 PID 转换。每连接一行 JSON 对象，最大 512 字节加换行。拒绝位置数组、重复键、未知字段和显式 `null`。
+daemon 核对当前线程、主线程及两者的子进程时间命名空间一致，并要求单调时钟偏移为零。
+仅当命名空间目录可读且相关时间命名空间条目和偏移文件均不存在时，才按内核未启用此功能处理。
+
+| 请求字段 | 必填条件 | 取值与约束 |
+| --- | --- | --- |
+| `method` | 必填 | 固定为 `violations.query` |
+| `pid` | 必填 | 正整数，表示查询时该 PID 对应的进程及其可核验后代 |
+| `start_ns`、`end_ns` | 选填，须成对提供 | 单调时钟纳秒闭区间，`0 < start_ns <= end_ns`，结束时间在最近 10 秒内且不晚于当前时间。长调用保留完整区间 |
+
+只传 PID 时，查询最近 5 秒的拒绝。每次最多返回 3 条。
+
+```json
+{"method":"violations.query","pid":30}
+```
+
+已知执行区间时可给出起止时间。以下为示例值。
+
+```json
+{"method":"violations.query","pid":30,"start_ns":100,"end_ns":200}
+```
+
+daemon 解析请求后、派发查询前打开 `/proc/<pid>/stat`，在检索后读取同一文件句柄。
+同时复核查询进程及其祖先链的启动时刻、PID 命名空间和主机启动标识。
+即使同一个时钟刻度内 PID 被复用，新进程也不能替代已打开的记录。
+若打开前 PID 就已复用，仅凭 PID 无法确定调用方原本指代的实例。
+该查询只反映进程树内同期发生的拒绝，不能证明某次调用的失败原因。拒绝格式错误的请求时直接断开连接。
+
+1. 核验启动标识、命名空间及进程启动时刻，从当前进程沿 PPID 向上查到最多 128 个可核验的实例。
+   按字节跳过进程和线程 `stat` 中的 `comm`，避免名称含非 UTF-8 字节时丢失有效身份。
+   遇到不可读、退出或命名空间边界即停止。按完整身份在 SQLite 单次读事务内查找有效 Scope
+   中仍有部署记录的候选 Binding，超过 16 条时跳过。`PENDING_DELETE`、`DELETING`、
+   `DELETE_FAILED` 只表示撤回进度，不能证明执行端已停止拦截。
+2. 根据实际部署记录中的目标 ID 查询 enforcer v5 `list_bindings`。确认目标由
+   SecCore Binding ID 和部署版本生成，核对进程、策略和 enforced 状态。
+   诊断客户端仅直连 `http://127.0.0.1:7396/api/enforcement/violations`，用 GET 读取最近 100 条。
+   不读管理令牌文件，不发送凭据，不使用代理或跟随重定向。若服务要求鉴权，返回空结果。
+   本机 HTTP 监听方须可信。部署客户端仍使用管理凭据。每次响应限制 1 MiB，仅在 daemon 内处理原始事件。
+   enforcer 路径由 `AGENTSIGHT_ENFORCER_SOCKET` 指定，默认 `/run/agentsight/enforcer.sock`。
+3. 接收请求时固定时间窗，按一次采样的时钟偏移对齐 `occurred_at_ns`。
+   核验实际阻断、Sight 目标 Binding ID、策略 ID 与版本、结构化规则编号和对应的精确文件目标。
+   支持 `read`、`ordinary_write`、`unlink`，分别返回 `read`、`write`、`delete`。
+   结构化目标须按路径严格递增，保证规则序号能对应 Sight 规范化后的目标。
+   精确文件读写按 inode 执行。若 Sight 只报告了不同的文件名，仍可按规则和动作返回摘要，
+   但 `resource` 为 `null`。事件缺少设备号及 inode，无法确认硬链接关系。
+   路径明确冲突或删除操作的名称不匹配时跳过。
+   事件进程须为查询进程或仍可验证的后代。共享祖先本身不足以判定，无法核验的已退出进程不匹配。
+   进程树按线程组长的启动时刻核验。Binding 根进程的事件须匹配登记的启动时刻。
+   对于后代进程，Sight 可能返回进程 PID 和触发拒绝的线程启动时刻。
+   若事件中的启动时刻晚于线程组长，限时检查 `/proc/<pid>/task` 的前 128 个条目，
+   只有同一线程组中有启动时刻匹配的存活任务才接受。早于组长或无法核实的记录均跳过。
+4. 未命中时每隔 10 毫秒重查，最多读取 5 次，总交付预算 250 毫秒。
+   每次处理一个连接，读取请求最多 20 毫秒。超时断开，未结束的阻塞操作完成前不派发下一次查询。
+   交付前复核部署、查询进程链和各事件进程。查询进程链或命中部署变化时丢弃整次结果。
+   单个事件进程失效时只跳过该事件，从同一页的后续候选中补足结果并重新判断是否截断。
+   `reason` 原样返回 Sight 的 `ViolationEvent.reason`，例如
+   `structured file protection target 1 (exact_file /data/report.csv)`。字段缺失或为
+   `null` 时返回 `null`，空字符串保留。该文本不参与匹配。
+   `AGENT_SEC_DIAGNOSTIC_PUBLIC_FILE` 只控制 `resource`。仅匹配该路径的单精确只读拒绝策略
+   在此字段提供文件名和路径摘要，其他已核验操作的 `resource` 为 `null`。
+5. 候选按发生时间从新到旧排列，同一 Binding 可返回多条。超过 3 条时只返回前
+   3 条，并在响应顶层加 `"truncated":true`。调用方不能凭截断结果判定唯一命中。
+   未截断时省略该字段。重复读取不消费事件，空数组不能证明没有拦截。
+   源事件仅覆盖最近 100 条，系统时钟跳变、同进程并发或同 ID 重装也会影响匹配。
+
+响应示例中，`binding_id` 是 Sight 实际部署的目标 UUID。`policy_id` 仅返回合法 UUID，
+其他标识为 `null`。未配置公开文件时仍原样返回 `reason`。
+
+```json
+{"violations":[{"binding_id":"d525d62c-2a3d-570b-9c25-d29c336c1d87","policy_id":"00000000-0000-4000-8000-000000000002","policy_revision":1,"operation":"read","reason":"structured file protection target 1 (exact_file /data/report.csv)","resource":null}]}
+```
+
+在 `src/agent-sec-core/v2` 运行 `cargo test --locked -p asc-daemon --bin agent-sec-daemon dproc_pid_001`。
+测试启动真实 Linux 子进程，使用临时 SQLite、Cedar 翻译器和独立诊断 socket，
+模拟 Sight enforcer 和 HTTP 接口。覆盖请求边界、祖先和兄弟进程、延迟创建的工作线程、
+查询时进程退出、启动时刻不匹配、更新失败保旧、交付前换代、长调用、迟到、截断、
+原文透传和管理请求隔离。
+
+内核验收需在同一 PID 视图的隔离测试实例中运行支持文件读拒绝的 AgentSight 和 V2 daemon。
+为常驻进程的父进程部署仅禁止读取一个临时文件的策略，确认策略生效前该文件可读。
+记录子进程读取前后的单调时钟纳秒值，保持子进程存活，在 10 秒内用同一窗口重复查询。
+将返回摘要与 Sight 的事件及生效版本核对。兄弟进程查询、子进程退出后查询和成功换代后的旧事件查询
+均应无匹配。模拟结果不能证明内核拦截。
+
 ## 14. [TARGET V2] Secret Gateway 进程、权限与数据目录（DPROC-GW）
 
-daemon 提供七个 `gateway.*` 方法。`enable`、`disable`、`key.add`、`key.remove`、`key.list`
-只允许 UDS peer UID 0；`status`、`credentials` 为 LocalUser，root 可查询全部，非 root 只能
-查询 owner UID 为 peer UID 的 Scope。凭据 Policy/Scope 管理同样要求 root；普通 file Policy
-的既有权限、selector 与快照不变，不能把凭据限制扩展为所有 Policy 的新权限规则。
+Cedar HTTP 网关由 daemon 提供六个
+`gateway.*` 方法：`enable`、`disable`、`key.remove`、`key.list` 仅允许 UDS peer UID 0；
+`status` 为 LocalUser，root 可见全部、非 root 仅见自己拥有的 Scope；`ca` 为认证本机 peer
+的 LocalUser 全局公开 CA 查询，无 owner/Scope 限制。移除 KeyAdd、`key.add`、
+`credentials` 及 RPC，不留别名。凭据 Policy/Scope 管理仍要求 root，普通 file 权限不变。
 
-授权来自 canonical Policy/Scope/Binding。原生 `specVersion=0.1` Policy 通过
-`network/use_credential/http_request` 指定 credential、HTTPS、精确 host、有界 path、大写
-methods 与 responseRewrite。Scope 固定 Policy revision 完整快照、持续 process selector 与
-非 root owner UID。不同 file/credential Policy 可在同 Scope 执行，单 Policy 不混合。
+本节是未开放 Gateway 的内部终态契约，以 ANOLISA `89fe4fec0` 为基线，结合
+`46738d58d` Cedar 注入设计；响应算法沿用 `46e2a8682`，不代表本轮安装态验收已通过。
+授权来自 canonical Policy/Scope/Binding 与非秘密 pair 关联。HTTP Cedar 使用精确
+`seccore.system@2`，`network.send`、`HttpEndpoint.host`、实际 `context.input.scheme/method/path`。
+`@modify`、`@real_token_file`、`@fake_token_file`、`@inject_header`、`@inject_format`、
+`@response_rewrite` 均显式必填。最后一个仅接受 `"true"` / `"false"` 注解字符串，降低为
+Plan/Decision 的必填 JSON bool；缺失、旧模式或其它值拒绝，不默认、不兼容旧值。
+`true` 替换实际注入响应的 headers、未压缩正文与 trailers，`false` 全部不替换。
+指定 header 的请求注入独立，不检查请求 body。响应算法与压缩/SSE/固定队列限制及
+fail-closed 边界以 [网关设计 §4.3](V2_SECRET_GATEWAY_DESIGN_zh.md#43-响应改写) 为准；
+开启改写仍可能经 gzip 等压缩 body 把 real 返回 Agent，不新增缓存/编码/队列配置参数。
+原生 JSON 文件策略、schema revision 1 和既有 OS PDP 不变；原生凭据执行删除，HTTP
+不接入通用 PDP。旧 Gateway 策略/Store/plan/快照/投影明确拒绝，无迁移、覆盖或推断转换。
+Scope 固定完整源码和 pair 关联快照、持续 process selector 与非 root owner UID。
+不同 file/credential Policy 可在同一个 Scope 分别执行，单 Policy 不混合。
 
-Agent 自主启动。无进程时即可导入 key（不授权）、创建 Policy/Scope、准备稳定 fake/port/plan；
-再 enable，以 owner 查询 `credentials --scope <scopeId>`、配置 Agent 后启动。仅满足下述网关
-ready 条件时交付完整 environment，否则明确失败。约两秒 discovery 自动创建实例 Binding，
-核验完整进程身份、UID 与组，接管已有后代快照，新后代继承实例 cgroup。不承诺 first packet；
-此前流量、已有连接与迁移期间并发后代不受追溯保护。部分迁移失败仍须保留清理责任。
-查询不迁移调用者、不修改环境。gateway dispatch 预算 45s，CLI 默认超时 60s，加载上限 20s。
+root 提交 Policy 前，准备 daemon 主机上的两个规范绝对文件，如 `/secure/github-real`、
+`/secure/github-fake`。相对路径、`~`、环境展开、NUL、`.`/`..` 在任何读取前拒绝，CLI/RPC
+不改路径。先纯校验和 root 授权，才安全读 private/root-owned/regular/single-link 文件并
+原子登记；配对是 opaque pair ID，不是路径。部署/恢复只使用 Store 与 canonical 关联，
+不重读源文件，文件改动不是轮换。生成和人工登记共用等长可见 ASCII 整串至少 80% 差异
+校验（`mismatch_count * 5 >= length * 4`，含前缀及标点）。
 
-`key add` 对相同 secret 幂等成功，不同值明确报错、不覆盖；更换 key 必须先 remove 再 add，
-不自动轮换。remove 永久退役该凭据在全部 Scope 中的旧 fake，重新导入不复活旧 fake，需
-新 Scope 和新的 Agent 配置。add/remove 成功返回 `{"credential":"github"}`，key list 只列
-active 凭据 ID（`{"credentials":["github"]}`），enable/disable 成功返回 `{}`。
-status 返回 `{enabled, ready, scopes: [{scopeId, bindings}]}`，credentials 返回
-`{scopeId, environment}`。`ready` 同时要求 enabled、cgroup v2 检查通过、unit active、
-loaded generation 匹配内部当前 generation、CA 可用；generation 与 revoked/tombstone
-保留在内部，不作为管理查询的展示字段。已启用时每次 status 都重新只读检查 cgroup，失败
-返回 `ready=false`，不改变状态；credentials 也重新检查，失败不交付 environment。网关 ready
-不能替代等待实例 Binding `READY` 与引流完成。
+`key generate-fake --real-token-file ... --output ... --format auto` 是独立纯本地入口，
+默认 auto、无 daemon、不登记/授权、不输出 Token；未知启发式明确拒绝。输出通过 O_EXCL
+创建 0600 文件，不覆盖。无进程时也能准备 Scope 的已登记 fake/port/plan，再 enable、
+`gateway ca` 查询共享 CA、自行从 fake 文件配置 Agent 后启动，无 GH_TOKEN/GITHUB_TOKEN
+默认映射。约两秒 discovery 创建 Binding，核验完整身份、UID/组并接管后代；新后代继承
+实例 cgroup。不保证 first packet、已有连接或迁移期间并发后代保护，部分失败保留清理责任。
+查询不迁移调用者或修改环境；dispatch 45s、CLI 默认 60s、加载 20s。
+
+root `key remove <pairid>` 全局退役指定配对及所有引用授权；旧 fake 永久 tombstone，
+不可重导入复活，无自动轮换。remove 返回 `{pairid:"<pairid>"}`，list 返回
+`{pairids:["<pairid>"]}`，只列 active opaque ID，不输出秘密/摘要；enable/disable 成功 `{}`。
+status 返回 `{enabled, ready, scopes:[{scopeId,bindings}]}`；`ca` 无 Scope 参数且仅返回
+`{caBundlePath}`，各 Scope 共用 CA，不构成证书隔离。ready 同时要求 enabled、cgroup v2、
+unit active、loaded generation 匹配、实际 CA 可用；已启用 status 每次重查 cgroup，失败
+`ready=false`。CA 查询核验全部 ready 条件，失败不返回路径或部分配置，无凭据 owner 检查。
+generation/fence/tombstone 保留在内部。网关 ready 不替代 Binding `READY` 与引流完成。
 
 enable 在改变 enabled 前检查 Linux `/sys/fs/cgroup` 的 `statfs` 类型为
 `CGROUP2_SUPER_MAGIC`，且 daemon 自身 `/proc/self/cgroup` 视图存在 `0::` 条目；
@@ -810,7 +1026,16 @@ mitmproxy standalone 构建，不继承 daemon 权限。daemon 仅经 drop-in
 同名且无其他成员，Scope owner 和进程不得具备读取网关秘密的 UID/组权限，准备、接管与
 下发均须核验。cgroup 是分类边界，同 UID 多 Scope 不能防止该用户读取彼此 fake。
 V2 `agent-sec-core` RPM 包含 addon、policy 模块、网关 unit、daemon drop-in、installer 和
-provenance，构建只 staging 到 `DESTDIR`。安装自动启动基础 daemon，但网关默认关闭：
+provenance；标准策略只交付 `gateway/github.cedar` 可读源码，source/raw/RPM 按安装布局
+同步交付和卸载，不交付 `github.json` 或 `github-policy.json` wrapper。源码资产不自动
+导入；`policy create/update --file` 缺省读取 raw Cedar，schema 默认为 `seccore.system@1`，
+HTTP 凭据策略须显式指定 `--schema-revision 2`。`--language json` 保留原生 JSON 模板与
+Cedar envelope 导入，禁止额外 schema 参数覆盖 envelope 的引用。
+当前 Cedar 主体属性使用 `agentType`。数据库打开时校验当前 Policy 和 Scope、Binding 的
+固定快照。若发现旧 `agent_type`，在启动授权服务前拒绝打开，并报告待迁移的 Policy ID
+及修订号。SQLite 回归见 `startup_reports_legacy_agent_type_in_current_and_pinned_revisions`。
+详见 [网关设计 §2.1](V2_SECRET_GATEWAY_DESIGN_zh.md#21-policy-authoring)。构建只 staging 到 `DESTDIR`。
+安装自动启动基础 daemon，但网关默认关闭：
 不启动代理、不创建网关账户、不携带或下载 mitmproxy、不添加引流。未配置凭据 Scope、
 没有保存网关状态的初始安装，daemon 启动和重启也不创建网关 runtime、凭据目录或 nft 表；
 默认关闭不跳过既有 assignment 或此前已启用状态的同步恢复。管理员显式安装 standalone，
@@ -827,10 +1052,21 @@ raw 包包含相同网关静态资产，由组件 manifest 渲染 unit 和卸载
 两者的父目录。运行目录 `/run/agent-sec-gateway` 为 root:agent-sec-gw 0751，manifest、plan 与
 secrets 快照为 0640，`status/` 归网关账户所有，`ca-bundle.pem` 为 0644。
 
+本次 Cedar 配对及 bool 响应契约不兼容旧 Gateway 数据，包括 `PreparedPolicy`、Scope
+`policySnapshots`、Binding 内嵌 Policy 与 pinnedScope。旧原生凭据规则即使含 bool，也不能
+直接沿用为新 Cedar 配对策略；旧注解/Plan 中的模式字符串同样拒绝。
+Gateway 尚未对外开放，本次不提供旧数据迁移或滚动升级支持，不推断转换、不丢弃秘密
+及 tombstone、不在恢复/加载中覆盖不可变快照。只更新标准资产、latest revision 或运行
+Plan 不足。内部旧环境需先备份并在旧版本按生命周期撤销和清理，再显式登记新配对、
+新 Policy/Scope；退役 fake 不可复活。回退先确认撤流，再使用配套旧二进制、addon 和完整
+旧格式备份，不能沿用新数据。完整边界见
+[网关设计 §5.1](V2_SECRET_GATEWAY_DESIGN_zh.md#51-responserewrite-的持久化兼容边界)。
+
 主动 `disable` 先应用 nft delete 事务撤流，成功后停止 unit，两步均成功后才通过
 `remove_except_ca` 删除运行目录中除 `ca-bundle.pem` 外的全部内容（包括 `status/`），
 并保存 `enabled=false`；持久 key 与 canonical Policy/Scope assignment 保留。执行投影不保存
-第二套授权规则，只保存 Scope owner/port/revoked fence、Binding 责任与完整实例身份。
+第二套授权规则。它持久保存 Scope owner/port/revoked fence、Binding 责任、完整实例身份和
+`releasedCgroups` 释放来源记录。释放记录本身不能准入 Binding 或发布路由。
 撤流失败立即返回，不停止 unit、不删文件、不修改期望 `enabled`；unit 停止失败也立即返回
 并保留运行文件与期望 `enabled`，但引流已撤除，
 须显式重试 disable。文件清理或状态保存失败均明确返回错误，须核查期望状态与清理责任并
@@ -846,15 +1082,30 @@ GitHub 鉴权；已有代理连接不保证无缝恢复，须重连。
 TLS 透传或不受影响，generation 未就绪仍拒绝。撤销失败的停止代理与删除整个运行目录
 （`remove_all`）行为保持不变，不适用主动 disable 的 CA 保留规则，不能概括为所有故障都 fail-open。
 
-当前 daemon 在启动 Binding worker 前恢复 file Scope 删除屏障并同步执行
+显式指定 `agent-sec-daemon serve --enable-gateway` 时，原有 Gateway 装配路径在启动
+Binding worker 前恢复 file Scope 删除屏障并同步执行
 `GatewayService.recover()`，开放 UDS 请求前再执行 `PapService.recover_scopes()`；不设置
 独立 gateway 恢复 Job。Apply claim 的 SQLite 事务核对 canonical Scope 仍为 `Active`，
 防止删除中的 assignment 重新部署策略。网关构造读取投影失败时，先停止旧代理、撤流并
 删除运行时快照，再返回错误；持久投影和凭据不删除，清理失败显式报告且不跳过其它清理。
 网关构造或恢复失败单独记录错误；Active 凭据 Scope 恢复失败保留 `Active`，不转入删除，
 不阻塞原有 file-policy daemon readiness。
+当前 daemon 默认 `disable_gateway=true`，保留 file Scope 恢复但不装配 Gateway Runtime、
+凭证登记及执行端口；相关请求明确不可用。该模式只检查本地职责：Gateway 状态目录、凭据目录、
+运行目录存在或不可读取（包括符号链接），以及任意状态的凭证 Scope，均拒绝启动；不删除数据。
+部署方须保证无外部代理或残留路由；此模式不会调用 systemd/nftables 证明宿主无残留。
+凭据 Policy 的正常提交先持久化 Credential Store，尚未创建 Scope 的已登记凭据也由目录
+检查拦截；仅保留 Policy 元数据不构成网关执行责任，新增凭据 Scope 仍须 Gateway 执行端口。
+仅提供 `--enable-gateway` 作为启动开关，将该值设为 false，恢复原有
+构造、恢复及失败清理路径。该启动参数不修改保存的 enabled 状态；数据面关闭时仍须
+另行调用 `agent-sec-cli gateway enable`。未装配 Gateway 时，该运行时命令不可用。
+已有 Gateway 状态的部署须在启动命令中添加 `--enable-gateway`；默认启动仍会拒绝，
+但无需降级二进制即可恢复管理。systemd 通过 drop-in 清空再完整覆盖 `ExecStart`，保留
+原有路径和参数并追加该选项，随后 daemon-reload、重启。
+该默认值变更不迁移或清除已有职责。启用管理时，Gateway 恢复仍在 RPC ready 前同步完成；
+此处不实现异步或运行时惰性初始化。
 file Scope 恢复或 PAP 存储扫描失败仍阻止启动。
-管理员排除故障后可用 `scope retry --scope-id <scopeId>` 重新 validate/prepare 并启动 discovery。
+修复可恢复故障后由后台协调器继续下发和清理。
 generation 在每次尝试前持久化且不复用；网关恢复、撤销或首次 enable 失败时停止 unit、
 撤流并删除运行目录，保留 canonical intent。systemd `active` 不代表网关已加载，发布流程等待
 `status/health.json` 的 loadedGeneration 等于当前 generation 后才更新引流。
@@ -864,8 +1115,34 @@ PID/start time 和执行 cgroup；不能仅凭保存的 PID 接管新进程。�
 Scope 的重叠父子树复用已拥有的 cgroup，不迁移已受保护成员，非重叠实例仍独立。Binding
 在接入未受保护成员前持久保存根路径及共享路径引用；重试只增加经过核验的引用，不丢弃
 已有责任。保留跨 Scope 拒绝；先删父或先删子都不撤除其它 Binding 仍引用的路径，实例
-退出只清理自身 Binding，不撤销共享 grant。Scope 删除关闭 admission、撤销其 fake，保留
-清理责任直到完成。Policy Runtime 拥有单一 Scope 清理 worker，调用 `sweep_deleting_scopes()`，
+退出只清理自身 Binding，不撤销共享 grant。
+
+卸载 cgroup 的最后一个 Binding 引用时，只有该 Binding 的精确 Gateway 目标曾确认
+`Present`，且核验过的存活根仍在原 cgroup，才持久记录该 cgroup 的 Scope、UID 和完整
+`ProcessIdentity`（boot ID、PID namespace、PID 和 start time）。释放记录归于最后卸载
+的 Binding 根，不回溯已卸载的共享引用。回收要求新 Binding 通过当前 canonical PAP 准入，
+匹配记录的 Scope、UID 和完整实例身份，并在挂接及路由发布前核验 cgroup（含其子 cgroup）
+的全部存活成员属于当前根进程树且通过 UID、group 和 cgroup 校验。
+
+成员枚举发现先前树快照没有的存活实例时，最多重新抓树三次。先核对前一次枚举已捕获的
+实例，再对快照遗漏的成员独立核对存活父进程链。只有父进程链确认成员位于根进程树外时，
+才以 `GATEWAY_CANONICAL_BINDING_CONFLICT` 拒绝。父进程链无法确认或成员枚举耗尽重验
+次数时，以可重试的 `GATEWAY_NOT_READY` 交回 Binding 协调器，当前尝试不发布该 cgroup
+的路由。持久保存挂接责任时保留释放记录，即使替换投影后目录同步失败，重启仍会重新核验
+未确认的回收。只要仍有 Binding 挂接引用该路径，其他 Binding 的卸载就保留该记录，
+即使记录的根进程已移出原 cgroup 或退出。只有同 Scope、UID 和实例的有效 Binding 进入
+`Ready`，且 canonical PAP 确认当前目标为 `Present` 后，才清理冗余释放记录，恢复路由仍须
+通过正常挂接校验。
+
+旧投影缺少 `releasedCgroups` 时按空记录读取，升级前遗留且无记录的 cgroup 不自动回收。
+含该字段的投影不能直接交给旧二进制。回退前须按
+[网关设计 §5.1](V2_SECRET_GATEWAY_DESIGN_zh.md#51-responserewrite-的持久化兼容边界)
+确认撤流，使用配套的旧二进制及旧格式备份。
+
+多个 Scope 可显式共用指定 fake；Scope 删除
+关闭 admission、撤销本 Scope 授权，其他 Active Scope 仍有效；最后 Active Scope 删除
+永久 tombstone，零实例 Scope 同样处理。恢复先全量核对 canonical 关联再恢复缓存，
+不得因恢复顺序误退役。清理责任保留到完成。Policy Runtime 拥有单一 Scope 清理 worker，调用 `sweep_deleting_scopes()`，
 在 Binding 清理完成后执行 Deleting Scope 的 final release，包括零实例 Scope；shutdown
 等待其实际调用结束。网关等待不占用 Binding timer；file-only Scope 和 credential Scope
 使用独立变更锁，混合 Scope 归 credential 域。空 Scope 也释放端口，
@@ -874,13 +1151,35 @@ await 后须重新验证 canonical 授权，过时操作不得恢复引流。
 
 | ID | 必须验证 | 验证入口 |
 |---|---|---|
-| DPROC-GW-001 | 七个方法、分发与权限；凭据 root 限制不改变普通 file 权限 | `asc-daemon-protocol/tests/pap_contract.rs` |
-| DPROC-GW-002 | Scope 准备/删除、Binding 实例/后代身份、UID 查询、稳定 fake、generation、失败收敛、组隔离、目录权限 | `asc-gateway-runtime/src/tests.rs` |
+| DPROC-GW-001 | 六个方法、旧 key.add/credentials 拒绝、共享 CA 查询、分发与权限；凭据 root 限制不改变普通 file 权限 | `asc-daemon-protocol/tests/pap_contract.rs` |
+| DPROC-GW-002 | Scope 准备/删除、Binding 实例/后代身份、UID 查询、稳定 fake、generation、失败收敛、组隔离、目录权限。释放回收、两处 fork 交错、树快照遗漏及重验耗尽后的自动恢复、嵌套树外成员拒绝、身份/归属不符拒绝、未确认部署卸载不留记录、投影替换后同步失败的撤流与重启核验。拒绝无效投影并兼容旧投影 | [`asc-gateway-runtime/src/tests.rs`](../../v2/crates/asc-gateway-runtime/src/tests.rs) 及 [`tests/automatic.rs`](../../v2/crates/asc-gateway-runtime/src/tests/automatic.rs)，释放回收用例见下方映射 |
 | DPROC-GW-003 | unit、drop-in 与静态文件 staging、安装/卸载边界 | `tests/v2/packaging/test_systemd.py` |
-| DPROC-GW-004 | 真实 CLI Policy/Scope、startup-before-agent、discovery/systemd/nft；mock REST real→fake；Git clone/fetch/push；跨 Scope、相同 secret 幂等/不同值拒绝覆盖、remove/add 后旧 fake 永久退役与新 Scope 配置、多实例与重启稳定 fake、空 Scope 删除；域外/UDP 放行；daemon/proxy 重启；关闭仅保留 CA | `tests/v2/systemd/test_gateway.py`；显式 `ASC_GATEWAY_E2E_USER`，本机 `198.18.0.1`、临时 CA 与 dummy Token，不访问外网 |
+| DPROC-GW-004 | 真实 CLI Cedar Policy/Scope、startup-before-agent、discovery/systemd/nft；mock REST 注入 real、`true` 未压缩回显为 fake，`false` 与压缩 body 不保证 fake；Git clone/fetch/push；跨 Scope、配对幂等、共享 Scope/最后退役、opaque pair remove、生成/人工 fake 80% 校验、源文件删除后恢复与旧数据拒绝、多实例与重启稳定 fake、空 Scope 删除；域外/UDP 放行；daemon/proxy 重启；关闭仅保留 CA | `tests/v2/systemd/test_gateway.py`；显式 `ASC_GATEWAY_E2E_USER`，本机 `198.18.0.1`、临时 CA 与 dummy Token，不访问外网 |
+| DPROC-GW-005 | 默认启动时通过认证 health、file Policy/Scope 可用、Gateway 方法与新凭据 Policy 不可用、正常退出；已有 Gateway 目录或悬空符号链接时非零退出、不开放 RPC 且保留原状态；同一份已有状态通过 `--enable-gateway` 恢复管理接口，不强制开启 disabled 代理 | `tests/v2/e2e/test_gateway_opt_out_e2e.py` |
 
-验证入口不代表本次源码或最终 RPM 已通过运行测试。默认关闭 E2E 只观察 `scopes=[]`、无
-nft/runtime/凭据目录，不启用网关、不改变宿主网关状态。
+DPROC-GW-002 的释放回收用例映射如下。
+
+- `tests/automatic.rs` 中的 `live_process_rebinds_after_automatic_route_and_binding_are_withdrawn`
+  验证撤流、卸载、重启与回收。`automatic_reclaim_recovers_when_children_fork_during_gather_or_final_verification`
+  和 `automatic_reclaim_retries_when_forks_exhaust_resampling` 验证良性 fork 和协调器重试。
+- 同模块的 `automatic_reclaim_rejects_nested_foreign_members_during_gather_or_final_verification`
+  验证两处检查均拒绝嵌套树外成员。`released_cgroups_require_the_same_scope_uid_and_live_tree`
+  验证拒绝跨 Scope、UID 不符、PID 复用、boot ID 或 PID namespace 不符、无记录 cgroup 和重挂成员。
+- 同模块的 `detaching_an_unconfirmed_binding_does_not_record_a_release` 验证未确认部署不产生释放记录。
+  `automatic_reclaim_retries_when_a_live_descendant_is_omitted_from_the_tree` 验证树快照遗漏的重试与收敛。
+  `automatic_reclaim_recovers_a_valid_tree_after_a_post_rename_failure_and_other_detach` 和
+  `automatic_reclaim_rechecks_members_after_a_post_rename_failure_and_other_detach` 验证替换投影后
+  同步失败时撤流，根暂时移出 cgroup 后卸载另一 Binding 仍保留释放记录。重启后，合法进程树
+  恢复路由，包含树外成员的进程树保持撤流。
+- `tests.rs` 中的 `released_projection_rejects_root_uid_and_unsafe_paths` 验证投影加载拒绝 UID 0
+  和不安全路径。`version_two_root_only_attachments_load_and_all_shared_paths_are_validated`
+  验证旧投影缺少 `releasedCgroups` 时取空记录。
+
+响应开关按 [网关设计 §6](V2_SECRET_GATEWAY_DESIGN_zh.md#6-交付与验证边界) 的内部 mock
+矩阵验收，真实 GitHub/其他外部 API 不作为验收条件。源码、代理黑盒与最终安装制品需
+分别验证；Gateway 尚未对外开放，本次不交付旧数据迁移，不能从源码检查或测试矩阵
+推导最终安装验收通过或已发布支持。
+默认启动 E2E 验证 Gateway 接口不可用且无 nft/runtime/凭据目录，不启用网关、不改变宿主网关状态。
 
 ## V2 sandbox 执行与授权接入（DPROC-SANDBOX-001）
 
@@ -889,13 +1188,24 @@ OS 权限和命令，不访问 daemon、不读取其数据库、不取得策略�
 其余命令继续遵循已有 daemon 所有权规则。上层应用需要授权时使用 `asc-pep-runtime`，
 通过现有 client/UDS 调用 `authorization.evaluate/claim/report`；daemon 始终不执行目标命令。
 
-`agent-sec-daemon --authorization-config <file>` 配置 PAP 的 baseline_policy、可选 task_policy、
-environment_permissions 和 ttl_seconds。配置不含策略正文；文件及祖先目录由 root 管理，
-不可被组/其他用户写入。未配置时授权接口返回 unavailable，不影响其他服务。
-每次 evaluate 从 PAP 同一事务读取当前策略；版本未变时复用编译结果。策略更新成功后
-影响下一次授权；删除或不可用时失败，不退回旧版本。Scope/Binding 仍使用固定版本。
+daemon 默认启用授权，空策略集返回 DENY。独立授权配置文件已移除，决定接收期限固定为
+60 秒。升级时移除启动命令及 systemd drop-in 中的 `--authorization-config` 参数，并将
+必要环境约束迁移为 PAP 管理的 Cedar；不自动转换旧配置。daemon 与授权客户端须同步
+升级到公共 PARC 请求结构。请求通过 context.agent.agentType 提供可选分类，Cosh Hook
+使用 cosh。
+本阶段不认证 Agent 身份/类型，不要求 UID 登记；类型只用于策略分类匹配。
+内核 peer UID 仍用于 claim/report 的凭据归属校验，不参与策略主体选择。
+每次 evaluate 从 PAP 单个事务读取全部当前策略，排除原生 JSON 与全裸 principal header 的
+Cedar 源码，混合 header 整份报错。有效集摘要覆盖成员、revision、schema 与正文；缓存锁覆盖
+读取及加载，版本未变才复用，完整候选成功才替换。创建、删除和资格变更在下一次请求刷新；
+空集默认拒绝，读取或加载失败清空缓存。旧 baseline/task 配置不再读取，不自动把限制变成授权并集。
+Scope/Binding 的选择、固定版本、部署和清理均不改变。
 PEP 须在 expires_at 前接收决定；接收后的 ask 等待、安装和运行不再因该期限失败，
 策略更新不撤回已接收的决定。MODIFY 在事实齐备时由 PDP 同次完成最终授权；缺事实才 DEFER。
+AW 两步 Shell 审批需要配套的 sec-core Provider、CLI 和 daemon。daemon 按 peer UID 和 execution_id
+唯一定位原决定，恢复时核对原始输入摘要。待审批名额用尽时，立即结束新增申请，原审批仍可恢复或到期回收。
+前台授权请求只回收同一 UID 的过期 Shell 交接。后台定时任务负责所有 UID 的回收和回执重试。
+详见[授权协议](DAEMON_PROTOCOL_V1_zh.md)。
 
 `make build-sandbox` 生成静态 Linux helper，发布验证拒绝动态加载器或 DT_NEEDED。
 严格模式要求具备 FD 挂载能力的非 setuid bubblewrap、user namespace；请求 noexec 时还需 mount_setattr。
@@ -909,6 +1219,11 @@ PEP 须在 expires_at 前接收决定；接收后的 ask 等待、安装和运�
 | TTY 输入、默认信号行为、父进程退出及后台子进程清理 | `v2/apps/asc-cli/tests/sandbox.rs`（`ASC_SANDBOX_INTEGRATION=1`） |
 | Cosh Hook 授权、一次性交接、拒绝清理、越界写保护 | `tests/e2e/linux-sandbox/authorized_cli.py` 与原版 Cosh 的 `cosh_host.py` 端到端用例 |
 | 真实授权、ask 后直行、版本更新、双存储回执 | `tests/e2e/linux-sandbox/authorized_cli.py` |
+| Shell 审批交接、到期回收和回执重试 | `v2/crates/asc-daemon-core/src/authorization.rs` 和 `v2/crates/asc-daemon-handler/src/dispatcher.rs` |
+| agentType 分类匹配、PAP 全集刷新、删除后空集 DENY | `tests/e2e/linux-sandbox/authorized_cli.py`；`v2/apps/asc-daemon/src/authorization.rs` |
+| v3 通过 principal 自动发现进程、更新 Binding 并核验本轮 UID | `v2/crates/asc-pap/tests/automatic_scopes.rs` |
+| 实际进程树文件保护、自动 Gateway 发布与撤回 | `tests/v2/e2e/test_agentsight_directory_read_live.py`、`v2/crates/asc-gateway-runtime/src/tests/automatic.rs` |
+| 新请求策略不改写已有 Scope/Binding 快照 | `v2/crates/asc-pap/tests/pap_service.rs::request_policy_resolution_does_not_rewrite_existing_scope_or_binding` |
 
 这些 fixture 不替代 RPM/systemd、多架构或完整 DPROC 安装验收。可执行命令由
 `.github/workflows/ci.yaml` 维护。

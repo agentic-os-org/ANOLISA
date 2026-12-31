@@ -16,12 +16,14 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from swe_runner.agents.metadata import collect_result_metadata
 from swe_runner.common.models import InstanceResult
+from swe_runner.common.path_validation import resolve_file_path
 
 
 class RunReport(BaseModel):
@@ -38,6 +40,18 @@ class RunReport(BaseModel):
 
     model_config = {"arbitrary_types_allowed": True}
 
+    @field_validator("metadata_path", mode="before")
+    @classmethod
+    def _validate_metadata_path(cls, value: object) -> Path | None:
+        if value is None:
+            return None
+        if not isinstance(value, (str, os.PathLike)):
+            raise ValueError(f"metadata_path must be a path, got {type(value).__name__}")
+        raw = os.fspath(value)
+        if not isinstance(raw, str):
+            raise ValueError(f"metadata_path must be a text path, got {type(raw).__name__}")
+        return resolve_file_path(raw, label="metadata_path")
+
     @classmethod
     def from_results(
         cls,
@@ -45,9 +59,10 @@ class RunReport(BaseModel):
         *,
         started_at_ns: int,
         ended_at_ns: int,
-        metadata_path: Path | None = None,
+        metadata_path: Path | str | None = None,
     ) -> RunReport:
         """Build a RunReport by aggregating a list of InstanceResults."""
+        resolved_metadata_path = cls._validate_metadata_path(metadata_path)
         succeeded = sum(1 for result in results if result.success)
         instance_ids = [result.instance.instance_id for result in results]
         metadata_mappings: dict[str, dict[str, str]] = {}
@@ -63,7 +78,7 @@ class RunReport(BaseModel):
             total=len(results),
             instance_ids=instance_ids,
             metadata_mappings=metadata_mappings,
-            metadata_path=metadata_path,
+            metadata_path=resolved_metadata_path,
             started_at_ns=started_at_ns,
             ended_at_ns=ended_at_ns,
         )

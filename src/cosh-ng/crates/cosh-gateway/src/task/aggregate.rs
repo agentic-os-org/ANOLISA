@@ -230,7 +230,11 @@ impl TaskAggregate {
             && self.planned_executions.is_empty()
             && matches!(
                 self.run_outcome,
-                RunOutcome::None | RunOutcome::Active | RunOutcome::Suspended | RunOutcome::Failed
+                RunOutcome::None
+                    | RunOutcome::Active
+                    | RunOutcome::Suspended
+                    | RunOutcome::Failed
+                    | RunOutcome::Uncertain
             )
     }
 
@@ -372,9 +376,7 @@ impl TaskAggregate {
                 if self.state == TaskState::Running && self.run_outcome != RunOutcome::Active {
                     return self.invalid(event);
                 }
-                if self.cancellation_requested {
-                    return self.invalid(event);
-                }
+                // A repeated request lets the guarded cancel commit settle a raced retryable failure.
                 self.cancellation_requested = true;
             }
             TaskEvent::RunCancelled { run_id, .. } => {
@@ -392,10 +394,7 @@ impl TaskAggregate {
                 if self.run_outcome == RunOutcome::Succeeded {
                     return self.invalid(event);
                 }
-                if !self.cancellation_requested
-                    || self.run_outcome == RunOutcome::Uncertain
-                    || !self.planned_executions.is_empty()
-                {
+                if !self.cancellation_requested || !self.planned_executions.is_empty() {
                     return self.invalid(event);
                 }
                 self.state = TaskState::Suspended;

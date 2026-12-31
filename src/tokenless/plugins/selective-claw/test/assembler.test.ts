@@ -97,7 +97,7 @@ describe("Assembler", () => {
     const result = assembler.assemble({
       messages: msgs,
       summaries: new Map([[1, "Detailed summary ".repeat(200)]]),
-      tokenBudget: 500,
+      tokenBudget: 10000,
       freshTailTurns: 3,
     });
 
@@ -141,6 +141,22 @@ describe("Assembler", () => {
     );
     expect(hasFallback).toBe(true);
     expect(result.stats.droppedTurns).toBe(2);
+  });
+
+  it.each([
+    ["a".repeat(59) + "🚀z", "a".repeat(59) + "🚀"],
+    ["a".repeat(59) + "👍🏽", "a".repeat(59)],
+  ])("keeps Unicode previews intact for %s", (content, preview) => {
+    const result = assembler.assemble({
+      messages: [
+        { role: "user", content },
+        { role: "user", content: "latest question" },
+      ],
+      summaries: new Map(),
+      tokenBudget: 10000,
+      freshTailTurns: 1,
+    });
+    expect(result.messages[0].content).toContain(`Turn 1: [no summary] ${preview}...`);
   });
 
   it("fresh tail messages preserve original order", () => {

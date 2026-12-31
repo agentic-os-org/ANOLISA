@@ -549,6 +549,14 @@ fn presentation_skill(
             value: action.to_string(),
         });
     }
+    if let Some(preview) = parsed
+        .as_ref()
+        .and_then(|value| value.get("_skill_approval"))
+        .and_then(|value| value.get("preview"))
+        .and_then(Value::as_str)
+    {
+        presentation.preview = preview.to_string();
+    }
     presentation
 }
 

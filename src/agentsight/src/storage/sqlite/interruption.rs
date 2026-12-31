@@ -7,6 +7,7 @@ use rusqlite::{Connection, params};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::interruption::{InterruptionEvent, InterruptionType};
 
@@ -56,6 +57,10 @@ pub struct InterruptionTypeStat {
 pub struct InterruptionStore {
     conn: Mutex<Connection>,
     db_path: PathBuf,
+    // Monotonic column flag: starts `true` once `conversation_id` is observed
+    // (or created via `init_tables`), and re-probes while `false` so a read-only
+    // handle picks up a concurrent migration without failing on legacy schemas.
+    has_conversation_id: AtomicBool,
 }
 
 impl InterruptionStore {
@@ -65,6 +70,7 @@ impl InterruptionStore {
         let store = InterruptionStore {
             conn: Mutex::new(conn),
             db_path: path.to_path_buf(),
+            has_conversation_id: AtomicBool::new(true),
         };
         store.init_tables()?;
         Ok(store)
@@ -82,10 +88,45 @@ impl InterruptionStore {
                 ..ConnectionOptions::default()
             },
         )?;
+        let has_conversation_id = Self::table_has_column(&conn, "conversation_id")?;
         Ok(Self {
             conn: Mutex::new(conn),
             db_path: path.to_path_buf(),
+            has_conversation_id: AtomicBool::new(has_conversation_id),
         })
+    }
+
+    fn table_has_column(
+        conn: &Connection,
+        column_name: &str,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let mut stmt = conn.prepare("PRAGMA table_info(interruption_events)")?;
+        let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for name in names {
+            if name?.eq_ignore_ascii_case(column_name) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn has_conversation_id(&self, conn: &Connection) -> Result<bool, Box<dyn std::error::Error>> {
+        if self.has_conversation_id.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        let present = Self::table_has_column(conn, "conversation_id")?;
+        if present {
+            self.has_conversation_id.store(true, Ordering::Release);
+        }
+        Ok(present)
+    }
+
+    fn conversation_id_projection(has_conversation_id: bool) -> &'static str {
+        if has_conversation_id {
+            "conversation_id"
+        } else {
+            "NULL AS conversation_id"
+        }
     }
 
     fn init_tables(&self) -> Result<(), Box<dyn std::error::Error>> {
@@ -235,6 +276,9 @@ impl InterruptionStore {
         error_msg: Option<&str>,
     ) -> bool {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.has_conversation_id(&conn).unwrap_or(false) {
+            return false;
+        }
         let mut stmt = match conn.prepare(
             "SELECT detail FROM interruption_events
              WHERE conversation_id=?1 AND interruption_type=?2 AND resolved=0",
@@ -292,6 +336,9 @@ impl InterruptionStore {
     /// threshold has been reached.
     pub fn count_for_conversation(&self, conversation_id: &str, itype: &InterruptionType) -> usize {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.has_conversation_id(&conn).unwrap_or(false) {
+            return 0;
+        }
         let result: Result<i64, _> = conn.query_row(
             "SELECT COUNT(*) FROM interruption_events
              WHERE conversation_id=?1 AND interruption_type=?2 AND resolved=0",
@@ -344,8 +391,9 @@ impl InterruptionStore {
         }
         let _ = idx;
 
+        let conversation_col = Self::conversation_id_projection(self.has_conversation_id(&conn)?);
         let sql = format!(
-            "SELECT id, interruption_id, session_id, trace_id, conversation_id, call_id, pid, agent_name,
+            "SELECT id, interruption_id, session_id, trace_id, {conversation_col}, call_id, pid, agent_name,
                     interruption_type, severity, occurred_at_ns, detail, resolved
              FROM interruption_events
              WHERE {}
@@ -388,12 +436,20 @@ impl InterruptionStore {
         &self,
         interruption_id: &str,
     ) -> Result<Option<InterruptionRecord>, Box<dyn std::error::Error>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stmt = conn.prepare(
-            "SELECT id, interruption_id, session_id, trace_id, conversation_id, call_id, pid, agent_name,
+        const SQL_WITH_CONVERSATION: &str = "SELECT id, interruption_id, session_id, trace_id, conversation_id, call_id, pid, agent_name,
                     interruption_type, severity, occurred_at_ns, detail, resolved
-             FROM interruption_events WHERE interruption_id=?1",
-        )?;
+             FROM interruption_events WHERE interruption_id=?1";
+        const SQL_WITHOUT_CONVERSATION: &str = "SELECT id, interruption_id, session_id, trace_id, NULL AS conversation_id, call_id, pid, agent_name,
+                    interruption_type, severity, occurred_at_ns, detail, resolved
+             FROM interruption_events WHERE interruption_id=?1";
+
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let has_conversation_id = self.has_conversation_id(&conn)?;
+        let mut stmt = conn.prepare(if has_conversation_id {
+            SQL_WITH_CONVERSATION
+        } else {
+            SQL_WITHOUT_CONVERSATION
+        })?;
         let mut rows = stmt.query_map(params![interruption_id], |row| {
             Ok(InterruptionRecord {
                 id: row.get(0)?,
@@ -419,14 +475,24 @@ impl InterruptionStore {
         &self,
         session_id: &str,
     ) -> Result<Vec<InterruptionRecord>, Box<dyn std::error::Error>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stmt = conn.prepare(
-            "SELECT id, interruption_id, session_id, trace_id, conversation_id, call_id, pid, agent_name,
+        const SQL_WITH_CONVERSATION: &str = "SELECT id, interruption_id, session_id, trace_id, conversation_id, call_id, pid, agent_name,
                     interruption_type, severity, occurred_at_ns, detail, resolved
              FROM interruption_events
              WHERE session_id=?1
-             ORDER BY occurred_at_ns ASC",
-        )?;
+             ORDER BY occurred_at_ns ASC";
+        const SQL_WITHOUT_CONVERSATION: &str = "SELECT id, interruption_id, session_id, trace_id, NULL AS conversation_id, call_id, pid, agent_name,
+                    interruption_type, severity, occurred_at_ns, detail, resolved
+             FROM interruption_events
+             WHERE session_id=?1
+             ORDER BY occurred_at_ns ASC";
+
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let has_conversation_id = self.has_conversation_id(&conn)?;
+        let mut stmt = conn.prepare(if has_conversation_id {
+            SQL_WITH_CONVERSATION
+        } else {
+            SQL_WITHOUT_CONVERSATION
+        })?;
         let rows = stmt.query_map(params![session_id], |row| {
             Ok(InterruptionRecord {
                 id: row.get(0)?,
@@ -455,14 +521,27 @@ impl InterruptionStore {
         &self,
         conversation_id: &str,
     ) -> Result<Vec<InterruptionRecord>, Box<dyn std::error::Error>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stmt = conn.prepare(
-            "SELECT id, interruption_id, session_id, trace_id, conversation_id, call_id, pid, agent_name,
+        const SQL_WITH_CONVERSATION: &str = "SELECT id, interruption_id, session_id, trace_id, conversation_id, call_id, pid, agent_name,
                     interruption_type, severity, occurred_at_ns, detail, resolved
              FROM interruption_events
              WHERE conversation_id=?1
-             ORDER BY occurred_at_ns ASC",
-        )?;
+             ORDER BY occurred_at_ns ASC";
+        const SQL_WITHOUT_CONVERSATION: &str = "SELECT id, interruption_id, session_id, trace_id, NULL AS conversation_id, call_id, pid, agent_name,
+                    interruption_type, severity, occurred_at_ns, detail, resolved
+             FROM interruption_events
+             WHERE 0
+             ORDER BY occurred_at_ns ASC";
+
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.has_conversation_id(&conn)? {
+            // Prepare against `interruption_events` so a database missing the
+            // table still reports an error instead of returning an empty list.
+            let mut stmt = conn.prepare(SQL_WITHOUT_CONVERSATION)?;
+            let mut rows = stmt.query([])?;
+            let _ = rows.next()?;
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare(SQL_WITH_CONVERSATION)?;
         let rows = stmt.query_map(params![conversation_id], |row| {
             Ok(InterruptionRecord {
                 id: row.get(0)?,
@@ -618,8 +697,7 @@ impl InterruptionStore {
         end_ns: i64,
         agent_name: Option<&str>,
     ) -> Result<Vec<(String, String, String, String, i64)>, Box<dyn std::error::Error>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stmt = conn.prepare(
+        const SQL_WITH_CONVERSATION: &str =
             "SELECT COALESCE(session_id, ?3) AS sid, COALESCE(conversation_id, ?4) AS cid,
                     severity, interruption_type, COUNT(*) AS cnt
              FROM interruption_events
@@ -627,8 +705,23 @@ impl InterruptionStore {
                AND occurred_at_ns BETWEEN ?1 AND ?2
                AND (?5 IS NULL OR agent_name COLLATE NOCASE = ?5 COLLATE NOCASE)
              GROUP BY sid, cid, severity, interruption_type
-             ORDER BY sid, cid, cnt DESC",
-        )?;
+             ORDER BY sid, cid, cnt DESC";
+        const SQL_WITHOUT_CONVERSATION: &str = "SELECT COALESCE(session_id, ?3) AS sid, ?4 AS cid,
+                    severity, interruption_type, COUNT(*) AS cnt
+             FROM interruption_events
+             WHERE resolved = 0
+               AND occurred_at_ns BETWEEN ?1 AND ?2
+               AND (?5 IS NULL OR agent_name COLLATE NOCASE = ?5 COLLATE NOCASE)
+             GROUP BY sid, cid, severity, interruption_type
+             ORDER BY sid, cid, cnt DESC";
+
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let has_conversation_id = self.has_conversation_id(&conn)?;
+        let mut stmt = conn.prepare(if has_conversation_id {
+            SQL_WITH_CONVERSATION
+        } else {
+            SQL_WITHOUT_CONVERSATION
+        })?;
         let rows = stmt.query_map(
             params![
                 start_ns,
@@ -723,13 +816,14 @@ impl InterruptionStore {
             .map(|(i, _)| format!("?{}", i + 2))
             .collect::<Vec<_>>()
             .join(", ");
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conversation_col = Self::conversation_id_projection(self.has_conversation_id(&conn)?);
         let sql = format!(
-            "SELECT DISTINCT session_id, conversation_id FROM interruption_events
+            "SELECT DISTINCT session_id, {conversation_col} FROM interruption_events
              WHERE interruption_type='agent_crash' AND occurred_at_ns > ?1
                AND pid IN ({placeholders})"
         );
         let params = std::iter::once(cutoff_ns).chain(pids.iter().map(|&pid| i64::from(pid)));
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(params), |row| {
             Ok((row.get(0)?, row.get(1)?))
@@ -995,6 +1089,278 @@ mod tests {
         InterruptionStore::new_with_path(&path).expect("first open");
         InterruptionStore::new_with_path(&path).expect("reopen with duplicate-column ALTER");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn read_only_existing_reads_pre_conversation_id_database_without_mutating_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy_interruptions.db");
+        let now_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as i64;
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE interruption_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    interruption_id TEXT NOT NULL UNIQUE,
+                    session_id TEXT, trace_id TEXT, call_id TEXT, pid INTEGER,
+                    agent_name TEXT, interruption_type TEXT NOT NULL, severity TEXT NOT NULL,
+                    occurred_at_ns INTEGER NOT NULL, detail TEXT,
+                    resolved INTEGER NOT NULL DEFAULT 0,
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO interruption_events (
+                    interruption_id, session_id, trace_id, call_id, pid, agent_name,
+                    interruption_type, severity, occurred_at_ns, detail, resolved
+                ) VALUES (?1, ?2, NULL, 'call-1', 1001, 'Claude', 'llm_error', 'high', ?3, ?4, 0)",
+                params![
+                    "int-legacy-1",
+                    "sess-1",
+                    now_ns - 5_000,
+                    r#"{"error":"bad request"}"#
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO interruption_events (
+                    interruption_id, session_id, trace_id, call_id, pid, agent_name,
+                    interruption_type, severity, occurred_at_ns, detail, resolved
+                ) VALUES (?1, ?2, NULL, NULL, 4242, 'Claude', 'agent_crash', 'critical', ?3, NULL, 0)",
+                params!["int-legacy-crash", "sess-1", now_ns],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO interruption_events (
+                    interruption_id, session_id, trace_id, call_id, pid, agent_name,
+                    interruption_type, severity, occurred_at_ns, detail, resolved
+                ) VALUES (?1, NULL, NULL, NULL, 1002, 'OtherAgent', 'rate_limit', 'medium', ?2, NULL, 0)",
+                params!["int-legacy-unassigned", now_ns - 10_000],
+            )
+            .unwrap();
+        }
+
+        let store = InterruptionStore::open_read_only_existing(&path)
+            .expect("read-only open must succeed on legacy pre-conversation_id database");
+
+        let all = store
+            .list(0, i64::MAX, None, None, None, None, 100)
+            .expect("list must succeed without conversation_id column");
+        assert_eq!(all.len(), 3);
+        assert!(all.iter().all(|row| row.conversation_id.is_none()));
+        assert_eq!(all[0].interruption_id, "int-legacy-crash");
+
+        let filtered = store
+            .list(
+                0,
+                i64::MAX,
+                Some("claude"),
+                Some("llm_error"),
+                None,
+                Some(false),
+                10,
+            )
+            .expect("filtered list must succeed");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].interruption_id, "int-legacy-1");
+        assert_eq!(filtered[0].conversation_id, None);
+
+        let by_id = store
+            .get_by_id("int-legacy-1")
+            .expect("get_by_id must succeed")
+            .expect("legacy row must be found");
+        assert_eq!(by_id.session_id.as_deref(), Some("sess-1"));
+        assert_eq!(by_id.conversation_id, None);
+        assert_eq!(by_id.detail.as_deref(), Some(r#"{"error":"bad request"}"#));
+        assert!(store.get_by_id("int-missing").unwrap().is_none());
+
+        let by_session = store
+            .list_by_session("sess-1")
+            .expect("list_by_session must succeed");
+        assert_eq!(by_session.len(), 2);
+        assert_eq!(by_session[0].interruption_id, "int-legacy-1");
+        assert_eq!(by_session[1].interruption_id, "int-legacy-crash");
+        assert!(by_session.iter().all(|row| row.conversation_id.is_none()));
+
+        assert!(
+            store
+                .list_by_conversation("conv-1")
+                .expect("list_by_conversation must succeed on legacy table")
+                .is_empty()
+        );
+        assert!(!store.exists_for_conversation("conv-1", &InterruptionType::LlmError, None));
+        assert_eq!(
+            store.count_for_conversation("conv-1", &InterruptionType::LlmError),
+            0
+        );
+
+        let breakdown = store
+            .count_unresolved_by_conversation_detailed(0, i64::MAX, None)
+            .expect("conversation breakdown must succeed on legacy table");
+        assert_eq!(breakdown.len(), 3);
+        assert!(
+            breakdown
+                .iter()
+                .all(|(_, cid, _, _, _)| cid == UNASSIGNED_CONVERSATION_ID)
+        );
+        let breakdown_total: i64 = breakdown.iter().map(|(_, _, _, _, cnt)| *cnt).sum();
+        let stats_total: i64 = store
+            .stats(0, i64::MAX, Some(false), None)
+            .unwrap()
+            .iter()
+            .map(|stat| stat.count)
+            .sum();
+        assert_eq!(breakdown_total, stats_total);
+        assert!(breakdown.iter().any(|(sid, cid, sev, itype, cnt)| {
+            sid == UNASSIGNED_SESSION_ID
+                && cid == UNASSIGNED_CONVERSATION_ID
+                && sev == "medium"
+                && itype == "rate_limit"
+                && *cnt == 1
+        }));
+
+        let claude_breakdown = store
+            .count_unresolved_by_conversation_detailed(0, i64::MAX, Some("claude"))
+            .expect("agent-filtered conversation breakdown must succeed");
+        assert_eq!(claude_breakdown.len(), 2);
+        assert!(
+            claude_breakdown
+                .iter()
+                .all(|(sid, cid, _, _, _)| sid == "sess-1" && cid == UNASSIGNED_CONVERSATION_ID)
+        );
+
+        let recent_crashes = store
+            .agent_crash_conversations_recent(&[4242], 300)
+            .expect("agent_crash_conversations_recent must succeed on legacy table");
+        assert_eq!(recent_crashes.len(), 1);
+        assert!(recent_crashes.contains(&(Some("sess-1".to_string()), None)));
+
+        // Confirm read-only open never modified the on-disk schema.
+        let verify_conn = rusqlite::Connection::open(&path).unwrap();
+        let has_col = InterruptionStore::table_has_column(&verify_conn, "conversation_id").unwrap();
+        assert!(
+            !has_col,
+            "read-only queries must not migrate the legacy database schema"
+        );
+    }
+
+    #[test]
+    fn read_only_existing_still_errors_when_interruption_table_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("empty.db");
+        {
+            let _conn = rusqlite::Connection::open(&path).unwrap();
+        }
+
+        let store = InterruptionStore::open_read_only_existing(&path)
+            .expect("empty SQLite file opens read-only");
+        assert!(store.list(0, i64::MAX, None, None, None, None, 10).is_err());
+        assert!(store.get_by_id("int-1").is_err());
+        assert!(store.list_by_session("sess-1").is_err());
+        assert!(store.list_by_conversation("conv-1").is_err());
+        assert!(
+            store
+                .count_unresolved_by_conversation_detailed(0, i64::MAX, None)
+                .is_err()
+        );
+        assert!(store.agent_crash_conversations_recent(&[1234], 60).is_err());
+    }
+
+    #[test]
+    fn read_only_existing_preserves_conversation_id_on_migrated_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("modern_interruptions.db");
+        let now_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as i64;
+        {
+            let rw = InterruptionStore::new_with_path(&path).unwrap();
+            let mut event = make_event("conv-modern", InterruptionType::AgentCrash);
+            event.interruption_id = "int-modern-1".to_string();
+            event.pid = Some(9090);
+            event.occurred_at_ns = now_ns;
+            rw.insert(&event).unwrap();
+        }
+
+        let ro = InterruptionStore::open_read_only_existing(&path).unwrap();
+        let rows = ro.list_by_conversation("conv-modern").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].conversation_id.as_deref(), Some("conv-modern"));
+        assert!(ro.exists_for_conversation("conv-modern", &InterruptionType::AgentCrash, None));
+        assert_eq!(
+            ro.count_for_conversation("conv-modern", &InterruptionType::AgentCrash),
+            1
+        );
+        let breakdown = ro
+            .count_unresolved_by_conversation_detailed(0, i64::MAX, None)
+            .unwrap();
+        assert_eq!(breakdown.len(), 1);
+        assert_eq!(breakdown[0].1, "conv-modern");
+        let crashes = ro.agent_crash_conversations_recent(&[9090], 300).unwrap();
+        assert!(crashes.contains(&(Some("sess-1".to_string()), Some("conv-modern".to_string()))));
+    }
+
+    #[test]
+    fn read_only_existing_observes_concurrent_conversation_id_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("concurrent_migration.db");
+        let now_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as i64;
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE interruption_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    interruption_id TEXT NOT NULL UNIQUE,
+                    session_id TEXT, trace_id TEXT, call_id TEXT, pid INTEGER,
+                    agent_name TEXT, interruption_type TEXT NOT NULL, severity TEXT NOT NULL,
+                    occurred_at_ns INTEGER NOT NULL, detail TEXT,
+                    resolved INTEGER NOT NULL DEFAULT 0,
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                );",
+            )
+            .unwrap();
+        }
+
+        // Open read-only while the database still lacks `conversation_id`.
+        let ro = InterruptionStore::open_read_only_existing(&path).unwrap();
+        assert!(
+            ro.list_by_conversation("conv-after-migration")
+                .unwrap()
+                .is_empty()
+        );
+
+        // A concurrent writer migrates the schema and writes a row with `conversation_id`.
+        let rw = InterruptionStore::new_with_path(&path).unwrap();
+        let mut event = make_event("conv-after-migration", InterruptionType::LlmError);
+        event.interruption_id = "int-after-migration".to_string();
+        event.occurred_at_ns = now_ns;
+        rw.insert(&event).unwrap();
+
+        // The already-open read-only handle must immediately observe the migrated column.
+        let rows = ro.list_by_conversation("conv-after-migration").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].interruption_id, "int-after-migration");
+        assert_eq!(
+            rows[0].conversation_id.as_deref(),
+            Some("conv-after-migration")
+        );
+        assert_eq!(
+            ro.count_for_conversation("conv-after-migration", &InterruptionType::LlmError),
+            1
+        );
+        assert!(ro.exists_for_conversation(
+            "conv-after-migration",
+            &InterruptionType::LlmError,
+            None
+        ));
     }
 
     #[test]

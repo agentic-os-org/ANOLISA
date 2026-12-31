@@ -1,3 +1,5 @@
+use std::ffi::OsString;
+
 use clap::{Parser, Subcommand};
 
 use crate::config::ApprovalMode;
@@ -14,6 +16,8 @@ pub(crate) enum ExecutionProfile {
     GatewayBrokeredCheckpointV1,
     /// Core owns one approval-gated workspace write through private protocol v5.
     GatewayBrokeredWorkspaceWriteV1,
+    /// Public one-shot non-interactive CLI with a closed tool runtime.
+    PublicHeadlessV1,
 }
 
 impl ExecutionProfile {
@@ -27,6 +31,7 @@ impl ExecutionProfile {
             Self::GatewayBrokeredWorkspaceWriteV1 => {
                 crate::protocol::GATEWAY_BROKERED_WORKSPACE_WRITE_V1_EXECUTION_PROFILE
             }
+            Self::PublicHeadlessV1 => "public-headless-v1",
         }
     }
 
@@ -39,6 +44,10 @@ impl ExecutionProfile {
         )
     }
 
+    pub(crate) const fn is_public_headless(self) -> bool {
+        matches!(self, Self::PublicHeadlessV1)
+    }
+
     pub(crate) const fn hosts_checkpoint(self) -> bool {
         matches!(self, Self::GatewayBrokeredCheckpointV1)
     }
@@ -46,6 +55,27 @@ impl ExecutionProfile {
     pub(crate) const fn writes_workspace(self) -> bool {
         matches!(self, Self::GatewayBrokeredWorkspaceWriteV1)
     }
+}
+
+#[derive(clap::ValueEnum, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum PublicOutput {
+    #[default]
+    Text,
+    Json,
+    Jsonl,
+}
+
+#[derive(clap::ValueEnum, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum PublicFileTools {
+    #[default]
+    None,
+    Read,
+    Write,
+}
+
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PublicExec {
+    Host,
 }
 
 #[derive(Subcommand, Debug)]
@@ -84,6 +114,27 @@ pub enum McpCommand {
         /// Configured MCP server name.
         server: String,
     },
+    /// Show a configured stdio server's command, args and trust fingerprint without starting it.
+    Show {
+        /// Configured MCP server name.
+        server: String,
+    },
+    /// Trust a configured stdio server to start at session startup (pins command/args/env).
+    Trust {
+        /// Configured MCP server name.
+        server: String,
+        /// Skip the interactive confirmation (explicit non-interactive consent).
+        #[arg(long)]
+        yes: bool,
+        /// Only trust if the current fingerprint matches this previewed value.
+        #[arg(long)]
+        expect_fingerprint: Option<String>,
+    },
+    /// Revoke startup trust for a configured stdio server.
+    Untrust {
+        /// Configured MCP server name.
+        server: String,
+    },
     /// Authorize an MCP server in a browser.
     Login {
         /// Configured MCP server name.
@@ -111,6 +162,42 @@ pub struct CliArgs {
     /// Force headless JSONL mode (otherwise auto-detected via TTY)
     #[arg(long)]
     pub headless: bool,
+
+    /// Public headless output format.
+    #[arg(long, value_enum)]
+    pub output: Option<PublicOutput>,
+
+    /// Public headless workspace file-tool grant.
+    #[arg(long, value_enum)]
+    pub file_tools: Option<PublicFileTools>,
+
+    /// Explicitly authorize model-selected host commands for this task.
+    #[arg(long, value_enum)]
+    pub exec: Option<PublicExec>,
+
+    /// Retain bounded, truncated command output for this Headless task.
+    #[arg(long, requires = "exec")]
+    pub retain_command_output: bool,
+
+    /// Enable a configured MCP server for this public headless task. Repeat to enable more.
+    #[arg(long, value_name = "SERVER", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    pub mcp: Vec<String>,
+
+    /// Load a named Skill for this public headless task. Repeat to load more.
+    #[arg(long, value_name = "NAME", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    pub skill: Vec<String>,
+
+    /// Public headless provider-generation limit.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub max_turns: Option<u32>,
+
+    /// Public headless cumulative tool-call limit.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub max_tool_calls: Option<u32>,
+
+    /// Public headless wall-clock limit in seconds or minutes.
+    #[arg(long, value_name = "DURATION")]
+    pub timeout: Option<String>,
 
     /// Select the trusted runtime execution boundary.
     ///
@@ -205,6 +292,9 @@ pub struct CliArgs {
     #[arg(long)]
     pub registry: bool,
 
+    #[arg(long, hide = true, value_parser = ["browser"])]
+    pub(crate) oauth_login_task: Option<String>,
+
     /// Enable cosh-shell backed terminal output evidence tool
     #[arg(long)]
     pub enable_shell_evidence_tool: bool,
@@ -223,7 +313,38 @@ pub struct CliArgs {
     pub prompt: Option<String>,
 }
 
+pub(crate) fn requests_public_jsonl(mut args: impl Iterator<Item = OsString>) -> bool {
+    if args.next().is_none_or(|arg| arg != "--headless")
+        || args
+            .next()
+            .is_none_or(|arg| arg != "--execution-profile=public-headless-v1")
+    {
+        return false;
+    }
+    let mut args = args.take_while(|arg| arg != "--").peekable();
+    while let Some(arg) = args.next() {
+        if arg == "--output=jsonl"
+            || (arg == "--output" && args.peek().is_some_and(|value| value == "jsonl"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 impl CliArgs {
+    pub(crate) fn has_public_headless_options(&self) -> bool {
+        self.output.is_some()
+            || self.file_tools.is_some()
+            || self.exec.is_some()
+            || self.retain_command_output
+            || !self.mcp.is_empty()
+            || !self.skill.is_empty()
+            || self.max_turns.is_some()
+            || self.max_tool_calls.is_some()
+            || self.timeout.is_some()
+    }
+
     pub fn is_headless(&self) -> bool {
         self.headless || !atty::is(atty::Stream::Stdin)
     }

@@ -3,15 +3,19 @@
 
 #![forbid(unsafe_code)]
 
+mod approval_release;
+mod decision;
 mod event;
 mod report;
 mod transport;
 
+pub use approval_release::{ApprovalRelease, RELEASE_TIMEOUT};
 pub use aw_core::admission::AdapterCapabilities;
-pub use event::Event;
+pub use decision::BindingContext;
+pub use event::{Event, ResultState};
 pub use report::{
     CallFailure, CallRecord, Failure, FailureAction, Invocation, Method, NativeOutput,
-    PreparationFailure, ProcessOutput, StepOutput,
+    ObligationRecord, ObligationUpdate, PreparationFailure, ProcessOutput, StepOutput, StepTrace,
 };
 
 use aw_config::Configuration;
@@ -23,7 +27,7 @@ use aw_exec::{CommandSpec, Limits, PackageLeases};
 use aw_provider::{Protocol, Reply, MAX_MESSAGE_BYTES, VERSION};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     path::PathBuf,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
@@ -83,6 +87,21 @@ pub enum Error {
     Invalid(&'static str),
 }
 
+impl Error {
+    /// Whether Provider discovery reported a process protocol mismatch.
+    pub fn provider_version_mismatch(&self) -> bool {
+        match self {
+            Self::Protocol(aw_provider::Error::VersionMismatch) => true,
+            Self::Call(call) => matches!(
+                call.failure,
+                Failure::Protocol(aw_provider::Error::VersionMismatch)
+            ),
+            Self::Preparation(preparation) => preparation.cause.provider_version_mismatch(),
+            _ => false,
+        }
+    }
+}
+
 impl From<AdmissionError> for Error {
     fn from(error: AdmissionError) -> Self {
         match error {
@@ -92,9 +111,18 @@ impl From<AdmissionError> for Error {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProviderKind {
+    Structured,
+    Native,
+    BooleanHook,
+    DecisionHook,
+}
+
 struct Provider {
-    native: bool,
-    hook: bool,
+    kind: ProviderKind,
+    release_generation: Option<approval_release::Generation>,
+    include_process_identity: bool,
     command: CommandSpec,
     config: Value,
     timeout: Duration,
@@ -118,6 +146,7 @@ pub struct PreparedProviders {
     providers: BTreeMap<String, Provider>,
     evidence: BTreeMap<String, ProviderEvidence>,
     preparation: Vec<CallRecord>,
+    degraded: Vec<CallFailure>,
     _package_leases: PackageLeases,
 }
 
@@ -163,23 +192,30 @@ impl PreparedProviders {
 /// unmanaged executables and imported code remain the caller's responsibility.
 /// The Host starts only Provider children, never an Agent, daemon or audit writer.
 pub struct Host {
+    optional_tool_input: bool,
     policy: AdmittedPolicy,
     protocol: Protocol,
     providers: BTreeMap<String, Provider>,
     preparation: Vec<CallRecord>,
+    degraded: Vec<CallFailure>,
     _package_leases: PackageLeases,
 }
 
 impl Host {
+    /// Failed optional discovery exchanges omitted from the admitted routes.
+    pub fn degraded_preparation(&self) -> &[CallFailure] {
+        &self.degraded
+    }
+
     /// Discover and validate structured Providers required by a preflighted candidate.
     ///
     /// Uses the candidate's already-validated configuration and step requirements
     /// without re-parsing configuration bytes. Structured Providers run `describe`
-    /// and `validate_config` once; boolean hooks and native commands skip discovery.
+    /// and `validate_config` once. Command hooks and native commands skip discovery.
     ///
     /// # Errors
-    /// Rejects invalid local context, package lease conflicts, and any failed,
-    /// cancelled, or expired exchange. Completed exchanges before a discovery failure
+    /// Rejects invalid local context, package lease conflicts, failed mandatory
+    /// discovery, unconfirmed cleanup, cancellation, and expired admission deadlines. Completed exchanges before a discovery failure
     /// are retained in [`Error::Preparation`] while managed package leases are released.
     pub fn discover(
         candidate: &PolicyCandidate,
@@ -192,17 +228,54 @@ impl Host {
             return Err(Error::Invalid("working directory must be absolute"));
         }
         let protocol = Protocol::new()?;
-        let mut providers = BTreeMap::new();
+        let document = candidate.configuration().as_value();
+        let mut needed = BTreeSet::new();
+        let mut mandatory = BTreeSet::new();
         for step in candidate.requirements() {
-            if !providers.contains_key(&step.provider) {
-                let value =
-                    &candidate.configuration().as_value()["spec"]["providers"][&step.provider];
-                providers.insert(step.provider.clone(), provider(value, &context)?);
+            needed.insert(step.provider.as_str());
+            let configured = decision::step_configuration(document, step)?;
+            needed.extend(decision::route_providers(configured));
+            mandatory.extend(decision::route_providers(configured));
+            if step.assurance.as_deref() != Some("best_effort") {
+                mandatory.insert(step.provider.as_str());
             }
         }
-        let package_leases =
-            PackageLeases::acquire(providers.values_mut().map(|provider| &mut provider.command))?;
+        let mut providers = BTreeMap::new();
+        let mut references = Vec::new();
+        let mut degraded = Vec::new();
+        for id in needed {
+            let mut provider = provider(&document["spec"]["providers"][id], &context)?;
+            match provider.command.package_references() {
+                Ok(paths) => references.extend(paths),
+                Err(error @ aw_exec::LeaseError::Executable(_))
+                    if !mandatory.contains(id) && provider.kind == ProviderKind::Structured =>
+                {
+                    degraded.push(CallFailure {
+                        record: call_record(
+                            candidate.revision(),
+                            candidate.target(),
+                            id,
+                            Method::Describe,
+                        )?,
+                        failure: Failure::Transport(aw_exec::Error::Io {
+                            operation: "resolve executable",
+                            source: std::io::Error::new(std::io::ErrorKind::NotFound, error),
+                        }),
+                    });
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            }
+            providers.insert(id.to_owned(), provider);
+        }
+        if providers
+            .values()
+            .any(|provider| provider.kind == ProviderKind::Structured)
+        {
+            protocol.validate_cwd(&context.cwd)?;
+        }
         check(deadline, cancelled)?;
+        let package_leases = PackageLeases::for_paths(references)?;
         let mut prepared = PreparedProviders {
             revision: candidate.revision().to_owned(),
             target: candidate.target().to_owned(),
@@ -211,9 +284,10 @@ impl Host {
             providers,
             evidence: BTreeMap::new(),
             preparation: Vec::new(),
+            degraded,
             _package_leases: package_leases,
         };
-        if let Err(cause) = prepared.discover_providers(deadline, cancelled) {
+        if let Err(cause) = prepared.discover_providers(&mandatory, deadline, cancelled) {
             return Err(Error::Preparation(Box::new(PreparationFailure {
                 completed: prepared.preparation,
                 cause,
@@ -248,11 +322,20 @@ impl Host {
                 "admitted policy does not match prepared Providers",
             ));
         }
+        if let Err(cause) = decision::admit_routes(&policy, &prepared.evidence) {
+            return Err(prepared.into_failure(cause));
+        }
         Ok(Self {
+            optional_tool_input: aw_core::routes::optional_tool_input(
+                policy.configuration().as_value(),
+                policy.steps(),
+                "tool.after",
+            ),
             policy,
             protocol: prepared.protocol,
             providers: prepared.providers,
             preparation: prepared.preparation,
+            degraded: prepared.degraded,
             _package_leases: prepared._package_leases,
         })
     }
@@ -333,6 +416,20 @@ impl Host {
         self.policy.steps()
     }
 
+    // Direct Service events can bypass the Adapter's early frame reduction.
+    // Preserve exact approval snapshots for the protocol's consistency check.
+    fn provider_event(&self, value: &Value) -> Result<Value, Error> {
+        let mut event = value.clone();
+        if self.optional_tool_input
+            && event["name"] == "tool.after"
+            && event["tool"].get("raw_input_json").is_none()
+            && encode(&event["tool"]["input"])?.len() > 256 * 1024
+        {
+            event["tool"]["input"] = json!({"aw_input_omitted": true});
+        }
+        Ok(event)
+    }
+
     pub(crate) fn record(
         &self,
         provider: &str,
@@ -340,17 +437,15 @@ impl Host {
         event_id: Option<&str>,
         step_id: Option<&str>,
     ) -> Result<CallRecord, Error> {
-        Ok(CallRecord {
-            config_revision: self.revision().to_owned(),
-            binding_id: self.target().to_owned(),
-            provider: provider.into(),
-            request_id: identifier()?,
-            method,
-            event_id: event_id.map(str::to_owned),
-            step_id: step_id.map(str::to_owned),
-            elapsed: Duration::ZERO,
-            process: None,
-        })
+        let mut record = call_record(self.revision(), self.target(), provider, method)?;
+        record.event_id = event_id.map(str::to_owned);
+        record.step_id = step_id.map(str::to_owned);
+        if method == Method::Invoke {
+            if let Some(generation) = self.release_generation(provider) {
+                record.request_id = generation.invoke_id(&record.request_id);
+            }
+        }
+        Ok(record)
     }
 
     fn transport<'a>(
@@ -361,8 +456,7 @@ impl Host {
     ) -> Transport<'a> {
         Transport {
             protocol: &self.protocol,
-            command: &provider.command,
-            limits: provider.limits,
+            provider,
             deadline: deadline.min(Instant::now() + provider.timeout),
             cancelled,
         }
@@ -372,31 +466,21 @@ impl Host {
 impl PreparedProviders {
     fn discover_providers(
         &mut self,
+        mandatory: &BTreeSet<&str>,
         deadline: Instant,
         cancelled: &AtomicBool,
     ) -> Result<(), Error> {
-        for (name, provider) in &self.providers {
-            if provider.native || provider.hook {
+        'providers: for (name, provider) in &mut self.providers {
+            if provider.kind != ProviderKind::Structured {
                 continue;
             }
             let mut replies = Vec::new();
             for method in [Method::Describe, Method::ValidateConfig] {
-                let record = CallRecord {
-                    config_revision: self.revision.clone(),
-                    binding_id: self.target.clone(),
-                    provider: name.clone(),
-                    request_id: identifier()?,
-                    method,
-                    event_id: None,
-                    step_id: None,
-                    elapsed: Duration::ZERO,
-                    process: None,
-                };
+                let record = call_record(&self.revision, &self.target, name, method)?;
                 let request_id = record.request_id.clone();
                 let transport = Transport {
                     protocol: &self.protocol,
-                    command: &provider.command,
-                    limits: provider.limits,
+                    provider,
                     deadline: deadline.min(Instant::now() + provider.timeout),
                     cancelled,
                 };
@@ -413,10 +497,21 @@ impl PreparedProviders {
                         replies.push(reply);
                     }
                     Err(failure) => {
-                        return Err(Error::Call(Box::new(CallFailure {
+                        let call = CallFailure {
                             record: exchange.record,
                             failure,
-                        })))
+                        };
+                        if mandatory.contains(name.as_str())
+                            || matches!(
+                                call.failure,
+                                Failure::Transport(aw_exec::Error::Cleanup { .. })
+                            )
+                            || check(deadline, cancelled).is_err()
+                        {
+                            return Err(Error::Call(Box::new(call)));
+                        }
+                        self.degraded.push(call);
+                        continue 'providers;
                     }
                 }
             }
@@ -426,6 +521,10 @@ impl PreparedProviders {
             else {
                 return Err(Error::Invalid("unexpected preparation reply type"));
             };
+            // Optional-only observers cannot ask. Their discovery needs no entropy.
+            if mandatory.contains(name.as_str()) && description.approval_release() {
+                provider.release_generation = Some(approval_release::Generation::new()?);
+            }
             self.evidence.insert(
                 name.clone(),
                 ProviderEvidence {
@@ -439,11 +538,32 @@ impl PreparedProviders {
     }
 }
 
+fn call_record(
+    revision: &str,
+    target: &str,
+    name: &str,
+    method: Method,
+) -> Result<CallRecord, Error> {
+    Ok(CallRecord {
+        config_revision: revision.to_owned(),
+        binding_id: target.to_owned(),
+        provider: name.to_owned(),
+        request_id: identifier()?,
+        method,
+        event_id: None,
+        step_id: None,
+        elapsed: Duration::ZERO,
+        provider_execution_failed: false,
+        process: None,
+    })
+}
+
 fn same_capabilities(left: &AdapterCapabilities, right: &AdapterCapabilities) -> bool {
     left.adapter == right.adapter
         && left.version == right.version
         && left.entrypoint == right.entrypoint
         && left.events == right.events
+        && left.post_permission == right.post_permission
         && left.failure_actions == right.failure_actions
 }
 
@@ -474,13 +594,23 @@ fn provider(value: &Value, context: &ProcessContext) -> Result<Provider, Error> 
     let (program, args) = strings
         .split_first()
         .ok_or(Error::Invalid("empty Provider argv"))?;
+    let (kind, limit) = match value["protocol"]
+        .as_str()
+        .unwrap_or(aw_config::HOOK_PROTOCOL)
+    {
+        "native-hook/v1alpha1" => (ProviderKind::Native, MAX_MESSAGE_BYTES),
+        aw_config::PROVIDER_PROTOCOL => (ProviderKind::Structured, MAX_MESSAGE_BYTES),
+        aw_config::HOOK_PROTOCOL if value["reply"] == "decision" => {
+            (ProviderKind::DecisionHook, aw_config::MAX_DECISION_BYTES)
+        }
+        aw_config::HOOK_PROTOCOL => (ProviderKind::BooleanHook, aw_config::MAX_BOOLEAN_BYTES),
+        _ => return Err(Error::Invalid("unknown Provider protocol")),
+    };
     let output_bytes = positive(&value["max_output_bytes"])?;
     Ok(Provider {
-        native: value["protocol"] == "native-hook/v1alpha1",
-        hook: value["protocol"]
-            .as_str()
-            .unwrap_or(aw_config::HOOK_PROTOCOL)
-            == aw_config::HOOK_PROTOCOL,
+        kind,
+        release_generation: None,
+        include_process_identity: value["include_process_identity"] == true,
         command: CommandSpec {
             program: PathBuf::from(program),
             args: args.iter().map(OsString::from).collect(),
@@ -491,7 +621,7 @@ fn provider(value: &Value, context: &ProcessContext) -> Result<Provider, Error> 
         timeout: Duration::from_millis(positive(&value["timeout_ms"])?),
         limits: Limits {
             input_bytes: MAX_MESSAGE_BYTES,
-            stdout_bytes: output_bytes.min(MAX_MESSAGE_BYTES as u64) as usize,
+            stdout_bytes: output_bytes.min(limit as u64) as usize,
             stderr_bytes: context.stderr_bytes,
         },
     })

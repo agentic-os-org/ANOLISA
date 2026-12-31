@@ -41,7 +41,8 @@ def test_v2_stages_root_system_unit(tmp_path):
         "StandardError=journal",
         "CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_SYS_PTRACE",
         "AmbientCapabilities=",
-        "StateDirectory=agent-sec/skillsec",
+        "StateDirectory=agent-sec/skillsec agent-sec/policy",
+        "StateDirectoryMode=0700",
         "LogsDirectory=agent-sec",
         "SystemCallFilter=@system-service",
         "SystemCallArchitectures=native",
@@ -123,6 +124,7 @@ def test_gateway_stages_unit_drop_in_and_data_plane_files(tmp_path):
         "agent-sec-cli",
         "agent-sec-daemon",
         "agent-sec-daemon-health",
+        "asc-sandbox-docker-guard",
     ):
         (binaries / name).write_text("#!/bin/sh\nexit 0\n")
     staged = tmp_path / "staged"
@@ -152,7 +154,7 @@ def test_gateway_stages_unit_drop_in_and_data_plane_files(tmp_path):
     assert sorted(path.name for path in datadir.iterdir()) == [
         "asc_gateway_addon.py",
         "asc_gateway_policy.py",
-        "github-policy.json",
+        "github.cedar",
         "install-mitmproxy.sh",
         "mitmproxy.provenance",
     ]

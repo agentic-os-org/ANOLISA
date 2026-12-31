@@ -31,13 +31,45 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        AgentRuntimeEvent, ExecutionAuthority, RuntimePermissionDecision, RuntimePermissionRef,
+        AgentRuntimeEvent, ExecutionAuthority, RuntimeInputError, RuntimeInputResponse,
+        RuntimeInputSelections, RuntimePermissionDecision, RuntimePermissionRef,
         ToolInvocationSnapshot, ToolInvocationStatus, ToolSummary, TurnLimit, TurnOutcome,
+        MAX_RUNTIME_INPUT_OPTIONS,
     };
     use crate::{
         common::{BoundedName, BoundedText},
         ids::{RequestId, RunId, RuntimeBindingId, ToolUseId, TurnId},
     };
+
+    #[test]
+    fn selection_indices_must_fit_a_possible_request() {
+        let limit = u16::try_from(MAX_RUNTIME_INPUT_OPTIONS).unwrap();
+        for indices in [vec![limit], vec![0, limit], vec![u16::MAX, 1]] {
+            assert!(RuntimeInputSelections::new(indices).is_err());
+        }
+        assert_eq!(
+            RuntimeInputSelections::new(vec![limit, limit]),
+            Err(RuntimeInputError::DuplicateSelection)
+        );
+    }
+
+    #[test]
+    fn selection_indices_are_checked_on_the_wire() {
+        let limit = u16::try_from(MAX_RUNTIME_INPUT_OPTIONS).unwrap();
+        for index in [limit, u16::MAX] {
+            let wire = json!({"response": "options", "selections": [0, index]});
+            assert!(serde_json::from_value::<RuntimeInputResponse>(wire).is_err());
+        }
+    }
+
+    #[test]
+    fn selection_indices_round_trip_in_user_order_at_capacity() {
+        let limit = u16::try_from(MAX_RUNTIME_INPUT_OPTIONS).unwrap();
+        let indices: Vec<_> = (0..limit).rev().collect();
+        let wire = json!({"response": "options", "selections": indices});
+        let response: RuntimeInputResponse = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(response).unwrap(), wire);
+    }
 
     #[test]
     fn turn_limits_are_not_serialized_as_run_success() {

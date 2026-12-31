@@ -135,13 +135,14 @@ fn metrics(
         return Err("schema_incompatible");
     }
     let mut data = totals(&source["total"])?;
-    if data["records"].as_u64().ok_or("query_failed")? > 200 {
+    let records = data["records"].as_u64().ok_or("query_failed")?;
+    if records > 200 {
         return Err("query_failed");
     }
     let excluded = source["dry_run_records_excluded"]
         .as_u64()
         .ok_or("query_failed")?;
-    if excluded > 200 - data["records"].as_u64().ok_or("query_failed")? {
+    if excluded > 200 - records {
         return Err("query_failed");
     }
     let mut operations = Map::new();
@@ -149,7 +150,12 @@ fn metrics(
     if by_operation.len() > 32 {
         return Err("query_failed");
     }
-    let mut sums = [0u64; 3];
+    const COUNTERS: [&str; 3] = [
+        "records",
+        "before_tokens_estimated",
+        "after_tokens_estimated",
+    ];
+    let mut sums = [0u64; COUNTERS.len()];
     for (name, value) in by_operation {
         if name.is_empty()
             || name.len() > 128
@@ -160,29 +166,15 @@ fn metrics(
             return Err("query_failed");
         }
         let projected = totals(value)?;
-        for (index, key) in [
-            "records",
-            "before_tokens_estimated",
-            "after_tokens_estimated",
-        ]
-        .iter()
-        .enumerate()
-        {
-            sums[index] = sums[index]
+        for (sum, key) in sums.iter_mut().zip(COUNTERS) {
+            *sum = sum
                 .checked_add(projected[key].as_u64().ok_or("query_failed")?)
                 .ok_or("query_failed")?;
         }
         operations.insert(name.clone(), projected);
     }
-    for (index, key) in [
-        "records",
-        "before_tokens_estimated",
-        "after_tokens_estimated",
-    ]
-    .iter()
-    .enumerate()
-    {
-        if data[key] != sums[index] {
+    for (sum, key) in sums.into_iter().zip(COUNTERS) {
+        if data[key] != sum {
             return Err("query_failed");
         }
     }

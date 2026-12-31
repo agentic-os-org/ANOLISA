@@ -5,15 +5,16 @@ use std::path::Path;
 
 use fuser::consts::FOPEN_DIRECT_IO;
 use fuser::{FUSE_ROOT_ID, ReplyData, ReplyEmpty, ReplyOpen, Request};
+use skillfs_core::plugin::PackageNode;
 use tracing::{debug, warn};
 
 use super::super::SkillFs;
 use super::super::read_resolution::ReadResolution;
-use crate::handles::open_options_from_flags;
+use crate::handles::backing_file_flags;
 use crate::path::{PathType, hermes_nested_sync_eligible, is_skill_discover_path};
 use crate::security::{SkillEventAction, SkillEventKind};
 use crate::sync::SyncEvent;
-use crate::sys::{errno, openat_leaf};
+use crate::sys::errno;
 
 impl SkillFs {
     pub(in crate::fs) fn read_impl(
@@ -46,17 +47,10 @@ impl SkillFs {
         }
 
         let path = match self.inodes.get_path(ino) {
-            Some(p) => p,
-            None => {
-                // Open-after-unlink fast path. The inode → path mapping was
-                // torn down by `unlink`, but POSIX guarantees the open fd
-                // remains usable until last close. If the handle still owns
-                // a real file, serve the read directly from it. Reads of
-                // virtual SKILL.md content reach this branch only if the
-                // inode was forcibly evicted (it cannot be `unlink`ed
-                // through FUSE because `unlink` removes the path mapping
-                // synchronously) so the handle's `file = None` correctly
-                // returns ENOENT here.
+            Some(p) if self.package_path(&p).is_none() => p,
+            _ => {
+                // A package resource is pinned on open. An unlinked legacy
+                // file also remains readable after its inode mapping is gone.
                 let handle_read = self.handles.with_handle(fh, |entry| {
                     entry.file.as_ref().map(|file| {
                         let mut buf = vec![0u8; size as usize];
@@ -290,6 +284,36 @@ impl SkillFs {
             }
         };
 
+        if let Some(key) = self.package_path(&path) {
+            let text = match self.package_node(key) {
+                Ok(_) if flags & (libc::O_ACCMODE | libc::O_TRUNC) != libc::O_RDONLY => {
+                    return reply.error(libc::EROFS);
+                }
+                Ok(PackageNode::Resource(resource)) => {
+                    return match resource.open() {
+                        Ok(file) => {
+                            reply.opened(self.handles.allocate(ino, flags, Some(file), None), 0)
+                        }
+                        Err(e) => reply.error(errno(&e)),
+                    };
+                }
+                Ok(PackageNode::Json(bytes)) => std::str::from_utf8(bytes)
+                    .map(std::sync::Arc::from)
+                    .map_err(|_| libc::EILSEQ),
+                Ok(PackageNode::Skill(doc)) => self
+                    .transform_cache
+                    .load_package(key, &doc, &self.transform_pipeline)
+                    .map_err(|e| errno(&e)),
+                Ok(_) => return reply.error(libc::EISDIR),
+                Err(e) => return reply.error(e),
+            };
+            return match text
+                .and_then(|text| self.handles.allocate_captured(ino, flags, None, text))
+            {
+                Ok(fh) => reply.opened(fh, FOPEN_DIRECT_IO),
+                Err(e) => reply.error(e),
+            };
+        }
         let path_type = self.parse_fuse_path(Path::new(&path));
         let access_mode = flags & libc::O_ACCMODE;
         let is_write = access_mode == libc::O_WRONLY || access_mode == libc::O_RDWR;
@@ -396,7 +420,7 @@ impl SkillFs {
                     _ => None,
                 };
                 if let Some(physical) = physical {
-                    match open_options_from_flags(flags).open(&physical) {
+                    match self.open_backing_file(&physical, backing_file_flags(flags), 0) {
                         Ok(file) => {
                             let fh = self.handles.allocate(ino, flags, Some(file), None);
                             reply.opened(fh, 0);
@@ -442,126 +466,74 @@ impl SkillFs {
             }
         }
 
-        // For non-virtual paths, resolve physical path
-        let mut physical = match self.resolve_physical_path(&path) {
-            Some(p) => p,
-            None => {
-                reply.error(libc::EROFS);
-                return;
-            }
-        };
-
-        // D1.1: ledger-aware read redirection. Hidden skills refuse to
-        // open even on a stale inode; snapshot skills serve passthrough
-        // reads from the snapshot directory.
-        //
-        // Crucially, the redirect only kicks in for **non-mutating**
-        // opens. `O_RDONLY | O_TRUNC` is mutating from the kernel's
-        // perspective (the access mode is read-only but the open also
-        // truncates the file), so `is_write == false` is *not* a safe
-        // signal — we must use `is_mutating_open`. If we redirected on
-        // `!is_write` alone, the truncate branch further down would
-        // truncate the snapshot file, violating the D1.1 invariant
-        // "snapshots are read-only; writes/create/rename/unlink/setattr
-        // still target live source". Mutating opens stay pointed at the
-        // live source physical path (write to live, read from snapshot
-        // is enforced separately via lookup/getattr/read).
-        let mut pinned_target: Option<crate::security::ActiveTarget> = None;
-        match &path_type {
+        let mut pinned_target = None;
+        let mut physical = match &path_type {
             PathType::SkillMd { skill_name } | PathType::Passthrough { skill_name, .. } => {
-                // I2: staging roots bypass the active resolver entirely.
-                // Pending installs use the same bypass.
-                if !self.is_staging_skill_root(skill_name) && !self.is_pending_install(skill_name) {
-                    // TOCTOU-safe: read the activation target exactly once and
-                    // drive both the open-time decision and the handle's pinned
-                    // target from that single snapshot, so a `Current -> Snapshot`
-                    // change cannot let the open be judged against one target
-                    // while reads serve another.
-                    let (target, resolution) = self.resolve_skill_read_pinned(skill_name);
+                let relative = match &path_type {
+                    PathType::Passthrough { relative_path, .. } => relative_path.as_path(),
+                    _ => Path::new("SKILL.md"),
+                };
+                if self.is_staging_skill_root(skill_name) || self.is_pending_install(skill_name) {
+                    self.skill_physical_dir(skill_name).join(relative)
+                } else {
+                    let (target, resolution, live_dir) = self.resolve_skill_open_pinned(skill_name);
                     pinned_target = target;
-                    let grace_rel = match &path_type {
-                        PathType::Passthrough { relative_path, .. } => {
-                            Some(relative_path.as_path())
-                        }
-                        // SkillMd is never grace-allowed: use the literal
-                        // "SKILL.md" path so the whitelist check rejects it.
-                        PathType::SkillMd { .. } => Some(Path::new("SKILL.md")),
-                        _ => None,
-                    };
-                    // Best-effort runtime metrics. `skill_hit` fires for any
-                    // agent-visible read open of a real skill file; `policy_*`
-                    // fires only when an active resolver actually made a
-                    // security decision — plain non-security passthrough (no
-                    // resolver) is NOT counted as an allow. `.skill-meta/**` and
-                    // skill-discover are excluded.
                     let is_discover = skill_name == "skill-discover";
-                    let is_meta = matches!(
-                        &path_type,
-                        PathType::Passthrough { relative_path, .. }
-                            if crate::security::is_skill_meta_path(relative_path)
-                    );
+                    let is_meta = crate::security::is_skill_meta_path(relative);
                     let record_hit = !is_discover && !is_meta && !is_mutating_open;
                     let policy_decided = self.active_resolver.is_some() && !is_discover && !is_meta;
-                    match resolution {
-                        ReadResolution::Hidden
-                            if !self.is_post_publish_grace_allowed(skill_name, grace_rel) =>
-                        {
+
+                    let grace = self.is_post_publish_grace_allowed_in(
+                        skill_name,
+                        live_dir.as_deref(),
+                        Some(relative),
+                    );
+                    let read_dir = match resolution {
+                        ReadResolution::Hidden if !grace => {
                             if policy_decided {
                                 self.metric_policy_denied();
                             }
                             reply.error(libc::ENOENT);
                             return;
                         }
-                        ReadResolution::Hidden => {
-                            // I4: grace bypass — serve from source (allowed).
-                            if record_hit {
-                                self.metric_skill_hit();
-                            }
-                            if policy_decided {
-                                self.metric_policy_allow();
-                            }
-                        }
-                        ReadResolution::Snapshot { dir, .. } if !is_mutating_open => {
-                            if record_hit {
-                                self.metric_skill_hit();
-                            }
+                        ReadResolution::Snapshot { dir, .. } => {
                             if policy_decided {
                                 self.metric_policy_fallback();
                             }
-                            if matches!(&path_type, PathType::SkillMd { .. }) {
-                                physical = dir.join("SKILL.md");
-                            }
-                            if let PathType::Passthrough { relative_path, .. } = &path_type {
-                                // I4: grace bypass — if the path matches the
-                                // post-publish whitelist, open from physical
-                                // source instead of the snapshot.
-                                if !self.is_post_publish_grace_allowed(
-                                    skill_name,
-                                    Some(relative_path.as_path()),
-                                ) {
-                                    physical = dir.join(relative_path);
-                                }
+                            // Mutating and grace opens use the validated live directory.
+                            if !is_mutating_open && !grace {
+                                Some(dir)
+                            } else {
+                                live_dir
                             }
                         }
-                        ReadResolution::Snapshot { .. } => {
-                            // Mutating open resolving to a snapshot: the write
-                            // still targets live source; count the fallback
-                            // decision but not a read hit.
-                            if policy_decided {
-                                self.metric_policy_fallback();
-                            }
-                        }
-                        ReadResolution::Source => {
-                            if record_hit {
-                                self.metric_skill_hit();
-                            }
+                        ReadResolution::Hidden | ReadResolution::Source => {
                             if policy_decided {
                                 self.metric_policy_allow();
                             }
+                            live_dir
                         }
+                    };
+                    let Some(dir) = read_dir else {
+                        reply.error(libc::ENOENT);
+                        return;
+                    };
+                    if record_hit {
+                        self.metric_skill_hit();
                     }
+                    dir.join(relative)
                 }
             }
+            _ => {
+                let Some(physical) = self.resolve_physical_path(&path) else {
+                    reply.error(libc::EROFS);
+                    return;
+                };
+                physical
+            }
+        };
+
+        match &path_type {
             PathType::NestedSkillMd {
                 category,
                 skill_name,
@@ -628,7 +600,7 @@ impl SkillFs {
         // When O_DIRECTORY is also set, kernel sees symlink as non-directory → ENOTDIR.
         // Otherwise, O_NOFOLLOW alone → ELOOP.
         if (flags & libc::O_NOFOLLOW) != 0 {
-            if let Ok(m) = std::fs::symlink_metadata(&physical) {
+            if let Ok(m) = self.backing_metadata(&physical) {
                 if m.file_type().is_symlink() {
                     if (flags & libc::O_DIRECTORY) != 0 {
                         // O_NOFOLLOW|O_DIRECTORY on symlink: kernel sees symlink as non-directory
@@ -642,7 +614,7 @@ impl SkillFs {
         }
 
         if (flags & libc::O_DIRECTORY) != 0 {
-            if let Ok(meta) = std::fs::metadata(&physical) {
+            if let Ok(meta) = self.backing_metadata(&physical) {
                 if !meta.is_dir() {
                     reply.error(libc::ENOTDIR);
                     return;
@@ -653,7 +625,7 @@ impl SkillFs {
         // Directory file open: O_DIRECTORY + read-only is allowed (allocate empty handle);
         // write modes on directories return EISDIR (matching Linux semantics).
         if let PathType::Passthrough { .. } = &path_type {
-            if let Ok(meta) = std::fs::metadata(&physical) {
+            if let Ok(meta) = self.backing_metadata(&physical) {
                 if meta.is_dir() {
                     if (flags & libc::O_DIRECTORY) != 0 {
                         // O_DIRECTORY on actual directory: only O_RDONLY is permitted
@@ -751,10 +723,7 @@ impl SkillFs {
 
             // O_TRUNC always truncates source, regardless of access mode
             if is_trunc {
-                if let Err(e) = std::fs::OpenOptions::new()
-                    .write(true)
-                    .truncate(true)
-                    .open(&physical)
+                if let Err(e) = self.open_backing_file(&physical, libc::O_WRONLY | libc::O_TRUNC, 0)
                 {
                     warn!(op = "open", ?physical, error = %e, "SKILL.md O_TRUNC failed");
                     reply.error(errno(&e));
@@ -774,7 +743,7 @@ impl SkillFs {
 
             if is_write {
                 // Open physical file for writing
-                match open_options_from_flags(flags).open(&physical) {
+                match self.open_backing_file(&physical, backing_file_flags(flags), 0) {
                     Ok(file) => {
                         let fh =
                             self.handles
@@ -807,7 +776,7 @@ impl SkillFs {
             {
                 // I2/pending: staging and pending install SKILL.md is
                 // served as raw physical file.
-                match open_options_from_flags(flags).open(&physical) {
+                match self.open_backing_file(&physical, backing_file_flags(flags), 0) {
                     Ok(file) => {
                         let fh = self.handles.allocate(ino, flags, Some(file), None);
                         reply.opened(fh, 0);
@@ -850,10 +819,7 @@ impl SkillFs {
             let is_trunc = (flags & libc::O_TRUNC) != 0;
 
             if is_trunc {
-                if let Err(e) = std::fs::OpenOptions::new()
-                    .write(true)
-                    .truncate(true)
-                    .open(&physical)
+                if let Err(e) = self.open_backing_file(&physical, libc::O_WRONLY | libc::O_TRUNC, 0)
                 {
                     warn!(op = "open", ?physical, error = %e, "nested SKILL.md O_TRUNC failed");
                     reply.error(errno(&e));
@@ -882,7 +848,7 @@ impl SkillFs {
             }
 
             if is_write {
-                match open_options_from_flags(flags).open(&physical) {
+                match self.open_backing_file(&physical, backing_file_flags(flags), 0) {
                     Ok(file) => {
                         let fh = self.handles.allocate(ino, flags, Some(file), None);
                         self.emit_op_event(
@@ -912,7 +878,7 @@ impl SkillFs {
             } else if self.is_staging_skill_root(&nested_id) || self.is_pending_install(&nested_id)
             {
                 // Staging / pending nested SKILL.md is served raw.
-                match open_options_from_flags(flags).open(&physical) {
+                match self.open_backing_file(&physical, backing_file_flags(flags), 0) {
                     Ok(file) => {
                         let fh = self.handles.allocate(ino, flags, Some(file), None);
                         reply.opened(fh, 0);
@@ -949,23 +915,7 @@ impl SkillFs {
         let is_trunc = (flags & libc::O_TRUNC) != 0;
         if is_trunc && access_mode == libc::O_RDONLY {
             // Perform truncation as a separate operation (Linux allows O_RDONLY|O_TRUNC to truncate)
-            let trunc_result = match std::fs::OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(&physical)
-            {
-                Ok(f) => Ok(f),
-                Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => {
-                    match self.open_parent_dir_for(&path) {
-                        Ok((parent_fd, leaf)) => {
-                            openat_leaf(&parent_fd, &leaf, libc::O_WRONLY | libc::O_TRUNC, 0)
-                        }
-                        Err(_) => Err(e),
-                    }
-                }
-                Err(e) => Err(e),
-            };
-            if let Err(e) = trunc_result {
+            if let Err(e) = self.open_backing_file(&physical, libc::O_WRONLY | libc::O_TRUNC, 0) {
                 let err = errno(&e);
                 self.emit_op_event(
                     req,
@@ -999,20 +949,7 @@ impl SkillFs {
             }
         }
 
-        // Then open with the requested access mode (open_options_from_flags handles non-RDONLY truncate)
-        let opts = open_options_from_flags(flags);
-        let primary_open = opts.open(&physical);
-        let final_open = match primary_open {
-            Ok(f) => Ok(f),
-            Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => {
-                match self.open_parent_dir_for(&path) {
-                    Ok((parent_fd, leaf)) => openat_leaf(&parent_fd, &leaf, flags, 0),
-                    Err(_) => Err(e),
-                }
-            }
-            Err(e) => Err(e),
-        };
-        match final_open {
+        match self.open_backing_file(&physical, backing_file_flags(flags), 0) {
             Ok(file) => {
                 let fh = self.handles.allocate(ino, flags, Some(file), pinned_target);
                 if is_trunc && access_mode != libc::O_RDONLY {

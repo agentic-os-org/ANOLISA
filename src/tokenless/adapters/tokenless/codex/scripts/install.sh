@@ -32,7 +32,17 @@
 
 set -euo pipefail
 
-PREFIX="${TOKENLESS_INSTALL_PREFIX:-$HOME/.local}"
+USER_HOME="${HOME:-}"
+case "$USER_HOME" in
+    /*) ;;
+    *) USER_HOME="" ;;
+esac
+
+PREFIX="${TOKENLESS_INSTALL_PREFIX:-${USER_HOME:+$USER_HOME/.local}}"
+if [[ -z "$PREFIX" ]]; then
+    echo "[tokenless] TOKENLESS_INSTALL_PREFIX or HOME must be set" >&2
+    exit 1
+fi
 BINDIR="$PREFIX/bin"
 CODEX_BIN="${CODEX_BIN:-}"
 MARKETPLACE_NAME="anolisa-tokenless"
@@ -51,9 +61,18 @@ PLUGIN_SRC="$(cd "$SCRIPT_DIR/.." && pwd)"   # codex/ directory
 # resolved before Phase 1: the dry-run preview needs them to name what it would
 # do, and a host without the tokenless binary must see the build it would run.
 CODEX_BIN="$(resolve_codex)"
-MARKETPLACE_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/anolisa/codex-marketplace"
-AGENTS_DIR="$MARKETPLACE_DIR/.agents/plugins"
-PLUGIN_LINK="$MARKETPLACE_DIR/tokenless"
+MARKETPLACE_ROOT="${XDG_DATA_HOME:-}"
+if [[ -z "$MARKETPLACE_ROOT" && -n "$USER_HOME" ]]; then
+    MARKETPLACE_ROOT="$USER_HOME/.local/share"
+fi
+MARKETPLACE_DIR=""
+AGENTS_DIR=""
+PLUGIN_LINK=""
+if [[ -n "$MARKETPLACE_ROOT" ]]; then
+    MARKETPLACE_DIR="$MARKETPLACE_ROOT/anolisa/codex-marketplace"
+    AGENTS_DIR="$MARKETPLACE_DIR/.agents/plugins"
+    PLUGIN_LINK="$MARKETPLACE_DIR/tokenless"
+fi
 
 # ---------------------------------------------------------------------------
 # Phase 1 — Ensure tokenless binary is available
@@ -89,6 +108,13 @@ if [[ -z "$TOKENLESS_BIN" && ! -f "$SRCDIR/Cargo.toml" ]]; then
     exit 1
 fi
 
+# Reject conflicts before building, writing either file or calling Codex.
+if [[ -n "$CODEX_BIN" && -n "$MARKETPLACE_DIR" ]] &&
+        ! codex_marketplace_compatible "$MARKETPLACE_DIR" "$PLUGIN_SRC"; then
+    echo "[tokenless] Conflicting Codex marketplace at $MARKETPLACE_DIR. Back it up and move it aside before retrying." >&2
+    exit 1
+fi
+
 DRY_RUN="${ANOLISA_DRY_RUN:-0}"
 if [ "$DRY_RUN" = "1" ]; then
     # Preview before the first write, in the order the real path acts and only
@@ -102,10 +128,15 @@ if [ "$DRY_RUN" = "1" ]; then
     else
         echo "DRY-RUN: keep the existing tokenless binary ${TOKENLESS_BIN}"
     fi
-    if [[ -n "$CODEX_BIN" ]]; then
+    if [[ -n "$CODEX_BIN" && -z "$MARKETPLACE_DIR" ]]; then
+        echo "DRY-RUN: neither HOME nor XDG_DATA_HOME is set, so the registration and the marketplace directory are both skipped"
+    elif [[ -n "$CODEX_BIN" ]]; then
         echo "DRY-RUN: mkdir -p ${AGENTS_DIR}"
-        echo "DRY-RUN: ln -sfn ${PLUGIN_SRC} ${PLUGIN_LINK}"
-        echo "DRY-RUN: write ${AGENTS_DIR}/marketplace.json"
+        [[ -L "$PLUGIN_LINK" ]] || echo "DRY-RUN: ln -s ${PLUGIN_SRC} ${PLUGIN_LINK}"
+        if [[ ! -e "$AGENTS_DIR/marketplace.json" ]]; then
+            echo "DRY-RUN: write ${AGENTS_DIR}/marketplace.json"
+            echo "DRY-RUN: record manifest ownership with a hard link at ${AGENTS_DIR}/.tokenless-manifest"
+        fi
         echo "DRY-RUN: ${CODEX_BIN} plugin marketplace remove ${MARKETPLACE_NAME} (only when it is already registered)"
         echo "DRY-RUN: ${CODEX_BIN} plugin marketplace add ${MARKETPLACE_DIR}"
         echo "DRY-RUN: ${CODEX_BIN} plugin add tokenless@${MARKETPLACE_NAME}"
@@ -144,40 +175,28 @@ fi
 # 2a. Create marketplace directory layout in a user-local location so
 # non-root users can run this script even when the plugin source tree
 # is installed under a root-owned prefix (e.g. /usr/share/anolisa).
+if [[ -z "$MARKETPLACE_DIR" ]]; then
+    echo "[tokenless] neither HOME nor XDG_DATA_HOME is set — cannot create the codex marketplace directory; skipping plugin registration."
+    echo "[tokenless] Set HOME or XDG_DATA_HOME, then run: codex plugin add ${PLUGIN_ID}"
+    exit 0
+fi
 mkdir -p "$AGENTS_DIR"
-
-# Symlink plugin at marketplace root (codex resolves plugin paths relative to
-# the marketplace root, not the manifest file).
-if [[ ! -L "$PLUGIN_LINK" ]] || [[ "$(readlink "$PLUGIN_LINK")" != "$PLUGIN_SRC" ]]; then
-    rm -f "$PLUGIN_LINK"
-    ln -sfn "$PLUGIN_SRC" "$PLUGIN_LINK"
+if [[ ! -L "$PLUGIN_LINK" ]]; then
+    ln -s "$PLUGIN_SRC" "$PLUGIN_LINK"
+fi
+if [[ ! -e "$AGENTS_DIR/marketplace.json" ]]; then
+    (set -C; codex_marketplace_manifest > "$AGENTS_DIR/marketplace.json")
+    # Only a newly created manifest gets a second name for its inode. Never
+    # claim a pre-existing copy, even when its contents match the template.
+    if ! ln "$AGENTS_DIR/marketplace.json" "$AGENTS_DIR/.tokenless-manifest"; then
+        echo "[tokenless] WARN: Cannot record manifest ownership. Uninstall will keep the manifest." >&2
+    fi
 fi
 
-# 2b. Write marketplace.json at .agents/plugins/marketplace.json
-cat > "$AGENTS_DIR/marketplace.json" <<JSON
-{
-    "name": "${MARKETPLACE_NAME}",
-    "interface": {
-        "displayName": "ANOLISA Tokenless"
-    },
-    "plugins": [
-        {
-            "name": "tokenless",
-            "source": {
-                "source": "local",
-                "path": "./tokenless"
-            },
-            "policy": {
-                "installation": "AVAILABLE"
-            },
-            "category": "developer-tools"
-        }
-    ]
-}
-JSON
-
 # 2c. Register marketplace (idempotent — remove first if exists)
-if "$CODEX_BIN" plugin marketplace list 2>/dev/null | grep -q "^${MARKETPLACE_NAME}[[:space:]]"; then
+# Let the CLI finish before grep can stop at an early match under pipefail.
+if market_listing="$("$CODEX_BIN" plugin marketplace list 2>/dev/null)" &&
+        grep -q "^${MARKETPLACE_NAME}[[:space:]]" <<< "$market_listing"; then
     "$CODEX_BIN" plugin marketplace remove "$MARKETPLACE_NAME" 2>/dev/null || true
 fi
 echo "[tokenless] Registering marketplace '${MARKETPLACE_NAME}'..."

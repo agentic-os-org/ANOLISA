@@ -102,10 +102,15 @@ fn original_event_deadline_caps_a_later_context_request() {
         .client
         .call(freeze(&handle), Instant::now() + TIMEOUT)
         .is_err());
-    assert!(service
+    let result = service
         .client
         .call(invoke(&handle, "check"), Instant::now() + TIMEOUT)
-        .is_err());
+        .unwrap();
+    assert_eq!(result["status"], "error");
+    assert_eq!(result["failure_detail"], "deadline_exceeded");
+    assert_eq!(result["failure_action"], "block");
+    assert_eq!(result["effects"], json!([]));
+    assert!(fixture.calls("invoke").is_empty());
     assert!(!audit(&service.client, &handle.event_id)
         .to_string()
         .contains("context_frozen"));
@@ -191,10 +196,7 @@ fn source_children_and_process_metadata_do_not_expand_session_scope() {
     history["subagent_trajectories"] = json!([child]);
     history["extra"] = json!({"pid":42,"process_name":"qoder", "host_id":"other-host", "boot_id":"other-boot", "start_ticks":100});
     let source = Source::new(&fixture, history);
-    let mut document = fixture.document();
-    source.configure(&mut document);
-    let service = Running::start(&fixture, &document);
-    let binding = fixture.bind(&service.client);
+    let (service, binding) = source.start_bound(&fixture);
     let handle = hook(
         &service.client,
         &binding,

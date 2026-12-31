@@ -34,6 +34,19 @@ impl Fixture {
             .args(["--qoder", "/bin/true"]);
         command
     }
+    fn command_policy(&self) -> Command {
+        let mut command = self.command();
+        command.args([
+            "--provider",
+            "command",
+            "--check",
+            "/bin/true",
+            "--effect",
+            "block",
+        ]);
+        command
+    }
+
     fn config(&self) -> PathBuf {
         self.directory.path().join("aw.yaml")
     }
@@ -82,14 +95,8 @@ fn command_options_generate_policy_and_preserve_argument_boundaries() {
     let f = Fixture::new();
     let literal = "literal ; $(touch NEVER) $HOME";
     let output = f
-        .command()
+        .command_policy()
         .args([
-            "--provider",
-            "command",
-            "--check",
-            "/bin/true",
-            "--effect",
-            "block",
             "--reason-code",
             "parameter_match",
             "--",
@@ -115,6 +122,53 @@ fn command_options_generate_policy_and_preserve_argument_boundaries() {
 }
 
 #[test]
+fn command_reason_codes_match_in_both_config_formats() -> Result<(), Box<dyn std::error::Error>> {
+    for short in [false, true] {
+        for (code, valid) in [
+            ("-x", true),
+            ("_x", true),
+            (".x", true),
+            ("", false),
+            (&"x".repeat(129), false),
+            ("a b", false),
+            ("a/b", false),
+            ("é", false),
+        ] {
+            let f = Fixture::new();
+            let mut init = f.command_policy();
+            init.arg(format!("--reason-code={code}")).arg("--json");
+            if short {
+                init.arg("--short");
+            }
+            let output = init.output()?;
+            assert_eq!(output.status.success(), valid, "{init:?}: {output:?}");
+            let binding = f.config().with_extension("deployment.json");
+            if !valid {
+                assert!(!f.config().exists() && !binding.exists());
+                continue;
+            }
+            let config = aw_config::parse_value(&fs::read(f.config())?)?;
+            let step = if short {
+                &config["hooks"]["tool.before"][0]
+            } else {
+                &config["spec"]["events"]["tool.before"]["steps"][0]
+            };
+            assert_eq!(step["reason_code"], code);
+            let mut validate = Command::new(env!("CARGO_BIN_EXE_aw"));
+            validate
+                .args(["config", "validate", "--json", "--config"])
+                .arg(f.config());
+            if short {
+                validate.arg("--binding").arg(binding);
+            }
+            let checked = validate.output()?;
+            assert!(checked.status.success(), "{validate:?}: {checked:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn legacy_socket_and_mismatched_provider_options_never_silently_drop_security() {
     for args in [
         vec!["--socket", "/run/sec.sock"],
@@ -136,6 +190,67 @@ fn legacy_socket_and_mismatched_provider_options_never_silently_drop_security() 
         assert!(!f.command().args(args).output().unwrap().status.success());
         assert!(!f.config().exists());
     }
+}
+
+#[test]
+fn template_variables_require_a_template_before_writing_configuration() {
+    for args in [
+        vec!["--provider", "none"],
+        vec!["--provider", "none", "--short"],
+        vec![
+            "--provider",
+            "command",
+            "--check",
+            "/usr/bin/true",
+            "--effect",
+            "block",
+            "--reason-code",
+            "denied",
+        ],
+        vec![],
+    ] {
+        let f = Fixture::new();
+        let output = f
+            .command()
+            .args(&args)
+            .args(["--template-var", "PREFIX=x"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let expected = if args.is_empty() {
+            "--template <ABS_FILE>"
+        } else {
+            "template variables require --template"
+        };
+        assert!(stderr.contains(expected), "{stderr}");
+        assert!(!f.config().exists());
+        assert!(!f.config().with_extension("deployment.json").exists());
+        assert!(!f.prefix.exists());
+    }
+}
+
+#[test]
+fn orphan_template_variables_return_a_private_json_error() {
+    let f = Fixture::new();
+    let output = f
+        .command()
+        .args([
+            "--provider",
+            "none",
+            "--template-var",
+            "PREFIX=private-value",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["status"], "failed");
+    assert_eq!(value["error"]["code"], "package_contract");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("private-value"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("private-value"));
+    assert!(!f.config().exists());
 }
 
 #[test]
@@ -195,21 +310,15 @@ fn explicit_template_preserves_literal_variables_and_rejects_invalid_inputs() {
 #[test]
 fn native_or_unregistered_aw_initializes_without_package_database() {
     for existing in [false, true] {
-        let f = Fixture::new();
+        let mut f = Fixture::new();
         let root = f.directory.path().canonicalize().unwrap();
-        let prefix = root.join("native-prefix");
+        f.prefix = root.join("native-prefix");
         if existing {
-            fs::create_dir(&prefix).unwrap();
+            fs::create_dir(&f.prefix).unwrap();
         }
         let state_home = root.join("empty-state-home");
-        let output = Command::new(env!("CARGO_BIN_EXE_aw"))
-            .args(["config", "init", "--prefix"])
-            .arg(&prefix)
-            .arg("--config")
-            .arg(root.join("aw.yaml"))
-            .arg("--state-dir")
-            .arg(root.join("state"))
-            .args(["--qoder", "/bin/true"])
+        let output = f
+            .command()
             .env("XDG_STATE_HOME", &state_home)
             .output()
             .unwrap();
@@ -219,8 +328,8 @@ fn native_or_unregistered_aw_initializes_without_package_database() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(f.read()["spec"]["providers"], json!({}));
-        assert!(!prefix.join(".local-packages").exists());
-        assert!(!prefix.join(".local-install.lock").exists());
+        assert!(!f.prefix.join(".local-packages").exists());
+        assert!(!f.prefix.join(".local-install.lock").exists());
         assert!(!state_home.exists());
     }
 }

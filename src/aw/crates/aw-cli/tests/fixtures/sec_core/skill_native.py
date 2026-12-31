@@ -163,7 +163,10 @@ def run(args):
                 argv = [shutil.which("node"), str(root / "work/app.mjs")]
                 ports = []
             else:
-                argv, ports = configure_qwenpaw(root, args.agent_bin, environment, processes)
+                # One model serves the baseline and every cold start in the suite.
+                argv, ports = configure_qwenpaw(
+                    root, args.agent_bin, environment, processes, deadline_seconds=900
+                )
                 baseline = processes.start("native-baseline", argv, ports[:1])
                 await_condition(lambda:ready(ports[0]), 45, "native QwenPaw initialization")
                 processes.stop(baseline)
@@ -196,7 +199,7 @@ def run(args):
                         workflow.parent.mkdir(parents=True, exist_ok=True)
                         name = "Workflow-case" if case == "workflow-case" else case
                         workflow.write_text(f'export const meta = {{name: "{name}", description: "UNCHECKED_WORKFLOW_INSTRUCTIONS"}}; return {{}};')
-                    service = processes.start("service-" + case, [args.bin / "aw", "serve", "--config", root / "aw.json", "--state-dir", state])
+                    service = processes.start("service-" + case, [args.bin / "aw", "service", "serve", "--config", root / "aw.json", "--state-dir", state])
                     await_condition(lambda:(state / "aw.sock").exists() or processes.exited(service), 10, "AW service")
                     if case == "timeout":
                         backend.pause()

@@ -15,11 +15,10 @@
 //!   so rename-based rotation never strands writes in a stale fd.
 //! * Write failures never change CLI stdout/stderr, exit status, or panic.
 //! * The default path may be overridden via `SKILLFS_SLS_OPS_PATH` for tests.
-//!   The override is validated: it must not contain `..` and, after resolving
-//!   symlinks, must live under `/var/log/` or `/tmp/`. Canonicalization means a
-//!   parent-directory symlink (e.g. `/tmp/link -> /etc`) cannot escape those
-//!   roots. `/var/log/` is additionally trusted pre-canonicalization so a
-//!   root-owned `/var/log` symlinked to another filesystem still resolves.
+//!   The override rejects `..` and resolves parent-directory symlinks before
+//!   checking the `/var/log/` and `/tmp/` prefixes. An original path under
+//!   `/var/log/` is also trusted. The final filename is preserved so writers
+//!   can reject a symlink there with `O_NOFOLLOW`.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -121,9 +120,8 @@ fn canonicalize_or_reconstruct(path: &Path) -> PathBuf {
     })
 }
 
-/// Validate an override path: reject `..` traversal, then canonicalize to
-/// resolve symlinks (including in parent components) before the prefix check.
-/// Returns the canonicalized path if acceptable, else `None`.
+/// Validate the parent directory against the prefix policy, preserving the
+/// final name so each writer's `O_NOFOLLOW` applies to the configured entry.
 ///
 /// A path is accepted when the resolved path is under an allowed prefix, OR the
 /// original path is under a root-owned trusted prefix (see
@@ -138,7 +136,8 @@ fn validate_override_path(path: &Path) -> Option<PathBuf> {
         return None;
     }
 
-    let resolved = canonicalize_or_reconstruct(path);
+    let absolute = std::path::absolute(path).ok()?;
+    let resolved = canonicalize_or_reconstruct(absolute.parent()?).join(absolute.file_name()?);
     let resolved_str = resolved.to_str().unwrap_or("");
     let original_str = path.to_str().unwrap_or("");
     let resolved_ok = ALLOWED_OVERRIDE_PREFIXES
@@ -248,9 +247,10 @@ impl SlsOpsWriter {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            // A legit SLS file is never a symlink; O_NOFOLLOW blocks a
-            // swap-to-symlink between the existence check and the open.
-            opts.custom_flags(libc::O_NOFOLLOW);
+            // The deployment-owned log is a regular file. O_NOFOLLOW blocks
+            // a swap-to-symlink, while O_NONBLOCK prevents a substituted FIFO
+            // from hanging a best-effort telemetry write.
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
 
         if let Err(e) = opts
@@ -393,6 +393,39 @@ mod tests {
         writer.write(&SlsOpsRecord::new("mount", 7, None)); // no panic
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn writer_does_not_block_on_fifo_target() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::FileTypeExt;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("skillfs.jsonl");
+        let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // A FIFO without a reader would block a normal append-only open.
+        let result = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(result, 0, "create FIFO test target");
+
+        let write_path = path.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            SlsOpsWriter::with_path(&write_path).write(&SlsOpsRecord::new("list", 1, None));
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "writing to a FIFO target without a reader must fail promptly without blocking"
+        );
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        assert!(
+            meta.file_type().is_fifo(),
+            "the writer must leave the deployment FIFO target untouched"
+        );
+    }
+
     #[test]
     fn resolve_ops_path_defaults_when_unset() {
         assert_eq!(
@@ -433,6 +466,21 @@ mod tests {
             PathBuf::from("/var/log/custom/skillfs.jsonl"),
             "trusted /var/log path should be accepted as-is"
         );
+    }
+
+    #[test]
+    fn ops_path_preserves_leaf_symlink_for_nofollow_open() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let log = dir.path().join("rotated.jsonl");
+        std::fs::File::create(&log).unwrap();
+        let link = dir.path().join("ops.jsonl");
+        std::os::unix::fs::symlink("rotated.jsonl", &link).unwrap();
+
+        let path = resolve_ops_path(link.to_str());
+        assert_eq!(path, link);
+        let writer = SlsOpsWriter::with_path(path);
+        writer.write(&SlsOpsRecord::new("list", 1, None));
+        assert_eq!(std::fs::metadata(log).unwrap().len(), 0);
     }
 
     #[cfg(unix)]

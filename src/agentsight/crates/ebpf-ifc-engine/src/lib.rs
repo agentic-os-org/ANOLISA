@@ -32,7 +32,12 @@ mod file_protection_pinned_maps;
 #[cfg(test)]
 mod file_protection_rename_tests;
 #[cfg(test)]
+mod file_protection_tree_read_tests;
+#[cfg(test)]
 mod file_protection_write_tests;
+mod pid_tree_policy;
+mod process_adoption;
+mod target_identity;
 use capability::{
     CapState, DeltaRequest, AUTH_ADD_LABEL, AUTH_BIND_RULE, AUTH_DECLASSIFY, AUTH_DELEGATE,
     AUTH_NARROW_SCOPE, AUTH_REQUIRE_GATE, TARGET_CHILD, TARGET_SELF,
@@ -48,6 +53,10 @@ pub use file_protection_map_writer::{
     FILE_PROTECTION_MAX_TARGETS, FILE_PROTECTION_NAME_MAX,
 };
 pub use file_protection_pinned_maps::PinnedFileProtectionMaps;
+pub use pid_tree_policy::PidTreePolicySelector;
+pub use target_identity::{
+    procfs_start_time_from_boottime, resolve_process_identity, ProcessIdentity,
+};
 
 const BPF_ANY: u64 = 0;
 const BPF_NOEXIST: u64 = 1;
@@ -105,13 +114,13 @@ const FEAT_BLOCK_CONNECT: u32 = 1 << 9;
 // the marker check loudly instead of being silently reused with mismatched
 // links.
 const PINNED_FILE_PROFILE_MARKER: &str =
-    "agentsight_profile_file_v6_a62e5d9d96f91101cda019519053e950d532380a";
+    "agentsight_profile_file_v8_a62e5d9d96f91101cda019519053e950d532380a";
 const PINNED_CREDENTIAL_PROFILE_MARKER: &str =
-    "agentsight_profile_credential_exfiltration_v7_a62e5d9d96f91101cda019519053e950d532380a";
+    "agentsight_profile_credential_exfiltration_v9_a62e5d9d96f91101cda019519053e950d532380a";
 const PINNED_FULL_PROFILE_MARKER: &str =
-    "agentsight_profile_full_v7_a62e5d9d96f91101cda019519053e950d532380a";
+    "agentsight_profile_full_v9_a62e5d9d96f91101cda019519053e950d532380a";
 const PINNED_AGENT_FILE_GUARD_MARKER: &str =
-    "agentsight_profile_agent_file_guard_v8_a62e5d9d96f91101cda019519053e950d532380a";
+    "agentsight_profile_agent_file_guard_v10_a62e5d9d96f91101cda019519053e950d532380a";
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct PinnedEnginePaths {
     root: PathBuf,
@@ -318,6 +327,7 @@ struct PolicyDomainVal {
     tree_mask: u64,
     delete_mask: u64,
     ordinary_write_mask: u64,
+    read_mask: u64,
     protection_set_id: u64,
     guard: InodeGuardVal,
 }
@@ -335,7 +345,7 @@ const _: () = assert!(std::mem::align_of::<PolicySlotKey>() == 8);
 const _: () = assert!(std::mem::size_of::<PolicySlotVal>() == 24);
 const _: () = assert!(std::mem::size_of::<PolicyTargetKey>() == 16);
 const _: () = assert!(std::mem::size_of::<PolicyTargetVal>() == 24);
-const _: () = assert!(std::mem::size_of::<PolicyDomainVal>() == 56);
+const _: () = assert!(std::mem::size_of::<PolicyDomainVal>() == 64);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -387,6 +397,7 @@ struct Event {
     domain_id: u32,
     session_root: i32,
     timestamp_ns: u64,
+    process_start_boottime: u64,
     comm: [u8; COMM_LEN],
     filename: [u8; FILENAME_LEN],
     taint_rule_id: u32,
@@ -396,6 +407,7 @@ struct Event {
     matched_labels: u64,
     prov_label: u64,
     prov_timestamp_ns: u64,
+    prov_start_boottime: u64,
     prov_pid: i32,
     prov_op: u32,
     prov_ip: u32,
@@ -407,6 +419,8 @@ struct Event {
 pub struct Provenance {
     pub label: u64,
     pub timestamp_ns: u64,
+    /// Kernel start boot time in nanoseconds, captured with the provenance record.
+    pub process_start_boottime: u64,
     pub pid: i32,
     pub op: u32,
     pub target: String,
@@ -431,6 +445,8 @@ pub struct Violation {
     pub matched_labels: u64,
     pub provenance: Option<Provenance>,
     pub timestamp_ns: u64,
+    /// Kernel start boot time in nanoseconds for the violating process.
+    pub process_start_boottime: u64,
 }
 
 /// Parameters for creating a child runtime policy domain and binding a pid to it.
@@ -654,19 +670,9 @@ fn pin_profile_marker(
 ///
 /// Kernels before 5.15 attach tracepoints through the perf_event ioctl, which
 /// bpffs cannot pin, so the installing process keeps them attached for its
-/// lifetime. The `<pid>_<start_time>` suffix names that process; once it is
-/// gone the pinned layout is stale and gets rebuilt.
+/// lifetime. The `<pid>_<start_time>` suffix names that process by kernel TGID
+/// and raw boot-time clock ticks; once it is gone the layout is stale.
 const TRACEPOINT_HOLDER_PREFIX: &str = "tp_holder_";
-
-fn proc_start_time(pid: i32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    stat.rsplit_once(") ")?
-        .1
-        .split_whitespace()
-        .nth(19)?
-        .parse()
-        .ok()
-}
 
 fn pin_tracepoint_holder(
     bpf: &Ebpf,
@@ -674,12 +680,12 @@ fn pin_tracepoint_holder(
     created: &mut Vec<PathBuf>,
 ) -> io::Result<PathBuf> {
     let cap_pending_fd = dup_array_map_fd(bpf, "cap_pending_submitter")?;
-    // A host-wide marker cannot use a namespace-local process ID.
+    // A host-wide marker cannot use a namespace-local process ID or clock offset.
     let pid =
         capture_current_thread_identity_fd(cap_req_map_fd(bpf)?, cap_pending_fd.as_raw_fd())?.pid;
-    let start = proc_start_time(pid).ok_or_else(|| {
+    let start = target_identity::kernel_process_start_ticks(pid)?.ok_or_else(|| {
         err(format!(
-            "read /proc/{pid}/stat start time for tracepoint holder"
+            "kernel process {pid} disappeared while pinning the tracepoint holder"
         ))
     })?;
     let marker = paths.map(&format!("{TRACEPOINT_HOLDER_PREFIX}{pid}_{start}"));
@@ -719,7 +725,7 @@ fn tracepoint_holder_owned_by_current_process(
         let (Ok(pid), Ok(start)) = (pid.parse::<i32>(), start.parse::<u64>()) else {
             continue;
         };
-        if proc_start_time(pid) != Some(start) {
+        if target_identity::kernel_process_start_ticks(pid)? != Some(start) {
             continue;
         }
         if allow_current {
@@ -730,7 +736,7 @@ fn tracepoint_holder_owned_by_current_process(
                 cap_pending_fd.as_raw_fd(),
             )?
             .pid;
-            if pid == current_pid && proc_start_time(current_pid) == Some(start) {
+            if pid == current_pid {
                 return Ok(true);
             }
         }
@@ -1145,6 +1151,21 @@ fn pinned_engine_present_inner(
     let budget = HookBudget::for_pinned_reserve(reserve);
     let tracepoints_held =
         tracepoint_holder_owned_by_current_process(paths, allow_current_tracepoint_holder)?;
+    if reserve.pid_trees {
+        if !tracepoints_held || !paths.link("pid_tree_reserve").try_exists()? {
+            return Ok(false);
+        }
+        for name in [
+            "te_pid_members",
+            "te_pid_reserved",
+            "te_pid_tree_loss",
+            "te_pid_tree_active",
+        ] {
+            if !paths.map(name).try_exists()? {
+                return Ok(false);
+            }
+        }
+    }
     for spec in TRACEPOINTS {
         let exists = paths.link(spec.name).try_exists()?;
         let expected = tracepoint_needed(spec, budget);
@@ -2054,6 +2075,7 @@ const LSM_PROGS: &[(&str, &str)] = &[
     ("enforce_path_rmdir", "path_rmdir"),
     ("enforce_path_rename", "path_rename"),
     ("enforce_path_rename_legacy", "path_rename"),
+    ("enforce_path_link", "path_link"),
     ("enforce_socket_connect", "socket_connect"),
     ("enforce_socket_recvmsg", "socket_recvmsg"),
     ("enforce_task_kill", "task_kill"),
@@ -2268,7 +2290,7 @@ fn lsm_needed(
         // mapping mediation. lsm_needed_for_budget decides whether the hook
         // set can actually carry it (verifier stack budget on the validated
         // kernels); do not read this arm as the production gate.
-        "enforce_mmap_file" | "enforce_file_mprotect" => block_file,
+        "enforce_mmap_file" | "enforce_file_mprotect" | "enforce_path_link" => block_file,
         "enforce_file_open"
         | "enforce_file_truncate"
         | "enforce_path_truncate"
@@ -2300,8 +2322,12 @@ fn lsm_needed_for_budget(
     }
     // Mapping mediation ships only with the advanced tracepoint budget: the
     // inode-only profile denies writable opens instead, which keeps these
-    // hooks out of its verifier stack budget.
-    if matches!(name, "enforce_mmap_file" | "enforce_file_mprotect") {
+    // hooks out of its verifier stack budget. The link guard only serves
+    // directory-tree reads, which also require the mapping hooks.
+    if matches!(
+        name,
+        "enforce_mmap_file" | "enforce_file_mprotect" | "enforce_path_link"
+    ) {
         return (budget.advanced_tracepoints
             || budget.features == HookReserve::agent_file_guard().policy_features)
             && block_file;
@@ -2718,6 +2744,7 @@ struct HookReserve {
     advanced_tracepoints: bool,
     suppress_dataflow_tracepoints: bool,
     file_open_only: bool,
+    pid_trees: bool,
     policy_features: u32,
 }
 
@@ -2741,6 +2768,7 @@ impl HookReserve {
             advanced_tracepoints: true,
             suppress_dataflow_tracepoints: false,
             file_open_only: false,
+            pid_trees: false,
             policy_features: PINNED_POLICY_FEATURES,
         }
     }
@@ -2791,6 +2819,9 @@ impl HookReserve {
     }
 
     fn profile_marker(self) -> &'static str {
+        if self.pid_trees {
+            return "agentsight_profile_pid_tree_validation_v1";
+        }
         if self.file_open_only {
             if self.block_connect {
                 PINNED_CREDENTIAL_PROFILE_MARKER
@@ -2817,6 +2848,10 @@ impl HookReserve {
             Some(value) if value.eq_ignore_ascii_case("agent-file-guard") => {
                 Ok(HookReserve::agent_file_guard())
             }
+            Some("pid-tree-file-guard") => Ok(HookReserve {
+                pid_trees: true,
+                ..HookReserve::agent_file_guard()
+            }),
             Some(value) => Err(err(format!(
                 "unsupported ACTPLANE_PINNED_PROFILE value {value:?}"
             ))),
@@ -2894,6 +2929,15 @@ impl PinnedEngine {
             // Stale layout from an incompatible ActPlane revision: fall
             // through and rebuild instead of failing the process start.
             Err(e) if e.kind() == io::ErrorKind::InvalidData => false,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!(
+                        "{e}; ActPlane left the pin root at {} unchanged because a tracepoint holder may still be alive. Stop the previous enforcer and confirm from its PID namespace or the host that the holder has exited; then manually remove only this pin root and restart the enforcer",
+                        paths.root.display()
+                    ),
+                ));
+            }
             Err(e) => return Err(e),
         };
         if present {
@@ -3478,14 +3522,28 @@ impl Loader {
         }
 
         let mut loader = EbpfLoader::new();
+        let object_features = if hook_reserve.pid_trees {
+            0
+        } else {
+            policy_features
+        };
         loader
             .allow_unsupported_maps()
             .set_global("enforce_mode", &enforce_mode, true)
-            .set_global("policy_features", &policy_features, true);
+            .set_global("policy_features", &object_features, true);
 
+        let object = if hook_reserve.pid_trees {
+            static PID_TREE_OBJECT: &Aligned<[u8]> = &Aligned(*include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/process-pid-tree.bpf.o"
+            )));
+            &PID_TREE_OBJECT.0
+        } else {
+            object_bytes()
+        };
         let mut bpf = loader
-            .load(object_bytes())
-            .map_err(|e| err(format!("Ebpf::load: {e}")))?;
+            .load(object)
+            .map_err(|e| err(format!("Ebpf::load: {e:?}")))?;
 
         // Populate writable array maps for updates and rules.
         populate_update_map(&mut bpf, &cfg)?;
@@ -3518,6 +3576,15 @@ impl Loader {
         load_exec_tail_programs(&mut bpf)?;
         let mut pending_links: Vec<(String, FdLink)> = Vec::new();
         let mut tracepoints_held = false;
+        if hook_reserve.pid_trees {
+            if !enforce || pin_paths.is_none() {
+                return Err(err(
+                    "PID tree profile requires live LSM and an isolated pin layout",
+                ));
+            }
+            pid_tree_policy::attach_membership(&mut bpf, &mut pending_links)?;
+            tracepoints_held = true;
+        }
 
         // Attach only the tracepoints required by this loaded hook set, then LSM
         // programs only when BPF LSM is active.
@@ -4548,6 +4615,7 @@ fn decode(e: &Event) -> Violation {
         Some(Provenance {
             label: e.prov_label,
             timestamp_ns: e.prov_timestamp_ns,
+            process_start_boottime: e.prov_start_boottime,
             pid: e.prov_pid,
             op: e.prov_op,
             target,
@@ -4572,6 +4640,7 @@ fn decode(e: &Event) -> Violation {
         matched_labels: e.matched_labels,
         provenance,
         timestamp_ns: e.timestamp_ns,
+        process_start_boottime: e.process_start_boottime,
     }
 }
 
@@ -4671,7 +4740,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<PolicySlotVal>(), 24);
         assert_eq!(std::mem::size_of::<PolicyTargetKey>(), 16);
         assert_eq!(std::mem::size_of::<PolicyTargetVal>(), 24);
-        assert_eq!(std::mem::size_of::<PolicyDomainVal>(), 56);
+        assert_eq!(std::mem::size_of::<PolicyDomainVal>(), 64);
         assert_eq!(std::mem::size_of::<InodePathVal>(), 127);
         assert_eq!(std::mem::size_of::<ProcState>(), 16);
         assert_eq!(std::mem::size_of::<CapState>(), 56);
@@ -4683,7 +4752,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<CRule>(), 224);
         assert_eq!(std::mem::size_of::<CConfig>(), 74_760);
         assert_eq!(std::mem::align_of::<Event>(), 8);
-        assert_eq!(std::mem::size_of::<Event>(), 384);
+        assert_eq!(std::mem::size_of::<Event>(), 400);
     }
 
     // Structured-policy map keys are hashed by their byte image, so the Rust
@@ -4782,6 +4851,7 @@ mod tests {
             tree_mask: covered,
             delete_mask: covered,
             ordinary_write_mask: 0,
+            read_mask: 0,
             protection_set_id: 7,
             guard: InodeGuardVal {
                 flags: INODE_GUARD_UNLINK,
@@ -5027,7 +5097,7 @@ mod tests {
     #[test]
     fn pinned_profile_marker_captures_revision_profile_and_schema() {
         let marker = HookReserve::file_enforcement().profile_marker();
-        assert!(marker.contains("file_v6"));
+        assert!(marker.contains("file_v8"));
         assert!(marker.contains("a62e5d9d96f91101cda019519053e950d532380a"));
         assert_ne!(marker, HookReserve::full_profile().profile_marker());
     }
@@ -5057,13 +5127,16 @@ mod tests {
         let budget = HookBudget::for_pinned_reserve(reserve);
         // The path_unlink LSM gate must be attached so deletions are blocked.
         assert!(lsm_link_expected("enforce_path_unlink", budget, true));
+        assert!(lsm_link_expected("enforce_mmap_file", budget, true));
+        assert!(lsm_link_expected("enforce_file_mprotect", budget, true));
+        assert!(lsm_link_expected("enforce_path_link", budget, true));
         assert!(budget.suppress_dataflow_tracepoints);
     }
 
     #[test]
     fn agent_file_guard_profile_marker_is_distinct() {
         let marker = HookReserve::agent_file_guard().profile_marker();
-        assert!(marker.contains("agent_file_guard_v8"));
+        assert!(marker.contains("agent_file_guard_v10"));
         assert!(marker.contains("a62e5d9d96f91101cda019519053e950d532380a"));
         assert_ne!(marker, HookReserve::full_profile().profile_marker());
         assert_ne!(marker, HookReserve::file_enforcement().profile_marker());
@@ -5115,7 +5188,7 @@ mod tests {
             .expect("credential exfiltration profile");
         let marker = reserve.profile_marker();
 
-        assert!(marker.contains("credential_exfiltration_v7"));
+        assert!(marker.contains("credential_exfiltration_v9"));
         assert_ne!(marker, HookReserve::file_enforcement().profile_marker());
         assert_ne!(marker, HookReserve::full_profile().profile_marker());
     }
@@ -5157,14 +5230,14 @@ mod tests {
             false,
             false
         ));
-        assert!(!lsm_needed_for_budget(
+        let file_flow_budget = HookBudget::for_pinned_reserve(HookReserve::runtime_file_delta());
+        for hook in [
             "enforce_mmap_file",
-            false,
-            true,
-            false,
-            false,
-            HookBudget::for_pinned_reserve(HookReserve::agent_file_guard()),
-        ));
+            "enforce_file_mprotect",
+            "enforce_path_link",
+        ] {
+            assert!(!lsm_link_expected(hook, file_flow_budget, true));
+        }
         assert!(lsm_needed(
             "enforce_file_permission",
             false,
@@ -6283,10 +6356,9 @@ os.execv({hit:?}, [{hit:?}])
         let reload = engine.reload_handle().expect("reload handle");
         let kernel_pid = reload.current_process_kernel_pid().expect("kernel pid");
         assert_ne!(kernel_pid, std::process::id() as i32);
-        assert!(
-            proc_start_time(kernel_pid).is_some(),
-            "the test requires an init-namespace procfs view"
-        );
+        let kernel_start = target_identity::kernel_process_start_ticks(kernel_pid)
+            .expect("resolve current kernel start time")
+            .expect("current process must be visible");
         if let Some(holder) = &engine._tracepoint_holder {
             let marker = holder
                 ._marker
@@ -6294,12 +6366,12 @@ os.execv({hit:?}, [{hit:?}])
                 .file_name()
                 .and_then(|name| name.to_str())
                 .expect("holder marker name");
-            let pid = marker
+            let (pid, start) = marker
                 .strip_prefix(TRACEPOINT_HOLDER_PREFIX)
                 .and_then(|owner| owner.split_once('_'))
-                .map(|(pid, _)| pid)
                 .expect("holder marker owner");
             assert_eq!(pid.parse::<i32>(), Ok(kernel_pid));
+            assert_eq!(start.parse::<u64>(), Ok(kernel_start));
         }
     }
 
@@ -6488,7 +6560,7 @@ os.execv({hit:?}, [{hit:?}])
     }
 
     #[test]
-    fn pinned_engine_present_rejects_pre_ordinary_write_layout() {
+    fn pinned_engine_present_rejects_stale_layout_markers() {
         let root = std::env::temp_dir().join(format!(
             "actplane-pin-write-{}-{}",
             std::process::id(),
@@ -6505,6 +6577,39 @@ os.execv({hit:?}, [{hit:?}])
             (
                 HookReserve::agent_file_guard(),
                 "agentsight_profile_agent_file_guard_v4_a62e5d9d96f91101cda019519053e950d532380a",
+            ),
+            (
+                HookReserve::file_enforcement(),
+                "agentsight_profile_file_v6_a62e5d9d96f91101cda019519053e950d532380a",
+            ),
+            (
+                HookReserve::credential_exfiltration(),
+                "agentsight_profile_credential_exfiltration_v7_a62e5d9d96f91101cda019519053e950d532380a",
+            ),
+            (
+                HookReserve::full_profile(),
+                "agentsight_profile_full_v7_a62e5d9d96f91101cda019519053e950d532380a",
+            ),
+            (
+                HookReserve::agent_file_guard(),
+                "agentsight_profile_agent_file_guard_v8_a62e5d9d96f91101cda019519053e950d532380a",
+            ),
+            // Pre-tree-read layouts carry a 56-byte te_policy_domains value.
+            (
+                HookReserve::file_enforcement(),
+                "agentsight_profile_file_v7_a62e5d9d96f91101cda019519053e950d532380a",
+            ),
+            (
+                HookReserve::credential_exfiltration(),
+                "agentsight_profile_credential_exfiltration_v8_a62e5d9d96f91101cda019519053e950d532380a",
+            ),
+            (
+                HookReserve::full_profile(),
+                "agentsight_profile_full_v8_a62e5d9d96f91101cda019519053e950d532380a",
+            ),
+            (
+                HookReserve::agent_file_guard(),
+                "agentsight_profile_agent_file_guard_v9_a62e5d9d96f91101cda019519053e950d532380a",
             ),
         ] {
             let paths = PinnedEnginePaths::new(root.join(old));
@@ -6547,7 +6652,7 @@ os.execv({hit:?}, [{hit:?}])
                 }
             }
             std::fs::write(paths.map(old), b"").expect("old marker pin");
-            let error = pinned_engine_present(&paths, reserve).expect_err("v4 must be stale");
+            let error = pinned_engine_present(&paths, reserve).expect_err("old marker must be stale");
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
             assert!(error.to_string().contains("pinned metadata mismatch"));
 

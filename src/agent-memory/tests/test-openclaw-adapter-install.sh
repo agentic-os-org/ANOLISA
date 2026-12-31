@@ -681,3 +681,4 @@ echo "PASS: a no-CLI dry-run uninstall previews the refusal"
 
 # These isolated subprocess cases pin the host-owned configuration boundary.
 python3 "$SCRIPT_DIR/test_openclaw_uninstall.py"
+python3 "$SCRIPT_DIR/test_openclaw_adapter_scripts.py"

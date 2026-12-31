@@ -18,12 +18,13 @@ BuildRequires:  python3
 BuildRequires:  systemd-rpm-macros
 
 Requires:       %{name}-core = %{version}-%{release}
+Recommends:     %{name}-plugins = %{version}-%{release}
 Provides:       anolisa-component(agentsight)
 
 %description
 Compatibility package selecting matching agentsight-core through an
-exact-version dependency, without a runtime payload of its own. The DSH plugin
-is optional.
+exact-version dependency, without a runtime payload of its own. The matching
+DSH plugin package is a weak dependency and may be excluded.
 
 %package core
 Summary:        AgentSight tracing, dashboard and enforcement runtime
@@ -116,6 +117,72 @@ fi
 %{_datadir}/agentsight/adapters/dsh/
 
 %changelog
+* Thu Dec 24 2026 liyuqing <liyuqing@alibaba-inc.com> - 0.19.1-1
+- Backport fixes for SSE framing, trajectory evidence, token accounting and static SSL reads
+- Correct latency grouping, dashboard URL filters and resource report validation
+- Handle blank kernel releases and checkout paths containing spaces
+
+* Fri Dec 18 2026 liyuqing <liyuqing@alibaba-inc.com> - 0.19.0-1
+- Keep trace and Dashboard available on Linux 7.0 by skipping the optional enforcer in the packaged launcher
+- Preserve images and Claude usage in batch ATIF exports and detect numeric SSE errors
+- Fix Dashboard query and resource state and cancel stale reuse-label requests
+
+* Wed Dec 09 2026 liyuqing <liyuqing@alibaba-inc.com> - 0.18.1-1
+- Preserve target credentials on agent restart and reject symlinks in trajectory scans
+- Reassemble split HTTP request headers and retain bounded pipelined exchanges
+- Retry failed tap reattachments and preserve Qoder sessions and wrapped SSE
+- Read historical session schemas and correct skill metrics and tool evidence
+- Keep overflow captures during graceful shutdown and retire stale UI reads
+- See CHANGELOG.md for the remaining fixes
+
+* Mon Dec 07 2026 liyuqing <liyuqing@alibaba-inc.com> - 0.18.0-1
+- Add trajectory match navigation, activity windows and collected subagent grouping
+- Preserve streamed tools, usage, completion times and terminal Responses output
+- Support legacy read-only stores and isolate failed calls in cache diagnosis
+- Cover namespaced protection targets and retain resolved interruption state
+- Harden health redirects, URL authentication and security verdict display
+- Freeze DSH plugin dependency installation with the committed lockfile
+- See CHANGELOG.md for the remaining fixes
+
+* Thu Nov 26 2026 liyuqing <liyuqing@alibaba-inc.com> - 0.17.1-1
+- Add optional public AW execution audit import and query commands
+- Harden encrypted configuration salt creation and repository-bound fact checks
+- Pin shared SSL attach targets and keep startup probes across process exits
+- Preserve streamed usage, content block identity, request bodies and HTTP/2 tails
+- Fix FFI shutdown ordering and drained LLM delivery without SQLite
+- Keep evaluations, reuse decisions and settings consistent across asynchronous updates
+- Correct benchmark loss attribution, campaign inputs and resource report limits
+- See CHANGELOG.md for the remaining fixes
+
+* Sat Nov 21 2026 liyuqing <liyuqing@alibaba-inc.com> - 0.17.0-1
+- Add prompt cache diagnosis through CLI, API and Dashboard
+- Protect directory-tree reads and report descendant enforcement coverage gaps
+- Expose workspace snapshots and explicitly confirmed guarded restore
+- Verify static SSL offsets before caching and pre-attach agent binaries at startup
+- Improve streamed tool results, token accounting, request framing and storage pacing
+- Correct HPACK static header names and preserve command aliases in cost action signatures
+- Keep cyclic audit process evidence visible and avoid counting replayed history as new calls
+- Replace the Rust AnalysisResult::Http variant with HttpContext; C FFI is unchanged
+
+* Fri Nov 13 2026 liyuqing <liyuqing@alibaba-inc.com> - 0.16.2-1
+- Capture the first TLS call of warm agents such as Claude Code
+- Ship Claude Code static SSL offsets and reuse learned offsets across restarts
+- Keep active SSE responses by rejecting new flows at the byte budget
+- Record safety-blocked Gemini prompts and count Gemini tool prompt tokens
+- Export inline Anthropic server tool results and keep Codex completion times
+- Fix system prompt replay and argv backtracks in cost analysis
+
+* Thu Nov 12 2026 liyuqing <liyuqing@alibaba-inc.com> - 0.16.1-1
+- Require a trusted origin before bypassing dashboard authentication on loopback
+- Resolve init-namespace identity for containerized targets
+- Capture Claude Code builds with the 2026 Bun BoringSSL layout
+- Reattach SSL probes for new PIDs and retry late SSL library discovery
+- Raise memlock before loading probes on 5.10 vendor kernels
+- Persist file-delete audit evidence and reject blocks without an active BPF LSM
+- Discover Cline sessions and Qoder CLI launched with a Node V8 flag
+- Recommend the matching agentsight-plugins from the compatibility package
+- See CHANGELOG.md for the remaining fixes
+
 * Fri Nov 06 2026 liyuqing <liyuqing@alibaba-inc.com> - 0.16.0-1
 - Add secret-file read protection for selected agent process trees
 - Observe Qoder CLI gateway calls; configuration schema 6 adds Qoder defaults

@@ -10,7 +10,8 @@ fn raw_cli_streaming_tool_approval_renders_before_agent_finishes() {
 
     assert!(output.contains("Preparing a streamed tool request before finishing."));
     assert_approval_prompt_visible(&output);
-    assert!(output.contains("Bash · medium risk"));
+    assert!(output.contains("Bash · high risk"));
+    assert!(output.contains("may run repo-embedded scripts"));
     assert!(output.contains("$ git status --short"));
     assert!(!output.contains("Subject: Bash"));
     assert!(!output.contains("Subject: tool Bash"));
@@ -57,6 +58,7 @@ fn raw_cli_approved_bash_tool_prints_native_command_and_stdout() {
     assert!(output.contains("Approved req-1"), "{output}");
     assert!(output.contains("sent to shell"), "{output}");
     assert!(!output.contains("Tool result for request req-1"));
+    assert_inline_before_followup(&output, "Unpredictable output;", "Approved req-1");
     assert_inline_before_followup(&output, "$ pwd", expected_cwd);
     assert!(!output.contains("Tool called: Bash called"), "{output}");
     assert!(!output.contains("stdout captured; [Details]"), "{output}");

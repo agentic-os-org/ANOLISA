@@ -1,9 +1,13 @@
 //! QwenPaw App middleware; the native runtime owns tool scheduling.
 
+mod approvals;
+mod probe;
+pub(crate) use approvals::{approval_capabilities, approval_routes, validate_approvals};
+
 use crate::{
     adapter::{
-        self, Adapter, HookEvent, HookOutput, LaunchContext, LaunchInput, LaunchPlan,
-        NativeContext, PreparedLaunch, Readiness,
+        Adapter, HookEvent, HookOutput, LaunchContext, LaunchInput, LaunchPlan, NativeContext,
+        PreparedLaunch, Readiness,
     },
     read_file, Exit, Result,
 };
@@ -15,7 +19,6 @@ use std::{
     io::Write,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::PathBuf,
-    time::Duration,
 };
 
 pub(crate) struct QwenPaw;
@@ -23,7 +26,9 @@ pub(crate) struct QwenPaw;
 struct Prepared {
     input: LaunchInput,
     version: String,
+    model_stack: bool,
     working: PathBuf,
+    interpreter: Option<String>,
     plugin: Option<OwnedPlugin>,
 }
 
@@ -68,6 +73,14 @@ impl OwnedPlugin {
             (
                 "plugin.py",
                 include_bytes!("../../native/qwenpaw/plugin.py").as_slice(),
+            ),
+            (
+                "version.py",
+                include_bytes!("../../native/qwenpaw/version.py").as_slice(),
+            ),
+            (
+                "aw_model.py",
+                include_bytes!("../../native/agentscope/aw_model.py").as_slice(),
             ),
             (
                 "aw_submission.py",
@@ -136,6 +149,17 @@ impl Drop for OwnedPlugin {
 }
 
 impl Adapter for QwenPaw {
+    fn validate_approval_scope(
+        &self,
+        requirements: &[aw_config::requirements::HookRequirement<'_>],
+    ) -> Result<()> {
+        let prompts = crate::deployment::prompt_counts("qwenpaw", requirements);
+        if prompts.values().any(|count| *count > 1) {
+            return Err("QwenPaw approval routes must select disjoint tools".into());
+        }
+        Ok(())
+    }
+
     fn prepare(
         &self,
         input: LaunchInput,
@@ -171,8 +195,7 @@ impl Adapter for QwenPaw {
                 );
             }
         }
-        let output =
-            adapter::Probe(cancelled).version_output(&input.command, &["--version".into()])?;
+        let (output, interpreter, model_stack) = probe::inspect(&input.command, cancelled)?;
         let version = crate::version::reported(
             output
                 .strip_prefix("QwenPaw, version ")
@@ -182,7 +205,9 @@ impl Adapter for QwenPaw {
         Ok(Box::new(Prepared {
             input,
             version,
+            model_stack,
             working,
+            interpreter,
             plugin: None,
         }))
     }
@@ -208,8 +233,17 @@ impl PreparedLaunch for Prepared {
     fn capabilities(&self) -> Capabilities {
         let mut capabilities =
             super::super::adapter::catalog::QWENPAW.capabilities(&self.version, "app");
+        let pinned = !self.input.options.reloadable && self.version == "2.2.2.post1";
+        if !pinned {
+            capabilities.events.remove("compact.before");
+        }
+        if !pinned || !self.model_stack {
+            capabilities.events.remove("model.before_request");
+        }
         if self.input.options.reloadable {
             capabilities.events.remove("input.submit");
+            capabilities.events.remove("turn.stop");
+            capabilities.events.remove("session.start");
         }
         if !self.input.options.reloadable {
             capabilities
@@ -220,13 +254,6 @@ impl PreparedLaunch for Prepared {
     }
 
     fn validate_steps(&self, steps: &[AdmittedStep]) -> Result<()> {
-        if !self.input.options.reloadable
-            && adapter::observation_enabled(&self.input.document, &self.input.target)
-        {
-            return Err(
-                "QwenPaw resident task scopes do not support native evidence capture".into(),
-            );
-        }
         if self.input.options.reloadable {
             crate::reload::validate(
                 &self.input.document,
@@ -238,7 +265,22 @@ impl PreparedLaunch for Prepared {
     }
 
     fn configure(&mut self, context: &LaunchContext<'_>) -> Result<LaunchPlan> {
-        self.configure_in(context, &self.working.clone())
+        if self.input.options.resident_policy_reload {
+            let mut plan = self.configure_in(context, context.files.directory())?;
+            let plugin = self.plugin.as_mut().ok_or("missing staged plugin")?;
+            // The independent binding owns these assets until explicit release.
+            plugin.cleanup_on_drop = false;
+            plan.command.environment.insert(
+                "AW_QWENPAW_PLUGIN".into(),
+                plugin.path.clone().into_os_string(),
+            );
+            Ok(plan)
+        } else {
+            match (self.input.options.reloadable, self.interpreter.clone()) {
+                (false, Some(interpreter)) => self.configure_managed(context, &interpreter),
+                _ => self.configure_in(context, &self.working.clone()),
+            }
+        }
     }
 
     fn attachment(
@@ -302,6 +344,32 @@ impl PreparedLaunch for Prepared {
 }
 
 impl Prepared {
+    fn configure_managed(
+        &mut self,
+        context: &LaunchContext<'_>,
+        interpreter: &str,
+    ) -> Result<LaunchPlan> {
+        let mut plan = self.configure_in(context, context.files.directory())?;
+        let plugin = self.plugin.as_ref().ok_or("missing staged plugin")?;
+        context.files.write(
+            "aw_paths.py",
+            include_bytes!("../../native/qwenpaw/aw_paths.py"),
+        )?;
+        let launcher = context.files.write(
+            "qwenpaw-launch.py",
+            include_bytes!("../../native/qwenpaw/launch.py"),
+        )?;
+        let mut args = vec![
+            launcher.into_os_string(),
+            plan.command.program.into_os_string(),
+            plugin.path.clone().into_os_string(),
+        ];
+        args.extend(plan.command.args);
+        plan.command.program = interpreter.into();
+        plan.command.args = args;
+        Ok(plan)
+    }
+
     fn configure_in(
         &mut self,
         context: &LaunchContext<'_>,
@@ -312,17 +380,18 @@ impl Prepared {
         } else {
             event_routes(&self.input.document, context.steps, true)?
         };
-        let token = fs::read_to_string("/proc/sys/kernel/random/uuid")?
-            .trim()
-            .to_owned();
-        let plugin_id = format!("aw-native-{token}");
-        let ready = context.files.directory().join("qwenpaw-ready.json");
+        let readiness = Readiness::for_hooks(
+            context.files.directory().join("qwenpaw-ready.json"),
+            "qwenpaw",
+            hooks.len(),
+        )?;
+        let plugin_id = format!("aw-native-{}", readiness.token);
         let native = context.files.write(
             "qwenpaw-hooks.json",
             &serde_json::to_vec(&json!({
                 "executable": context.executable, "binding": context.binding_path,
-                "ready_path": ready, "ready_token": token, "hooks": hooks,
-                "plugin_id": plugin_id,
+                "ready_path": readiness.path, "ready_token": readiness.token, "hooks": hooks,
+                "plugin_id": plugin_id, "native_version": self.version,
                 "reloadable":self.input.options.reloadable,
                 "resident": !self.input.options.reloadable,
                 "resident_policy_reload": !self.input.options.reloadable,
@@ -342,13 +411,7 @@ impl Prepared {
             command,
             provider_environment,
             events,
-            readiness: Some(Readiness {
-                path: ready,
-                token,
-                adapter: "qwenpaw".into(),
-                hooks: hooks.len(),
-                timeout: Duration::from_secs(30),
-            }),
+            readiness: Some(readiness),
         })
     }
 }
@@ -387,63 +450,51 @@ fn check_args(args: &[std::ffi::OsString]) -> Result<()> {
     Ok(())
 }
 
+pub(crate) const fn route_options(observe: bool) -> aw_core::routes::RouteOptions<'static> {
+    // After wrappers are outermost, so they also observe an inner before denial.
+    aw_core::routes::RouteOptions {
+        events: &[
+            "tool.after",
+            "tool.before",
+            "session.start",
+            "input.submit",
+            "model.before_request",
+            "turn.stop",
+            "compact.before",
+        ],
+        observe_events: if observe {
+            aw_core::routes::OBSERVED_TOOL_EVENTS
+        } else {
+            &[]
+        },
+        event_filter: aw_core::routes::EventFilter::All,
+        max_budget_ms: aw_core::routes::DEFAULT_MAX_BUDGET_MS,
+        reverse_on_result_replacement: true,
+        include_replace_result: true,
+        include_replace_input: false,
+        include_tool_selectors: true,
+        skill_check: aw_core::routes::SkillCheck::Tool {
+            source_id: "qwenpaw",
+            tool_name: "Skill",
+        },
+    }
+}
+
 pub(crate) fn event_routes(
     document: &Value,
     steps: &[AdmittedStep],
     observe: bool,
 ) -> Result<(BTreeMap<String, HookEvent>, Vec<Value>)> {
-    let mut events = BTreeMap::new();
-    let mut hooks = Vec::new();
-    // After wrappers are outermost, so they also observe an inner before denial.
-    for event in ["tool.after", "tool.before", "input.submit"] {
-        let selected = adapter::native_steps(steps, event, observe && event != "input.submit");
-        if selected.is_empty() {
-            continue;
-        }
-        let budget = document["spec"]["events"][event]
-            .get("budget_ms")
-            .unwrap_or(&document["spec"]["execution"]["default_event_budget_ms"])
-            .as_f64()
-            .map(|value| value as u64)
-            .ok_or("invalid native event budget")?;
-        if !(1..=55000).contains(&budget) {
-            return Err("QwenPaw native event budgets must be 1..55000 ms".into());
-        }
-        let mut registration = selected.clone();
-        if selected.iter().any(|step| step.replaces_result) {
-            // After handlers unwind the native middleware stack inside out.
-            registration.reverse();
-        }
-        for step in registration {
-            let admitted = steps
-                .iter()
-                .find(|candidate| candidate.event == event && candidate.step_id == step.step_id);
-            let all_tools = vec!["*".to_owned()];
-            let mut hook = json!({"event": event, "step": step.step_id,
-                "on_error": step.on_error, "budget_ms": budget, "replace_result": step.replaces_result,
-                "event_tools": admitted.map(|step| &step.event_tools).unwrap_or(&all_tools),
-                "step_tools": admitted.map(|step| &step.step_tools).unwrap_or(&all_tools)});
-            if admitted.is_some_and(|step| super::sdk_tools::checks_skill(step, "qwenpaw")) {
-                hook["skill_check"] = json!(true);
-            }
-            hooks.push(hook);
-        }
-        events.insert(
-            event.into(),
-            HookEvent {
-                budget_ms: budget,
-                replacement_step: selected
-                    .iter()
-                    .find(|step| step.replaces_result)
-                    .map(|step| step.step_id.clone()),
-                steps: selected
-                    .into_iter()
-                    .map(|step| (step.step_id.clone(), step.on_error.clone()))
-                    .collect(),
-            },
-        );
-    }
-    Ok((events, hooks))
+    let prepared =
+        aw_core::routes::compile(document, steps, &route_options(observe)).map_err(|error| {
+            super::sdk_tools::format_route_error(
+                error,
+                "invalid native event budget",
+                "QwenPaw native event budgets must be 1..55000 ms",
+                "QwenPaw native event budgets must be integer milliseconds in 1..55000 ms",
+            )
+        })?;
+    Ok(super::sdk_tools::convert_routes(&prepared))
 }
 
 fn identifier<'a>(value: &'a Value, label: &str) -> Result<&'a str> {
@@ -454,10 +505,21 @@ fn identifier<'a>(value: &'a Value, label: &str) -> Result<&'a str> {
 }
 
 fn normalize(binding: &NativeContext, event: &str, native: &Value) -> Result<Value> {
+    if native["event"] == event
+        && (matches!(event, "turn.stop" | "compact.before")
+            || (event == "session.start" && native["seam"] == "on_reply"))
+    {
+        return super::lifecycle::normalize(binding, "qwenpaw", event, native);
+    }
+    if event == "model.before_request" {
+        return super::agentscope::model_request(binding, "qwenpaw", native);
+    }
     if event == "input.submit" && native["event"] == event {
         return super::submission::normalize(binding, native, "qwenpaw", "input_text");
     }
-    if !matches!(event, "tool.before" | "tool.after") || native["event"] != event {
+    if !matches!(event, "permission.request" | "tool.before" | "tool.after")
+        || native["event"] != event
+    {
         return Err("QwenPaw callback event does not match the binding".into());
     }
     let session = identifier(&native["session_id"], "session_id")?;
@@ -482,104 +544,17 @@ fn normalize(binding: &NativeContext, event: &str, native: &Value) -> Result<Val
     if event == "tool.after" && !native["tool_response"].is_object() {
         return Err("QwenPaw tool.after requires a native tool_response object".into());
     }
-    Ok(json!({
+    let mut normalized = json!({
         "name": event,
         "agent": {"adapter": "qwenpaw", "binding_id": binding.target, "instance_id": binding.instance_id},
         "session_id": session,
         "tool": {"name": tool, "native_name": tool, "call_id": call, "input": input,
             "result": native.get("tool_response").cloned().unwrap_or(Value::Null)},
         "native": native,
-    }))
+    });
+    approvals::snapshot(event, native, &mut normalized)?;
+    Ok(normalized)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use aw_core::admission::StepExecution;
-
-    #[test]
-    fn withholding_is_limited_to_the_ordinary_resident_launch() {
-        for reloadable in [false, true] {
-            let prepared = Prepared {
-                version: "2.2.3".into(),
-                input: LaunchInput {
-                    document: json!({}),
-                    target: "target".into(),
-                    options: adapter::NativeOptions {
-                        reloadable,
-                        ..Default::default()
-                    },
-                    command: aw_exec::CommandSpec {
-                        program: "/not-launched".into(),
-                        args: vec![],
-                        cwd: "/".into(),
-                        environment: BTreeMap::new(),
-                    },
-                },
-                working: "/".into(),
-                plugin: None,
-            };
-            assert_eq!(
-                prepared
-                    .capabilities()
-                    .failure_actions
-                    .contains_key("tool.after"),
-                !reloadable
-            );
-        }
-        for profile in super::super::super::adapter::catalog::PROFILES {
-            assert!(profile
-                .capabilities("fixture", "fixture")
-                .failure_actions
-                .is_empty());
-        }
-    }
-
-    #[test]
-    fn replacement_registers_outermost_so_observers_unwind_first() {
-        let steps: Vec<_> = ["observe", "user", "compress"]
-            .into_iter()
-            .map(|id| AdmittedStep {
-                event: "tool.after".into(),
-                step_id: id.into(),
-                provider: id.into(),
-                event_tools: vec!["*".into()],
-                step_tools: vec!["*".into()],
-                on_error: "report".into(),
-                execution: if id == "user" {
-                    StepExecution::Native
-                } else {
-                    StepExecution::Provider {
-                        operation: "record".into(),
-                        effects: vec![if id == "compress" {
-                            "replace_result"
-                        } else {
-                            "observe"
-                        }
-                        .into()],
-                    }
-                },
-            })
-            .collect();
-        let (events, hooks) = event_routes(
-            &json!({"spec":{"events":{},"execution":{"default_event_budget_ms":5000}}}),
-            &steps,
-            false,
-        )
-        .unwrap();
-        assert_eq!(
-            hooks
-                .iter()
-                .map(|hook| hook["step"].as_str().unwrap())
-                .collect::<Vec<_>>(),
-            ["compress", "user", "observe"]
-        );
-        assert!(hooks
-            .iter()
-            .all(|hook| hook["event_tools"] == json!(["*"]) && hook["step_tools"] == json!(["*"])));
-        assert_eq!(
-            events["tool.after"].replacement_step.as_deref(),
-            Some("compress")
-        );
-    }
-}
+mod tests;

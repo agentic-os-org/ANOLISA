@@ -2,6 +2,8 @@
 
 [中文版](POLICY_FRONTEND_AST_AND_TRANSLATION_zh.md)
 
+The revision 1 and 2 contracts below document the original frontend integration. Request authorization, process deployment and cgroup deployment share `seccore.system` revision 3. Only file deployment accepts `SecCore::Cgroup`. See the [single-revision deployment contract](CEDAR_PRINCIPAL_POLICY_DEPLOYMENT.md#single-revision-contract).
+
 This document describes the existing AgentSecCore V2 policy pipeline and the
 Cedar integration design. Sections 1–4 cover the current implementation;
 sections 5–7 retain the earlier Cedar/Dogwood import assessment. Section 8 records
@@ -10,7 +12,7 @@ The selected design has two frontends and no Cedar/native JSON policy converter.
 
 Cedar admission and PAP/RPC source persistence
 are connected; tests reparse saved source through the existing `pst` interface.
-Cedar deletion/ordinary-write translation and deployment are connected through the existing PEP Adapter;
+Cedar deletion, ordinary-write and file read translation and deployment use the existing PEP Adapter;
 sandbox runtime authorization uses the current PAP-selected policy and schema revision 1. See [the target contract](AGENTSIGHT_CEDAR_TRANSLATION.md).
 
 Original native-policy and import-assessment baseline:
@@ -333,8 +335,8 @@ semantic equivalence is not an acceptance goal here.
 
 This section records the current local design. Earlier discussion is in
 [SecCore Cedar integration: remaining design questions and options](https://alidocs.dingtalk.com/i/nodes/gvNG4YZ7Jnxop15OCoadooMLW2LD0oRE).
-The architecture includes a request-decision path that is not implemented.
-Section 8.6 describes the library today; section 8.9 gives the integration order.
+The OS sandbox request-decision path is connected; broader PIP and dynamic
+constraint mapping remain target designs. Section 8.6 describes the library.
 
 ### 8.1 Component responsibilities and two processing paths
 
@@ -350,9 +352,9 @@ application workflows belong to the integration. See
 |---|---|---|
 | Policy frontends and shared schema | Deserialize native JSON; parse Cedar, validate types and check the common subset; define action/resource/context contracts | `asc-policy-types`, `asc-policy-cedar`; PAP uses Cedar admission |
 | PAP policy management | Store source and revision, associate Scope and retain assignment/Binding snapshots | `asc-pap` and repository manage both source formats; composition remains open |
-| PDP request decisions | Load applicable policies, receive concrete requests, obtain PIP information as needed and authorize | Target design; may share the SecCore daemon with PAP while remaining a separate logical responsibility |
+| PDP request decisions | Load applicable policies, receive concrete requests, obtain PIP information as needed and authorize | `asc-pdp-runtime` and daemon sandbox authorization use PAP-selected policies; HTTP credential injection stays in the Gateway compiler/data plane |
 | Deployment orchestration | Create/update Bindings, select targets and use Reconciler for installation, update, revocation and recovery | Existing Scope/Binding and `asc-pcp`; mapping authorization results to deployment inputs remains open |
-| Backend adaptation | Translator checks capabilities and translates; Deployment Client handles backend protocols and deployment calls | Native DSL and Cedar structured deletion/ordinary-write translation; target capabilities checked by Client |
+| Backend adaptation | Translator checks capabilities and translates; Deployment Client handles backend protocols and deployment calls | Native DSL and Cedar structured deletion, ordinary-write and file read translation; target capabilities checked by Client |
 | PEP and backend PDP | PEP intercepts requests and enforces decisions; some backends also contain a PDP for continuous system-operation checks | Depends on Hook, sandbox, system-call interception or other scenarios; schema support does not establish backend support |
 
 ![AgentSecCore policy management, request decisions and deployment](diagrams/CEDAR_ARCHITECTURE.png)
@@ -405,7 +407,32 @@ the backend contract defines what taking effect guarantees.
 Translator denotes pure conversion; Adapter includes Translator and Deployment
 Client. The translation port remains `TargetBindingAdapter`. See the [target contracts](../../v2/crates/asc-policy-target-contracts/src/lib.rs)
 and [Reconciler](../../v2/crates/asc-pcp/src/reconciler.rs).
-The target interface carries a source snapshot; the PEP Translator calls `pst` for Cedar translation.
+For a mixed Cedar Binding, the daemon validates the source snapshot once and passes
+the file and network projections of the parsed syntax tree (PST) to their translators.
+
+#### 8.2.1 Cedar semantics and backend capabilities
+
+Switching the file backend must preserve the meaning of an admitted policy. Use
+the following boundaries when adding a file condition or a backend.
+
+| Decision | Owner |
+|---|---|
+| Can SecCore accept this source? | The Cedar frontend checks syntax, the referenced schema and the common authoring rules. PAP uses this result when saving the source, independently of the selected file backend. |
+| What does the file rule require? | Shared file translation extracts the operation, path conditions and exclusions from the file-domain PST. It preserves the source matching semantics, including negation and escaping. |
+| Can the selected backend enforce the complete rule? | Its Translator owns that decision and generates the target plan. If a required condition cannot be represented, it rejects the translation before deployment. Keep backend capability switches out of shared expression parsing. |
+| Can this host install the plan now? | The Deployment Client checks host prerequisites and reports the deployment result. For Lua-LSM, a missing target can be deployed, while a conflicting existing memory mapping blocks deployment. |
+
+For example, Cedar `resource.path like "/work/*.txt"` matches both `/work/a.txt`
+and `/work/sub/a.txt`. The Lua-LSM Translator accepts only Cedar policies and
+preserves the predicate for the kernel module.
+The AgentSight Translator currently rejects this general pattern. The mixed
+Binding test uses the same policy with both file backends and also checks the
+Gateway projection. [Backend selection test](../../v2/apps/asc-daemon/src/reconciliation/mixed_tests.rs)
+
+The shared parser extracts the same conjunction of file conditions for either backend.
+For `resource.path like "/work/*" && resource.path like "*.txt"`, the Lua-LSM
+Translator chooses `/work` as its scan directory and passes both predicates to Lua.
+The AgentSight Translator rejects general patterns before producing a plan.
 
 ### 8.3 Representation choice and remaining design questions
 
@@ -418,14 +445,14 @@ existing PEP Adapter handles `PolicyTemplate` and a Cedar PST subset; see
 There is no common native-JSON-to-Cedar or Cedar-to-native-AST conversion layer.
 Sections 5–7 retain the earlier alternative assessment only.
 
-The frontend checks syntax, schema and the common subset. Translator checks whether
-the backend can express conditions, effects and matching behavior within its limits.
-Unsupported semantics must reject the unit as a whole, not disappear during deployment.
+Each Translator must account for every statement in its domain projection.
+If any condition or effect cannot be enforced with its original meaning, planning
+for that Binding fails before any target receives a partial policy.
 
 | Design question | Processing stages | Decisions and remaining boundaries |
 |---|---|---|
 | D1: System protection semantics | Frontend schema, runtime request construction, Translator | File/invocation/coarse-network fields exist; file deletion/ordinary-write translation is connected to the existing PEP Adapter; trusted runtime field sources, request mapping and approved-constraint mapping remain open; Hook contracts are deferred |
-| D2: Multiple PEP selection and cooperation | Target planning, deployment orchestration, PEP enforcement | Match capabilities to Scope and policy needs; alternatives/cooperation, required targets and receipt aggregation remain open |
+| D2: Multiple PEP selection and cooperation | Target planning, deployment orchestration, PEP enforcement | Mixed HTTP/file deployment uses Gateway and the selected file backend, with aggregate readiness. General capability selection, alternatives and sandbox coordination remain open. |
 | D3: Base and runtime composition | PAP policy assembly, PDP loading and decisions | Permission ceiling, composition, conflicts, lifetime and recovery after revocation need separate design; dynamic policies must not implicitly expand permissions |
 | D4: AST and validation placement | Frontend admission, loading, Translator | Native `PolicyTemplate` and Cedar PST; PAP validates and saves source, `pst` reparses saved Cedar source; Cedar file translation is connected to the existing PEP Adapter |
 
@@ -454,6 +481,7 @@ pub struct PreparedPolicy {
     pub policy_name: String,
     pub revision: Revision,
     pub template: PolicySource,
+    pub credential_bindings: Vec<CredentialBinding>,
 }
 ```
 
@@ -520,8 +548,11 @@ explicit parsing and execution support.
 `authoring::source_serde` reads bare `PolicyTemplate` or `language/content` at
 CLI, RPC and snapshot boundaries. Native output retains its historical shape;
 Cedar uses the envelope. Typed decoding rejects duplicate fields and unknown
-languages. All three old snapshot locations remain readable without rewriting;
-SQLite storage version stays at 1. Older binaries cannot read new Cedar records,
+languages. Historical file-policy snapshots at all three locations remain readable
+without rewriting; SQLite storage version stays at 1. HTTP snapshots additionally
+pin server-owned `credentialBindings: [{ruleId,pairId}]`, omitted when empty for file
+policies; authoring requests cannot supply them. Legacy Gateway credential snapshots
+are explicitly rejected without migration (see §8.6.1). Older binaries cannot read new Cedar records,
 so rollback requires a pre-upgrade database backup. SQL `phase` values appear
 in CHECK constraints, so changing them
 requires storage migration; changing Cedar `WriteOperation` is a different contract.
@@ -549,15 +580,16 @@ runtime uses a Cedar PDP, integration code supplies a schema-compatible principa
 
 ### 8.6 Cedar frontend library
 
-[`asc-policy-cedar`](../../v2/crates/asc-policy-cedar/src/lib.rs) exposes two
-source-based interfaces:
+[`asc-policy-cedar`](../../v2/crates/asc-policy-cedar/src/lib.rs) exposes these
+source validation and PST projection interfaces:
 
 | Interface | Intended caller | Success result |
 |---|---|---|
 | `validate(&CedarPolicySource) -> Result<Vec<ValidationWarning>, CedarError>` | Policy creation/update | Non-blocking SDK warnings; no PST is generated |
 | `pst(&CedarPolicySource) -> Result<cedar_policy::pst::PolicySet, CedarError>` | Policy loading for Translator | Official SDK PST after the same admission checks |
+| `project_pst(&PolicySet, PolicyDomain) -> Option<PolicySet>` | Domain planning and translation | File or network SDK PST view; `None` when empty |
 
-Both require original text and an exact schema reference. Both resolve the schema,
+`validate` and `pst` require original text and an exact schema reference. They resolve the schema,
 parse the source, check the common supported subset and run strict SDK validation.
 `pst` validates independently; the caller need not call `validate` first. Its return
 value contains only the PST; callers displaying warnings use `validate`.
@@ -568,21 +600,64 @@ SDK schema-validation errors and rejected `InvalidActionApplication` warnings
 are collected in `CedarError::Validation`. Non-blocking SDK warnings are returned
 on successful `validate`. Error variants identify the failure class;
 SDK diagnostics retain policy IDs and source locations where available. A failed
-call returns no partial PST. Neither interface checks target backend capabilities.
+call returns no partial PST. These interfaces do not check live backend capabilities.
 
-Only `pst` converts a validated policy set to the SDK public syntax tree for a consumer.
+`pst` returns the full SDK public syntax tree. `project_pst` copies a complete
+statement into each view allowed by its resource constraint and action header.
+`PolicyDomain::File` recognizes `file.read`, `file.write` and `file.exec`.
+`PolicyDomain::Network` recognizes `network.use` and `network.send`, regardless of
+credential annotations. An explicit action list needs one matching action for the
+view to retain the whole statement, including its ID, annotations, effect and
+conditions. A statement whose actions all fall outside both sets remains only in
+the full PST. An unconstrained action goes to every view allowed by its resource constraint.
+Projection borrows the validated `cedar_policy::pst::PolicySet` from `pst(source)?`.
+
+AgentSight translates the file PST. For credential registration, PAP uses
+`http::registrations(&source)` to validate the annotations and identify the real
+and fake token files for each rule. Credential annotations require a `network.send`
+permit on `SecCore::HttpEndpoint`. When compiling a Scope or Binding, Gateway calls
+`http::lower(&network_pst, &schema_ref)` on the selected network view. Gateway
+intersects fixed method sets with its supported methods. If a restriction could affect
+a supported request and Gateway cannot enforce it, Gateway rejects the view.
+Source editing and export tools use `http::compile(&source)` to compile the complete
+HTTP rules from credential-annotated statements.
+
+Binding reconciliation builds all routed plans in one `with_plan_builder` call.
+The composition parses and validates each Cedar snapshot once, then shares that
+PST across domain projection, AgentSight's `translate_cedar_pst` and Gateway translation.
+HTTP lowering reads PST statements directly without reconstructing an SDK policy set.
+Source entrypoints in standalone consumers still validate their own inputs;
+`compile_binding(GatewayBindingView)` consumes network PST, schema, source identity
+and persisted credential associations, without receiving authored Policy text.
+Its `GatewayBindingPlan` contains source metadata and the lowered network contribution.
+The Client accepts `agent-sec-gateway-binding/v2`; raw mixed Bindings and the old
+internal v1 payload are rejected. Stored Binding snapshots and cleanup references
+retain their existing shape; prepared request bytes are not persisted.
+
+Gateway uses two lifecycle inputs. Scope execution retains `compile_scope` and
+publishes the aggregate network Plan in the existing proxy format. Binding deployment
+checks the incoming network contribution against that Policy's canonical Scope
+contribution before attaching its process instance. Runtime Scope checks still
+compile canonical stored snapshots independently.
+
+`fixtures/reconciliation/mixed-file-network.json` pins the common mixed source and
+both expected target payloads. Daemon tests check production dispatch, retries and
+cleanup. Gateway Runtime's mixed delivery test uses both production Clients,
+captures the AgentSight request and published Gateway Plan, and confirms both
+deployment records and cleanup. Host and HTTP transport ports are controlled;
+this is not CLI/daemon process E2E or kernel enforcement evidence.
 
 | File | Responsibility |
 |---|---|
 | `schema/seccore.cedarschema` | Revision 1 entity, action and per-action input definitions |
 | `src/schema.rs` | Resolve the exact built-in schema identity and revision |
 | `src/validation.rs` | Shared parsing, schema validation and common-subset checks |
-| `src/lib.rs` | Public `validate` and `pst` functions, PST conversion and typed diagnostics |
+| `src/lib.rs` | Source validation, full PST and target-view interfaces, typed diagnostics |
 
 The revision 1 schema covers file access, executable invocation and whole-network permission.
 It retains `SecCore::File` and `file.read/write/exec`; `file.exec` continues to mean
 an executable invocation, not a Linux filesystem X permission check.
-The integration supplies a `SecCore::Subject` with optional `agent_type`. Scope/Binding selects processes for AgentSight. `SecCore::File.path` is
+Schemas 1 and 2 declare the optional `agentType` attribute. Schema 3 defines `agentType` and `ownerUid` on `SecCore::Subject`. Scope/Binding selects processes for AgentSight. `SecCore::File.path` is
 the concrete file or executable path, not a stored policy pattern. Policies
 express path predicates explicitly. `SecCore::Network::"all"` represents network
 use as a whole; it does not model hosts, IP addresses, ports or protocols.
@@ -642,7 +717,8 @@ requires the corresponding `context.input.arg_count` equality. Native
 `where.file` is expressed with `resource.path`, and `cwd` remains in `context.input`.
 
 The frontend accepts nonempty static policies, including principal conditions, nonempty
-`@id` labels and validated `@advice` on permit. It rejects unknown schema revisions,
+`@id` labels, validated `@advice` on permit and optional static `@message` on forbid.
+Only the Sandbox PDP uses this message to explain a denial. The frontend rejects unknown schema revisions,
 template slots and unsupported annotations. Each target checks its supported subset.
 
 The action-specific `FileReadContext`, `FileWriteContext` and `FileExecContext`
@@ -653,12 +729,16 @@ schema plugin loader are introduced. Hook policy tests use a test-only schema
 extension. The embedded schema rejects those actions.
 
 This is a V2 frontend and policy-management contract. PAP/RPC and source snapshots
-are connected. The existing PEP Adapter translates a Cedar forbid subset for deletion and ordinary
-writes; the Client submits structured protection rules. See [the target contract](AGENTSIGHT_CEDAR_TRANSLATION.md).
+are connected. The existing PEP Adapter translates a Cedar forbid subset for deletion, ordinary
+writes and file read denial. The Client submits structured protection rules. See [the target contract](AGENTSIGHT_CEDAR_TRANSLATION.md).
 Sandbox runtime requests use schema revision 1.
-Validation establishes frontend acceptance only. The SDK stack-overflow limit
-for deeply nested input remains unresolved; use administrator-reviewed policies
-and add protection before admitting untrusted generated input.
+Validation establishes frontend acceptance only. Before SDK parsing, a non-recursive
+scanner bounds source to 256 KiB, nesting and consecutive prefix operators to 64,
+and each statement to 64 `if` tokens and 512 tokens. Strings and comments do not
+contribute to structural counts; flat binary conditions are bounded by tokens,
+not by an operator-count limit.
+Credential lowering separately bounds the resulting AST to 16 levels/4096 nodes;
+these limits do not establish runtime authorization.
 
 Acceptance is exercised by
 [`tests/validation.rs`](../../v2/crates/asc-policy-cedar/tests/validation.rs):
@@ -680,13 +760,136 @@ and rejection. SQLite contracts cover all three snapshots, fixed revisions after
 update/deletion and PST loading after close/reopen. Removing Cedar support
 requires handling existing Cedar snapshots; this change adds no SQL migration.
 
-The sandbox PDP evaluates `Subject.agent_type`, principal constraints, `process.spawn` and
-validated `warn`/`escalate`/`transform` advice on permit. It loads current PAP-selected
-source through `pst`, reconstructs the SDK `PolicySet`,
-and evaluates requests in process. Baseline and optional task policies are read
-together; updates affect later requests while Scope/Binding snapshots retain their
-saved revisions. Configuration selects Policy IDs, not policy snapshot files. See
-[sandbox authorization](LINUX_SANDBOX_PEP_DESIGN_zh.md) for decisions and receipts.
+The Sandbox PDP maps the supplied category to `Subject.agentType`, evaluates principal constraints, `process.spawn` and
+validated `warn`/`escalate`/`transform` advice on permit. It loads the current effective
+policy set derived by PAP through `pst`, combines it into one SDK `PolicySet`, and
+evaluates requests in process. PAP includes the full source of every v3 Policy. For schema 1 and 2 it includes Policies whose statements all have explicit principal headers and rejects mixed bare and constrained headers. Updates,
+deletions and eligibility changes affect later requests while manual Scope/Binding snapshots retain their saved revisions. The daemon always enables authorization without a
+separate configuration file; requested permissions and Cedar determine effective
+permissions. Decisions have a fixed 60-second acceptance window. Remove the old
+`--authorization-config` startup argument and migrate required environment limits
+into Cedar. The old baseline/task snapshot API is removed. When adapting old request
+policies, review their previous intersection semantics: permits in the combined set
+can add grants, and matching forbids override permits across the set. See the
+[sandbox guide](../../../../docs/user-guide/en/agent-sec-core/sandbox.md) for migration, and [sandbox authorization](LINUX_SANDBOX_PEP_DESIGN_zh.md) for decisions
+and receipts.
+
+### 8.6.1 HTTP injection extension
+
+The V2 HTTP frontend preserves `seccore.system@1`, native JSON **file** authoring and the
+existing OS PDP. Revision 2 (`schema/seccore-v2.cedarschema`) adds
+`SecCore::HttpEndpoint {host: String}`, `HttpRequestContext.input` with actual
+`scheme/method/path`, and `SecCore::Action::"network.send"`. Resolve both revisions
+exactly; never silently upgrade saved revision 1 references. HTTP injection lowers
+to Gateway plans, not the OS PDP or a general network allow/deny service.
+
+Revision 2 deployment source may mix credential injection permits with independent
+`file.read`/`file.write` forbids. The full source is validated and persisted once.
+`project_pst` produces file and network PST views; deployment dispatch follows these
+domains. AgentSight translates the file view, and Gateway lowers the network view
+with `http::lower`. An HTTP restriction remains relevant to Gateway admission
+whenever it may affect a supported route, even if it has no credential annotations.
+
+One manual mixed Binding retains its manual Scope’s Policy snapshot and owns both deployments.
+Each PEP prepares its own plan and the reconciler records its cleanup responsibility
+before modifying that target. If file translation fails or the file deployment
+returns `UNKNOWN`, Gateway can still attach the process once its credential checks
+pass. `status.deployments[]` reports each PEP's result. The Binding reaches `READY`
+only when both deployments succeed at the current revision.
+Retries may reapply already successful targets. Delete dispatches each target to
+its own Client and retains unresolved targets. This is not an atomic distributed
+transaction or proof of live enforcement. Supported file-only and credential-only
+sources retain their behavior; Sandbox request authorization is unchanged. Mixed
+Bindings use the existing SQL tables. The policy database upgrade and backup
+requirements are documented in the [Policy CLI guide](../../../../docs/user-guide/en/agent-sec-core/policy-cli.md).
+Before rolling back to a runtime without mixed deployment support, delete
+mixed Scopes and confirm cleanup, remove their mixed Policy records, then restore
+the intended older policies and assignments.
+
+Each injection permit requires these six annotations:
+
+```cedar
+@modify("inject_credential")
+@real_token_file("/secure/github-real")
+@fake_token_file("/secure/github-fake")
+@inject_header("Authorization")
+@inject_format("auto")
+@response_rewrite("true")
+```
+
+`auto` requires one complete fake in the specified header; `basic` matches the
+decoded password and preserves the username; other formats must be whole-value
+templates with exactly one `{fake}`, such as `Bearer {fake}`. Header and format
+have no defaults. `@response_rewrite` requires exactly the annotation string
+`"true"` or `"false"`, lowered to a required JSON boolean in Plan/Decision.
+Reject missing, empty, legacy `buffered/none` and other values, orphan annotations,
+inline Tokens and unknown combinations. Shared frontend support for `@id`, principal
+conditions and valid permit `@advice` remains; Gateway separately rejects principal
+constraints/references, advice, forbid, slots and any unconsumed condition.
+
+This internal target combines ANOLISA `89fe4fec0` with the `46738d58d` Cedar
+injection design and preserves `46e2a8682` streaming behavior. When enabled, only
+injected response headers, identity bodies and trailers are rewritten; identity
+matches span chunks with bounded pending suffixes. Gzip and other encoded bodies
+pass through unchanged and may expose real credentials. When disabled, all response
+fields pass through unchanged; request injection is independent. Fixed chunk and
+HTTP/2 queue limits abort failed or over-budget injected flows, with no unchecked
+fallback, whole-body buffering or new configurable limits. Already-sent bytes
+cannot be recalled. See the [response contract](V2_SECRET_GATEWAY_DESIGN_zh.md#43-响应改写).
+Gateway is not publicly available; this is not a runtime-validation result.
+
+Gateway accepts only bounded conjunctions of exact host, HTTPS scheme, method
+literal equality/fixed-set contains and path literal equality/Cedar like. Exact
+host is mandatory; omitted method allows the six existing methods, and omitted
+path adds no restriction. It never supplies GET or `/` as request defaults.
+Cedar `*` spans `/`; it is not native segmented glob. Actual path ambiguity,
+HTTPS, Host/SNI/authority and retirement checks remain independent of the permit.
+Same effective pair/header/format/response candidates deduplicate; different
+instructions conflict, with no first-rule precedence or recursive rewriting.
+No managed credential means safe unchanged forwarding; an unauthorized managed
+fake is rejected even on an unmatched host/header/format. No fake means no injection.
+
+Validation is pure. Both file annotations must contain normalized absolute paths
+on the daemon host; reject relative paths, `~`, environment expansion, NUL and
+`.`/`..` before I/O. After credential metadata validation and root authorization, management
+safely read root-owned private regular single-link files and register pairs once.
+Store registration is atomic; PAP saves trusted non-secret rule-to-opaque-pair-ID
+associations, and Scope/Binding save those associations with source snapshots.
+Author inputs cannot supply derived associations. Paths are import sources, not
+identity or rotation triggers. Deployment/recovery never reread source files;
+CAS retries and missing receipts require authoritative revision/association checks,
+not deletion of concurrently shared pairs or an assumed successful result.
+
+Scopes may explicitly share a supplied fake. Revoking one leaves other Active
+Scopes usable; the last Active Scope deletion permanently tombstones it, including
+zero-instance Scopes. Recovery first checks all canonical associations, then rebuilds
+cached memberships. Generation and registration share equal-length visible-ASCII
+validation: `mismatch_count * 5 >= length * 4` over the whole string, including
+prefixes and punctuation. Local `key generate-fake` defaults to `--format auto`,
+uses exclusive 0600 output and prints no Token; unknown heuristics fail explicitly.
+
+Native credential execution, KeyAdd, `gateway credentials` and corresponding RPCs
+are removed. Old Gateway policy/Store/plan/snapshot data is explicitly rejected;
+there is no migration, overwrite or inferred conversion. Root pair list/remove uses
+opaque IDs. Scope-free `gateway ca` returns only `{caBundlePath}` for one shared
+public CA after actual Gateway readiness checks; no GitHub environment mapping.
+Pair removal returns `{pairid}`, and listing returns `{pairids: string[]}`.
+The sole `github.cedar` asset covers eight auto/basic REST/Smart HTTP rules;
+source/raw/RPM deliver no `github.json` or `github-policy.json` wrapper. Rewriting
+is enabled for all eight rules, including streaming git-upload-pack responses.
+This source asset is not automatically registered. `PolicyInput::template()` in
+[`policy.rs`](../../v2/apps/asc-cli/src/commands/policy.rs) defaults to raw Cedar
+for Policy create/update (`--language cedar`), regardless of the file extension,
+preserving UTF-8 source text in a Cedar envelope. Optional `--schema-id` and
+`--schema-revision` select its schema; omitted values use
+`embedded_reference()` (`seccore.system`, revision 1). HTTP credential Policy input
+uses `--file github.cedar --schema-revision 2`; revision 2 is not selected implicitly.
+Invalid UTF-8 is rejected, and both raw and JSON file reads remain bounded to 4 MiB.
+`--language json` selects native JSON templates or Cedar envelopes; either schema
+option is rejected, and typed `source_serde::from_slice` decoding retains duplicate-key rejection.
+[`PermissionInput::parse`](../../v2/crates/asc-pep-runtime/src/permissions.rs) remains
+a separate revision 1 OS permission input path. See the
+[Gateway contract](V2_SECRET_GATEWAY_DESIGN_zh.md).
 
 ### 8.7 Schema versioning and policy loading
 
@@ -775,9 +978,9 @@ need semantic and deployment validation for the selected backends.
 
 | Part | Current status | Next step |
 |---|---|---|
-| Types and Cedar frontend | Source union; embedded revision 1; `validate` returns non-blocking warnings, `pst` validates and returns SDK PST | Schema-file metadata and loading; retain common-subset diagnostics |
-| Policy/PAP/RPC/SQLite | `template: PolicySource`; Cedar admission and source persistence; old requests and three snapshot locations remain compatible | Preserve version and snapshot contracts |
-| Policy loading and translation | Saved Cedar source is loaded through `pst`; deletion/ordinary-write translation and Client deployment are connected for the existing PEP Adapter | Validate live backend enforcement within the documented limits; declare support for other targets |
+| Types and Cedar frontend | Source union; exact embedded revisions 1 and 2; `validate` returns non-blocking warnings, `pst` validates and returns SDK PST; revision 2 HTTP injection target uses the two-value response switch | Schema-file metadata and loading; retain common-subset diagnostics; verify the final HTTP implementation separately |
+| Policy/PAP/RPC/SQLite | `template: PolicySource`; Cedar admission and source persistence; historical file requests and three file snapshot locations remain compatible; HTTP snapshots pin pair associations and reject legacy Gateway data without migration | Preserve version and snapshot contracts |
+| Policy loading and translation | Saved Cedar source is loaded through `pst`. The existing PEP Adapter translates and deploys deletion, ordinary-write and file read rules. | Validate live backend enforcement within the documented limits; declare support for other targets |
 | Sandbox runtime authorization | Current PAP reads, OS authorization PDP, five-state decisions, local PEP approval/execution and checked receipts | Confirm Linux and CI results for the final revision; retain separate Binding deployment semantics |
 | Agent Hook/PIP | Not supported by the embedded schema | Define resources, actions, request fields and detection contracts separately, then publish a corresponding schema revision |
 

@@ -84,6 +84,11 @@ mod tests {
             cosh["request"]["capabilities"]["can_handle_ecs_trial_v1"],
             true
         );
+        assert_eq!(
+            cosh["request"]["capabilities"]["can_handle_oauth_first_use_v1"],
+            true
+        );
+        assert!(cosh["request"]["capabilities"]["can_handle_oauth_login_v1"].is_null());
         let foreign: serde_json::Value =
             serde_json::from_str(&super::super::serialize_initialize("init")).unwrap();
         assert!(foreign["request"]["capabilities"].is_null());

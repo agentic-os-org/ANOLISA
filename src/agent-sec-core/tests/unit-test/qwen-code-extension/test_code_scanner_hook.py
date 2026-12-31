@@ -392,3 +392,64 @@ def test_invalid_mode_writes_diagnostic_and_is_equivalent_to_unset(mock_cli) -> 
     assert "banana" in proc.stderr
     assert "rm -rf /secret/path" not in proc.stderr
     assert capture.exists()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"verdict": ["deny"], "findings": [{"rule_id": "r1"}]},
+        {"verdict": {"level": "deny"}, "findings": [{"rule_id": "r1"}]},
+        {"verdict": 1, "findings": [{"rule_id": "r1"}]},
+        {"verdict": "deny", "findings": 123},
+        {"verdict": "deny", "findings": "bad"},
+        {"verdict": "deny", "findings": {"rule_id": "r1"}},
+        {"verdict": "deny", "findings": [123, None, "bad"]},
+        {"verdict": "warn", "findings": [None]},
+    ],
+    ids=[
+        "list-verdict",
+        "dict-verdict",
+        "int-verdict",
+        "int-findings",
+        "str-findings",
+        "dict-findings",
+        "non-dict-findings-deny",
+        "non-dict-findings-warn",
+    ],
+)
+def test_malformed_verdict_or_findings_fails_open(
+    mock_cli, payload: dict[str, object]
+) -> None:
+    env, _capture = mock_cli(
+        output=json.dumps(payload),
+        extra={"CODE_SCANNER_MODE": "block"},
+    )
+
+    proc = _run_hook(_pre_tool_input("rm -rf /secret/path"), env)
+
+    assert _stdout_json(proc) == {}
+    assert proc.stderr == ""
+
+
+def test_non_string_finding_fields_fall_back_cleanly(mock_cli) -> None:
+    env, _capture = mock_cli(
+        output=json.dumps(
+            {
+                "verdict": "deny",
+                "findings": [
+                    {
+                        "rule_id": 42,
+                        "desc_zh": 999,
+                        "desc_en": "Dangerous shell command",
+                    }
+                ],
+            }
+        ),
+        extra={"CODE_SCANNER_MODE": "block"},
+    )
+
+    proc = _run_hook(_pre_tool_input("rm -rf /secret/path"), env)
+
+    output = _stdout_json(proc)
+    reason = output["hookSpecificOutput"]["permissionDecisionReason"]
+    assert "- unknown: Dangerous shell command" in reason

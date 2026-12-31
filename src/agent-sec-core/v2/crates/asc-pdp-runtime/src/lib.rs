@@ -7,68 +7,67 @@ mod decision;
 mod os_permissions;
 mod path_conditions;
 mod request;
+pub mod selection;
 
-use asc_daemon_protocol::authorization::OsPermissionSet;
-use asc_daemon_protocol::authorization::{AuthorizationRequest, Decision};
+use asc_daemon_protocol::authorization::{Decision, OsAuthorizationRequest};
+use asc_policy_cedar::selection::{Selection, ValidatedStatement};
 use asc_policy_types::Validate;
-use asc_policy_types::cedar::CedarPolicySource;
+use asc_policy_types::cedar::AuthorizationPolicySet;
+use asc_policy_types::denial::Denial;
 use cedar_policy::Schema;
-use serde::{Deserialize, Serialize};
 
-use crate::cedar::PolicyLayer;
+use crate::cedar::CompiledPolicySet;
 
-/// Trusted, immutable publication consumed by the runtime, never by a PEP request.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PolicySnapshot {
-    /// Publication identity used in every issued decision.
-    pub version: String,
-    /// Mandatory upper bound on task policies.
-    pub baseline: CedarPolicySource,
-    /// Optional task policy, evaluated separately from the baseline.
-    #[serde(default)]
-    pub task: Option<CedarPolicySource>,
-    /// Deployment-specific upper bound on requested OS permissions.
-    pub environment_permissions: OsPermissionSet,
-    /// Time to accept an issued decision.
-    /// Does not limit approval waiting or execution after the PEP accepts a decision.
-    pub ttl_seconds: u64,
-}
+/// Deadline for accepting a decision; accepted approval and execution may finish later.
+pub const DECISION_TTL_SECONDS: u64 = 60;
 
 /// A version-pinned PDP.
 pub struct PdpRuntime {
-    snapshot: PolicySnapshot,
-    schema: Schema,
-    layers: Vec<PolicyLayer>,
+    version: String,
+    schema: &'static Schema,
+    policy: CompiledPolicySet,
 }
 
 impl PdpRuntime {
-    /// Validates a published snapshot before it can be used for authorization.
+    /// Loads one PAP-derived set with global Cedar forbid precedence.
     ///
     /// # Errors
-    /// Rejects unsupported schemas, invalid policies, unprojectable file conditions,
-    /// and invalid publication or permission metadata.
-    pub fn from_snapshot(snapshot: PolicySnapshot) -> Result<Self, PdpError> {
-        if snapshot.version.is_empty() || snapshot.ttl_seconds == 0 || snapshot.ttl_seconds > 3600 {
+    /// Rejects invalid metadata, ineligible members, incompatible schemas or OS
+    /// projections. The empty set is valid and denies every request.
+    pub fn from_policy_set(snapshot: AuthorizationPolicySet) -> Result<Self, PdpError> {
+        Self::load(snapshot.version, || {
+            CompiledPolicySet::from_members(&snapshot.policies)
+        })
+    }
+
+    /// Loads the pinned Sandbox selection. Whole statements retain their validated
+    /// Cedar representation; fragments retain the ID and schema of their source.
+    ///
+    /// # Errors
+    /// Rejects invalid version metadata, malformed fragments, and unsupported OS projections.
+    pub fn from_selected<'a>(
+        version: String,
+        statements: impl IntoIterator<Item = (ValidatedStatement<'a>, &'a Selection)>,
+    ) -> Result<Self, PdpError> {
+        Self::load(version, || CompiledPolicySet::from_selected(statements))
+    }
+
+    fn load(
+        version: String,
+        compile: impl FnOnce() -> Result<CompiledPolicySet, PdpError>,
+    ) -> Result<Self, PdpError> {
+        if version.is_empty() {
             return Err(PdpError::Configuration(
-                "publication version and a TTL in 1..=3600 seconds are required".into(),
+                "policy set version is required".into(),
             ));
         }
-        snapshot.environment_permissions.validate()?;
-        let schema = asc_policy_cedar::schema::load_schema(&snapshot.baseline.schema)?;
-        let mut layers = vec![PolicyLayer::new(&snapshot.baseline)?];
-        if let Some(task) = &snapshot.task {
-            if task.schema != snapshot.baseline.schema {
-                return Err(PdpError::Configuration(
-                    "task and baseline must use the same schema revision".into(),
-                ));
-            }
-            layers.push(PolicyLayer::new(task)?);
-        }
+        let schema = asc_policy_cedar::schema::shared_schema(
+            &asc_policy_cedar::schema::embedded_reference(),
+        )?;
         Ok(Self {
-            snapshot,
+            version,
             schema,
-            layers,
+            policy: compile()?,
         })
     }
 
@@ -77,15 +76,50 @@ impl PdpRuntime {
     /// # Errors
     /// Rejects malformed requests. Policy
     /// denial, unsupported projections, and missing facts are returned as decisions.
-    pub fn evaluate(&self, request: &AuthorizationRequest, now: u64) -> Result<Decision, PdpError> {
+    pub fn evaluate(
+        &self,
+        request: &OsAuthorizationRequest,
+        now: u64,
+    ) -> Result<Decision, PdpError> {
+        self.evaluate_detailed(request, now)
+            .map(|(decision, _)| decision)
+    }
+
+    /// Keeps denial provenance alongside the wire decision for the daemon's receipt.
+    ///
+    /// # Errors
+    /// Rejects malformed requests and invalid decision deadlines.
+    pub fn evaluate_detailed(
+        &self,
+        request: &OsAuthorizationRequest,
+        now: u64,
+    ) -> Result<(Decision, Option<Denial>), PdpError> {
         request.validate()?;
         self.evaluate_request(request, now)
     }
 
+    /// Selected launch statements for offline comparison, including namespaced rule IDs.
+    /// These do not represent the deployment backend or supersede request evaluation.
+    pub fn selected_policies(&self) -> &cedar_policy::PolicySet {
+        self.policy.selected_policies()
+    }
+
     /// Immutable publication identity used by this runtime.
     pub fn policy_version(&self) -> &str {
-        &self.snapshot.version
+        &self.version
     }
+}
+
+/// Checks launch coverage for a task draft authored against the embedded schema.
+/// A runtime file operation in such a draft cannot be guaranteed at sandbox launch.
+///
+/// # Errors
+/// Returns the same unsupported predicate or resource error as snapshot admission.
+pub fn validate_os_policy_regions(policies: &cedar_policy::PolicySet) -> Result<(), PdpError> {
+    let mut paths = std::collections::BTreeSet::new();
+    policies
+        .policies()
+        .try_for_each(|policy| path_conditions::collect_boundaries(policy, false, &mut paths))
 }
 
 /// Failures admitting a snapshot or preparing an authorization result.
@@ -106,7 +140,7 @@ pub enum PdpError {
     /// Cedar request construction or evaluation failed closed.
     #[error("Cedar evaluation failed: {0}")]
     Evaluation(String),
-    /// A required grant was absent or explicitly forbidden.
-    #[error("authorization denied: {0}")]
-    Denied(String),
+    /// A classified refusal and its display-safe explanation.
+    #[error("authorization denied: {1}")]
+    Denied(Denial, String),
 }

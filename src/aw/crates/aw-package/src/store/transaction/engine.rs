@@ -18,14 +18,12 @@ pub(super) fn apply(
     cancel: &AtomicBool,
 ) -> MutationResult {
     let mut report = MutationReport::default();
-    journal::check_cancel(cancel).map_err(|error| MutationFailure {
-        error,
-        report: MutationReport::default(),
-    })?;
-    let mut prepared = prepare::begin(paths, changes).map_err(|error| MutationFailure {
-        error,
-        report: MutationReport::default(),
-    })?;
+    let mut prepared = journal::check_cancel(cancel)
+        .and_then(|()| prepare::begin(paths, changes))
+        .map_err(|error| MutationFailure {
+            error,
+            report: MutationReport::default(),
+        })?;
     let result = execute(
         paths,
         changes,
@@ -36,12 +34,11 @@ pub(super) fn apply(
     let latest = match journal::read(paths, &prepared.journal.directory()) {
         Ok(latest) => latest,
         Err(error) => {
-            report.recovery = RecoveryState::Incomplete;
-            retained(&mut report, &prepared.journal.directory());
-            return Err(MutationFailure {
-                error: result.err().unwrap_or(error),
+            return Err(incomplete(
                 report,
-            });
+                &prepared.journal,
+                result.err().unwrap_or(error),
+            ));
         }
     };
     let decision = if result.is_err() {
@@ -52,21 +49,14 @@ pub(super) fn apply(
     let committed = match decision {
         Ok(committed) => committed,
         Err(error) => {
-            report.recovery = RecoveryState::Incomplete;
-            retained(&mut report, &latest.directory());
-            return Err(MutationFailure {
-                error: result.err().unwrap_or(error),
-                report,
-            });
+            return Err(incomplete(report, &latest, result.err().unwrap_or(error)));
         }
     };
     let result = match result {
         Err(error) if committed => {
             // Failed commit fsync leaves only visibility evidence. Keep both sides
             // until explicit recovery confirms durability or observes the old database.
-            report.recovery = RecoveryState::Incomplete;
-            retained(&mut report, &latest.directory());
-            return Err(MutationFailure { error, report });
+            return Err(incomplete(report, &latest, error));
         }
         result => result,
     };
@@ -87,18 +77,19 @@ pub(super) fn apply(
             }
         }
         Err(error) => {
-            report.recovery = RecoveryState::Incomplete;
-            retained(&mut report, &latest.directory());
-            return Err(MutationFailure {
-                error: result.err().unwrap_or(error),
-                report,
-            });
+            return Err(incomplete(report, &latest, result.err().unwrap_or(error)));
         }
     }
     match result {
         Ok(()) => Ok(report),
         Err(error) => Err(MutationFailure { error, report }),
     }
+}
+
+fn incomplete(mut report: MutationReport, entry: &Journal, error: Error) -> MutationFailure {
+    report.recovery = RecoveryState::Incomplete;
+    retained(&mut report, &entry.directory());
+    MutationFailure { error, report }
 }
 
 fn retained(report: &mut MutationReport, path: &Path) {

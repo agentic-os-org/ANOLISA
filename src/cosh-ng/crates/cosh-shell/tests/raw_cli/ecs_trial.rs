@@ -293,6 +293,41 @@ fn activation_card_and_qr_stay_aligned_in_a_real_raw_pty() {
     session.finish();
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn activation_link_and_cancel_are_reachable_in_a_small_terminal() {
+    use super::support::terminal_screen::TerminalSession;
+
+    let mut session = TerminalSession::spawn_for_shell_with_startup_env(
+        "bash",
+        "enhanced",
+        40,
+        &[
+            ("bin/trial-core", CORE),
+            (
+                ".copilot-shell/config.toml",
+                "[shell]\nadapter_default = 'cosh-core'\n",
+            ),
+        ],
+        &[
+            ("COSH_CORE_PATH", "$HOME/bin/trial-core"),
+            ("TRIAL_LOG", "$HOME/trial.log"),
+            ("COSH_SHELL_LANG", "en-US"),
+        ],
+    );
+    session.resize_to(16, 40);
+    session.send(b"?? explain load\n");
+    session.wait_screen("small terminal activation link and controls", |screen| {
+        let contents = screen.contents();
+        contents.contains("console.aliyun.com/alinux/") && contents.contains("Esc cancel")
+    });
+    session.send(b"\x03");
+    session.wait_screen("small terminal cancel restores prompt", |screen| {
+        screen.contents().trim_end().ends_with("screen$")
+    });
+    session.finish();
+}
+
 #[test]
 fn activation_continues_without_enter_and_without_a_second_user_submission() {
     let (output, requests) = run_trial(
@@ -472,6 +507,14 @@ fn kongche_terminal_failure_is_shown_once_with_the_specific_reason() {
             "EcsIdentityUnavailable",
             "Unable to access the ECS identity.",
         ),
+        (
+            "Sysom.Identity.InternalError",
+            "ECS identity service is temporarily unavailable.",
+        ),
+        (
+            "Sysom.Identity.InvalidResponse",
+            "ECS identity service returned an invalid response.",
+        ),
     ] {
         for disconnect in ["0", "1"] {
             let (output, requests) = run_trial(
@@ -512,19 +555,20 @@ fn kongche_cancel_and_suppression_have_one_terminal_notice() {
                 if choice == 1 { b"\n" } else { b"2\n" },
             ));
         }
-        let final_notice = if choice == 2 {
-            "Automatic OS Console access disabled."
-        } else {
-            "Cancelled. Your question is retained"
+        let final_notice = match choice {
+            0 => "Cancelled. Your question is retained",
+            1 => "Automatic access is disabled for this session.",
+            _ => "Automatic OS Console access disabled.",
         };
         steps.push((final_notice, b"printf 'KONGCHE_%s\n' CANCEL_DONE\n"));
         steps.push(("KONGCHE_CANCEL_DONE", b""));
         let (output, requests) = run_trial(&[], &steps);
         assert_eq!(
             output.matches("Cancelled.").count(),
-            usize::from(choice != 2),
+            usize::from(choice == 0),
             "{output}"
         );
+        assert_eq!(output.matches(final_notice).count(), 1, "{output}");
         assert_eq!(
             requests
                 .iter()
@@ -534,4 +578,43 @@ fn kongche_cancel_and_suppression_have_one_terminal_notice() {
             "{requests:?}"
         );
     }
+}
+
+#[test]
+fn explicit_ask_reaches_core_trial_without_proactive_auth_registry_probe() {
+    let home = tempfile::tempdir().unwrap();
+    let core = home.path().join("trial-core");
+    let log = home.path().join("trial.log");
+    write_executable(&core, CORE);
+    fs::write(home.path().join(".bashrc"), "COSH_RC_PROBE=loaded\n").unwrap();
+    let output = super::passthrough::interactive_pty_probe_with_env(
+        env!("CARGO_BIN_EXE_cosh-shell"),
+        &["raw", "cosh-core", "--ask", "Check current memory pressure"],
+        home.path(),
+        "trial answer automatically resumed",
+        "__DONE__<loaded>",
+        &[
+            ("COSH_CORE_PATH", core.to_str().unwrap()),
+            ("TRIAL_LOG", log.to_str().unwrap()),
+            ("TRIAL_AUTO_READY", "1"),
+            ("COSH_SHELL_STARTUP_BANNER", "1"),
+        ],
+    );
+    let requests: Vec<serde_json::Value> = fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let users: Vec<_> = requests
+        .iter()
+        .filter(|request| request["type"] == "user")
+        .collect();
+    assert_eq!(users.len(), 1, "{requests:?}\n{output}");
+    assert_eq!(users[0]["ecs_trial_context"]["intent"], "user_initiated");
+    assert_eq!(users[0]["ecs_trial_context"]["schema_version"], 1);
+    assert!(
+        !requests.iter().any(|request| request["action"] == "state"),
+        "{requests:?}"
+    );
+    assert!(!output.contains("No provider"), "{output}");
 }

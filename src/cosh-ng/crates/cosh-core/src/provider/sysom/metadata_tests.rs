@@ -2,7 +2,6 @@
 
 use super::ecs_metadata::TEST_ENDPOINT;
 use super::*;
-use std::path::PathBuf;
 use std::sync::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -12,10 +11,6 @@ const ROLE_PATH: &str = "/latest/meta-data/ram/security-credentials/AliyunECSIns
 const INSTANCE_PATH: &str = "/latest/meta-data/instance-id";
 const ZONE_PATH: &str = "/latest/meta-data/zone-id";
 const IMDS_TOKEN: &str = "synthetic-imds-secret";
-
-tokio::task_local! {
-    pub(super) static TEST_CACHE_PATH: PathBuf;
-}
 
 struct Reply {
     path: &'static str,
@@ -194,6 +189,27 @@ async fn ecs_metadata_prepare_probe_and_sts_share_transport() {
         })
         .await;
     fixture.finish(7).await;
+}
+
+#[tokio::test]
+async fn ecs_metadata_numeric_zone_derives_region_console_url() {
+    let fixture = Fixture::start(vec![
+        Reply::token(),
+        Reply::new(INSTANCE_PATH, 200, "i-test123\n"),
+        Reply::new(ZONE_PATH, 200, "ap-southeast-1a\n"),
+    ])
+    .await;
+    TEST_ENDPOINT
+        .scope(fixture.base_url.clone(), async {
+            let prepared = detect_ecs_auth_challenge().await.unwrap().unwrap();
+            assert_eq!(prepared.instance_id, "i-test123");
+            assert_eq!(
+                prepared.console_url,
+                "https://alinux.console.aliyun.com/ap-southeast-1/guide/cosh?instance=i-test123"
+            );
+        })
+        .await;
+    fixture.finish(3).await;
 }
 
 #[tokio::test]

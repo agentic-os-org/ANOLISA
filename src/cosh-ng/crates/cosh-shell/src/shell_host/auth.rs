@@ -35,6 +35,6 @@ pub(super) fn marker_script_with_token(
     )
 }
 
-fn shell_single_quote_value(value: &str) -> String {
+pub(super) fn shell_single_quote_value(value: &str) -> String {
     value.replace('\'', "'\\''")
 }

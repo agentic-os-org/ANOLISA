@@ -47,7 +47,11 @@ pub fn states_dir() -> Option<PathBuf> {
 }
 
 /// Load the disabled set from a state file.
-/// Returns an empty set if the file does not exist or cannot be parsed.
+///
+/// A missing file yields an empty set, but a corrupt or unreadable file is
+/// also reported as empty. Callers that must not silently drop persisted
+/// disable intent (hooks, skills, MCP enable/disable) use
+/// [`load_disabled_checked`] instead so state corruption surfaces as an error.
 pub fn load_disabled(filename: &str) -> HashSet<String> {
     let Some(dir) = states_dir() else {
         return HashSet::new();
@@ -60,6 +64,75 @@ pub fn load_disabled(filename: &str) -> HashSet<String> {
         }
         Err(_) => HashSet::new(),
     }
+}
+
+/// Why a disabled-set state file could not be loaded.
+#[derive(Debug)]
+pub(crate) enum DisabledStateError {
+    /// The file was read but is not valid state JSON.
+    Corrupt {
+        filename: String,
+        error: serde_json::Error,
+    },
+    /// The file could not be read at all: wrong file type, permissions, or
+    /// size limit. Its contents are unknown, so it must not be described as
+    /// corrupt or recommended for removal.
+    Unreadable {
+        filename: String,
+        error: std::io::Error,
+    },
+}
+
+impl DisabledStateError {
+    /// One-line cause for user-facing diagnostics, naming the failure class.
+    pub(crate) fn summary(&self) -> String {
+        match self {
+            Self::Corrupt { filename, error } => {
+                format!("state file {filename} is corrupt: {error}")
+            }
+            Self::Unreadable { filename, error } => {
+                format!("state file {filename} cannot be read: {error}")
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for DisabledStateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (filename, error) = match self {
+            Self::Corrupt { filename, error } => (filename, error.to_string()),
+            Self::Unreadable { filename, error } => (filename, error.to_string()),
+        };
+        write!(f, "cannot read component state {filename}: {error}")
+    }
+}
+
+impl From<DisabledStateError> for String {
+    fn from(error: DisabledStateError) -> Self {
+        error.to_string()
+    }
+}
+
+pub(crate) fn load_disabled_checked(filename: &str) -> Result<HashSet<String>, DisabledStateError> {
+    const MAX_STATE_BYTES: u64 = 1024 * 1024;
+    let unreadable = |error: std::io::Error| DisabledStateError::Unreadable {
+        filename: filename.to_string(),
+        error,
+    };
+    let Some(dir) = states_dir() else {
+        return Ok(HashSet::new());
+    };
+    let path = dir.join(filename);
+    let Some(file) = crate::paths::open_optional_regular_file(&path).map_err(unreadable)? else {
+        return Ok(HashSet::new());
+    };
+    let bytes = crate::paths::read_bounded_file(file, MAX_STATE_BYTES).map_err(unreadable)?;
+    let state: ComponentState =
+        serde_json::from_slice(&bytes).map_err(|error| DisabledStateError::Corrupt {
+            filename: filename.to_string(),
+            error,
+        })?;
+    Ok(state.disabled.into_iter().collect())
 }
 
 /// Atomically save the disabled set to a state file.
@@ -88,22 +161,30 @@ pub fn save_disabled(filename: &str, disabled: &HashSet<String>) -> Result<(), S
 }
 
 /// Add a name to the disabled set of a state file.
+///
+/// Fails without writing when the existing state file is corrupt, so an
+/// unreadable file is never overwritten with a state that silently drops the
+/// previously persisted disabled names.
 pub fn add_disabled(filename: &str, name: &str) -> Result<(), String> {
-    let mut disabled = load_disabled(filename);
+    let mut disabled = load_disabled_checked(filename)?;
     disabled.insert(name.to_string());
     save_disabled(filename, &disabled)
 }
 
 /// Remove a name from the disabled set of a state file.
+///
+/// Fails without writing when the existing state file is corrupt.
 pub fn remove_disabled(filename: &str, name: &str) -> Result<(), String> {
-    let mut disabled = load_disabled(filename);
+    let mut disabled = load_disabled_checked(filename)?;
     disabled.remove(name);
     save_disabled(filename, &disabled)
 }
 
 /// Remove a set of names from the disabled set of a state file.
+///
+/// Fails without writing when the existing state file is corrupt.
 pub fn remove_disabled_set(filename: &str, names: &HashSet<String>) -> Result<(), String> {
-    let mut disabled = load_disabled(filename);
+    let mut disabled = load_disabled_checked(filename)?;
     for name in names {
         disabled.remove(name);
     }
@@ -185,5 +266,61 @@ mod tests {
 
         let loaded = load_disabled("test.json");
         assert_eq!(loaded.len(), 1);
+    }
+
+    #[test]
+    fn corrupt_state_file_fails_checked_load_and_is_never_overwritten() {
+        let _lock = TEST_STATE_LOCK.lock().unwrap();
+        let _tmp = isolated_states_dir();
+        add_disabled("test.json", "guard-x").unwrap();
+        let corrupt = "{broken";
+        let path = states_dir().unwrap().join("test.json");
+        std::fs::write(&path, corrupt).unwrap();
+
+        let error = load_disabled_checked("test.json").unwrap_err();
+        assert!(
+            matches!(error, DisabledStateError::Corrupt { .. }),
+            "parse failure must be classified corrupt: {error}"
+        );
+        assert!(error.to_string().contains("test.json"), "{error}");
+        assert!(
+            error.summary().contains("is corrupt"),
+            "{}",
+            error.summary()
+        );
+
+        // Lossy load still yields an empty set for legacy readers.
+        assert!(load_disabled("test.json").is_empty());
+
+        let to_remove: HashSet<String> = ["guard-x".to_string()].into_iter().collect();
+        for result in [
+            add_disabled("test.json", "other"),
+            remove_disabled("test.json", "guard-x"),
+            remove_disabled_set("test.json", &to_remove),
+        ] {
+            assert!(result.is_err());
+        }
+        // A corrupt file must never be silently replaced with an empty state.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), corrupt);
+    }
+
+    #[test]
+    fn unreadable_state_file_is_not_reported_as_corrupt() {
+        let _lock = TEST_STATE_LOCK.lock().unwrap();
+        let _tmp = isolated_states_dir();
+        // A directory in place of the state file fails before any parsing.
+        let path = states_dir().unwrap().join("test.json");
+        std::fs::create_dir_all(&path).unwrap();
+
+        let error = load_disabled_checked("test.json").unwrap_err();
+        assert!(
+            matches!(error, DisabledStateError::Unreadable { .. }),
+            "non-parse failure must not be classified corrupt: {error}"
+        );
+        let summary = error.summary();
+        assert!(summary.contains("cannot be read"), "{summary}");
+        assert!(!summary.contains("corrupt"), "{summary}");
+        assert!(add_disabled("test.json", "x").is_err());
+        assert!(path.is_dir(), "an unreadable path must be left untouched");
     }
 }

@@ -55,14 +55,21 @@ class CodeScanCapability(AgentSecCoreCapability):
             return None
 
         # 1. Only intercept known tools
-        tool_info = _TOOL_LANGUAGE_MAP.get(tool_name)
+        tool_info = (
+            _TOOL_LANGUAGE_MAP.get(tool_name) if isinstance(tool_name, str) else None
+        )
         if tool_info is None:
             return None
 
         args_key, language = tool_info
 
         # 2. Extract code content
-        code = (args or {}).get(args_key, "").strip()
+        if not isinstance(args, dict):
+            return None
+        raw_code = args.get(args_key)
+        if not isinstance(raw_code, str):
+            return None
+        code = raw_code.strip()
         if not code:
             return None
 
@@ -88,8 +95,19 @@ class CodeScanCapability(AgentSecCoreCapability):
             )
             return None
 
+        if not isinstance(scan, dict):
+            logger.warning(
+                f"[agent-sec-core] {self.id} agent-sec-cli returned non-object JSON, fail-open tool={tool_name} code={code[:120]}"
+            )
+            return None
+
         # Self-protect: force block if the command would disable this plugin
-        findings = scan.get("findings", [])
+        raw_findings = scan.get("findings")
+        findings = (
+            [f for f in raw_findings if isinstance(f, dict)]
+            if isinstance(raw_findings, list)
+            else []
+        )
         self_protect = next(
             (f for f in findings if f.get("rule_id") == "shell-self-protect-hermes"),
             None,
@@ -148,12 +166,17 @@ class CodeScanCapability(AgentSecCoreCapability):
 
     def _format_message(self, scan: dict) -> str:
         """Format scan-code result into a human-readable block message."""
-        summary = scan.get("summary", "")
-        findings = scan.get("findings", [])
+        summary = scan.get("summary")
+        raw_findings = scan.get("findings")
+        findings = (
+            [f for f in raw_findings if isinstance(f, dict)]
+            if isinstance(raw_findings, list)
+            else []
+        )
         lines = [
             (
                 f"[agent-sec-core] {summary}"
-                if summary
+                if isinstance(summary, str) and summary
                 else "[agent-sec-core] Code scan blocked"
             )
         ]

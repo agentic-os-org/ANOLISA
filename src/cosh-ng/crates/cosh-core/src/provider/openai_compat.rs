@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -17,12 +18,55 @@ pub struct OpenAICompatProvider {
     cancelled: Arc<AtomicBool>,
     profile: Box<dyn ProviderProfile>,
     explicit_cache: bool,
+    #[cfg(test)]
+    test_timeouts: Option<(Duration, Duration)>,
+    /// HTTP client built once per provider and reused across `generate` calls.
+    ///
+    /// Caches the build result because the builder is fallible while the
+    /// public constructors are not: a build failure surfaces from `generate`
+    /// instead of poisoning construction, and pooling survives across turns.
+    client: OnceLock<Result<reqwest::Client, String>>,
 }
 
 /// Request fields `build_request_body` constructs below. `extra_params` may
 /// extend a request but must not replace these. Module scope so the drift test
 /// can name the list instead of restating it.
 const OWNED_REQUEST_FIELDS: [&str; 5] = ["model", "messages", "stream", "stream_options", "tools"];
+
+/// Connect deadline for OpenAI-compatible endpoints.
+///
+/// Bounds connection setup so an unreachable endpoint surfaces as a prompt
+/// error instead of stalling on the protocol stack's own timeout.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Inactivity deadline for the streaming response.
+///
+/// A *total* request timeout is the wrong instrument: the response is a
+/// Server-Sent Events stream whose length belongs to the model, so a deadline
+/// would truncate healthy long completions. A read timeout applies per read
+/// and resets after each successful one, so it bounds a server that accepts
+/// the connection and then goes silent while leaving a steadily streaming
+/// response untouched.
+///
+/// Deliberately generous: the largest legitimate gap is time-to-first-token
+/// while the model is queued; the goal is to turn an unbounded hang into a
+/// bounded failure rather than to police latency.
+const READ_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Build the shared HTTP client with both deadlines bound.
+///
+/// Both bounds are parameters so a test can assert the stalled-connection
+/// behaviour without waiting the production read timeout.
+fn build_client(
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .connect_timeout(connect_timeout)
+        .read_timeout(read_timeout)
+        .build()
+        .map_err(|err| format!("failed to build HTTP client: {err}"))
+}
 
 impl OpenAICompatProvider {
     pub fn new(
@@ -37,6 +81,9 @@ impl OpenAICompatProvider {
             cancelled: Arc::new(AtomicBool::new(false)),
             profile,
             explicit_cache,
+            #[cfg(test)]
+            test_timeouts: None,
+            client: OnceLock::new(),
         }
     }
 
@@ -45,6 +92,40 @@ impl OpenAICompatProvider {
         // false from supports_cache_control(); the config flag is meaningless
         // for generic endpoints but kept for API symmetry.
         Self::new(base_url, api_key, Box::new(profile::GenericProfile), false)
+    }
+
+    #[cfg(test)]
+    fn with_timeouts(
+        base_url: &str,
+        api_key: &str,
+        profile: Box<dyn ProviderProfile>,
+        connect_timeout: Duration,
+        read_timeout: Duration,
+    ) -> Self {
+        let mut provider = Self::new(base_url, api_key, profile, false);
+        provider
+            .client
+            .set(build_client(connect_timeout, read_timeout))
+            .expect("fresh provider has no client yet");
+        provider.test_timeouts = Some((connect_timeout, read_timeout));
+        provider
+    }
+
+    fn timeout_bounds(&self) -> (Duration, Duration) {
+        #[cfg(test)]
+        if let Some(bounds) = self.test_timeouts {
+            return bounds;
+        }
+        (CONNECT_TIMEOUT, READ_TIMEOUT)
+    }
+
+    /// The provider's shared HTTP client, built on first use.
+    fn http_client(&self) -> Result<&reqwest::Client, String> {
+        let (connect_timeout, read_timeout) = self.timeout_bounds();
+        self.client
+            .get_or_init(|| build_client(connect_timeout, read_timeout))
+            .as_ref()
+            .map_err(|err| err.clone())
     }
 
     fn cache_control_enabled(&self) -> bool {
@@ -118,6 +199,10 @@ impl OpenAICompatProvider {
             "stream": true,
         });
 
+        if !self.profile.replays_reasoning() {
+            super::strip_reasoning(&mut body);
+        }
+
         if let Some(temp) = config.temperature {
             body["temperature"] = serde_json::json!(temp);
         }
@@ -177,6 +262,10 @@ impl OpenAICompatProvider {
 
 #[async_trait]
 impl ContentGenerator for OpenAICompatProvider {
+    fn replays_reasoning(&self) -> bool {
+        self.profile.replays_reasoning()
+    }
+
     async fn generate(
         &self,
         messages: &[Message],
@@ -187,7 +276,8 @@ impl ContentGenerator for OpenAICompatProvider {
         let body = self.build_request_body(messages, tools, config)?;
         let url = format!("{}/chat/completions", self.base_url);
 
-        let client = reqwest::Client::new();
+        let read_timeout = self.timeout_bounds().1;
+        let client = self.http_client()?;
         let auth_value = self.profile.auth_header_value(&self.api_key);
         let mut request = client
             .post(&url)
@@ -207,11 +297,13 @@ impl ContentGenerator for OpenAICompatProvider {
             super::observe::tap_request("POST", &url, &serialised);
         }
 
-        let response = request
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| format!("HTTP request failed: {e}"))?;
+        let response = request.json(&body).send().await.map_err(|e| {
+            if e.is_timeout() {
+                format!("HTTP request timed out: {e}")
+            } else {
+                format!("HTTP request failed: {e}")
+            }
+        })?;
 
         // Announce the response before the status check: an error response
         // (401/429/5xx) must still be reported, otherwise the observer is left
@@ -382,7 +474,8 @@ impl ContentGenerator for OpenAICompatProvider {
                                     ),
                                 ));
                             }
-                            SseDispatch::Malformed(message) => {
+                            SseDispatch::Malformed(message)
+                            | SseDispatch::ProviderError(message) => {
                                 return Some((
                                     GenerateEvent::Error(message),
                                     (
@@ -462,8 +555,21 @@ impl ContentGenerator for OpenAICompatProvider {
                             }
                         }
                         Some(Err(e)) => {
+                            let message = if e.is_timeout() {
+                                let budget = if read_timeout.as_secs() > 0 {
+                                    format!("{} seconds", read_timeout.as_secs())
+                                } else {
+                                    format!("{} milliseconds", read_timeout.as_millis())
+                                };
+                                format!(
+                                    "provider stream stalled: no data received for {budget} \
+                                     (read inactivity timeout)"
+                                )
+                            } else {
+                                format!("stream error: {e}")
+                            };
                             return Some((
-                                GenerateEvent::Error(format!("stream error: {e}")),
+                                GenerateEvent::Error(message),
                                 (
                                     stream,
                                     buf,
@@ -510,7 +616,8 @@ impl ContentGenerator for OpenAICompatProvider {
                                         SseDispatch::Done => {
                                             terminal = Some(GenerateEvent::MessageEnd);
                                         }
-                                        SseDispatch::Malformed(message) => {
+                                        SseDispatch::Malformed(message)
+                                        | SseDispatch::ProviderError(message) => {
                                             terminal = Some(GenerateEvent::Error(message));
                                         }
                                         SseDispatch::Events(events) => queued = events,
@@ -801,6 +908,27 @@ enum SseDispatch {
     /// Non-empty data that is not valid JSON. Skipping it would drop part of
     /// the model output while the rest still parses, so it is a stream error.
     Malformed(String),
+    /// The provider reported a failure inside the already accepted stream.
+    ProviderError(String),
+}
+
+/// Message of a failure reported inside the stream.
+///
+/// OpenAI-compatible servers cannot change the status after a 200 response, so
+/// they send a chunk with a top-level `error` and often still finish with
+/// `[DONE]`. Some servers put an empty `error` on healthy chunks.
+fn in_band_error(chunk: &Value) -> Option<String> {
+    match chunk.get("error")? {
+        Value::String(message) if !message.is_empty() => Some(message.clone()),
+        Value::Object(error) if !error.is_empty() => Some(
+            error
+                .get("message")
+                .and_then(Value::as_str)
+                .filter(|message| !message.is_empty())
+                .map_or_else(|| Value::Object(error.clone()).to_string(), str::to_string),
+        ),
+        _ => None,
+    }
 }
 
 fn dispatch_sse_data(
@@ -813,10 +941,15 @@ fn dispatch_sse_data(
         return SseDispatch::Done;
     }
     match serde_json::from_str::<Value>(data) {
-        Ok(chunk) => SseDispatch::Events(
-            parse_sse_chunk_with_state(&chunk, thinking_field, defer_message_end, stream_state)
-                .unwrap_or_default(),
-        ),
+        Ok(chunk) => match in_band_error(&chunk) {
+            Some(message) => {
+                SseDispatch::ProviderError(format!("provider stream error: {message}"))
+            }
+            None => SseDispatch::Events(
+                parse_sse_chunk_with_state(&chunk, thinking_field, defer_message_end, stream_state)
+                    .unwrap_or_default(),
+            ),
+        },
         Err(error) => SseDispatch::Malformed(format!("malformed SSE data: {error}")),
     }
 }
@@ -883,17 +1016,27 @@ fn parse_sse_chunk_with_state(
                 }
             }
 
-            if let Some(tool_calls) = delta.get("tool_calls").and_then(|t| t.as_array()) {
+            if let Some(tool_calls) = delta
+                .get("tool_calls")
+                .and_then(|t| t.as_array())
+                .filter(|calls| !calls.is_empty())
+            {
                 let final_tool_calls = choice
                     .get("message")
                     .and_then(|message| message.get("tool_calls"))
                     .and_then(|calls| calls.as_array());
-                for tc in tool_calls {
-                    let index = tc.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as u32;
+                for (position, tc) in tool_calls.iter().enumerate() {
+                    let index = tc
+                        .get("index")
+                        .and_then(|i| i.as_u64())
+                        .unwrap_or(position as u64) as u32;
                     let final_call = final_tool_calls.and_then(|calls| {
-                        calls.iter().find(|call| {
-                            call.get("index").and_then(|i| i.as_u64()).unwrap_or(0)
-                                == u64::from(index)
+                        calls.iter().enumerate().find_map(|(call_pos, call)| {
+                            let call_index = call
+                                .get("index")
+                                .and_then(|i| i.as_u64())
+                                .unwrap_or(call_pos as u64);
+                            (call_index == u64::from(index)).then_some(call)
                         })
                     });
 
@@ -957,8 +1100,11 @@ fn parse_sse_chunk_with_state(
                 .and_then(|message| message.get("tool_calls"))
                 .and_then(|calls| calls.as_array())
             {
-                for tc in tool_calls {
-                    let index = tc.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as u32;
+                for (position, tc) in tool_calls.iter().enumerate() {
+                    let index = tc
+                        .get("index")
+                        .and_then(|i| i.as_u64())
+                        .unwrap_or(position as u64) as u32;
                     let Some(function) = tc.get("function") else {
                         continue;
                     };
@@ -1044,6 +1190,7 @@ fn parse_sse_chunk_with_state(
 }
 
 #[cfg(test)]
+library_tests! {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
@@ -1319,6 +1466,134 @@ mod tests {
             GenerateEvent::ToolCallDelta { arguments_delta, .. } if arguments_delta == "{\"command\":\"pwd\"}"
         ));
         assert!(matches!(&events[2], GenerateEvent::MessageEnd));
+    }
+
+    #[test]
+    fn parse_parallel_final_message_tool_calls_without_index() {
+        let chunk = serde_json::json!({
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "shell",
+                                "arguments": "{\"command\":\"pwd\"}"
+                            }
+                        },
+                        {
+                            "id": "call_2",
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": "{\"path\":\"Cargo.toml\"}"
+                            }
+                        }
+                    ]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        });
+
+        let events = parse_sse_chunk(&chunk, None, false).expect("parallel tool call events");
+        assert!(matches!(
+            &events[..],
+            [
+                GenerateEvent::ToolCallStart { index: 0, id: id1, name: name1 },
+                GenerateEvent::ToolCallDelta { index: 0, arguments_delta: args1 },
+                GenerateEvent::ToolCallStart { index: 1, id: id2, name: name2 },
+                GenerateEvent::ToolCallDelta { index: 1, arguments_delta: args2 },
+                GenerateEvent::MessageEnd,
+            ] if id1 == "call_1"
+                && name1 == "shell"
+                && args1 == "{\"command\":\"pwd\"}"
+                && id2 == "call_2"
+                && name2 == "read_file"
+                && args2 == "{\"path\":\"Cargo.toml\"}"
+        ));
+    }
+
+    #[test]
+    fn parse_delta_arguments_matched_against_unindexed_parallel_message_tool_calls() {
+        let chunk = serde_json::json!({
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "function": { "arguments": "{\"command\":\"pwd\"}" }
+                        },
+                        {
+                            "index": 1,
+                            "function": { "arguments": "{\"path\":\"Cargo.toml\"}" }
+                        }
+                    ]
+                },
+                "message": {
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "function": { "name": "shell", "arguments": "{\"command\":\"pwd\"}" }
+                        },
+                        {
+                            "id": "call_2",
+                            "function": { "name": "read_file", "arguments": "{\"path\":\"Cargo.toml\"}" }
+                        }
+                    ]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        });
+
+        let events = parse_sse_chunk(&chunk, None, false).expect("merged parallel tool calls");
+        assert!(matches!(
+            &events[..],
+            [
+                GenerateEvent::ToolCallStart { index: 0, id: id1, name: name1 },
+                GenerateEvent::ToolCallDelta { index: 0, arguments_delta: args1 },
+                GenerateEvent::ToolCallStart { index: 1, id: id2, name: name2 },
+                GenerateEvent::ToolCallDelta { index: 1, arguments_delta: args2 },
+                GenerateEvent::MessageEnd,
+            ] if id1 == "call_1"
+                && name1 == "shell"
+                && args1 == "{\"command\":\"pwd\"}"
+                && id2 == "call_2"
+                && name2 == "read_file"
+                && args2 == "{\"path\":\"Cargo.toml\"}"
+        ));
+    }
+
+    #[test]
+    fn empty_delta_tool_calls_falls_back_to_final_message_tool_calls() {
+        let chunk = serde_json::json!({
+            "choices": [{
+                "index": 0,
+                "delta": { "tool_calls": [] },
+                "message": {
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "function": {
+                            "name": "shell",
+                            "arguments": "{\"command\":\"pwd\"}"
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        });
+
+        let events = parse_sse_chunk(&chunk, None, false).expect("fallback tool call events");
+        assert!(matches!(
+            &events[..],
+            [
+                GenerateEvent::ToolCallStart { index: 0, id, name },
+                GenerateEvent::ToolCallDelta { index: 0, arguments_delta },
+                GenerateEvent::MessageEnd,
+            ] if id == "call_1" && name == "shell" && arguments_delta == "{\"command\":\"pwd\"}"
+        ));
     }
 
     #[test]
@@ -1913,6 +2188,30 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn recorded_reasoning_is_sent_only_to_deepseek() {
+        let messages = vec![Message::assistant("done").with_reasoning("because")];
+
+        for (name, expected) in [
+            ("deepseek", Some("because")),
+            ("openai", None),
+            ("dashscope", None),
+            ("generic", None),
+        ] {
+            let provider = OpenAICompatProvider::new(
+                "http://localhost/v1",
+                "sk-test",
+                super::super::profile::profile_from_name(name),
+                false,
+            );
+            let body = provider
+                .build_request_body(&messages, &[], &GenerateConfig::default())
+                .expect("build request body");
+            let sent = body["messages"][0]["reasoning_content"].as_str();
+            assert_eq!(sent, expected, "{name}");
+        }
+    }
+
     // ── Cache control tests ──
 
     fn dashscope_provider(explicit: bool) -> OpenAICompatProvider {
@@ -2243,6 +2542,57 @@ mod tests {
             matches!(events.first(), Some(GenerateEvent::Error(_))),
             "malformed SSE data must surface an Error even before [DONE], got: {events:?}"
         );
+    }
+
+    // A failure after the 200 response arrives as an `error` chunk; the [DONE]
+    // that follows must not turn the partial text into a success.
+    #[tokio::test]
+    async fn in_band_provider_error_before_done_reports_error() {
+        for (error, expected) in [
+            (r#"{"message":"engine overloaded","code":503}"#, "engine overloaded"),
+            (r#"{"code":"rate_limit"}"#, "rate_limit"),
+            (r#""upstream timeout""#, "upstream timeout"),
+        ] {
+            let body = format!(
+                "data: {}\n\ndata: {{\"error\":{error}}}\n\ndata: [DONE]\n\n",
+                text_chunk("partial", None)
+            );
+            let events =
+                terminal_events_from_sse(&body, true, Box::new(profile::GenericProfile)).await;
+
+            assert!(
+                matches!(&events[0], GenerateEvent::TextDelta(text) if text == "partial"),
+                "partial delta must be preserved: {events:?}"
+            );
+            assert!(
+                matches!(events.last(), Some(GenerateEvent::Error(message)) if message.contains(expected)),
+                "{error} must end the stream in Error, got: {events:?}"
+            );
+            assert!(
+                !events.iter().any(|event| matches!(event, GenerateEvent::MessageEnd)),
+                "a failed stream must not also complete: {events:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_in_band_error_field_keeps_the_chunk() {
+        for error in ["null", "\"\"", "{}"] {
+            let chunk = text_chunk("whole", Some("stop"));
+            let chunk = chunk.replacen('{', &format!("{{\"error\":{error},"), 1);
+            let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+            let events =
+                terminal_events_from_sse(&body, false, Box::new(profile::GenericProfile)).await;
+
+            assert!(
+                matches!(&events[0], GenerateEvent::TextDelta(text) if text == "whole"),
+                "{error}: {events:?}"
+            );
+            assert!(
+                matches!(events.last(), Some(GenerateEvent::MessageEnd)),
+                "{error}: {events:?}"
+            );
+        }
     }
 
     // The space after `data:` is optional on the wire. A mid-stream frame
@@ -2585,6 +2935,215 @@ mod tests {
         server.await.unwrap();
     }
 
+    // ─── Read-inactivity contract (providers.md) ───
+    //
+    // The declared contract allows 120s of read inactivity, reset by every
+    // successful read, with no total-duration deadline. These tests drive the
+    // real generate path against a local SSE fixture with a short injected
+    // read bound, mirroring the sysom streaming scenario tests.
+
+    const TEST_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+    const TEST_READ_TIMEOUT: Duration = Duration::from_secs(1);
+    const TEST_WATCHDOG: Duration = Duration::from_secs(10);
+
+    /// Serve `segments` (payload, pause after write) over one local TCP
+    /// connection and collect provider events through the first terminal one.
+    async fn events_from_timed_sse(
+        segments: Vec<(String, Duration)>,
+    ) -> (Vec<GenerateEvent>, Duration) {
+        let total: usize = segments.iter().map(|(payload, _)| payload.len()).sum();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 8192];
+            let _ = socket.read(&mut request).await.unwrap();
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n",
+            );
+            socket.write_all(header.as_bytes()).await.unwrap();
+            for (payload, pause) in segments {
+                socket.write_all(payload.as_bytes()).await.unwrap();
+                socket.flush().await.unwrap();
+                tokio::time::sleep(pause).await;
+            }
+        });
+
+        let provider = OpenAICompatProvider::with_timeouts(
+            &format!("http://{address}/v1"),
+            "test",
+            Box::new(profile::GenericProfile),
+            TEST_CONNECT_TIMEOUT,
+            TEST_READ_TIMEOUT,
+        );
+        let started = std::time::Instant::now();
+        let mut stream = provider
+            .generate(&[], &[], &GenerateConfig::default())
+            .await
+            .unwrap();
+        let mut events = Vec::new();
+        let collect = async {
+            while let Some(event) = stream.next().await {
+                let terminal = matches!(
+                    event,
+                    GenerateEvent::MessageEnd | GenerateEvent::Error(_) | GenerateEvent::Cancelled
+                );
+                events.push(event);
+                if terminal {
+                    break;
+                }
+            }
+        };
+        tokio::time::timeout(TEST_WATCHDOG, collect)
+            .await
+            .expect("timed SSE fixture must reach a terminal event");
+        let elapsed = started.elapsed();
+        server.abort();
+        let _ = server.await;
+        (events, elapsed)
+    }
+
+    fn sse_segment(content: &str, finish: Option<&str>, pause: Duration) -> (String, Duration) {
+        (format!("data: {}\n\n", text_chunk(content, finish)), pause)
+    }
+
+    #[tokio::test]
+    async fn silence_over_read_budget_surfaces_timeout() {
+        let (events, elapsed) = events_from_timed_sse(vec![
+            sse_segment("pre0", None, Duration::ZERO),
+            sse_segment("pre1", None, TEST_READ_TIMEOUT * 2),
+            sse_segment("post", None, Duration::ZERO),
+            sse_segment("done", Some("stop"), Duration::ZERO),
+            ("data: [DONE]\n\n".to_string(), Duration::ZERO),
+        ])
+        .await;
+
+        assert!(
+            matches!(events.last(), Some(GenerateEvent::Error(message)) if message.contains("inactivity")),
+            "over-budget silence must surface a read-inactivity timeout: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, GenerateEvent::MessageEnd)),
+            "the timeout must seal the stream before the silent server resumes: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|event| matches!(event, GenerateEvent::TextDelta(text) if text == "post" || text == "done")),
+            "bytes sent after the timeout must not be consumed: {events:?}"
+        );
+        assert!(
+            matches!(&events[0], GenerateEvent::TextDelta(text) if text == "pre0")
+                && matches!(&events[1], GenerateEvent::TextDelta(text) if text == "pre1"),
+            "deltas received before the silence must be preserved: {events:?}"
+        );
+        assert!(
+            elapsed >= TEST_READ_TIMEOUT,
+            "the timeout must not fire before the read budget expires: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn silence_within_read_budget_is_tolerated() {
+        let (events, elapsed) = events_from_timed_sse(vec![
+            sse_segment("pre0", None, Duration::ZERO),
+            sse_segment("pre1", None, Duration::from_millis(250)),
+            sse_segment("post", None, Duration::ZERO),
+            sse_segment("done", Some("stop"), Duration::ZERO),
+            ("data: [DONE]\n\n".to_string(), Duration::ZERO),
+        ])
+        .await;
+
+        assert!(
+            matches!(events.last(), Some(GenerateEvent::MessageEnd)),
+            "within-budget silence must be tolerated to completion: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, GenerateEvent::Error(_))),
+            "within-budget silence must not surface an error: {events:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(250),
+            "the fixture must actually pause for the silent window: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn healthy_long_stream_has_no_total_deadline() {
+        let mut segments = Vec::new();
+        for index in 0..12 {
+            segments.push(sse_segment(
+                &format!("part{index}"),
+                None,
+                Duration::from_millis(250),
+            ));
+        }
+        segments.push(sse_segment("done", Some("stop"), Duration::ZERO));
+        segments.push(("data: [DONE]\n\n".to_string(), Duration::ZERO));
+
+        let (events, elapsed) = events_from_timed_sse(segments).await;
+
+        assert!(
+            matches!(events.last(), Some(GenerateEvent::MessageEnd)),
+            "a steadily streaming response must complete: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, GenerateEvent::Error(_))),
+            "healthy gaps below the read budget must not surface an error: {events:?}"
+        );
+        assert!(
+            elapsed > TEST_READ_TIMEOUT,
+            "the stream must outlive the read budget: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn silent_response_headers_surface_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 8192];
+            let _ = socket.read(&mut request).await.unwrap();
+            std::future::pending::<()>().await;
+            drop(socket);
+        });
+
+        let provider = OpenAICompatProvider::with_timeouts(
+            &format!("http://{address}/v1"),
+            "test",
+            Box::new(profile::GenericProfile),
+            TEST_CONNECT_TIMEOUT,
+            TEST_READ_TIMEOUT,
+        );
+        let started = std::time::Instant::now();
+        let error = match tokio::time::timeout(
+            TEST_WATCHDOG,
+            provider.generate(&[], &[], &GenerateConfig::default()),
+        )
+        .await
+        {
+            Ok(Err(error)) => error,
+            Ok(Ok(_)) => panic!("silent response headers must time out"),
+            Err(_) => panic!("silent headers must fail within the watchdog"),
+        };
+        assert!(
+            error.contains("timed out"),
+            "the send-stage timeout must be readable as a timeout: {error}"
+        );
+        assert!(
+            started.elapsed() >= TEST_READ_TIMEOUT,
+            "the timeout must not fire before the read budget expires: {:?}",
+            started.elapsed()
+        );
+        server.abort();
+        let _ = server.await;
+    }
+
     // WHATWG line endings include a bare CR; a valid CR-only stream must
     // decode instead of buffering to EOF and failing as one malformed line.
     #[tokio::test]
@@ -2716,4 +3275,5 @@ mod tests {
             "GBK error body must be decoded using the declared charset: {err}"
         );
     }
+}
 }

@@ -16,7 +16,7 @@ Version:        @VERSION@
 Release:        %{anolis_release}%{?dist}
 Summary:        Agent Security V2 runtime and sandbox
 
-License:        Apache-2.0
+License:        Apache-2.0 AND MIT
 URL:            https://github.com/alibaba/anolisa
 Source0:        %{name}-%{version}.tar.gz
 %if ! %{with nightly_online}
@@ -28,6 +28,8 @@ Source1:        %{name}-%{version}-vendor.tar.gz
 BuildRequires:  cargo = 1.93.1
 BuildRequires:  rust = 1.93.1
 BuildRequires:  gcc
+BuildRequires:  binutils
+BuildRequires:  python3 >= 3.11
 BuildRequires:  glibc-static
 BuildRequires:  make
 BuildRequires:  nodejs
@@ -42,10 +44,15 @@ Requires:       systemd
 Conflicts:      anolisa < 0.3.21
 Requires:       bubblewrap
 Requires(pre):  rpm coreutils grep systemd
-Requires(post): systemd
+Requires(post): coreutils systemd
 Requires(posttrans): coreutils systemd
 Requires:       rpm coreutils grep
 Requires(postun): rpm coreutils grep systemd
+# Installing the runtime alone leaves the Cosh/OpenClaw hooks and skills
+# missing. Weak dependencies pull them in by default without making the
+# subpackages, which already require this package, a dependency cycle.
+Recommends:     agent-sec-plugins = %{version}-%{release}
+Recommends:     agent-sec-skills = %{version}-%{release}
 Provides:       agent-sec-cli = %{version}-%{release}
 # Replace legacy packages from before the split.
 Obsoletes:      agent-sec-cli < 1.1.2
@@ -54,8 +61,9 @@ Obsoletes:      agent-sec-cli < 1.1.2
 Native V2 CLI, daemon, health helper, sandbox, configuration and system service.
 Includes opt-in secret gateway assets and a pinned mitmproxy installer;
 administrators provision mitmproxy separately and explicitly enable the gateway.
-Framework integrations and skills are supplied separately by agent-sec-plugins
-and agent-sec-skills. ANOLISA discovery metadata belongs to the distribution.
+Framework integrations and skills are supplied by agent-sec-plugins and
+agent-sec-skills, which this package recommends at the same version.
+ANOLISA discovery metadata belongs to the distribution.
 
 # Expand these helpers into scriptlets: rollback also needs them after
 # the runtime package (and any files it owned) has been removed.
@@ -246,6 +254,22 @@ state_dir=/run/agent-sec-core-rpm
 %{asc_capture_service}
 
 %post
+# Only seed a new installation. An upgrade may rely on the old implicit
+# discovery setting, even if the administrator never created a config file.
+if [ "$1" -eq 1 ] && [ ! -f /run/agent-sec-core-rpm/state ]; then
+    config_dir=%{_sysconfdir}/agent-sec
+    config="$config_dir/skillsec.json"
+    if [ ! -e "$config" ] && [ ! -L "$config" ]; then
+        if [ -L "$config_dir" ] || [ ! -O "$config_dir" ]; then
+            echo 'ERROR: unsafe SkillSec configuration directory' >&2
+            exit 1
+        fi
+        tmp=$(mktemp "$config_dir/.skillsec.XXXXXXXX") || exit 1
+        trap 'rm -f "$tmp"' EXIT
+        cat %{_datadir}/anolisa/sec-core/skillsec.json > "$tmp" || exit 1
+        mv -nT "$tmp" "$config" || exit 1
+    fi
+fi
 # Transfers, including offline ones, must not be mistaken for fresh installs.
 if [ ! -f /run/agent-sec-core-rpm/state ] && [ -d /run/systemd/system ]; then
     %systemd_post agent-sec-core.service
@@ -279,6 +303,12 @@ if [ "$1" -eq 0 ] && [ -d /run/systemd/system ] && {
         exit 1
     }
 fi
+%ifarch x86_64
+runtime=/usr/lib/agent-sec-core/skill-score
+if [ "$1" -eq 0 ] && { [ -e "$runtime/.lifecycle.lock" ] || [ -d "$runtime/requests" ] || [ -d "$runtime/environments" ] || [ -d "$runtime/recovery" ]; }; then
+    /usr/bin/python3 -B "$runtime/uninstall.py" || exit 1
+fi
+%endif
 %systemd_preun agent-sec-core.service
 %systemd_preun agent-sec-gateway.service
 
@@ -299,6 +329,7 @@ fi
 %attr(0755,root,root) /usr/bin/agent-sec-cli
 %attr(0755,root,root) /usr/bin/agent-sec-daemon
 %attr(0755,root,root) /usr/bin/agent-sec-daemon-health
+%attr(0755,root,root) /usr/bin/asc-sandbox-docker-guard
 %attr(0755,root,root) /usr/bin/linux-sandbox
 %{_unitdir}/agent-sec-core.service
 %{_unitdir}/agent-sec-gateway.service
@@ -309,14 +340,25 @@ fi
 %dir %{_datadir}/anolisa/sec-core/gateway
 %{_datadir}/anolisa/sec-core/gateway/asc_gateway_addon.py
 %{_datadir}/anolisa/sec-core/gateway/asc_gateway_policy.py
-%{_datadir}/anolisa/sec-core/gateway/github-policy.json
+%{_datadir}/anolisa/sec-core/gateway/github.cedar
 %{_datadir}/anolisa/sec-core/gateway/mitmproxy.provenance
 %attr(0755,root,root) %{_datadir}/anolisa/sec-core/gateway/install-mitmproxy.sh
 %dir %{_sysconfdir}/agent-sec
-%config(noreplace) %attr(0600,root,root) %{_sysconfdir}/agent-sec/skillsec.json
+%dir %attr(0755,root,root) %{_sysconfdir}/agent-sec/sandbox
+%config(noreplace) %attr(0644,root,root) %{_sysconfdir}/agent-sec/sandbox/permissions.json.template
+# Keep RPM ownership without replacing an unedited legacy config on upgrade.
+%ghost %config(noreplace) %attr(0600,root,root) %{_sysconfdir}/agent-sec/skillsec.json
+%{_datadir}/anolisa/sec-core/skillsec.json
+%ifarch x86_64
+%defattr(-,root,root,0755)
+/usr/lib/agent-sec-core/skill-score/
+%endif
 %license LICENSE
+%license v2/crates/asc-skill-score/assets/skill-score-NOTICE
+%license v2/crates/asc-skill-score/assets/masb-LICENSE
 
 %package -n agent-sec-plugins
+License:        Apache-2.0
 Summary:        Agent Security framework plugins and hooks
 Requires:       %{name} = %{version}-%{release}
 Requires:       python3 >= 3.11
@@ -361,6 +403,7 @@ Register them separately with the target Agent's user configuration.
 
 
 %package -n agent-sec-skills
+License:        Apache-2.0
 Summary:        Agent security skill definitions
 Requires:       %{name} = %{version}-%{release}
 
@@ -386,6 +429,7 @@ Skill reference files and workflow scripts for Agent security integration.
 %endif
 
 %build
+export V2_RPM_TARGET="%{_target_cpu}%{?dist}"
 %if %{with nightly_online}
 make build-all-v2 NPM_INSTALL='npm ci --include=dev --omit=optional --ignore-scripts --no-audit --no-fund'
 %else
@@ -395,8 +439,36 @@ make build-all-v2-offline
 %install
 rm -rf $RPM_BUILD_ROOT
 make install-all-for-rpmbuild-v2 DESTDIR=$RPM_BUILD_ROOT
+mv "$RPM_BUILD_ROOT%{_sysconfdir}/agent-sec/skillsec.json" \
+    "$RPM_BUILD_ROOT%{_datadir}/anolisa/sec-core/skillsec.json"
+%ifarch x86_64
+python3 packaging/skill-score/package-optional.py \
+    "$RPM_BUILD_ROOT/usr/lib/agent-sec-core/skill-score" --rpm-stage \
+    --version "%{version}" --source-commit "$(cat packaging/skill-score/rpm-source-commit)"
+%endif
 
 %changelog
+* Thu Dec 24 2026 Shirong Hao <shirong@linux.alibaba.com> - 1.5.1-1
+- Update version to 1.5.1
+
+* Fri Dec 18 2026 Shirong Hao <shirong@linux.alibaba.com> - 1.5.0-1
+- Update version to 1.5.0
+
+* Wed Dec 09 2026 Shirong Hao <shirong@linux.alibaba.com> - 1.4.1-1
+- Update version to 1.4.1
+
+* Fri Dec 04 2026 Shirong Hao <shirong@linux.alibaba.com> - 1.4.0-1
+- Update version to 1.4.0
+
+* Wed Nov 25 2026 Shirong Hao <shirong@linux.alibaba.com> - 1.3.1-1
+- Update version to 1.3.1
+
+* Fri Nov 20 2026 Shirong Hao <shirong@linux.alibaba.com> - 1.3.0-1
+- Update version to 1.3.0
+
+* Wed Nov 11 2026 Shirong Hao <shirong@linux.alibaba.com> - 1.2.1-1
+- Update version to 1.2.1
+
 * Fri Nov 06 2026 Shirong Hao <shirong@linux.alibaba.com> - 1.2.0-1
 - Update version to 1.2.0
 

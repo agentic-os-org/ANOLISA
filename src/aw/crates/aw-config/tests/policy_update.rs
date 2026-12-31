@@ -23,7 +23,7 @@ fn providers_hooks_and_budgets_can_be_added_updated_and_removed() {
     let baseline = example();
     let mut candidate = baseline.as_value().clone();
     candidate["spec"]["providers"]["policy"] = json!({
-        "protocol":"aw-provider/v1alpha1",
+        "protocol":"aw-provider/v1alpha2",
         "transport":{"type":"stdio","location":"agent","argv":["/not-installed/provider"]},
         "timeout_ms":1000,"max_output_bytes":4096,
         "config":{"private":"not-displayed","threshold":0.75}});

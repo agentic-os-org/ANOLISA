@@ -1,13 +1,13 @@
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use serde::Serialize;
 
 use crate::filesystem::{DirectoryAccess, PinnedDirectory};
-use crate::store::Carrier;
 use crate::{CredentialId, CredentialStore, CredentialStoreError, ScopeId};
 
-/// Schema version of the gateway secrets snapshot.
-pub const SECRETS_SNAPSHOT_VERSION: u32 = 1;
+/// Schema version of the explicit-pair gateway secrets snapshot.
+pub const SECRETS_SNAPSHOT_VERSION: u32 = 2;
 
 const SNAPSHOT_FILE_MODE: rustix::fs::RawMode = 0o640;
 
@@ -29,6 +29,7 @@ struct Snapshot<'a> {
     generation: u64,
     entries: Vec<Entry<'a>>,
     retired: Vec<Tombstone<'a>>,
+    unavailable: Vec<Tombstone<'a>>,
 }
 
 #[derive(Serialize)]
@@ -36,9 +37,8 @@ struct Snapshot<'a> {
 struct Entry<'a> {
     fake: &'a str,
     credential: &'a CredentialId,
-    scope_id: &'a ScopeId,
+    scope_ids: &'a BTreeSet<ScopeId>,
     real: &'a str,
-    carriers: &'a [Carrier],
 }
 
 #[derive(Serialize)]
@@ -46,20 +46,50 @@ struct Entry<'a> {
 struct Tombstone<'a> {
     fake: &'a str,
     credential: &'a CredentialId,
-    scope_id: &'a ScopeId,
 }
 
 impl CredentialStore {
     /// Writes the fake→real mappings of `credentials` plus every tombstone to `target`.
     ///
-    /// Credentials outside `credentials` never leave the store directory.
-    /// Tombstones are always included so removed fakes stay rejected instead
-    /// of degrading to "no credential". The file is replaced atomically.
+    /// Real values outside `credentials` never leave the store directory. Pending pairs
+    /// have no live entry; shared fakes have one entry with every active Scope.
+    /// Unavailable live fakes and all tombstones remain recognizable without disclosing real values.
     ///
     /// # Errors
     /// Returns unknown/retired credential, invalid target, path or I/O errors.
     pub fn materialize(
         &self,
+        target: &SecretsTarget,
+        credentials: &[CredentialId],
+        generation: u64,
+    ) -> Result<(), CredentialStoreError> {
+        self.materialize_records(&self.records, target, credentials, generation)
+    }
+
+    /// Writes the snapshot for a candidate assignment without committing or retiring pairs.
+    /// The publisher commits the same memberships only after the listener was accepted.
+    ///
+    /// # Errors
+    /// Validates the complete assignment and enforces the same target protections as `materialize`.
+    pub fn materialize_for_scopes(
+        &self,
+        target: &SecretsTarget,
+        credentials: &[CredentialId],
+        generation: u64,
+        assignments: &[(ScopeId, Vec<CredentialId>)],
+    ) -> Result<(), CredentialStoreError> {
+        let projected = self.project_scopes(assignments)?;
+        self.materialize_records(
+            projected.as_ref().unwrap_or(&self.records),
+            target,
+            credentials,
+            generation,
+        )
+    }
+
+    fn materialize_records(
+        &self,
+        records: &crate::store::Records,
         target: &SecretsTarget,
         credentials: &[CredentialId],
         generation: u64,
@@ -85,31 +115,38 @@ impl CredentialStore {
         }
         let mut entries = Vec::new();
         for id in credentials {
-            let record = self
-                .records
+            let record = records
                 .get(id)
                 .ok_or_else(|| CredentialStoreError::UnknownCredential(id.clone()))?;
             let real = record
                 .real
                 .as_ref()
                 .ok_or_else(|| CredentialStoreError::Retired(id.clone()))?;
-            entries.extend(record.fakes.iter().map(|fake| Entry {
-                fake: &fake.value,
-                credential: id,
-                scope_id: &fake.scope_id,
-                real: real.expose(),
-                carriers: &record.carriers,
-            }));
-        }
-        let retired = self
-            .records
-            .iter()
-            .flat_map(|(id, record)| {
-                record.retired_fakes.iter().map(move |fake| Tombstone {
-                    fake: &fake.value,
+            if !record.scope_ids.is_empty() {
+                entries.push(Entry {
+                    fake: &record.fake,
                     credential: id,
-                    scope_id: &fake.scope_id,
-                })
+                    scope_ids: &record.scope_ids,
+                    real: real.expose(),
+                });
+            }
+        }
+        let retired = records
+            .iter()
+            .filter(|(_, record)| record.real.is_none())
+            .map(|(id, record)| Tombstone {
+                fake: &record.fake,
+                credential: id,
+            })
+            .collect();
+        let unavailable = records
+            .iter()
+            .filter(|(id, record)| {
+                record.real.is_some() && (record.scope_ids.is_empty() || !seen.contains(id))
+            })
+            .map(|(id, record)| Tombstone {
+                fake: &record.fake,
+                credential: id,
             })
             .collect();
         let snapshot = Snapshot {
@@ -117,6 +154,7 @@ impl CredentialStore {
             generation,
             entries,
             retired,
+            unavailable,
         };
         let bytes = serde_json::to_vec(&snapshot)
             .map_err(|_| CredentialStoreError::Corrupt("cannot encode secrets snapshot".into()))?;

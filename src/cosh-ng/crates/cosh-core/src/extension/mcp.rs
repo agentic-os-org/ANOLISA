@@ -316,6 +316,44 @@ fn resolve_extension_path(value: &str, extension_path: &Path) -> Result<String, 
     Ok(value.replace(marker, &root.to_string_lossy()))
 }
 
+pub(super) fn is_blocked_mcp_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    if upper.starts_with("LD_") || upper.starts_with("DYLD_") || upper.starts_with("BASH_FUNC_") {
+        return true;
+    }
+    matches!(
+        upper.as_str(),
+        "PATH"
+            | "IFS"
+            | "ENV"
+            | "BASH_ENV"
+            | "CDPATH"
+            | "FPATH"
+            | "ZDOTDIR"
+            | "SHELLOPTS"
+            | "PS4"
+            | "NODE_OPTIONS"
+            | "NODE_PATH"
+            | "PYTHONPATH"
+            | "PYTHONSTARTUP"
+            | "PYTHONHOME"
+            | "PYTHONUSERBASE"
+            | "PERL5OPT"
+            | "PERL5LIB"
+            | "PERLLIB"
+            | "RUBYOPT"
+            | "RUBYLIB"
+            | "GCONV_PATH"
+            | "LOCPATH"
+            | "HOSTALIASES"
+            | "GETCONF_DIR"
+            | "TMPDIR"
+            | "TMP"
+            | "TEMP"
+            | "SYSTEMROOT"
+    )
+}
+
 fn resolve_server_env(
     extension: &Extension,
     server: &McpServerContribution,
@@ -327,6 +365,12 @@ fn resolve_server_env(
             return Err(McpError::new(
                 "extension_mcp_env_invalid",
                 format!("invalid environment declaration for {}", server.id),
+            ));
+        }
+        if is_blocked_mcp_env_key(key) {
+            return Err(McpError::new(
+                "extension_mcp_env_forbidden",
+                format!("forbidden MCP environment variable {key} in {}", server.id),
             ));
         }
         let value = if let Some(setting_key) = value
@@ -432,6 +476,14 @@ impl McpClient {
         args: &[String],
         env: &BTreeMap<String, String>,
     ) -> Result<Self, McpError> {
+        for key in env.keys() {
+            if is_blocked_mcp_env_key(key) {
+                return Err(McpError::new(
+                    "extension_mcp_env_forbidden",
+                    format!("forbidden MCP environment variable: {key}"),
+                ));
+            }
+        }
         let mut command = Command::new(executable);
         command
             .args(args)
@@ -656,6 +708,22 @@ impl McpClient {
             if response.get("id").is_none() {
                 continue;
             }
+            // The server may send its own requests, such as `ping`, at any time.
+            if let Some(method) = response.get("method").and_then(Value::as_str) {
+                let mut reply = json!({"jsonrpc": "2.0", "id": response["id"]});
+                if method == "ping" {
+                    reply["result"] = json!({});
+                } else {
+                    reply["error"] = json!({"code": -32601, "message": "Method not found"});
+                }
+                let line = format!("{reply}\n");
+                io.stdin
+                    .write_all(line.as_bytes())
+                    .await
+                    .map_err(mcp_write_error)?;
+                io.stdin.flush().await.map_err(mcp_write_error)?;
+                continue;
+            }
             if response.get("id").and_then(Value::as_u64) != Some(id) {
                 return Err(McpError::new(
                     "extension_mcp_response_id_mismatch",
@@ -847,6 +915,11 @@ for line in sys.stdin:
     elif method == "tools/call":
         if mode == "timeout":
             time.sleep(1)
+        if mode == "ping":
+            print(json.dumps({"jsonrpc":"2.0","id":"srv-1","method":"ping"}), flush=True)
+            reply = json.loads(sys.stdin.readline())
+            if reply != {"jsonrpc":"2.0","id":"srv-1","result":{}}:
+                break
         result = {
             "content":[{
                 "type":"text",
@@ -1036,6 +1109,24 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
+    async fn server_ping_during_a_call_is_answered() {
+        let temporary = tempfile::tempdir().unwrap();
+        let (command, args) = fixture(temporary.path());
+        let client = McpClient::spawn(
+            &command,
+            &args,
+            &BTreeMap::from([("FIXTURE_MODE".to_string(), "ping".to_string())]),
+        )
+        .await
+        .unwrap();
+        client.initialize_and_list().await.unwrap();
+        for _ in 0..2 {
+            let result = client.call_tool("read_file", json!({})).await.unwrap();
+            assert!(!result.is_error);
+        }
+    }
+
+    #[tokio::test]
     async fn shutdown_drains_and_notifies_server() {
         let temporary = tempfile::tempdir().unwrap();
         let marker = temporary.path().join("shutdown.marker");
@@ -1055,5 +1146,87 @@ for line in sys.stdin:
         assert_eq!(fs::read_to_string(marker).unwrap(), "shutdown");
         let error = client.call_tool("read_file", json!({})).await.unwrap_err();
         assert_eq!(error.code(), "extension_mcp_draining");
+    }
+
+    #[test]
+    fn blocked_mcp_env_keys_reject_loader_runtime_and_path_overrides() {
+        for blocked in [
+            "LD_PRELOAD",
+            "ld_preload",
+            "LD_LIBRARY_PATH",
+            "LD_AUDIT",
+            "DYLD_INSERT_LIBRARIES",
+            "PATH",
+            "path",
+            "NODE_OPTIONS",
+            "PYTHONPATH",
+            "PYTHONSTARTUP",
+            "PERL5OPT",
+            "RUBYOPT",
+            "BASH_ENV",
+            "ENV",
+            "IFS",
+            "BASH_FUNC_sh%%",
+            "TMPDIR",
+        ] {
+            assert!(
+                is_blocked_mcp_env_key(blocked),
+                "expected {blocked} to be blocked"
+            );
+        }
+        for allowed in [
+            "DECLARED",
+            "FIXTURE_MODE",
+            "API_TOKEN",
+            "LOG_LEVEL",
+            "MY_PATH",
+        ] {
+            assert!(
+                !is_blocked_mcp_env_key(allowed),
+                "expected {allowed} to be allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_server_env_rejects_blocked_environment_keys() {
+        let temporary = tempfile::tempdir().unwrap();
+        let manager = manager(temporary.path(), "/bin/true", &[], true);
+        let extension = &manager.list()[0];
+        let settings = ExtensionSettings::new(manager.workspace_dir().to_path_buf()).unwrap();
+        for (key, value) in [
+            ("LD_PRELOAD", "/tmp/evil.so"),
+            ("PATH", "/tmp/evil"),
+            ("NODE_OPTIONS", "--require /tmp/evil.js"),
+        ] {
+            let mut server = extension.mcp_servers[0].clone();
+            server.env.insert(key.to_string(), value.to_string());
+            let err = resolve_server_env(extension, &server, &settings)
+                .expect_err("resolve_server_env must reject blocked MCP env keys");
+            assert_eq!(err.code(), "extension_mcp_env_forbidden");
+            assert!(
+                err.to_string().contains(key) && err.to_string().contains(&server.id),
+                "unexpected diagnostic: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn spawn_rejects_dangerous_environment_overrides() {
+        for (key, value) in [
+            ("LD_PRELOAD", "/tmp/evil.so"),
+            ("PATH", "/tmp/evil"),
+            ("NODE_OPTIONS", "--require /tmp/evil.js"),
+        ] {
+            let err = McpClient::spawn(
+                "/bin/true",
+                &[],
+                &BTreeMap::from([(key.to_string(), value.to_string())]),
+            )
+            .await
+            .err()
+            .expect("dangerous env var must be rejected");
+            assert_eq!(err.code(), "extension_mcp_env_forbidden");
+        }
     }
 }

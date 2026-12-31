@@ -17,7 +17,66 @@ use std::sync::{Arc, Mutex};
 const TEST_MARKER_TOKEN: &str = "test-marker-token";
 
 #[test]
+fn commandless_preexec_revokes_prompt_without_creating_a_command() {
+    let directory =
+        std::env::temp_dir().join(format!("cosh-boundary-parser-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let mut parser = OscParser::new(
+        "boundary".into(),
+        directory.clone(),
+        TEST_MARKER_TOKEN.into(),
+    );
+    let gate = crate::raw_input::MainPromptGate::default();
+    gate.set_at_prompt(true);
+    parser.set_main_prompt_gate(gate.clone());
+    parser
+        .feed(b"\x1b]1337;COSH;{\"event\":\"preexec\",\"token\":\"test-marker-token\"}\x07")
+        .unwrap();
+    assert!(!gate.is_at_prompt());
+    assert!(!parser.has_active_foreground_command());
+    assert!(parser.events.is_empty());
+    parser.feed(b"\x1b]1337;COSH;{\"event\":\"preexec\",\"token\":\"test-marker-token\",\"command\":\"handoff\",\"cwd\":\"/tmp\"}\x07").unwrap();
+    parser
+        .feed(b"\x1b]1337;COSH;{\"event\":\"preexec\",\"token\":\"test-marker-token\"}\x07")
+        .unwrap();
+    parser.feed(b"\x1b]1337;COSH;{\"event\":\"precmd\",\"token\":\"test-marker-token\",\"status\":0}\x07").unwrap();
+    let ledger = build_command_blocks(&parser.events);
+    assert!(ledger.errors.is_empty(), "{:?}", ledger.errors);
+    assert_eq!(ledger.blocks.len(), 1);
+    assert_eq!(ledger.blocks[0].command, "handoff");
+    std::fs::remove_dir_all(directory).ok();
+}
+
+#[test]
+fn legacy_bash_transport_updates_require_an_authenticated_prompt() {
+    let mut parser = parser_for_test("legacy-capability");
+    let classifier = crate::input::InputClassifier::default()
+        .with_bash_slash_submission_guard(true)
+        .with_bash_readline_state(parser.bash_readline_state());
+    assert!(!classifier.bash_legacy_readline());
+    parser
+        .feed(b"\x1b]1337;COSH;{\"e\":\"p\",\"t\":\"wrong-token\",\"rl\":true}\x07")
+        .expect("untrusted prompt");
+    parser.feed(b"\x1b]1337;COSH;{\"e\":\"p\",\"t\":\"test-marker-token\",\"session_id\":\"other-session\",\"rl\":true}\x07").expect("foreign prompt");
+    parser
+        .feed(b"\x1b]1337;COSH;{\"e\":\"preexec\",\"t\":\"test-marker-token\",\"rl\":true}\x07")
+        .expect("non-prompt marker");
+    assert!(!classifier.bash_legacy_readline());
+    parser
+        .feed(b"\x1b]1337;COSH;{\"e\":\"p\",\"t\":\"test-marker-token\",\"rl\":true}\x07")
+        .expect("trusted prompt");
+    assert!(classifier.bash_legacy_readline());
+    parser
+        .feed(b"\x1b]1337;COSH;{\"e\":\"p\",\"t\":\"test-marker-token\",\"rl\":false}\x07")
+        .expect("editing disabled");
+    assert!(!classifier.bash_slash_submission_guard_enabled());
+}
+
+#[test]
 fn bounded_raw_session_spools_output_without_materializing_result() {
+    // Serialize with process-wide PATH rewrites so a concurrent env-guard
+    // holder cannot change PATH while this test spawns bash.
+    let _env_guard = crate::diagnostics::test_env::env_guard();
     let work_dir = std::env::temp_dir().join(format!(
         "cosh-bounded-raw-session-{}-{:?}",
         std::process::id(),
@@ -601,6 +660,180 @@ fn parser_clean_strips_zsh_bracketed_paste_and_applies_backspace() {
         "cosh-osc$ echo ok\r\n"
     );
     assert_eq!(parser.display.resident_slice(), input);
+}
+
+#[test]
+fn clean_backspace_only_output_archives_an_empty_range() {
+    let prefix = b"previous output\r\ncosh-osc$ printf '\\b'\r\n";
+    let (bounded, work_dir) = bounded_parser_for_test("clean-backspace-empty", 8);
+
+    for mut parser in [parser_for_test("clean-backspace-empty"), bounded] {
+        parser.feed(prefix).expect("pre-command bytes");
+        feed_preexec(&mut parser, "printf '\\b'");
+        parser.feed(b"\x08\x08").expect("backspace-only output");
+        feed_precmd(&mut parser, 0);
+
+        assert_eq!(parser.clean.position(), prefix.len());
+        assert_eq!(
+            parser
+                .clean
+                .read_range(0, prefix.len())
+                .expect("clean prefix"),
+            &prefix[..]
+        );
+        assert_eq!(
+            parser
+                .display
+                .read_range(prefix.len(), prefix.len() + 2)
+                .expect("display output"),
+            &b"\x08\x08"[..]
+        );
+        let completed = parser
+            .events
+            .iter()
+            .find(|event| event.kind == ShellEventKind::CommandCompleted)
+            .expect("completed command");
+        assert_eq!(completed.terminal_output_bytes, Some(0));
+        let archive = completed
+            .terminal_output_ref
+            .as_deref()
+            .expect("output ref");
+        assert!(std::fs::read(archive).expect("captured output").is_empty());
+    }
+
+    let _ = std::fs::remove_dir_all(work_dir);
+}
+
+#[test]
+fn clean_backspace_preserves_followup_output_at_shell_exit() {
+    let prefix = b"previous output\r\ncosh-osc$ ";
+    let (bounded, work_dir) = bounded_parser_for_test("clean-backspace-exit", 8);
+
+    for mut parser in [parser_for_test("clean-backspace-exit"), bounded] {
+        parser.feed(prefix).expect("pre-command bytes");
+        feed_preexec(&mut parser, "printf output");
+        parser
+            .feed("头\x08\x08".as_bytes())
+            .expect("UTF-8 output and backspaces");
+        parser
+            .feed(b"\x08after\r\n")
+            .expect("output after backspace");
+        parser
+            .finish_current_on_exit(0)
+            .expect("finish on shell exit");
+
+        let completed = parser
+            .events
+            .iter()
+            .find(|event| event.kind == ShellEventKind::CommandCompleted)
+            .expect("completed command");
+        assert_eq!(completed.terminal_output_bytes, Some(7));
+        let archive = completed
+            .terminal_output_ref
+            .as_deref()
+            .expect("output ref");
+        assert_eq!(
+            std::fs::read(archive).expect("captured output"),
+            b"after\r\n"
+        );
+        assert_eq!(
+            parser
+                .clean
+                .read_range(0, prefix.len())
+                .expect("clean prefix"),
+            &prefix[..]
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(work_dir);
+}
+
+fn captured_command_outputs(parser: &OscParser) -> Vec<Vec<u8>> {
+    parser
+        .events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.kind,
+                ShellEventKind::CommandCompleted | ShellEventKind::CommandFailed
+            )
+        })
+        .map(|event| {
+            let captured = std::fs::read(event.terminal_output_ref.as_deref().expect("output ref"))
+                .expect("captured output");
+            assert_eq!(
+                event.terminal_output_bytes,
+                Some(captured.len() as u64),
+                "byte count must match the captured output"
+            );
+            captured
+        })
+        .collect()
+}
+
+// A command boundary ends any partial control sequence: the boundary
+// marker's own ESC already aborted it at the terminal, so the buffered
+// bytes belong to the position recorded at the boundary.
+#[test]
+fn precmd_flushes_pending_clean_control_into_the_finishing_command() {
+    let (bounded, work_dir) = bounded_parser_for_test("precmd-clean-control-flush", 1024);
+
+    for mut parser in [parser_for_test("precmd-clean-control-flush"), bounded] {
+        feed_preexec(&mut parser, "printf first");
+        parser
+            .feed(b"first\r\n\x1b[")
+            .expect("output ending in a partial control prefix");
+        feed_precmd(&mut parser, 0);
+        feed_preexec(&mut parser, "printf second");
+        parser.feed(b"second\r\n").expect("second output");
+        feed_precmd(&mut parser, 0);
+
+        assert_eq!(
+            captured_command_outputs(&parser),
+            vec![b"first\r\n\x1b[".to_vec(), b"second\r\n".to_vec()]
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(work_dir);
+}
+
+#[test]
+fn preexec_keeps_pending_clean_control_out_of_the_new_command_output() {
+    let mut parser = parser_for_test("preexec-clean-control-flush");
+    feed_precmd(&mut parser, 0);
+    parser
+        .feed(b"cosh-osc$ \x1b[")
+        .expect("prompt ending in a partial control prefix");
+    feed_preexec(&mut parser, "echo ok");
+    parser.feed(b"ok\r\n").expect("command output");
+    feed_precmd(&mut parser, 0);
+
+    assert_eq!(captured_command_outputs(&parser), vec![b"ok\r\n".to_vec()]);
+}
+
+#[test]
+fn shell_exit_flushes_pending_clean_control_into_the_last_command() {
+    let (bounded, work_dir) = bounded_parser_for_test("exit-clean-control-flush", 1024);
+
+    for mut parser in [parser_for_test("exit-clean-control-flush"), bounded] {
+        feed_preexec(&mut parser, "printf last");
+        parser
+            .feed(b"last\x1b[")
+            .expect("output ending in a partial control prefix");
+        parser
+            .finish_current_on_exit(0)
+            .expect("finish on shell exit");
+
+        assert_eq!(
+            captured_command_outputs(&parser),
+            vec![b"last\x1b[".to_vec()]
+        );
+        let position = parser.clean.position();
+        parser.flush_pending().expect("flush at EOF");
+        assert_eq!(parser.clean.position(), position);
+    }
+
+    let _ = std::fs::remove_dir_all(work_dir);
 }
 
 #[test]
@@ -1980,4 +2213,96 @@ fn feed_environment_marker(
     parser
         .feed(bytes.as_bytes())
         .expect("feed environment marker");
+}
+
+#[test]
+fn clean_and_alt_screen_fast_paths_preserve_state_across_chunkings() {
+    let mut flood = Vec::new();
+    for i in 1..=500 {
+        flood.extend_from_slice(format!("{i}\r\n").as_bytes());
+    }
+    let mut long_line = vec![b'x'; 9000];
+    long_line.extend_from_slice(b"\r\nshort\r\n");
+    let cases: Vec<Vec<u8>> = vec![
+        flood,
+        b"plain text with\ttabs and\r\nnewlines\r\n".to_vec(),
+        b"a\x1b[?2004hb\x1b[?2004lc\x1b[0md\x1b[27me\x1b[24mf\x1b[Jg\x1b[Kh\r\n".to_vec(),
+        b"abc\x08\x08xyz\r\n\x08\r\n".to_vec(),
+        b"text\x1b[?2004hmore\r\n".to_vec(),
+        b"\x1b]1337;COSH;{\"e\":\"p\",\"t\":\"1\"}\x07after\r\n".to_vec(),
+        b"\x1b[?1049hA\x1b[?1049lB\x1b[?1047hC\x1b[?1047lD\x1b[?47hE\x1b[?47lF\r\n".to_vec(),
+        b"tail\x1b[?1049l\r\n".to_vec(),
+        b"\x9b0m\x9dbody\x07\x90str\x9c\r\n".to_vec(),
+        "你好世界\r\n🦀rust\r\n".as_bytes().to_vec(),
+        b"ok\xff\xfebad\r\n".to_vec(),
+        "a\u{200b}b\u{200e}c\r\n".as_bytes().to_vec(),
+        long_line,
+        b"\x1b]1337;COSH;{\"e\":\"p\"}\x07\x1b[?1049h\x1b[0mx\x08y\r\n\x1b[?1049l".to_vec(),
+        Vec::new(),
+        b"trailing\x1b".to_vec(),
+        b"trailing\x1b[?20".to_vec(),
+        b"\r\r\n\x1b[K\x1b[J\r\n".to_vec(),
+        b"\x1b[?1049h\r\n".to_vec(),
+        b"text\x1b[?47h".to_vec(),
+        b"\x1b[?1049h\x1b[?1047l\x1b[?47h".to_vec(),
+        b"tail\x1b[?1049hplainafter\r\n".to_vec(),
+    ];
+    let chunkings = [1usize, 2, 3, 7, 13, 64, 1024, usize::MAX];
+    let hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+    for (ci, case) in cases.iter().enumerate() {
+        let mut reference: Option<String> = None;
+        for chunk in chunkings {
+            let work_dir = std::env::temp_dir().join(format!(
+                "cosh-chunk-equiv-{}-{}-{:?}",
+                std::process::id(),
+                ci,
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&work_dir);
+            std::fs::create_dir_all(&work_dir).expect("work dir");
+            let mut parser = OscParser::with_retention(
+                format!("chunk-equiv-{ci}"),
+                work_dir.join("refs"),
+                "chunkequiv".to_string(),
+                TranscriptRetention::Bounded {
+                    window_bytes: 256 * 1024,
+                },
+                &work_dir,
+            )
+            .expect("parser");
+            let step = chunk.min(case.len().max(1));
+            let mut at = 0;
+            while at < case.len() {
+                let end = (at + step).min(case.len());
+                parser.feed(&case[at..end]).expect("feed");
+                at = end;
+            }
+            if case.is_empty() {
+                parser.feed(b"").expect("empty feed");
+            }
+            let clean = std::fs::read(work_dir.join("terminal-output-chunkequiv.transcript"))
+                .unwrap_or_default();
+            let display =
+                std::fs::read(work_dir.join("display-chunkequiv.transcript")).unwrap_or_default();
+            let events =
+                std::fs::read(work_dir.join("events-chunkequiv.jsonl")).unwrap_or_default();
+            let signature = format!(
+                "clean={} display={} events={} alt={} tail={} dpos={}",
+                hex(&clean),
+                hex(&display),
+                hex(&events),
+                parser.alt_screen_active(),
+                parser.active_command_visible_tail(),
+                parser.display_position(),
+            );
+            match &reference {
+                None => reference = Some(signature),
+                Some(expected) => assert_eq!(
+                    &signature, expected,
+                    "case {ci} chunk {chunk} diverged from the whole-chunk reference"
+                ),
+            }
+            let _ = std::fs::remove_dir_all(&work_dir);
+        }
+    }
 }

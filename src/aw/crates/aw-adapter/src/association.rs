@@ -44,6 +44,32 @@ fn matches_native(
     let after = event["name"] == "tool.after";
     let tool = &event["tool"];
     let (session, call, name, input, result, seam) = match adapter {
+        "sdk" => (
+            native["session_id"].clone(),
+            native["call_id"].clone(),
+            native["name"].clone(),
+            native["input"].clone(),
+            if after {
+                native["result"].clone()
+            } else {
+                Value::Null
+            },
+            native["api_version"] == "aw-hook-source/v1"
+                && matches!(event["name"].as_str(), Some("tool.before" | "tool.after"))
+                && native["event"] == event["name"],
+        ),
+        "codex" => (
+            native["session_id"].clone(),
+            native["tool_use_id"].clone(),
+            native["tool_name"].clone(),
+            native["tool_input"].clone(),
+            native["tool_response"].clone(),
+            matches!(
+                (event["name"].as_str(), native["hook_event_name"].as_str()),
+                (Some("tool.before"), Some("PreToolUse"))
+                    | (Some("tool.after"), Some("PostToolUse"))
+            ),
+        ),
         "qoder" | "qoder-sdk" => (
             native["session_id"].clone(),
             native["tool_use_id"].clone(),
@@ -190,7 +216,10 @@ pub fn source_matches_adapter(adapter: &Value, name: &Value) -> bool {
 pub fn native_references(adapter: &str, event: &Value) -> Value {
     let native = &event["native"];
     let call = match adapter {
-        "qoder" | "qoder-sdk" | "claude-sdk" => &native["tool_use_id"],
+        "qoder-sdk" => native
+            .get("aw_native_tool_use_id")
+            .unwrap_or(&native["tool_use_id"]),
+        "qoder" | "claude-sdk" => &native["tool_use_id"],
         "qwenpaw" | "agentscope" | "pi" => &native["tool_call"]["id"],
         "hermes" => &native["extra"]["tool_call_id"],
         _ => &Value::Null,

@@ -10,6 +10,38 @@ from typing import Any
 from unittest.mock import patch
 
 
+def tool_callbacks(events: list[dict]) -> tuple[list[dict], list[dict]]:
+    before = [event for event in events if event["hook_event_name"] == "PreToolUse"]
+    after = [
+        event for event in events
+        if event["hook_event_name"] in {"PostToolUse", "PostToolUseFailure"}
+    ]
+    return before, after
+
+
+def journal_records(state: Path) -> list[dict]:
+    return [
+        json.loads(line)["record"]
+        for path in (state / "journal").glob("*.jsonl")
+        for line in path.read_text().splitlines()
+    ]
+
+
+def callback_config(
+    executable: Path, native: str, on_error: str, first: str, budget_ms: int
+) -> dict[str, Any]:
+    event = "tool.before" if native == "PreToolUse" else "tool.after"
+    return {
+        "executable": str(executable),
+        "binding": "test",
+        "hooks": [
+            dict(event=event, step=step, on_error=on_error, budget_ms=budget_ms,
+                 replace_result=False)
+            for step in (first, "later")
+        ],
+    }
+
+
 async def check_callback_timeouts(output: Path) -> None:
     """Exercise real callback deadlines, failure actions and child cleanup on Python 3.10+."""
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "crates/aw-adapter/native/claude-sdk"))
@@ -35,28 +67,10 @@ async def check_callback_timeouts(output: Path) -> None:
         ("PreToolUse", "report"),
         ("PostToolUse", "block"),
     ):
-        event = "tool.before" if native == "PreToolUse" else "tool.after"
         config = case / "config.json"
-        config.write_text(
-            json.dumps(
-                {
-                    "executable": str(executable),
-                    "binding": "test",
-                    "ready_path": str(case / "ready"),
-                    "ready_token": "test",
-                    "hooks": [
-                        dict(
-                            event=event,
-                            step=step,
-                            on_error=on_error,
-                            budget_ms=1,
-                            replace_result=False,
-                        )
-                        for step in ("slow", "later")
-                    ],
-                }
-            )
-        )
+        settings = callback_config(executable, native, on_error, "slow", 1)
+        settings.update(ready_path=str(case / "ready"), ready_token="test")
+        config.write_text(json.dumps(settings))
         trace.write_text("")
         with patch.dict(os.environ, AW_CLAUDE_CONFIG=str(config)):
             result = await Bridge().callback({"hook_event_name": native}, None, {})
@@ -105,20 +119,8 @@ async def check_callback_payloads(output: Path) -> None:
             ("PostToolUse", "report"),
         ):
             bridge = object.__new__(Bridge)
-            bridge.config = {
-                "executable": str(executable),
-                "binding": "test",
-                "hooks": [
-                    dict(
-                        event="tool.before" if native == "PreToolUse" else "tool.after",
-                        step=step,
-                        on_error=on_error,
-                        budget_ms=1000,
-                        replace_result=False,
-                    )
-                    for step in ("first", "later")
-                ],
-            }
+            bridge.final = None
+            bridge.config = callback_config(executable, native, on_error, "first", 1000)
             payload = {"hook_event_name": native, "tool_input": nested}
             with patch("aw_claude.logging.Logger.error") as error:
                 result = await bridge.callback(payload, None, {})
@@ -173,6 +175,7 @@ async def check_preserved_callbacks() -> None:
             return PermissionResultAllow(updated_input=tool_input)
 
         bridge = object.__new__(Bridge)
+        bridge.final = None
         bridge.config = {
             "hooks": [
                 {"event": event, "budget_ms": 1000, "replace_result": event == "tool.after"}
@@ -206,3 +209,18 @@ async def check_preserved_callbacks() -> None:
         assert calls == [mode]
         assert json.dumps(original) == '{"nested": ' * 500 + "{}" + "}" * 500
     print("5 preserved callback/nested-input/isolation scenarios passed")
+
+
+async def check_input_replacement(output: Path) -> None:
+    from unittest.mock import AsyncMock
+    from aw_claude import Bridge
+    config = output / "input-replacement.json"
+    hook = {"event":"tool.before","step":"checked","on_error":"block","budget_ms":1000,"replace_result":False}
+    config.write_text(json.dumps({"executable":"unused","binding":"unused","ready_path":"unused","ready_token":"fixture","hooks":[hook]}))
+    with patch.dict(os.environ, AW_CLAUDE_CONFIG=str(config)):
+        bridge = Bridge()
+    replacement = {"hookSpecificOutput":{"hookEventName":"PreToolUse","updatedInput":{"command":"checked","timeout":7}}}
+    with patch.object(bridge, "_transport", AsyncMock(return_value=(0,json.dumps(replacement).encode()))):
+        result = await bridge.callback({"hook_event_name":"PreToolUse","tool_use_id":"call","tool_input":{"command":"original","timeout":7}}, "call", {})
+    assert result == replacement
+    assert "permissionDecision" not in result["hookSpecificOutput"]

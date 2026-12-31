@@ -14,6 +14,13 @@
 //!   (size < offset) is treated as truncation and reset.
 //! - **Offsets advance only after a successful POST** so a failed round is
 //!   retried next tick with no data loss.
+//! - **Lossy line decoding**: a record carrying corrupted (non-UTF-8) bytes
+//!   is decoded with U+FFFD replacements instead of failing the read, so one
+//!   damaged line cannot pin the offset and starve every later record.
+//! - **JSON records only**: a line that is not a complete JSON object (a torn
+//!   write, two records fused by a missing newline, an outside writer) is
+//!   dropped and the offset still advances past it; it is never shipped as
+//!   opaque `raw` text.
 //! - **Single instance** via a non-blocking `flock` on `uploader.lock`.
 //! - **Routing**: a single SLS project; `link_id` (when present) is embedded
 //!   per log for correlation but does not change the destination.
@@ -146,6 +153,43 @@ impl Default for UploaderConfig {
 
 fn env_or(key: &str, fallback: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| fallback.to_string())
+}
+
+// ── Resident worker lookup ───────────────────────────────────────────
+
+/// File name of the slim telemetry worker that installs place next to
+/// `anolisa`.
+pub const TELEMETRY_WORKER_BIN: &str = "anolisa-telemetry";
+
+/// Returns the resident worker sitting beside `current_exe`, when present.
+///
+/// The systemd unit and the lazy-spawn path prefer this worker because it links
+/// only the telemetry core, so its resident code pages do not include the CLI
+/// surface the loop never executes. Source builds that produced only `anolisa`
+/// have no sibling; callers then fall back to the CLI, which routes the same
+/// service verbs through its hidden `telemetry` subcommand (`telemetry init`
+/// and `telemetry upload --loop`).
+pub fn resident_worker_beside(current_exe: &Path) -> Option<PathBuf> {
+    let candidate = current_exe.with_file_name(TELEMETRY_WORKER_BIN);
+    let is_file = candidate
+        .metadata()
+        .map(|meta| meta.is_file())
+        .unwrap_or(false);
+    (is_file && is_executable(&candidate)).then_some(candidate)
+}
+
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    path.metadata()
+        .map(|meta| meta.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable(_path: &Path) -> bool {
+    true
 }
 
 // ── Errors ───────────────────────────────────────────────────────────
@@ -431,8 +475,7 @@ impl Uploader {
                 // The stored offset only applies while the rotated file is
                 // still the one we were tailing. After a double rotation the
                 // offset belongs to a file that is gone; applying it would
-                // slice the wrong rotated file mid-line (and a non-UTF-8
-                // boundary would fail the read every round), so verify the
+                // slice the wrong rotated file mid-line, so verify the
                 // inode first and drain from the start on mismatch. The
                 // verification and the read share one open handle: statting
                 // the path and reopening would let a rotation swap the file
@@ -453,22 +496,25 @@ impl Uploader {
                     } else {
                         0
                     };
-                    if let Ok((mut residue, res_consumed)) =
-                        read_from_handle(rotated, drain_from, MAX_LINES_PER_ROUND)
-                    {
-                        lines.append(&mut residue);
-                        if lines.len() >= MAX_LINES_PER_ROUND {
-                            // Cap hit: keep the offset on the rotated file so
-                            // the remainder is drained next round instead of
-                            // being skipped.
-                            return Ok(Some((
-                                lines,
-                                FileOffset {
-                                    inode: rotated_inode,
-                                    offset: drain_from + res_consumed,
-                                },
-                            )));
-                        }
+                    // A read failure here must not be swallowed: silently
+                    // dropping the residue would lose every line the rotated
+                    // file still holds. Propagate it so the round fails, the
+                    // offset stays pinned on the rotated file, and the drain
+                    // is retried next round.
+                    let (mut residue, res_consumed) =
+                        read_from_handle(rotated, drain_from, MAX_LINES_PER_ROUND)?;
+                    lines.append(&mut residue);
+                    if lines.len() >= MAX_LINES_PER_ROUND {
+                        // Cap hit: keep the offset on the rotated file so
+                        // the remainder is drained next round instead of
+                        // being skipped.
+                        return Ok(Some((
+                            lines,
+                            FileOffset {
+                                inode: rotated_inode,
+                                offset: drain_from + res_consumed,
+                            },
+                        )));
                     }
                 }
                 0
@@ -578,16 +624,38 @@ impl Uploader {
                 }
             };
             let (lines, new_offset) = collected;
-            // logstore is the component name (e.g. agent-sec-core.jsonl →
-            // logstore agent-sec-core).
-            let url = endpoint.track_url(&region, use_internal, &component);
-            let body = build_body(
+            // A record is one complete JSON object. Anything else in the file
+            // (a torn write, two records fused by a missing newline, an
+            // outside writer) is not a record, so `stream_body` drops it
+            // instead of shipping it as opaque text. The offset must still
+            // advance past it: that is what keeps a malformed line from
+            // starving the rest of the component's tail.
+            let (body, dropped) = stream_body(
                 &lines,
                 link_id.as_deref(),
                 &common,
                 &self.config.topic,
                 &self.config.source,
+                unix_now(),
+                false,
             )?;
+            if dropped > 0 {
+                eprintln!(
+                    "[anolisa] telemetry: dropped {dropped} non-JSON line(s) from `{component}`"
+                );
+            }
+            if dropped == lines.len() {
+                // Nothing shippable, but the dropped lines are consumed.
+                offsets.insert(component, new_offset);
+                self.save_offsets(&offsets)?;
+                continue;
+            }
+            // logstore is the component name (e.g. agent-sec-core.jsonl →
+            // logstore agent-sec-core).
+            let url = endpoint.track_url(&region, use_internal, &component);
+            // The raw lines are already folded into `body`; release them
+            // before the POST so the round's peak footprint is body-only.
+            drop(lines);
             match post(&url, &body) {
                 Ok(()) => {}
                 Err(UploaderError::Http { code: 404, .. }) => {
@@ -639,6 +707,10 @@ impl Uploader {
 /// component is conveyed by the destination logstore (and any `component`
 /// field the source line already carries), so it is not injected here.
 ///
+/// The production uploader pre-filters lines to complete JSON objects (the
+/// private `stream_body` helper), so the `raw` fallback only serves direct
+/// callers of this helper.
+///
 /// PutWebtracking requires every field value inside `__logs__` to be a
 /// string; non-string values produce `PostBodyInvalid: Value in log is not
 /// string data type`. Values are therefore normalized to strings here.
@@ -649,35 +721,113 @@ pub fn build_body(
     topic: &str,
     source: &str,
 ) -> Result<String, serde_json::Error> {
-    let now = unix_now();
-    let logs: Vec<Value> = lines
-        .iter()
-        .map(|line| {
-            let mut obj: Map<String, Value> = match serde_json::from_str::<Value>(line) {
-                Ok(Value::Object(m)) => m,
-                _ => {
-                    let mut m = Map::new();
-                    m.insert("raw".to_string(), Value::String(line.clone()));
-                    m
-                }
-            };
-            obj.insert("__time__".to_string(), Value::from(now));
-            for (k, v) in common {
-                obj.entry(k.clone()).or_insert_with(|| v.clone());
-            }
-            if let Some(id) = link_id {
-                obj.insert("link_id".to_string(), Value::String(id.to_string()));
-            }
-            Value::Object(stringify_log_values(obj))
-        })
-        .collect();
+    stream_body(lines, link_id, common, topic, source, unix_now(), true).map(|(body, _)| body)
+}
 
-    let body = serde_json::json!({
-        "__logs__": logs,
-        "__topic__": topic,
-        "__source__": source,
-    });
-    serde_json::to_string(&body)
+/// Stream-assemble the request body, one log entry at a time.
+///
+/// Entries are parsed, enriched, serialized into the output buffer, and
+/// dropped before the next line is touched. Materializing the whole round as
+/// a `Vec<Value>` instead would multiply the resident footprint of a
+/// 1000-line batch — every `Value` field is its own heap allocation, and
+/// glibc keeps those small-object arenas resident after they are freed —
+/// which is exactly the cost the slim `anolisa-telemetry` worker exists to
+/// avoid. Peak memory is therefore the raw lines plus the final body plus
+/// one entry's transient tree.
+///
+/// With `raw_fallback = false`, a line that does not parse as a JSON object
+/// is not a record (a torn write, two records fused by a missing newline, an
+/// outside writer): it is dropped and counted in the returned `dropped`
+/// tally instead of being shipped as opaque text. The caller must still
+/// advance the offset past the dropped lines; that is what prevents them
+/// from being re-read forever. With `raw_fallback = true`, non-object lines
+/// are wrapped as `{"raw": <line>}` (direct callers of [`build_body`] only).
+///
+/// The output is byte-identical to serializing a materialized
+/// `serde_json::json!` tree: entries serialize in BTreeMap key order and the
+/// envelope keys are emitted in the same sorted order
+/// (`__logs__`, `__source__`, `__topic__`), as locked by
+/// `test_build_body_matches_materialized_reference`.
+fn stream_body(
+    lines: &[String],
+    link_id: Option<&str>,
+    common: &BTreeMap<String, Value>,
+    topic: &str,
+    source: &str,
+    now: u64,
+    raw_fallback: bool,
+) -> Result<(String, usize), serde_json::Error> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(b"{\"__logs__\":[");
+    let mut entries = 0usize;
+    let mut dropped = 0usize;
+    for line in lines {
+        let obj = match parse_log_object(line, now, link_id, common) {
+            Some(obj) => obj,
+            None if raw_fallback => {
+                let mut m = Map::new();
+                m.insert("raw".to_string(), Value::String(line.clone()));
+                enrich_log_object(m, now, link_id, common)
+            }
+            None => {
+                dropped += 1;
+                continue;
+            }
+        };
+        if entries > 0 {
+            out.push(b',');
+        }
+        entries += 1;
+        serde_json::to_writer(&mut out, &obj)?;
+    }
+    out.extend_from_slice(b"],\"__source__\":");
+    serde_json::to_writer(&mut out, source)?;
+    out.extend_from_slice(b",\"__topic__\":");
+    serde_json::to_writer(&mut out, topic)?;
+    out.push(b'}');
+    // serde_json only emits valid UTF-8, so this cannot fail in practice; it
+    // is kept total (no `unwrap`) per crate error-handling conventions.
+    let body = String::from_utf8(out).map_err(|e| {
+        serde_json::Error::io(io::Error::new(io::ErrorKind::InvalidData, e.utf8_error()))
+    })?;
+    Ok((body, dropped))
+}
+
+/// Parse one source line into the enriched, stringified log map, or `None`
+/// when the line is not a JSON object.
+fn parse_log_object(
+    line: &str,
+    now: u64,
+    link_id: Option<&str>,
+    common: &BTreeMap<String, Value>,
+) -> Option<Map<String, Value>> {
+    let obj: Map<String, Value> = match serde_json::from_str::<Value>(line) {
+        Ok(Value::Object(m)) => m,
+        _ => return None,
+    };
+    Some(enrich_log_object(obj, now, link_id, common))
+}
+
+/// Enrich one log entry with the fields every record carries.
+///
+/// Parsed objects and the `raw`-wrapped fallback get the same treatment:
+/// `__time__` (Unix seconds), the common dimensions (which never overwrite
+/// fields the source already set), the linked `link_id`, and the
+/// PutWebtracking string normalization.
+fn enrich_log_object(
+    mut obj: Map<String, Value>,
+    now: u64,
+    link_id: Option<&str>,
+    common: &BTreeMap<String, Value>,
+) -> Map<String, Value> {
+    obj.insert("__time__".to_string(), Value::from(now));
+    for (k, v) in common {
+        obj.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+    if let Some(id) = link_id {
+        obj.insert("link_id".to_string(), Value::String(id.to_string()));
+    }
+    stringify_log_values(obj)
 }
 
 /// Normalize a log object's field values to strings.
@@ -721,6 +871,13 @@ fn read_from(path: &Path, offset: u64, max_lines: usize) -> io::Result<(Vec<Stri
 /// Handle-based counterpart of [`read_from`]: the caller opens the file and
 /// supplies the metadata used to pick `offset`, so both refer to the same
 /// inode even if the path is swapped underneath (e.g. by logrotate).
+///
+/// Reads raw bytes and decodes each line lossily: a record whose bytes are not
+/// valid UTF-8 (a write torn by ENOSPC, a crash splitting a multi-byte
+/// character, or an outside writer) keeps its position in the stream and
+/// ships with U+FFFD replacements. A hard decode error would instead pin the
+/// offset just before the damaged line and re-fail on it every round, so one
+/// corrupt record would block the whole component's tail forever.
 fn read_from_handle(
     mut file: File,
     offset: u64,
@@ -732,28 +889,42 @@ fn read_from_handle(
 
     let mut lines = Vec::new();
     let mut consumed: u64 = 0;
-    let mut raw = String::new();
+    let mut raw: Vec<u8> = Vec::new();
     loop {
         raw.clear();
-        let n = reader.read_line(&mut raw)?;
+        let n = reader.read_until(b'\n', &mut raw)?;
         if n == 0 {
             break; // EOF
         }
         // Only complete lines (terminated by '\n') are consumed; a trailing
         // partial line is left for the next round.
-        if !raw.ends_with('\n') {
+        if raw.last() != Some(&b'\n') {
             break;
         }
+        // Count the bytes before decoding: a damaged record must still move
+        // the offset past itself. This also covers a truncated tail whose
+        // partial multi-byte sequence never became valid UTF-8.
         consumed += n as u64;
-        let trimmed = raw.trim_end_matches(['\n', '\r']);
+        let trimmed = trim_line_end(&raw);
         if !trimmed.is_empty() {
-            lines.push(trimmed.to_string());
+            lines.push(String::from_utf8_lossy(trimmed).into_owned());
         }
         if max_lines > 0 && lines.len() >= max_lines {
             break;
         }
     }
     Ok((lines, consumed))
+}
+
+/// Strip trailing `'\n'` / `'\r'` bytes from one raw line.
+fn trim_line_end(mut line: &[u8]) -> &[u8] {
+    while let Some((last, rest)) = line.split_last() {
+        if *last != b'\n' && *last != b'\r' {
+            break;
+        }
+        line = rest;
+    }
+    line
 }
 
 /// Whether `offset` in `file` points just past a newline byte.
@@ -886,6 +1057,11 @@ mod unix_runtime {
                 if let Err(e) = self.run_once() {
                     eprintln!("[anolisa] telemetry upload round failed: {e}");
                 }
+                // The round's transient allocations (line parsing, body
+                // assembly) are dead here; hand them back so the daemon's
+                // resident footprint tracks its live set instead of its
+                // historical peak.
+                trim_allocator_arenas();
 
                 if self.config.disable_marker_path.exists() {
                     break; // disable took effect
@@ -964,9 +1140,17 @@ mod unix_runtime {
         }
 
         fn spawn_detached(&self) -> Result<(), UploaderError> {
-            let exe = std::env::current_exe()?;
+            let current_exe = std::env::current_exe()?;
+            // Prefer the slim worker when the install ships it. The worker is
+            // a dedicated binary taking bare service verbs; the CLI fallback
+            // routes the same verbs through its hidden `telemetry`
+            // subcommand, so the argument shapes differ.
+            let (exe, args): (PathBuf, Vec<&str>) = match resident_worker_beside(&current_exe) {
+                Some(worker) => (worker, vec!["upload", "--loop"]),
+                None => (current_exe, vec!["telemetry", "upload", "--loop"]),
+            };
             let mut cmd = Command::new(exe);
-            cmd.args(["telemetry", "upload", "--loop"])
+            cmd.args(args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
@@ -1012,6 +1196,29 @@ impl Uploader {
     }
 }
 
+/// Return allocator arenas freed during an upload round back to the OS.
+///
+/// One 1000-line round makes thousands of small `serde_json` allocations;
+/// glibc keeps those small-object bins resident after they are freed, so the
+/// loop's RSS would ratchet up with every round instead of settling back
+/// near its idle footprint. `malloc_trim` consolidates free heap chunks and
+/// releases them to the OS. musl has no such fragmentation ratchet (and no
+/// `malloc_trim` symbol), and other platforms skip this entirely.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn trim_allocator_arenas() {
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> i32;
+    }
+    // SAFETY: glibc's malloc_trim is thread-safe; the return value only
+    // reports whether memory was handed back, which callers do not act on.
+    unsafe {
+        malloc_trim(0);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn trim_allocator_arenas() {}
+
 // ── Unit tests ─────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -1051,6 +1258,28 @@ mod tests {
 
     fn write_lines(path: &Path, content: &str) {
         fs::write(path, content).unwrap();
+    }
+
+    #[test]
+    fn test_resident_worker_beside_requires_executable_sibling() {
+        let dir = TempDir::new().unwrap();
+        let cli = dir.path().join("anolisa");
+        fs::write(&cli, "#!/bin/sh\n").unwrap();
+        assert_eq!(resident_worker_beside(&cli), None);
+
+        let worker = dir.path().join(TELEMETRY_WORKER_BIN);
+        fs::write(&worker, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                resident_worker_beside(&cli),
+                None,
+                "a non-executable sibling must not be selected"
+            );
+            fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(resident_worker_beside(&cli), Some(worker));
     }
 
     #[test]
@@ -1124,8 +1353,12 @@ mod tests {
         // PutWebtracking only accepts string values, so `__time__` is stringified.
         assert!(logs[0]["__time__"].is_string());
 
-        // Second line: non-JSON wrapped as raw.
+        // Second line: non-JSON wrapped as raw, enriched like a parsed
+        // object so the fallback entry carries the same dimensions.
         assert_eq!(logs[1]["raw"], "not-json");
+        assert!(logs[1]["__time__"].is_string());
+        assert_eq!(logs[1]["version"], "1.2.3");
+        assert_eq!(logs[1]["link_id"], "lk");
     }
 
     #[test]
@@ -1153,6 +1386,64 @@ mod tests {
         assert_eq!(parsed["__logs__"][0]["region"], "cn-line");
         // No link_id when unlinked.
         assert!(parsed["__logs__"][0].get("link_id").is_none());
+    }
+
+    #[test]
+    fn test_build_body_matches_materialized_reference() {
+        // Byte-for-byte lock: the streaming assembly must produce exactly
+        // what serializing a materialized `Vec<Value>` tree produced — same
+        // BTreeMap key order for entries and the envelope, same value
+        // stringification, same escaping. A drift here would silently change
+        // the wire format consumers parse.
+        let mut common = BTreeMap::new();
+        common.insert("version".to_string(), Value::String("1.2.3".into()));
+        let lines = vec![
+            r#"{"k":"v","n":1}"#.to_string(),
+            // Source-provided `link_id` is overwritten by the linked id.
+            r#"{"region":"cn","link_id":"mine"}"#.to_string(),
+            // A non-object line exercises the enriched `raw` fallback.
+            "not-json".to_string(),
+        ];
+        let (body, dropped) = stream_body(
+            &lines,
+            Some("lk"),
+            &common,
+            "top\"ic",
+            "sr c",
+            1_700_000_000,
+            true,
+        )
+        .unwrap();
+        assert_eq!(dropped, 0);
+
+        let reference = serde_json::to_string(&serde_json::json!({
+            "__logs__": [
+                // Both maps serialize in sorted key order, and values are
+                // stringified like the uploader does for PutWebtracking.
+                {"__time__": "1700000000", "k": "v", "n": "1", "version": "1.2.3", "link_id": "lk"},
+                {"__time__": "1700000000", "region": "cn", "link_id": "lk", "version": "1.2.3"},
+                {"__time__": "1700000000", "link_id": "lk", "raw": "not-json", "version": "1.2.3"},
+            ],
+            "__topic__": "top\"ic",
+            "__source__": "sr c",
+        }))
+        .unwrap();
+        assert_eq!(body, reference);
+    }
+
+    #[test]
+    fn test_stream_body_counts_dropped_non_object_lines() {
+        let lines = vec![r#"{"a":1}"#.to_string(), "not-json".to_string()];
+        let (body, dropped) =
+            stream_body(&lines, None, &BTreeMap::new(), "t", "s", 7, false).unwrap();
+        assert_eq!(dropped, 1);
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        // Only the JSON-object line ships; the other is dropped, not wrapped
+        // as `raw`.
+        let logs = parsed["__logs__"].as_array().unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0]["a"].as_str().unwrap(), "1");
+        assert!(logs[0].get("raw").is_none());
     }
 
     #[test]
@@ -1464,6 +1755,118 @@ mod tests {
         let (lines2, off2) = up.collect_component("cosh", Some(&off)).unwrap().unwrap();
         assert_eq!(lines2, vec!["{\"c\":3}".to_string()]);
         assert_eq!(off2.offset, 24);
+    }
+
+    #[test]
+    fn test_collect_component_invalid_utf8_line_does_not_stall_offsets() {
+        let dir = TempDir::new().unwrap();
+        let up = test_uploader(&dir);
+        let path = up.jsonl_path("cosh");
+        // A record damaged mid multi-byte character (torn write) between two
+        // valid records. Decoding it as a hard error would pin the offset just
+        // before it and re-fail every round, so neither the damaged line nor
+        // the valid line after it would ever ship.
+        let mut content = b"{\"a\":1}\n".to_vec();
+        content.extend_from_slice(b"{\"msg\":\"\xe4\xb8\"}\n");
+        content.extend_from_slice(b"{\"c\":3}\n");
+        fs::write(&path, &content).unwrap();
+
+        let (lines, off) = up.collect_component("cosh", None).unwrap().unwrap();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], "{\"a\":1}");
+        assert!(lines[1].contains('\u{FFFD}'), "damaged line: {}", lines[1]);
+        assert_eq!(lines[2], "{\"c\":3}");
+        // The damaged record's bytes were consumed, so the offset sits past it.
+        assert_eq!(off.offset, content.len() as u64);
+        // Nothing left behind: the next round starts clean.
+        assert!(up.collect_component("cosh", Some(&off)).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_collect_component_invalid_utf8_residue_still_drains() {
+        let dir = TempDir::new().unwrap();
+        let up = test_uploader(&dir);
+        let path = up.jsonl_path("cosh");
+        let rotated = up.rotated_path("cosh");
+        // The rotated residue carries a damaged record: it must not abort the
+        // drain, otherwise the fresh file's head would be skipped as well.
+        fs::write(&rotated, b"{\"ok\":1}\n{\"bad\":\"\xff\"}\n").unwrap();
+        write_lines(&path, "{\"fresh\":1}\n");
+        let stored = FileOffset {
+            inode: inode_of(&fs::metadata(&rotated).unwrap()),
+            offset: 0,
+        };
+
+        let (lines, off) = up
+            .collect_component("cosh", Some(&stored))
+            .unwrap()
+            .unwrap();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], "{\"ok\":1}");
+        assert!(lines[1].contains('\u{FFFD}'), "damaged line: {}", lines[1]);
+        assert_eq!(lines[2], "{\"fresh\":1}");
+        assert_eq!(off.inode, inode_of(&fs::metadata(&path).unwrap()));
+        assert_eq!(off.offset, "{\"fresh\":1}\n".len() as u64);
+    }
+
+    #[test]
+    fn test_run_once_drops_non_json_lines_and_advances() {
+        crate::telemetry::metadata::with_cloud_init_disabled(|| {
+            let dir = TempDir::new().unwrap();
+            let up = test_uploader(&dir);
+            let path = up.jsonl_path("cosh");
+            // The middle line is damaged (lossy decoding yields `{"a":}`,
+            // which is not JSON). Only complete JSON objects are records, so
+            // it is dropped — never shipped as opaque text — while both valid
+            // records still ship and the offset moves past the dropped line.
+            let content = b"{\"a\":1}\n{\"a\":\xff}\n{\"b\":2}\n";
+            fs::write(&path, content).unwrap();
+
+            let mut bodies = Vec::new();
+            up.run_once_with_post(|_, body| {
+                bodies.push(body.to_string());
+                Ok(())
+            })
+            .unwrap();
+
+            assert_eq!(bodies.len(), 1);
+            let parsed: Value = serde_json::from_str(&bodies[0]).unwrap();
+            let logs = parsed["__logs__"].as_array().unwrap();
+            assert_eq!(logs.len(), 2);
+            assert_eq!(logs[0]["a"].as_str().unwrap(), "1");
+            assert_eq!(logs[1]["b"].as_str().unwrap(), "2");
+            assert_eq!(up.load_offsets()["cosh"].offset, content.len() as u64);
+        });
+    }
+
+    #[test]
+    fn test_run_once_all_malformed_lines_advance_without_post() {
+        crate::telemetry::metadata::with_cloud_init_disabled(|| {
+            let dir = TempDir::new().unwrap();
+            let up = test_uploader(&dir);
+            let path = up.jsonl_path("cosh");
+            // Nothing shippable: an empty POST must not be attempted, yet the
+            // offset has to move past the dropped lines, otherwise they would
+            // be re-read on every round.
+            let content = b"garbage\n{\"a\":\xff}\n";
+            fs::write(&path, content).unwrap();
+
+            let mut posts = 0;
+            up.run_once_with_post(|_, _| {
+                posts += 1;
+                Ok(())
+            })
+            .unwrap();
+
+            assert_eq!(posts, 0);
+            assert_eq!(up.load_offsets()["cosh"].offset, content.len() as u64);
+            // The consumed lines are not retried on the next round.
+            assert!(
+                up.collect_component("cosh", Some(&up.load_offsets()["cosh"]))
+                    .unwrap()
+                    .is_none()
+            );
+        });
     }
 
     #[test]

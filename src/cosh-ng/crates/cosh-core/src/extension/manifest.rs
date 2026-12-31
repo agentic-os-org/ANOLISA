@@ -174,7 +174,11 @@ fn parse_legacy_manifest(
     validate_package_name(&config.name)
         .map_err(|error| ManifestError::new(error.code(), error.to_string()))?;
 
-    let mut records = legacy_hook_records(&config);
+    let mut host_executables = std::collections::BTreeSet::new();
+    for skill_dir in &config.skills.0 {
+        v1::validate_relative_package_path(package_root, skill_dir)?;
+    }
+    let mut records = legacy_hook_records(package_root, &config, &mut host_executables)?;
     records.extend(discover_skill_records(
         &config.name,
         package_root,
@@ -186,7 +190,7 @@ fn parse_legacy_manifest(
     let projection = json!({
         "capabilities": records.into_iter().map(|record| record.projection).collect::<Vec<_>>(),
         "extension": config.name,
-        "hostExecutables": [],
+        "hostExecutables": host_executables,
         "policyVersion": 1,
         "settings": []
     });
@@ -231,6 +235,38 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.schema_version, ManifestSchemaVersion::LegacyV0);
         assert_eq!(parsed.diagnostics[0].code, "legacy_manifest");
+
+        // Legacy manifests must still enforce package path confinement and hook validation.
+        for (bad_manifest, expected_code) in [
+            (
+                r#"{"name":"legacy-ext","version":"1.0.0","skills":["/etc"]}"#,
+                "extension_path_invalid",
+            ),
+            (
+                r#"{"name":"legacy-ext","version":"1.0.0","skills":["../outside"]}"#,
+                "extension_path_invalid",
+            ),
+            (
+                r#"{"name":"legacy-ext","version":"1.0.0","hooks":{"PreToolUse":[{"hooks":[{"command":"echo a\nrm -rf /"}]}]}}"#,
+                "extension_command_invalid",
+            ),
+            (
+                r#"{"name":"legacy-ext","version":"1.0.0","hooks":{"PreToolUse":[{"hooks":[{"command":"${extensionPath}/../escape.sh"}]}]}}"#,
+                "extension_path_invalid",
+            ),
+            (
+                r#"{"name":"legacy-ext","version":"1.0.0","hooks":{"PreToolUse":[{"hooks":[{"command":"echo ok","env":{"BAD=NAME":"1"}}]}]}}"#,
+                "extension_hook_env_name_invalid",
+            ),
+        ] {
+            let error = parse_manifest(bad_manifest, root.path())
+                .expect_err("legacy manifest should be rejected");
+            assert_eq!(
+                error.code(),
+                expected_code,
+                "unexpected error code for {bad_manifest}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -404,6 +440,34 @@ mod tests {
             enabled.capability_fingerprint,
             omitted.capability_fingerprint
         );
+    }
+
+    #[test]
+    fn output_requirement_is_preserved_and_fingerprinted() {
+        let root = package_root();
+        for source in [
+            v1_hook_manifest(""),
+            r#"{"name":"legacy-ext","hooks":{"PreToolUse":[{"hooks":[{
+                "type":"command","name":"guard","command":"echo guard"
+            }]}]}}"#
+                .to_owned(),
+        ] {
+            let original = parse_manifest(&source, root.path()).unwrap();
+            let mut document: Value = serde_json::from_str(&source).unwrap();
+            let hooks = &mut document["hooks"]["PreToolUse"][0]["hooks"][0];
+            hooks["require_output_when_env"] = json!("GUARD_ENABLED");
+            let updated = parse_manifest(&document.to_string(), root.path()).unwrap();
+            assert_eq!(
+                updated.config.hooks.pre_tool_use[0].hooks[0]
+                    .require_output_when_env
+                    .as_deref(),
+                Some("GUARD_ENABLED")
+            );
+            assert_ne!(
+                original.capability_fingerprint,
+                updated.capability_fingerprint
+            );
+        }
     }
 
     #[test]

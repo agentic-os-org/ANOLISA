@@ -10,6 +10,7 @@ const MODEL_ALIAS = 'auto';
 const { componentForIssue, componentScope, enabledComponents, selectIssue } = require('./issue-analysis-config');
 const PRIORITIES = ['priority:p0', 'priority:p1', 'priority:p2', 'priority:p3'];
 const PUBLICATION_BUDGET = 1600;
+const SOURCE_SNAPSHOT_BUDGET_MIB = 256;
 const VERIFICATION_NOTICE = 'Source analysis only; no dynamic reproduction or functional tests were executed for this Issue.';
 const sha256 = (value) => crypto.createHash('sha256').update(value).digest('hex');
 const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -198,7 +199,8 @@ function stageSource(checkout, root) {
       continue;
     }
     bytes += content.length;
-    check(bytes <= 128 * 1024 * 1024, 'Source snapshot exceeds the 128 MiB budget');
+    check(bytes <= SOURCE_SNAPSHOT_BUDGET_MIB * 1024 * 1024,
+      `Source snapshot exceeds the ${SOURCE_SNAPSHOT_BUDGET_MIB} MiB budget`);
     const destination = path.join(root, 'source', name);
     fs.mkdirSync(path.dirname(destination), { recursive: true });
     fs.writeFileSync(destination, content);

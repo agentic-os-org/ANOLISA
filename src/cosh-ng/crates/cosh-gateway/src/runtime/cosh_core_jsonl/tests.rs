@@ -405,8 +405,8 @@ fn checkpoint_terminal_frames_are_typed_and_hide_gateway_authority() {
         success,
         corpus["gateway_brokered_checkpoint_v4"]["checkpoint_created"]
     );
-    assert!(success.to_string().find("execution_id").is_none());
-    assert!(success.to_string().find(request_id.as_str()).is_none());
+    assert!(!success.to_string().contains("execution_id"));
+    assert!(!success.to_string().contains(request_id.as_str()));
 
     let denied = BrokeredExecutionDelivery {
         request_id: RequestId::new(),
@@ -469,7 +469,7 @@ fn checkpoint_terminal_frames_are_typed_and_hide_gateway_authority() {
         )
         .unwrap();
         assert_eq!(frame["response"]["response"], expected);
-        assert!(frame.to_string().find("execution_id").is_none());
+        assert!(!frame.to_string().contains("execution_id"));
     }
 }
 
@@ -666,5 +666,36 @@ fn oversized_output_is_rejected_before_json_allocation() {
     assert!(matches!(
         codec.decode_frame(b"123456789"),
         Err(CoshCoreCodecError::FrameTooLarge { limit: 8 })
+    ));
+}
+
+#[test]
+fn encoded_frame_counts_its_trailing_newline_toward_the_limit() {
+    let mut reference = CoshCoreJsonlCodec::new("init", usize::MAX).unwrap();
+    let wire_len = reference.initialize_frame(false).unwrap().len();
+
+    let mut one_short = CoshCoreJsonlCodec::new("init", wire_len - 1).unwrap();
+    assert!(matches!(
+        one_short.initialize_frame(false),
+        Err(CoshCoreCodecError::FrameTooLarge { limit }) if limit == wire_len - 1
+    ));
+    assert_eq!(one_short.phase(), CoshCoreProtocolPhase::Created);
+
+    let mut exact = CoshCoreJsonlCodec::new("init", wire_len).unwrap();
+    let frame = exact.initialize_frame(false).unwrap();
+    assert_eq!(frame.len(), wire_len);
+    assert_eq!(exact.phase(), CoshCoreProtocolPhase::AwaitingInitialize);
+}
+
+#[test]
+fn encoded_frame_at_the_limit_passes_the_decode_size_gate() {
+    let mut reference = CoshCoreJsonlCodec::new("init", usize::MAX).unwrap();
+    let wire = reference.initialize_frame(false).unwrap();
+
+    let mut codec = CoshCoreJsonlCodec::new("init", wire.len()).unwrap();
+    codec.initialize_frame(false).unwrap();
+    assert!(!matches!(
+        codec.decode_frame(wire.as_bytes()),
+        Err(CoshCoreCodecError::FrameTooLarge { .. })
     ));
 }

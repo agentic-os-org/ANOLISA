@@ -28,8 +28,8 @@ sudo yum install ./scripts/rpmbuild/RPMS/x86_64/agent-sec-cli-*.rpm
 
 aarch64 使用对应架构目录。本阶段安装核心 CLI 包；元包还会拉入 Agent 集成。插件包应与本次 Hook 迁移使用相同修订，
 仅升级 CLI 不会更新进程中已加载的插件。
-V1 和 V2 CLI 使用相同包名和可执行文件路径，安装 V2 会替换 V1。先停止 V1 写入者并保留匹配备份，
-具体见下文部署回退。
+V1 和 V2 CLI 使用相同包名和可执行文件路径，安装 V2 会替换 V1。保留匹配备份以便回退；RPM 升级由包事务
+停止并迁移 V1 用户服务（见下文从 V1 升级），源码替换安装则先停止 V1 写入者，具体见下文部署回退。
 
 仅从源码安装核心时，使用 Linux 和 Rust 1.93 或更新版本，在仓库根目录执行：
 
@@ -66,6 +66,19 @@ sudo systemctl enable --now agent-sec-core.service
 保留 `NoNewPrivileges`、`SystemCallFilter=@system-service`、native syscall 架构、
 `MemoryDenyWriteExecute` 和内核保护，同时保留 HOME、`/tmp`、系统 Skill 目录及共享挂载的访问能力，
 以完成扫描、元数据发布和回滚。daemon 不具有 `CAP_SYS_ADMIN`。自定义 SkillFS 挂载须对服务可见。
+
+### 从 V1 升级
+
+已在 Alibaba Cloud Linux 4（x86_64）、systemd manager 运行的主机上，用 V1 0.13.2 的用户服务验证
+RPM 升级到 V2 的路径。包事务完成后，V1 用户单元以及各用户在 `default.target.wants` 下的启用链接被移除，
+V1 用户 daemon 停止；`agent-sec-core.service` 系统单元被启用并以 root 启动，daemon 监听
+`/run/agent-sec-core/daemon.sock`，普通用户通过该 socket 使用 CLI。升级 RPM 时无需逐用户预先停止或禁用
+V1 单元，但仍应按下文部署回退备份 Skill 元数据和签名密钥。
+
+用户作用域的 drop-in 和用户自有的单元副本会保留为文件，但不会应用到 V2 系统单元。需要这些配置时，
+在 `/etc/systemd/system/agent-sec-core.service.d/` 下添加等效的系统单元 drop-in，并执行
+`sudo systemctl daemon-reload`。检测到 V1 用户单元但 systemd manager 不可用时（例如构建离线镜像），
+包会拒绝推断服务状态并中止事务；这类环境应通过显式部署流程安装系统单元。
 
 评估时使用隔离部署；V1 和 V2 不得同时写同一份 Skill 元数据。
 实现状态与实际 Linux 交付验收分别记录在[迁移文档](../../../../src/agent-sec-core/docs/design/SKILL_SEC_PHASE_ONE_zh.md)。
@@ -127,19 +140,36 @@ Cosh-NG 为整个 SkillSec Hook 预留 10 秒：初始化最多 3 秒，`show` �
 
 ## 系统配置与信任
 
-daemon 读取 root 所有的 `/etc/agent-sec/skillsec.json`；`--skillsec-config` 可指定其他绝对路径。
+先执行 `systemctl show agent-sec-core.service -p ExecStart`，确认 `--skillsec-config` 指定的文件。
+未指定时，daemon 读取 `/etc/agent-sec/skillsec.json`。RPM 与 `install-core-v2` 默认使用该路径。
+源码安装的 `make install` 和 `make install-core` 默认指定 `/usr/local/etc/agent-sec/skillsec.json`。
+自定义布局可用相同安装参数执行 `make layout`，查看 `CONFIGDIR/skillsec.json` 的位置。
+如果服务配置覆盖了启动参数，以实际启动路径为准。
+
+配置文件必须归 root 所有。
 父目录必须可信，配置文件不得允许组或其他用户写入，也不得是符号链接或有多个硬链接。
-默认文件缺失时使用以下默认值；格式错误或权限不安全会导致启动失败。
+格式错误或权限不安全会导致启动失败。默认文件缺失时，daemon 使用以下默认值。
 
 ```json
 {
   "stateDir": "/var/lib/agent-sec/skillsec",
   "enableDefaultSkillDirs": true,
+  "ownershipIsolation": false,
   "managedSkillDirs": []
 }
 ```
 
-默认目录自动启用，旧配置未填写 `enableDefaultSkillDirs` 时也默认开启。daemon 启动时授权：
+新装 V2 RPM 或通过源码首次创建系统服务和配置时，安装程序写入
+`enableDefaultSkillDirs: false`。升级保留已有配置。省略该字段或缺少默认文件
+（包括未配置的 raw 安装）时沿用原有的 `true`。通过 `--skillsec-config` 显式指定的文件缺失时启动失败。
+重装前请先恢复该文件。源码重装时若重新生成缺失的显式配置，默认发现为关闭状态。
+旧版服务使用隐式默认路径且文件缺失时，升级保留原本开启的目录发现。
+
+依赖 Hook 阻断前，请在 `managedSkillDirs` 登记所需路径或将 `enableDefaultSkillDirs`
+设为 `true`，重启 daemon，再用 `agent-sec-cli skillsec show /path/to/skill` 逐一核查。
+如果路径超出授权范围，即使策略为 `block`，Hook 也可能告警后放行。
+
+开启默认发现后，daemon 启动时授权以下位置。
 
 | 位置 | 发现范围 |
 | --- | --- |
@@ -163,11 +193,14 @@ daemon 读取 root 所有的 `/etc/agent-sec/skillsec.json`；`--skillsec-config
 | `/srv/skills/*` | 直接、非隐藏 Skill 子目录 |
 | `/srv/skills/**` | 递归 Skill；根目录自身有 `SKILL.md` 时也包含自身 |
 
-用 `sudoedit /etc/agent-sec/skillsec.json` 编辑现有配置，保留其他设置，再执行
+用 `sudoedit` 编辑上面确认的配置文件，保留其他设置，再执行
 `sudo systemctl restart agent-sec-core.service` 生效。`enableDefaultSkillDirs: false` 仅关闭
 默认目录；显式配置和已认证 SkillFS 挂载继续有效。显式列表为空不会关闭已启用的默认目录。
 关闭范围不会删除既有 Skill 元数据或重置信任。不支持其他 glob 语法或 `~`；发现跳过隐藏后代，
-不跟随符号链接。所有本地用户仍可操作全部受管 Skill，本次不引入用户 ACL。
+不跟随符号链接。默认所有本地用户仍可操作全部受管 Skill。将 `ownershipIsolation` 设为 `true`
+后，私有详情和状态变更仅限该 Skill 的文件系统所有者或 root；其他调用者仅在其自身 Linux 权限
+允许读取该 Skill 时得到最小 `check`/`status` 结论。详见
+[可选归属隔离](../../../../src/agent-sec-core/docs/design/SKILL_SEC_PHASE_ONE_zh.md#可选的归属隔离)。
 
 `init`、`scan --all`、`check --all`、`status` 统一由 daemon 发现，合并默认目录与
 `managedSkillDirs`。调用端显式路径在 Skill I/O 前校验；一个越界路径即以 `PermissionDenied`
@@ -197,9 +230,11 @@ daemon 读取 root 所有的 `/etc/agent-sec/skillsec.json`；`--skillsec-config
 root 仍可写的 `0555` 目录正常扫描。显式扫描、用户目录写入失败、SkillFS 失败及其他存储错误
 仍报错；跳过的 Skill 需放入可写的受管副本后才能建立信任。
 
-状态目录归 root 所有，模式为 0700；`signing-key.pk8` 为 0600。第一阶段允许所有本地用户操作所有
-受管 Skill，文件归属不作为用户访问 ACL。所有用户均不支持换钥。系统密钥签名的是 daemon 计算的记录，
-不是调用者提交的任意字节。
+状态目录归 root 所有，模式为 0700；`signing-key.pk8` 为 0600。默认允许所有本地用户操作所有
+受管 Skill，文件归属不作为用户访问 ACL。在守护进程配置中启用 `ownershipIsolation` 后，显式请求
+要求调用者 UID 拥有已验证的 Skill 目录；发现结果过滤其他所有者的 Skill；有读写/搜索权限的非所有者
+只得到最小 check/status 裁决；该授权在等待每 Skill 锁之后于已验证目录上重新评估。所有用户均不支持
+换钥。系统密钥签名的是 daemon 计算的记录，不是调用者提交的任意字节。
 
 不导入 V1 历史、加密密钥或 keyring。新 manifest 绑定 Skill 的规范绝对路径身份。
 移动到另一个身份后，需要重新建立信任；不同位置的同名 Skill 具有独立身份。
@@ -258,7 +293,9 @@ agent-sec-cli skillsec activate /path/to/skill
 
 `allow` 批准选定版本；`always_allow` 保存持续的人工批准。`block` 隐藏暴露内容。
 `rollback` 恢复选定的已认证快照并记录决策；`--clear` 清除人工决策。
-回滚后的文件归 Skill 根目录所有者所有，普通用户仍可继续编辑；特权文件模式位会被清除。
+新快照保留普通文件的权限，但清除特殊模式位以及组和其他用户的写权限。
+回滚使用快照保留的权限，并将文件归属设为 Skill 根目录所有者。已有快照不会被重写，
+也无法恢复创建快照时已丢失的权限。
 
 导出向调用者所有的空目录写入 `snapshot/`、`manifest.json` 和 `findings.json`。
 缺少的导出目录由 CLI 以调用者身份按 0700 创建；已有目录权限保持不变，非空目标目录会被拒绝。

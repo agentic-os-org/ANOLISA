@@ -47,16 +47,16 @@ impl BindingStateRepository for Fault {
     ) -> Result<WriteResult, StoreError> {
         let selected = match (&self.boundary, &write.next) {
             (Boundary::Removal, None) => true,
-            (Boundary::Claim, Some(patch)) => patch
-                .status
-                .as_ref()
-                .is_some_and(|s| s.phase == BindingStatus::Applying),
+            (Boundary::Claim, Some(patch)) => patch.status.as_ref().is_some_and(|s| {
+                expected.binding.status.phase == BindingStatus::PendingApply
+                    && s.phase == BindingStatus::Applying
+            }),
             (Boundary::Result, Some(patch)) => patch
                 .status
                 .as_ref()
                 .is_some_and(|s| s.phase == BindingStatus::Ready),
             (Boundary::Registration, Some(patch)) => {
-                patch.status.is_none()
+                expected.binding.status.phase.is_reconciling()
                     && patch
                         .deployments
                         .as_ref()
@@ -236,7 +236,7 @@ fn scenario(
         let accepted = repo
             .sync_scope_instances(
                 &scope.scope_id,
-                std::slice::from_ref(&fixture.scope.process),
+                std::slice::from_ref(fixture.scope.instance.process().unwrap()),
             )
             .unwrap();
         ids.push(accepted[0].spec.binding_id.clone());

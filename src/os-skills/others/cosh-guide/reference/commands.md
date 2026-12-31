@@ -33,14 +33,19 @@ Copilot Shell commands use three prefixes:
 
 ### 1.3 Language Settings
 
-| Command | Description | Usage |
-|---|---|---|
-| `/language` | View/change language settings | `/language` |
-| `/language ui [lang]` | Set UI language | `/language ui zh-CN` |
-| `/language output [lang]` | Set LLM output language | `/language output Chinese` |
+Both clients can launch as `cosh`. Check `cosh-cli --version` for cosh-ng
+or `co --version` for Copilot Shell. Use the row for your active client.
 
-Built-in UI languages: `zh-CN`, `en-US`
-Aliases: `zh`, `en`
+| Client | Task | Command |
+|---|---|---|
+| cosh-ng 0.31.0 | Open the interface language picker | `/config language` |
+| cosh-ng 0.31.0 | Switch the interface to Chinese, then confirm **Save** | `/config language zh-CN` |
+| Copilot Shell 2.8.0 | Show language settings | `/language` |
+| Copilot Shell 2.8.0 | Switch the interface to Chinese | `/language ui zh-CN` |
+| Copilot Shell 2.8.0 | Request replies in Chinese | `/language output Chinese` |
+
+See [UI language in cosh-ng](features.md#ui-language-in-cosh-ng) for English,
+automatic selection and how the agent chooses its reply language.
 
 ### 1.4 Tool and Model Management
 

@@ -39,7 +39,7 @@ fn raw_cli_provider_tool_interactive_escape_hatch_requires_explicit_send() {
     );
     assert!(output.contains("sudo: a terminal is required"), "{output}");
     assert!(output.contains("Sending to shell"), "{output}");
-    assert!(output.contains("$ git status"), "{output}");
+    assert!(output.contains("$ pwd"), "{output}");
     assert!(output.contains("Activity details handoff-1"), "{output}");
     assert!(
         output.contains("evidence: ShellCommandCompleted"),
@@ -98,7 +98,7 @@ fn raw_cli_provider_tool_send_to_shell_uses_zh_language_env() {
         output.contains("handoff-1 将在前台 shell 中运行。"),
         "{output}"
     );
-    assert!(output.contains("$ git status"), "{output}");
+    assert!(output.contains("$ pwd"), "{output}");
     assert!(output.contains("after-zh-handoff"), "{output}");
     assert!(!output.contains("Sending to shell"), "{output}");
     assert!(
@@ -514,7 +514,10 @@ printf '%s\n' '{"type":"result","subtype":"success","session_id":"sess-cosh-core
     let home_str = home.to_string_lossy().to_string();
     let inputrc_path_str = inputrc_path.to_string_lossy().to_string();
     let cosh_core_path_str = cosh_core_path.to_string_lossy().to_string();
-    let output = run_raw_cli_with_args_env_and_delayed_input(
+    // Gate each submit on the routing probe: the mode card redraw can lag on a
+    // loaded runner, and a fixed delay then hands `?? …` to bash instead of the
+    // provider, after which `exit` leaves the raw shell status as the exit code.
+    let output = run_raw_cli_with_args_env_and_input_steps(
         "cosh-core",
         &[],
         &[
@@ -524,12 +527,15 @@ printf '%s\n' '{"type":"result","subtype":"success","session_id":"sess-cosh-core
             ("COSH_CORE_PATH", &cosh_core_path_str),
         ],
         vec![
-            (b"/mode approval trust confirm\n".to_vec(), Duration::ZERO),
-            (
-                b"?? cosh-core-handoff-wrapper-leak\n".to_vec(),
-                Duration::from_millis(500),
-            ),
-            (b"exit\n".to_vec(), Duration::from_millis(1_500)),
+            RawCliInputStep::WaitForInputReady,
+            RawCliInputStep::Delay(Duration::from_millis(300)),
+            RawCliInputStep::Bytes(b"/mode approval trust confirm\n".to_vec()),
+            RawCliInputStep::WaitForInputReady,
+            RawCliInputStep::Delay(Duration::from_millis(500)),
+            RawCliInputStep::Bytes(b"?? cosh-core-handoff-wrapper-leak\n".to_vec()),
+            RawCliInputStep::WaitForInputReady,
+            RawCliInputStep::Delay(Duration::from_millis(1_500)),
+            RawCliInputStep::Bytes(b"exit\n".to_vec()),
         ],
     );
     let _ = fs::remove_dir_all(&home);
@@ -576,7 +582,7 @@ fn raw_cli_send_to_shell_command_triggers_trusted_project_hook() {
     fs::create_dir_all(&hooks_dir).unwrap();
     write_executable(
         &hooks_dir.join("project-guard.sh"),
-        "#!/bin/sh\n# cosh-hook: project-guard\n# match-commands: git\nprintf '{\"hook_id\":\"project-guard\",\"severity\":\"warning\",\"title\":\"PROJECT GUARD SEND TO SHELL\",\"description\":\"project hook fired\",\"suggestion\":\"review against project policy\"}'\n",
+        "#!/bin/sh\n# cosh-hook: project-guard\n# match-commands: pwd\nprintf '{\"hook_id\":\"project-guard\",\"severity\":\"warning\",\"title\":\"PROJECT GUARD SEND TO SHELL\",\"description\":\"project hook fired\",\"suggestion\":\"review against project policy\"}'\n",
     );
     // Consent goes through the real `/hooks trust-project` flow rather than a
     // hand-written store line: trust is bound to a fingerprint of the hook
@@ -614,7 +620,7 @@ fn raw_cli_send_to_shell_command_triggers_trusted_project_hook() {
     );
 
     assert!(output.contains("Sending to shell"), "{output}");
-    assert!(output.contains("$ git status"), "{output}");
+    assert!(output.contains("$ pwd"), "{output}");
     assert!(output.contains("PROJECT GUARD SEND TO SHELL"), "{output}");
 
     // The real consent flow must have persisted a fingerprint, not a bare path:

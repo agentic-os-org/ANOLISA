@@ -336,6 +336,20 @@ pub(crate) fn copy_materialized_resource(
     source_root: &Path,
     ops: &dyn AdapterOps,
 ) -> Result<(), AdapterError> {
+    copy_materialized_resource_keeping(claim, resource_id, source_root, None, ops).map(drop)
+}
+
+/// [`copy_materialized_resource`] that never overwrites an existing
+/// `user_file` (source-relative): the packaged copy goes to `<user_file>.dist`
+/// instead. Returns that `.dist` path when the kept entry is a regular file the
+/// caller may merge into.
+pub(crate) fn copy_materialized_resource_keeping(
+    claim: &AdapterClaim,
+    resource_id: &str,
+    source_root: &Path,
+    user_file: Option<&Path>,
+    ops: &dyn AdapterOps,
+) -> Result<Option<PathBuf>, AdapterError> {
     let invalid = |reason: String| AdapterError::InvalidAdapterInput {
         component: claim.component.clone(),
         framework: claim.framework.clone(),
@@ -409,6 +423,7 @@ pub(crate) fn copy_materialized_resource(
         )));
     }
 
+    let mut mergeable = None;
     for file in &source.files {
         let source_path = source_root.join(&file.relative_path);
         verify_file(
@@ -418,7 +433,20 @@ pub(crate) fn copy_materialized_resource(
             file.symlink_target.as_deref(),
         )
         .map_err(|verdict| invalid(managed_reason(verdict)))?;
-        let destination_path = destination_root.join(&file.relative_path);
+        let mut destination_path = destination_root.join(&file.relative_path);
+        if user_file == Some(file.relative_path.as_path()) {
+            match std::fs::symlink_metadata(&destination_path) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                existing => {
+                    let mut dist = destination_path.into_os_string();
+                    dist.push(".dist");
+                    destination_path = PathBuf::from(dist);
+                    if existing.is_ok_and(|meta| meta.is_file()) {
+                        mergeable = Some(destination_path.clone());
+                    }
+                }
+            }
+        }
         ops.copy_file(&source_path, &destination_path)?;
         verify_file(
             &destination_path,
@@ -428,7 +456,7 @@ pub(crate) fn copy_materialized_resource(
         )
         .map_err(|verdict| invalid(managed_reason(verdict)))?;
     }
-    Ok(())
+    Ok(mergeable)
 }
 
 /// Outcome of removing one materialized resource on disable.
@@ -812,6 +840,13 @@ pub fn verify_materialized_bundle(claim: &AdapterClaim) -> ManagedMatch {
             }
         };
         let path = root.join(&file.relative_path);
+        // The user's settings file: their edits are not drift, only its
+        // absence is.
+        if super::hermes::is_user_config(claim, file)
+            && std::fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_dir())
+        {
+            continue;
+        }
         if let Err(verdict) = verify_file(
             &path,
             file.kind,

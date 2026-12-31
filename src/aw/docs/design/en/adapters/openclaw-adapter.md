@@ -52,13 +52,23 @@ seconds terminates only the new owned Gateway process group.
 | Boundary | Native scheduling | AW behavior |
 | --- | --- | --- |
 | `before_tool_call` | Serial, descending plugin priority; equal priority retains registration order | One callback per AW step at native default priority; block ends the native chain |
-| `after_tool_call` | Concurrent handlers; returned values are discarded | One callback per AW step; records observation without rewriting tool results |
+| `after_tool_call` | Concurrent handlers; returned values are discarded | Records observations of the original result |
+| `registerAgentToolResultMiddleware` | Runs before model delivery | Applies the [authorized replacement](../../../../../../docs/developer-guide/en/aw/agents/openclaw.md#tool-result-replacement) to the native result |
 
 OpenClaw clones the original before-event arguments for each handler. Existing
 plugins' returned argument replacements are merged by OpenClaw and are not
 passed through successive AW steps as new event snapshots. AW retains this
 native behavior. It does not claim that its check observes every plugin's final
 argument rewrite.
+
+An earlier `requireApproval` result can freeze parameters and discard AW's later
+replacement. An approval plugin formats its prompt from its own event snapshot.
+Even when a rewrite runs first, the user may see the original arguments while
+the tool receives revised ones. A tool finalizer can also change arguments
+after approval. A final dispatch check needs the exact input shown by the
+approval presenter to establish that they agree. This version therefore admits `observe` and `block` before effects,
+while Tokenless PreTool uses block-and-retry. PostTool result replacement remains
+available.
 
 Callbacks carry the original `{hook, event, context}` JSON. Structured Providers
 receive the normalized event plus this native payload. `sessionId`, `runId` and
@@ -110,6 +120,6 @@ are normally consumed per completed tool call. Subsequent event failures follow
 `on_error` and remain visible in diagnostics. Production retention and
 session-level instance renewal are separate work.
 
-This adapter does not cover existing-Gateway takeover, tool-result persistence
-or result middleware, a portable approval dialog, OS enforcement, or a final
+This adapter does not cover existing-Gateway takeover, tool-result persistence,
+a portable approval dialog, OS enforcement, or a final
 protected security checkpoint.

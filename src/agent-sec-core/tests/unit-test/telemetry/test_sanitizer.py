@@ -80,6 +80,16 @@ def test_agent_name_accepts_only_approved_products() -> None:
         assert agent_name_value(invalid) == ""
 
 
+def test_qwen_code_hook_alias_maps_to_canonical_telemetry_name() -> None:
+    assert agent_name_value("qwen-code") == "qwencode"
+    assert agent_name_value(" qwen-code ") == "qwencode"
+
+
+def test_unknown_hyphenated_agent_names_stay_rejected() -> None:
+    for invalid in ("qwen-code-community", "qwen-Code", "qwen-codex"):
+        assert agent_name_value(invalid) == ""
+
+
 def test_enum_value_requires_an_approved_exact_string() -> None:
     allowed = frozenset({"pass", "warn"})
 

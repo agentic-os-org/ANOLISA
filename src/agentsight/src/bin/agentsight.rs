@@ -1,7 +1,7 @@
 //! AgentSight CLI - AI Agent observability tool
 //!
 //! Linux: full eBPF observability (trace, discover, token, audit, etc.)
-//! macOS: trajectory collection (trace) + local viewer (serve)
+//! macOS: trajectory collection, local viewer and file metadata checks.
 #[cfg(target_os = "linux")]
 use agentsight::token_breakdown::AnalyzeChatmlCommand;
 use structopt::StructOpt;
@@ -15,9 +15,9 @@ use cli::serve::ServeCommand;
 use cli::trace::TraceCommand;
 #[cfg(target_os = "linux")]
 use cli::{
-    audit::AuditCommand, discover::DiscoverCommand, interruption::InterruptionCommand,
-    metrics::MetricsCommand, skill_metrics::SkillMetricsCommand, summary::SummaryCommand,
-    token::TokenCommand,
+    audit::AuditCommand, cache::CacheCommand, discover::DiscoverCommand,
+    interruption::InterruptionCommand, metrics::MetricsCommand, skill_metrics::SkillMetricsCommand,
+    summary::SummaryCommand, token::TokenCommand,
 };
 
 #[derive(Debug, StructOpt)]
@@ -36,15 +36,24 @@ use cli::{
     )
 )]
 pub enum Command {
+    /// Sample one regular file for repeated truncation and refill (JSON)
+    #[cfg(unix)]
+    CheckWrites(cli::check_writes::CheckWrites),
     /// Query token consumption data
     #[cfg(target_os = "linux")]
     Token(TokenCommand),
+    /// Diagnose prompt-cache hit rates, low-hit causes and their cost
+    #[cfg(target_os = "linux")]
+    Cache(CacheCommand),
     /// Trace agent activity (default)
     #[cfg(any(target_os = "linux", feature = "server"))]
     Trace(TraceCommand),
     /// Query audit events
     #[cfg(target_os = "linux")]
     Audit(AuditCommand),
+    /// Query the private projection of AW public execution audit
+    #[cfg(target_os = "linux")]
+    AwAudit(cli::aw_audit::AwAuditCommand),
     /// Discover running AI agents on the system
     #[cfg(target_os = "linux")]
     Discover(DiscoverCommand),
@@ -77,12 +86,28 @@ fn main() {
     let cmd = Command::from_args();
 
     match cmd {
+        #[cfg(unix)]
+        Command::CheckWrites(options) => {
+            if let Err(error) = options.execute() {
+                eprintln!("File write check failed: {error:#}");
+                std::process::exit(1);
+            }
+        }
         #[cfg(target_os = "linux")]
         Command::Token(token_cmd) => token_cmd.execute(),
+        #[cfg(target_os = "linux")]
+        Command::Cache(cache_cmd) => cache_cmd.execute(),
         #[cfg(any(target_os = "linux", feature = "server"))]
         Command::Trace(trace_cmd) => trace_cmd.execute(),
         #[cfg(target_os = "linux")]
         Command::Audit(audit_cmd) => audit_cmd.execute(),
+        #[cfg(target_os = "linux")]
+        Command::AwAudit(options) => {
+            if let Err(error) = options.execute() {
+                eprintln!("AW audit query failed: {error}");
+                std::process::exit(1);
+            }
+        }
         #[cfg(target_os = "linux")]
         Command::Discover(discover_cmd) => discover_cmd.execute(),
         #[cfg(target_os = "linux")]

@@ -20,6 +20,22 @@ cargo build --workspace
 不要在开发主机上安装软件包、修改服务或运行会产生修改的 `cosh-cli` 命令。请使用单元
 测试、模拟实现、`--dry-run` 或明确隔离的环境。
 
+### 构建便携 RPM
+
+在原生 x86_64 或 aarch64 Linux 上构建，环境需要 glibc 2.17、GCC、RPM 构建工具、
+GNU tar 和 Rust/Cargo。原始构建使用 Rust 1.97.1。源码必须包含
+[Linux Hook 快照的 glibc 兼容性修复](https://github.com/agentic-os-org/ANOLISA/pull/10630)。
+Cargo 使用 `Cargo.lock`，需要访问 registry，或使用完整的本地依赖缓存或 vendor 配置。
+
+```bash
+make -C src/cosh-ng rpm-portable RPM_OUT=/absolute/path/to/output
+```
+
+输出包括二进制 RPM 和源码归档，默认目录为 `src/cosh-ng/target/portable-rpm`。
+复制产物前，构建脚本会检查 RPM 的符号依赖是否满足 glibc 2.17 基线。`Version` 来自工作空间的
+清单。同一版本的构建输入变更后，如果要发布新包，就在 spec 中递增 `portable_release`。
+RPM Release 省略发行版后缀，同一架构的包可在支持的发行版间复用。
+
 ## 2. 先看清运行边界
 
 工作空间包含五个 crate，其中三个会生成面向用户的进程。

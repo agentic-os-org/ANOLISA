@@ -31,13 +31,50 @@ pub(super) fn looks_like_tool_failure(event: &TraceEventDetail) -> bool {
 }
 
 fn contains_tool_failure_signal(raw: &str) -> bool {
-    if contains_structured_tool_failure_signal(raw) {
-        return true;
+    match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(value) => output_json_has_tool_failure(&value),
+        Err(_) => raw_text_has_legacy_tool_failure(raw),
     }
+}
 
-    // An unparseable payload that still names a tool response carries that
-    // response's text verbatim, so the same error signals apply — with the
-    // generic words excluded like everywhere else in this file.
+fn output_json_has_tool_failure(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Array(items) => items.iter().any(output_json_has_tool_failure),
+        serde_json::Value::String(text) => raw_text_has_legacy_tool_failure(text),
+        serde_json::Value::Object(map) => {
+            if is_tool_response_object(map) {
+                return tool_response_has_error(map);
+            }
+            if is_tool_call_request_object(map) || is_prose_part_object(map) {
+                return false;
+            }
+            map.iter().any(|(key, child)| {
+                if key == "tool_calls" {
+                    return false;
+                }
+                match child {
+                    serde_json::Value::String(text) => {
+                        matches!(key.as_str(), "content" | "text")
+                            && flat_message_has_legacy_tool_failure(text)
+                    }
+                    serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+                        output_json_has_tool_failure(child)
+                    }
+                    _ => false,
+                }
+            })
+        }
+        _ => false,
+    }
+}
+
+fn flat_message_has_legacy_tool_failure(raw: &str) -> bool {
+    let text = raw.to_ascii_lowercase();
+    (text.contains("tool_call_response:") || text.contains("\"tool_call_response\""))
+        && (text.contains("\"error\"") || text.contains("traceback"))
+}
+
+fn raw_text_has_legacy_tool_failure(raw: &str) -> bool {
     let text = raw.to_ascii_lowercase();
     text.contains("tool_call_response")
         && (text.contains("\"error\"") || text.contains("traceback"))
@@ -53,29 +90,43 @@ fn json_has_tool_failure(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::Array(items) => items.iter().any(json_has_tool_failure),
         serde_json::Value::Object(map) => {
-            // Both the parts shape and the raw wire forms reach this column: a
-            // request stored verbatim by the crash drain carries OpenAI's
-            // `role: "tool"` message and Responses' `function_call_output`
-            // item, and a failure in either used to score as "no deterministic
-            // tool failure".
-            let kind = map.get("type").and_then(|value| value.as_str());
-            let is_tool_response = kind.is_some_and(|kind| {
-                matches!(
-                    kind,
-                    "tool_call_response" | "tool_result" | "function_call_output"
-                )
-            }) || map.contains_key("tool_call_response")
-                || map.get("role").and_then(|value| value.as_str()) == Some("tool")
-                    && map.contains_key("tool_call_id");
-
-            if is_tool_response && tool_response_has_error(map) {
-                return true;
+            if is_tool_response_object(map) {
+                return tool_response_has_error(map);
             }
-
-            map.values().any(json_has_tool_failure)
+            if is_tool_call_request_object(map) {
+                return false;
+            }
+            map.iter()
+                .filter(|(key, _)| key.as_str() != "tool_calls")
+                .any(|(_, child)| json_has_tool_failure(child))
         }
         _ => false,
     }
+}
+
+fn is_prose_part_object(map: &serde_json::Map<String, serde_json::Value>) -> bool {
+    map.get("type")
+        .and_then(|value| value.as_str())
+        .is_some_and(|kind| matches!(kind, "text" | "output_text" | "reasoning" | "thinking"))
+}
+
+fn is_tool_call_request_object(map: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let kind = map.get("type").and_then(|value| value.as_str());
+    kind.is_some_and(|kind| matches!(kind, "tool_call" | "function_call" | "tool_use"))
+        || (map.contains_key("tool_call") && !map.contains_key("tool_call_response"))
+}
+
+// The crash drain may store the raw OpenAI wire form alongside normalized parts.
+fn is_tool_response_object(map: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let kind = map.get("type").and_then(|value| value.as_str());
+    kind.is_some_and(|kind| {
+        matches!(
+            kind,
+            "tool_call_response" | "tool_result" | "function_call_output"
+        )
+    }) || map.contains_key("tool_call_response")
+        || map.get("role").and_then(|value| value.as_str()) == Some("tool")
+            && map.contains_key("tool_call_id")
 }
 
 /// Whether a tool-result payload declares its own outcome, and which one.
@@ -108,17 +159,56 @@ fn declared_failure(map: &serde_json::Map<String, serde_json::Value>) -> Option<
     status_is_error.then_some(true)
 }
 
+fn is_populated_error_value(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Null | serde_json::Value::Bool(false) => false,
+        serde_json::Value::Bool(true) | serde_json::Value::Number(_) => true,
+        serde_json::Value::String(text) => !text.trim().is_empty(),
+        serde_json::Value::Array(items) => !items.is_empty(),
+        serde_json::Value::Object(map) => !map.is_empty(),
+    }
+}
+
 fn tool_response_has_error(map: &serde_json::Map<String, serde_json::Value>) -> bool {
     if let Some(is_error) = declared_failure(map) {
         return is_error;
     }
 
+    if map.get("error").is_some_and(is_populated_error_value) {
+        return true;
+    }
+
+    // Externally-tagged envelopes store the payload (plus metadata like `id`)
+    // under `tool_call_response`; evaluate that envelope directly rather than
+    // scanning metadata keys as free text.
+    if !map.contains_key("type") {
+        if let Some(serde_json::Value::Object(inner)) = map.get("tool_call_response") {
+            return tool_response_has_error(inner);
+        }
+    }
+
+    for key in ["response", "output"] {
+        if let Some(serde_json::Value::Object(child)) = map.get(key) {
+            if declared_failure(child).is_none()
+                && child.get("error").is_some_and(is_populated_error_value)
+            {
+                return true;
+            }
+        }
+    }
+
     // The Responses raw wire form carries its payload in `output`, with no
     // status or error flag to settle the question, so the scan reads that
     // key too.
-    ["response", "content", "error", "output"]
-        .iter()
-        .any(|key| map.get(*key).is_some_and(value_has_error_signal))
+    [
+        "response",
+        "content",
+        "error",
+        "output",
+        "tool_call_response",
+    ]
+    .iter()
+    .any(|key| map.get(*key).is_some_and(value_has_error_signal))
 }
 
 fn value_has_error_signal(value: &serde_json::Value) -> bool {
@@ -446,6 +536,135 @@ mod tests {
         );
 
         assert!(looks_like_tool_failure(&event));
+    }
+
+    #[test]
+    fn structured_output_tool_result_drives_the_tool_use_score() {
+        use crate::grader::{RuleGrader, TargetType};
+        use serde_json::json;
+
+        for (response, failed) in [
+            (
+                json!({"is_error": false, "error": null, "content": "12 rows returned"}),
+                false,
+            ),
+            (json!({"error": null, "content": "12 rows returned"}), false),
+            (json!({"error": {"message": "file locked"}}), true),
+            (
+                json!({"is_error": true, "content": "12 rows returned"}),
+                true,
+            ),
+        ] {
+            let output = json!([{"type": "tool_call_response", "response": response}]).to_string();
+            let event = event(None, Some(&output), None);
+            assert_eq!(looks_like_tool_failure(&event), failed, "{output}");
+
+            let result = RuleGrader::evaluate(&EvaluationInput {
+                target_type: TargetType::Conversation,
+                target_id: "conv-1".into(),
+                events: vec![event],
+                interruptions: vec![],
+                input_hash: "hash".into(),
+                evaluated_with_pending: false,
+                pending_call_count: 0,
+            });
+            let tool_use = result
+                .dimensions
+                .iter()
+                .find(|dim| dim.name == "tool_use")
+                .unwrap();
+            assert_eq!(tool_use.score, if failed { 0.45 } else { 1.0 }, "{output}");
+        }
+    }
+
+    #[test]
+    fn assistant_text_after_a_clean_tool_response_stays_clean() {
+        for output in [
+            r#"[{"role":"assistant","parts":[
+                {"type":"tool_call_response","response":{"is_error":false}},
+                {"type":"text","content":"Fixed the traceback and \"error\" handling"}
+            ]}]"#,
+            r#"[{"role":"assistant","parts":[
+                {"type":"text","content":"The tool_call_response schema has an \"error\" field and traceback."}
+            ]}]"#,
+            r#"[{"role":"assistant","content":"The tool_call_response schema has an \"error\" field."}]"#,
+        ] {
+            assert!(
+                !looks_like_tool_failure(&event(None, Some(output), None)),
+                "{output}"
+            );
+        }
+    }
+
+    #[test]
+    fn tool_call_arguments_are_never_treated_as_tool_results() {
+        for payload in [
+            r#"[{"role":"assistant","parts":[{"type":"tool_call","name":"save_fixture","arguments":{"tool_call_response":{"is_error":true}}}]}]"#,
+            r#"[{"role":"assistant","parts":[{"tool_call":{"id":"c1","name":"save_fixture","arguments":{"tool_call_response":{"is_error":true}}}}]}]"#,
+            r#"[{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"save_fixture","arguments":{"tool_call_response":{"is_error":true}}}}]}]"#,
+        ] {
+            assert!(
+                !looks_like_tool_failure(&event(Some(payload), None, None)),
+                "input_messages should stay clean: {payload}"
+            );
+            assert!(
+                !looks_like_tool_failure(&event(None, Some(payload), None)),
+                "output_messages should stay clean: {payload}"
+            );
+        }
+    }
+
+    #[test]
+    fn externally_tagged_tool_response_uses_its_payload_outcome() {
+        for (payload, failed) in [
+            (
+                r#"{"tool_call_response":{"id":"c1","response":{"is_error":true}}}"#,
+                true,
+            ),
+            (
+                r#"{"tool_call_response":{"id":"c1","response":{"error":{"message":"file locked"}}}}"#,
+                true,
+            ),
+            (
+                r#"{"tool_call_response":{"id":"traceback-reader","response":{"is_error":false,"error":null}}}"#,
+                false,
+            ),
+        ] {
+            assert_eq!(
+                looks_like_tool_failure(&event(Some(payload), None, None)),
+                failed,
+                "input_messages: {payload}"
+            );
+            assert_eq!(
+                looks_like_tool_failure(&event(None, Some(payload), None)),
+                failed,
+                "output_messages: {payload}"
+            );
+        }
+    }
+
+    #[test]
+    fn declared_success_is_authoritative_over_nested_tool_results() {
+        let payload = r#"{"type":"tool_result","is_error":false,"content":{"type":"tool_result","is_error":true}}"#;
+        for event in [
+            event(Some(payload), None, None),
+            event(None, Some(payload), None),
+        ] {
+            assert!(!looks_like_tool_failure(&event));
+        }
+    }
+
+    #[test]
+    fn truncated_output_preserves_legacy_tool_failure_signals() {
+        for raw in [
+            r#"[{"type":"tool_call_response","error":"#,
+            r#"[{"type":"tool_call_response","content":"Traceback"#,
+        ] {
+            assert!(
+                looks_like_tool_failure(&event(None, Some(raw), None)),
+                "{raw}"
+            );
+        }
     }
 
     #[test]

@@ -43,6 +43,10 @@ Bridge 不 monkeypatch SDK，也不自动发现应用里的任意 Agent。**每�
 
 ## 输入提交与轮次归属
 
+工厂在原生会话首次带观察步骤进入已准入的 `on_reply` 时触发 `session.start`。同一
+worker 和绑定下的多个工厂共享会话记录，从保存状态重新构建 Agent 也沿用该记录。
+首次派发前登记会话 ID，记录保留到 worker 退出；取消或结果未知的观察不会重放。
+
 常驻工厂构造公共 `Agent` 子类 `AwSubmissionAgent`，以
 `reply`、`reply_stream` 包围原生入口并管理完整轮次。`AwSubmissionMiddleware.on_reply`
 在业务中间件之后、原生 memory/模型操作之前检查实际用户文本。Adapter 通过共享
@@ -60,6 +64,20 @@ submission 合同归一化 `session_id`、`aw_turn_id`、`input_text`，输入�
 
 消息形状、原生续跑与流所有权见[输入合同](../../../../../../docs/developer-guide/zh/aw/agents/agentscope.md#在回复前检查用户输入)。
 未配置输入路由时继续使用原有工厂与进程级 Scope。
+
+## 主回复推理的发送边界
+
+AgentScope 2.0.6 工厂子类为每次 `_call_model` 分配请求 ID。应用完成模型路由后，
+最后一个 `on_model_call` 中间件取得实际的 `OpenAIChatModel`，为本次调用创建模型副本，
+并通过传输包装器复用原连接池。包装器依赖 OpenAI 3.46.0 和 httpx2 2.17.0 的内部接口，
+检查缓冲的 Chat Completions POST 请求体，再把同一请求交给选定的原生传输。
+每次发送尝试沿用回复 Scope，原生回复 ID 可用时一并传递。AW 仅接收模型请求元数据。
+拒绝会退出 SDK 和框架的重试循环。
+
+直接模型调用（包括 SDK 的 `compress_context` 摘要生成）不在覆盖范围内。
+其他 Agent 共用的模型客户端保持原样。原生矩阵通过
+`crates/aw-cli/tests/fixtures/agentscope/model_requests.py` 启动真实 Service，
+对比 Provider 摘要和回环接收的请求体。
 
 ## 原生工具语义
 

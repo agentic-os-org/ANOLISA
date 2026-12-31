@@ -2,7 +2,7 @@ use serde_json::Value;
 
 use super::cosh_core::CoshCoreAdapter;
 use super::cosh_core_registry::{
-    extension_mutation_requires_reload, registry_timeout, RegistryQueryError,
+    extension_mutation_requires_reload, guard_auth_params, registry_timeout, RegistryQueryError,
     AUTH_CONFIGURE_TIMEOUT, REGISTRY_MUTATION_TIMEOUT, REGISTRY_READ_TIMEOUT,
 };
 
@@ -36,6 +36,33 @@ fn candidate_building_mutations_share_the_mutation_timeout() {
         AUTH_CONFIGURE_TIMEOUT
     );
     assert!(AUTH_CONFIGURE_TIMEOUT > std::time::Duration::from_secs(8));
+    assert!(registry_timeout("auth", "oauth_logout") >= std::time::Duration::from_secs(35));
+    assert_eq!(
+        registry_timeout("auth", "oauth_state"),
+        REGISTRY_READ_TIMEOUT
+    );
+}
+
+library_tests! {
+#[test]
+fn short_oauth_logout_preserves_a_delayed_remote_report() {
+    let script = write_mock_script(
+        "delayed-logout",
+        r#"read REQUEST
+sleep 6
+printf '%s\n' '{"type":"registry_response","request_id":"logout-test","success":true,"data":{"removed_generation":1,"remote_revoked":false,"remote_error_code":"Cosh.OAuth.Timeout"}}'
+"#,
+    );
+    let adapter = test_adapter_with_program(&script.to_string_lossy());
+    let result = adapter.registry_query("auth", "oauth_logout", Value::Null);
+    let _ = std::fs::remove_file(script);
+    assert_eq!(
+        result.unwrap(),
+        serde_json::json!({
+            "removed_generation": 1, "remote_revoked": false, "remote_error_code": "Cosh.OAuth.Timeout"
+        })
+    );
+}
 }
 
 fn test_adapter_with_program(program: &str) -> CoshCoreAdapter {
@@ -83,6 +110,56 @@ printf '%s\n' '{"type":"registry_response","request_id":"reg-test","success":tru
     assert_eq!(arr.len(), 2);
     assert_eq!(arr[0], "ext-a");
     assert_eq!(arr[1], "ext-b");
+}
+
+#[test]
+fn startup_auth_state_keeps_environment_probing_off_and_honors_disabled_auto_access() {
+    let script = write_mock_script(
+        "startup-auth",
+        r#"read REQUEST
+case "$REQUEST" in
+    *'"params":null'*) ;;
+    *) exit 2 ;;
+esac
+printf '%s\n' '{"type":"registry_response","request_id":"startup-auth","success":true,"data":{"effective_auth_required":true,"trial_preferences":{"auto_use":false}}}'
+"#,
+    );
+    let adapter = test_adapter_with_program(&script.to_string_lossy());
+    let result = adapter.startup_auth_state();
+    let _ = std::fs::remove_file(&script);
+    assert_eq!(result, Ok((false, super::StartupAuthHint::Configure)));
+}
+
+#[test]
+fn startup_ecs_hint_uses_read_only_prepare_and_preserves_probe_errors() {
+    use super::StartupAuthHint;
+    for (response, expected) in [
+        (
+            r#"{"mode":"ecs_ram_role","instance_id":"i-test","console_url":"https://example.test"}"#,
+            StartupAuthHint::Ecs,
+        ),
+        (r#"{"mode":"manual"}"#, StartupAuthHint::Unknown),
+        (
+            r#"{"error_code":"MetadataAccessDenied"}"#,
+            StartupAuthHint::Unknown,
+        ),
+    ] {
+        let success = expected == StartupAuthHint::Ecs || response.contains("manual");
+        let body = format!(
+            r#"read REQUEST
+case "$REQUEST" in
+    *'"action":"prepare"'*'"provider_type":"aliyun"'*) ;;
+    *) exit 2 ;;
+esac
+printf '%s\n' '{{"type":"registry_response","request_id":"startup-ecs","success":{success},"data":{response},"error":null}}'
+"#
+        );
+        let script = write_mock_script("startup-ecs", &body);
+        let adapter = test_adapter_with_program(&script.to_string_lossy());
+        let result = adapter.startup_ecs_hint();
+        let _ = std::fs::remove_file(&script);
+        assert_eq!(result, expected);
+    }
 }
 
 #[test]
@@ -243,4 +320,35 @@ printf '%s\n' '{"type":"registry_response","request_id":"reg-test","success":fal
     let _ = std::fs::remove_file(&script);
     let error = format!("{:?}", result.unwrap_err());
     assert!(error.contains("provider_updated: true"), "{error}");
+}
+
+#[test]
+fn guarded_trial_activation_carries_the_write_guard_for_null_params() {
+    assert_eq!(
+        guard_auth_params(Value::Null, true).unwrap(),
+        serde_json::json!({"guarded_writes": true})
+    );
+    assert_eq!(
+        guard_auth_params(serde_json::json!({"auto_use": false}), true).unwrap(),
+        serde_json::json!({"auto_use": false, "guarded_writes": true})
+    );
+}
+
+#[test]
+fn guarded_auth_writes_refuse_params_that_cannot_carry_the_guard() {
+    let error = guard_auth_params(serde_json::json!(["x"]), true)
+        .expect_err("unshaped params must not carry the guard");
+    assert!(
+        matches!(
+            error,
+            RegistryQueryError::Response { ref code, .. }
+                if code.as_deref() == Some("guarded_writes_unsupported")
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn unguarded_trial_activation_keeps_null_params() {
+    assert_eq!(guard_auth_params(Value::Null, false).unwrap(), Value::Null);
 }

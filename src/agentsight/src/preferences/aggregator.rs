@@ -4,11 +4,11 @@
 //! entry whose confidence grows with evidence count; mutually exclusive
 //! keys with two strongly evidenced values are flagged as conflicting.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::signals::{
     Preference, PreferenceCategory, PreferenceSignal, PreferenceSource, PreferenceStatus,
-    is_exclusive_key,
+    fold_case, is_exclusive_key,
 };
 
 /// Per-observation decay base: confidence = 1 - CONFIDENCE_DECAY^n.
@@ -68,6 +68,9 @@ pub fn aggregate(signals: &[PreferenceSignal]) -> Vec<Preference> {
             source: PreferenceSource::Rule,
             status: PreferenceStatus::Active,
             sample_evidence: group.samples,
+            llm_corroborated: false,
+            full_key: None,
+            full_value: None,
         })
         .collect();
 
@@ -86,36 +89,39 @@ struct Group {
 /// conflict marking after merging LLM findings into the rule results — the
 /// exclusivity semantics must hold across sources, not per source.
 pub fn mark_conflicts(prefs: &mut [Preference]) {
-    let mut strong_values: BTreeMap<(PreferenceCategory, &str), usize> = BTreeMap::new();
+    let mut strong_values: BTreeMap<(PreferenceCategory, String), BTreeSet<String>> =
+        BTreeMap::new();
     for pref in prefs.iter() {
-        if is_exclusive_key(&pref.key) && is_strong(pref) {
-            *strong_values
-                .entry((pref.category, pref.key.as_str()))
-                .or_default() += 1;
+        if is_exclusive_key(pref.compare_key()) && is_strong(pref) {
+            let value_norm = fold_case(pref.compare_value());
+            if !value_norm.is_empty() {
+                strong_values
+                    .entry((pref.category, fold_case(pref.compare_key())))
+                    .or_default()
+                    .insert(value_norm);
+            }
         }
     }
-    let conflicted: Vec<(PreferenceCategory, String)> = strong_values
+    let conflicted: BTreeSet<(PreferenceCategory, String)> = strong_values
         .into_iter()
-        .filter(|(_, n)| *n >= 2)
-        .map(|((category, key), _)| (category, key.to_string()))
+        .filter(|(_, values)| values.len() >= 2)
+        .map(|(k, _)| k)
         .collect();
     for pref in prefs.iter_mut() {
-        if is_strong(pref)
-            && conflicted
-                .iter()
-                .any(|(c, k)| *c == pref.category && *k == pref.key)
-        {
+        if is_strong(pref) && conflicted.contains(&(pref.category, fold_case(pref.compare_key()))) {
             pref.status = PreferenceStatus::Conflicting;
         }
     }
 }
 
 /// Whether an entry is weighty enough to participate in conflict detection:
-/// [`CONFLICT_MIN_EVIDENCE`]+ rule observations, or any LLM finding — one
-/// LLM row is already a holistic judgment over the whole window, not a
-/// single observation.
+/// [`CONFLICT_MIN_EVIDENCE`]+ rule observations, any rule row corroborated by an
+/// LLM finding, or any LLM finding — one LLM row is already a holistic judgment
+/// over the whole window, not a single observation.
 fn is_strong(pref: &Preference) -> bool {
-    pref.source == PreferenceSource::Llm || pref.evidence_count >= CONFLICT_MIN_EVIDENCE
+    pref.source == PreferenceSource::Llm
+        || pref.llm_corroborated
+        || pref.evidence_count >= CONFLICT_MIN_EVIDENCE
 }
 
 #[cfg(test)]
@@ -247,5 +253,111 @@ mod tests {
         let prefs = aggregate(&signals);
         assert_eq!(prefs.len(), 2);
         assert!(prefs.iter().all(|p| p.status == PreferenceStatus::Active));
+    }
+
+    fn make_pref(
+        category: PreferenceCategory,
+        key: &str,
+        value: &str,
+        evidence_count: usize,
+        source: PreferenceSource,
+    ) -> Preference {
+        Preference {
+            category,
+            key: key.to_string(),
+            value: value.to_string(),
+            confidence: if source == PreferenceSource::Llm {
+                0.75
+            } else {
+                0.7
+            },
+            evidence_count,
+            source,
+            status: PreferenceStatus::Active,
+            sample_evidence: vec![],
+            llm_corroborated: false,
+            full_key: None,
+            full_value: None,
+        }
+    }
+
+    #[test]
+    fn exclusive_key_matching_case_folded_values_stays_active() {
+        let mut prefs = vec![
+            make_pref(
+                PreferenceCategory::Communication,
+                "language",
+                "chinese",
+                5,
+                PreferenceSource::Rule,
+            ),
+            make_pref(
+                PreferenceCategory::Communication,
+                "language",
+                "Chinese",
+                1,
+                PreferenceSource::Llm,
+            ),
+        ];
+
+        mark_conflicts(&mut prefs);
+        assert!(
+            prefs.iter().all(|p| p.status == PreferenceStatus::Active),
+            "agreement differing only in case must not mark conflicting"
+        );
+    }
+
+    #[test]
+    fn exclusive_key_matching_unicode_case_folded_values_stays_active() {
+        let mut prefs = vec![
+            make_pref(
+                PreferenceCategory::Communication,
+                "language",
+                "ΟΣ",
+                1,
+                PreferenceSource::Llm,
+            ),
+            make_pref(
+                PreferenceCategory::Communication,
+                "language",
+                "οσ",
+                1,
+                PreferenceSource::Llm,
+            ),
+        ];
+
+        mark_conflicts(&mut prefs);
+        assert!(
+            prefs.iter().all(|p| p.status == PreferenceStatus::Active),
+            "Unicode case-equivalent values must not mark conflicting"
+        );
+    }
+
+    #[test]
+    fn exclusive_key_distinct_values_with_mixed_case_keys_conflict() {
+        let mut prefs = vec![
+            make_pref(
+                PreferenceCategory::Communication,
+                "language",
+                "chinese",
+                5,
+                PreferenceSource::Rule,
+            ),
+            make_pref(
+                PreferenceCategory::Communication,
+                "Language",
+                "English",
+                1,
+                PreferenceSource::Llm,
+            ),
+        ];
+
+        mark_conflicts(&mut prefs);
+        assert!(
+            prefs
+                .iter()
+                .all(|p| p.status == PreferenceStatus::Conflicting),
+            "distinct strong values across mixed-case exclusive keys must both conflict"
+        );
     }
 }

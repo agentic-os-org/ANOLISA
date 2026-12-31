@@ -11,6 +11,12 @@ use crate::GatewayError;
 
 const TEMPORARY_PREFIX: &str = ".tmp-";
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_NEXT_DIRECTORY_SYNC: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Owner applied to created files and directories.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Owner {
@@ -66,8 +72,14 @@ fn read_checked(
             path.display()
         )));
     }
+    read_bounded(file, path, limit).map(Some)
+}
+
+fn read_bounded(file: File, path: &Path, limit: u64) -> Result<Vec<u8>, GatewayError> {
+    // The file may grow after the metadata check. Read one extra byte to
+    // distinguish a complete file at the limit from a truncated prefix.
     let mut bytes = Vec::new();
-    file.take(limit + 1)
+    file.take(limit.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|error| GatewayError::io("cannot read", path, &error))?;
     if bytes.len() as u64 > limit {
@@ -76,7 +88,7 @@ fn read_checked(
             path.display()
         )));
     }
-    Ok(Some(bytes))
+    Ok(bytes)
 }
 
 /// Reads a root-owned (or own) system file, following symlinks, such as a distribution trust store.
@@ -101,11 +113,7 @@ pub(crate) fn read_system_file(path: &Path, limit: u64) -> Result<Option<Vec<u8>
             path.display()
         )));
     }
-    let mut bytes = Vec::new();
-    file.take(limit)
-        .read_to_end(&mut bytes)
-        .map_err(|error| GatewayError::io("cannot read", path, &error))?;
-    Ok(Some(bytes))
+    read_bounded(file, path, limit).map(Some)
 }
 
 /// Replaces `directory/name` atomically with `bytes`, durably, with the given mode and owner.
@@ -207,6 +215,21 @@ pub(crate) fn remove_file(path: &Path) -> Result<(), GatewayError> {
 }
 
 fn sync_directory(directory: &Path) -> Result<(), GatewayError> {
+    #[cfg(test)]
+    if FAIL_NEXT_DIRECTORY_SYNC.with(|next| {
+        let mut next = next.borrow_mut();
+        if next.as_deref() != Some(directory) {
+            return false;
+        }
+        next.take();
+        true
+    }) {
+        return Err(GatewayError::io(
+            "cannot sync",
+            directory,
+            &std::io::Error::other("injected directory sync failure"),
+        ));
+    }
     File::open(directory)
         .and_then(|handle| handle.sync_all())
         .map_err(|error| GatewayError::io("cannot sync", directory, &error))

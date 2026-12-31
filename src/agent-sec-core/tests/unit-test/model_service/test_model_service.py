@@ -31,6 +31,18 @@ def _mock_urlopen(response_data: dict | None = None, error: Exception | None = N
     return cm
 
 
+def _mock_urlopen_raw(raw: bytes | str):
+    """Create a mock for urllib.request.urlopen returning a raw body.
+
+    Used to exercise bodies that are not JSON objects (arrays, scalars,
+    ``null``) without going through ``json.dumps`` of a dict.
+    """
+    cm = MagicMock()
+    body = raw.encode("utf-8") if isinstance(raw, str) else raw
+    cm.return_value.__enter__.return_value.read.return_value = body
+    return cm
+
+
 # ---------------------------------------------------------------------------
 # OllamaClient
 # ---------------------------------------------------------------------------
@@ -156,6 +168,50 @@ class TestOllamaClientGenerate(unittest.TestCase):
             with self.assertRaises(RuntimeError) as ctx:
                 client.generate("warden", "prompt")
             self.assertIn("Ollama request error", str(ctx.exception))
+
+
+class TestOllamaClientNonObjectBody(unittest.TestCase):
+    """A 200 whose JSON body is not an object must raise RuntimeError."""
+
+    NON_OBJECT_BODIES = (b"[1, 2]", b"null", b'"greeting"', b"42", b"true")
+
+    def test_generate_rejects_non_object_body(self) -> None:
+        client = OllamaClient()
+        for body in self.NON_OBJECT_BODIES:
+            with (
+                self.subTest(body=body),
+                patch("urllib.request.urlopen", _mock_urlopen_raw(body)),
+                self.assertRaises(RuntimeError) as ctx,
+            ):
+                client.generate("warden", "prompt")
+            self.assertIn("non-object JSON body", str(ctx.exception))
+
+    def test_chat_rejects_non_object_body(self) -> None:
+        client = OllamaClient()
+        messages = [{"role": "user", "content": "hi"}]
+        for body in self.NON_OBJECT_BODIES:
+            with (
+                self.subTest(body=body),
+                patch("urllib.request.urlopen", _mock_urlopen_raw(body)),
+                self.assertRaises(RuntimeError) as ctx,
+            ):
+                client.chat("warden", messages)
+            self.assertIn("non-object JSON body", str(ctx.exception))
+
+    def test_generate_passes_object_body_through(self) -> None:
+        client = OllamaClient()
+        response = {"response": "1", "done": True}
+        with patch("urllib.request.urlopen", _mock_urlopen(response)):
+            self.assertEqual(client.generate("warden", "prompt"), response)
+
+    def test_chat_passes_object_body_through(self) -> None:
+        client = OllamaClient()
+        response = {"message": {"role": "assistant", "content": "ok"}, "done": True}
+        with patch("urllib.request.urlopen", _mock_urlopen(response)):
+            self.assertEqual(
+                client.chat("warden", [{"role": "user", "content": "hi"}]),
+                response,
+            )
 
 
 # ---------------------------------------------------------------------------

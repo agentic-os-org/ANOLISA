@@ -3,16 +3,20 @@
 //! Plans contain credential identifiers, never real values or fakes. The gateway
 //! resolves issued fakes through the separately materialized secrets snapshot.
 
+mod binding;
 mod compile;
 mod credential;
 mod error;
 mod plan;
+pub mod selection;
 
-pub use compile::compile_scope;
-pub use credential::{credential_environment_variables, github_credential_spec};
+pub use binding::{
+    GATEWAY_BINDING_FORMAT, GatewayBindingPlan, GatewayBindingSource, GatewayBindingView,
+};
+pub use compile::{compile_binding, compile_scope};
 pub use error::PlanError;
 pub use plan::{
-    Method, PLAN_FORMAT, Plan, PlanFormat, PolicySource, RequestMatch, ResponseRewrite, Rule,
+    CredentialPath, Method, PLAN_FORMAT, Plan, PlanFormat, PolicySource, RequestMatch, Rule,
     RuleSource, Scheme,
 };
 

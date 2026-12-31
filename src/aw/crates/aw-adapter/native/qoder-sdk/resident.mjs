@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { Scope as SharedScope } from "./scope.mjs";
 import { Identities } from "./identity.mjs";
 import { daemonOwner, credentialOptions } from "./daemon.mjs";
-import { admitMcp, delegatesMcp, dispatchMcp } from "./mcp.mjs";
+import { admitMcp, delegatesMcp, dispatchMcp, validateMcpPolicy } from "./mcp.mjs";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { ExecutionOwner, checkExecutionCleanup } from "./private.mjs";
@@ -18,14 +18,18 @@ const deny = (reason) => ({ hookSpecificOutput: { hookEventName: "PreToolUse",
   permissionDecision: "deny", permissionDecisionReason: reason } });
 const stopped = () => ({ continue: false, stopReason: "AW required Hook failed" });
 
+function withholdsResult(hook) {
+  return hook.event === "tool.after" && hook.on_error === "withhold_result";
+}
+
 /** Launch and task snapshots share the same native Hook contract. */
 export function validateHooks(config) {
   if (!Array.isArray(config.hooks)) throw new Error("Missing AW hooks");
   for (const hook of config.hooks)
-    if (!hook || typeof hook !== "object" || !["input.submit", "tool.before", "tool.after"].includes(hook.event) ||
+    if (!hook || typeof hook !== "object" || !["compact.before", "session.start", "input.submit", "tool.before", "tool.after", "security.violation", "session.end"].includes(hook.event) ||
         typeof hook.step !== "string" || !hook.step ||
         !(["block", "report"].includes(hook.on_error) ||
-          (config.resident && hook.event === "tool.after" && hook.on_error === "withhold_result")) ||
+          (config.resident && withholdsResult(hook))) ||
         !(typeof hook.replace_result === "boolean" &&
           (!hook.replace_result || hook.event === "tool.after")) ||
         !Number.isInteger(hook.budget_ms) || hook.budget_ms < 1 || hook.budget_ms > 55000)
@@ -62,8 +66,7 @@ export class Resident {
     this.failure = null;
     this.background = new Set();
     this.cleanupAbort = new AbortController();
-    this.strictPost = config.hooks.some(hook => hook.event === "tool.after" &&
-      hook.on_error === "withhold_result");
+    this.strictPost = config.hooks.some(withholdsResult);
   }
 
   track(callback, entry) {
@@ -81,6 +84,7 @@ export class Resident {
   fail(error) {
     this.failure ??= error;
     this.scope.failed = true;
+    this.mcpAbort?.abort();
     this.identities.cancel(this.failure);
     // Interrupt uses the native control plane; do not await it from its own Hook.
     if (this.query && !this.closing && !this.interruption) {
@@ -216,7 +220,8 @@ export class Resident {
       }
       // The Worker authorizes the logical input before this callback. Publishing
       // a wrapper in PreTool would hide command-specific native deny rules.
-      const result = await options.canUseTool(args[0], structuredClone(ticket.entry.input), args[2]);
+      const logical = structuredClone(ticket.entry.input);
+      const result = await options.canUseTool(args[0], logical, args[2]);
       checkExecutionCleanup();
       await this.scope.validate();
       this.identities.check(ticket.entry, true);
@@ -225,8 +230,15 @@ export class Resident {
         await this.nativeCommands?.denied(ticket.entry);
         return result;
       }
-      if (this.nativeCommands && ticket.entry.name === "Bash" && result.behavior === "allow")
+      if (this.nativeCommands && ticket.entry.name === "Bash" && result.behavior === "allow") {
+        if (!isDeepStrictEqual(logical, ticket.entry.input) ||
+            !isDeepStrictEqual(args[1], ticket.entry.input) ||
+            (result.updatedInput !== undefined && !isDeepStrictEqual(result.updatedInput, ticket.entry.input))) {
+          await this.nativeCommands.denied(ticket.entry);
+          return { behavior: "deny", message: "AW native permission arguments changed" };
+        }
         return { ...result, updatedInput: await this.nativeCommands.approved(ticket.entry, args[2].signal) };
+      }
       return ticket.entry.nativeInput && result.behavior === "allow" ?
         { ...result, updatedInput: structuredClone(nativeInput) } : result;
     }, this.identities.dispatch.getStore()?.entry).catch(error => {
@@ -398,7 +410,7 @@ export class Resident {
         return this.track(() => send(...args));
       };
     }
-    if (!this.identities.nativeConfiguration)
+    if (!this.identities.nativeConfiguration || [...(this.mcp?.values() ?? [])].some(server => server.remote))
       query.setMcpServers = () => { throw new Error("setMcpServers bypasses AW resident admission"); };
     const seams = ["recordInboundSessionMessage", "handleControlRequest", "processControlRequest", "next", "streamInput"];
     const installed = seams.map(name => [name, query[name]]);
@@ -457,8 +469,7 @@ export class Resident {
     // Task snapshots cannot replace launch identity or executable fields.
     this.config = { ...this.config, policy_revision: policy.policy_revision,
       hooks: Object.freeze(hooks) };
-    this.strictPost = this.config.hooks.some(hook => hook.event === "tool.after" &&
-      hook.on_error === "withhold_result");
+    this.strictPost = this.config.hooks.some(withholdsResult);
   }
 
   async create(prompt, options, compose, ready, initializationOptions = {}) {
@@ -503,6 +514,7 @@ export class Resident {
     this.ownerClose = () => this.close();
     try {
       await this.preparePolicy(cwd, environment);
+      validateMcpPolicy(this.mcp, this.config.hooks);
       this.config.skillState ??= {};
       const scoped = { ...this.config, cwd, scope: this.scope, skillEnvironment: environment };
       this.nativeAssets = await prepareNativeOptions(scoped, { ...options, cwd });
@@ -522,7 +534,10 @@ export class Resident {
             if (event !== "PreToolUse") {
               return await postTools(this, this.identities.payload(entry, input), context.signal);
             }
-            return await callback(this.identities.payload(entry, input), entry.id, context);
+            const result = await callback(this.identities.payload(entry, input), entry.id, context);
+            const updated = result?.hookSpecificOutput?.updatedInput;
+            if (updated !== undefined) entry.input = structuredClone(updated);
+            return result;
           }));
         }
       }
@@ -613,6 +628,7 @@ export class Resident {
       this.closing = true;
       this.releaseInput?.();
       this.scope.failed = true;
+      this.mcpAbort?.abort();
       this.identities.cancel(this.failure ?? new Error("AW native Query closed before child producer"));
       this.closed = this.finish(graceful);
       this.closed.catch(() => {});

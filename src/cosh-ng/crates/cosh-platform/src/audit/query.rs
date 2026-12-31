@@ -10,8 +10,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::config::AuditRootSource;
-use super::reader::{read_all, AuditReadDiagnostic, AuditSchemaGeneration, AuditStoredEvent};
+use super::reader::{
+    read_all, AuditDiagnosticKind, AuditReadDiagnostic, AuditSchemaGeneration, AuditStoredEvent,
+};
 use super::state::{read_state, AuditOperationalState};
+use super::store::{probe_storage_root, safe_basename};
 
 /// Maximum accepted page size.
 pub const MAX_PAGE_SIZE: usize = 1000;
@@ -175,6 +178,44 @@ pub fn query_events(
     })
 }
 
+/// Returns every matching event from one read of the store, oldest first,
+/// keeping only the newest `newest` of them when set.
+///
+/// Unlike [`query_events`] there is no page size or cursor: the result comes
+/// from one reader pass, so every event stored before the call is included
+/// (within the reader's limits) and none appears twice; events written while
+/// it runs may or may not appear. Memory and I/O are those of one
+/// [`query_events`] page, which already reads every event the reader's fixed
+/// record, byte and file limits admit; `safety_truncated` reports when those
+/// limits cut the source set.
+///
+/// # Errors
+///
+/// Returns an error when the store cannot be read safely.
+pub fn query_newest_events(
+    root: &Path,
+    mut filter: AuditEventFilter,
+    newest: Option<usize>,
+) -> Result<AuditEventPage, CoshError> {
+    filter.normalize();
+    let read = read_all(root, true)?;
+    let mut matching = read
+        .events
+        .into_iter()
+        .filter(|event| matches_filter(event, &filter))
+        .collect::<Vec<_>>();
+    if let Some(newest) = newest {
+        let older = matching.len().saturating_sub(newest);
+        matching.drain(..older);
+    }
+    Ok(AuditEventPage {
+        events: matching,
+        diagnostics: read.diagnostics,
+        next_cursor: None,
+        safety_truncated: read.truncated,
+    })
+}
+
 /// Matched identity kind for a trace result.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -312,6 +353,19 @@ fn stabilize_relative_since(
     Ok(())
 }
 
+/// Fixed local-integrity boundary reported by `audit status`.
+#[derive(Debug, Clone, Serialize)]
+pub struct AuditIntegrityBoundary {
+    /// Whether events carry cryptographic tamper evidence.
+    pub cryptographic_tamper_evidence: bool,
+    /// Whether readers verify per-segment sequence continuity.
+    pub sequence_continuity_check: bool,
+    /// Whether local audit files qualify as non-repudiation evidence.
+    pub non_repudiation: bool,
+    /// Operator guidance shared with the audit design contract.
+    pub note: &'static str,
+}
+
 /// Audit store health and effective policy summary.
 #[derive(Debug, Clone, Serialize)]
 pub struct AuditStatus {
@@ -344,6 +398,8 @@ pub struct AuditStatus {
     pub diagnostics: Vec<AuditReadDiagnostic>,
     /// Whether reader safety limits truncated evaluation.
     pub safety_truncated: bool,
+    /// Local tamper-evidence boundary; local files are not non-repudiation evidence.
+    pub integrity_boundary: AuditIntegrityBoundary,
 }
 
 /// Evaluates store health without requiring live UI state.
@@ -356,14 +412,22 @@ pub fn audit_status(
     root_source: AuditRootSource,
     settings: AuditSettings,
 ) -> Result<AuditStatus, CoshError> {
-    let read = read_all(root, true)?;
+    let mut read = read_all(root, true)?;
     let earliest_event = read.events.first().map(|event| event.event.occurred_at);
     let latest_event = read.events.last().map(|event| event.event.occurred_at);
-    let (state, state_health) = match read_state(root) {
+    let (state, mut state_health) = match read_state(root) {
         Ok(Some(state)) => (Some(state), "healthy".to_string()),
         Ok(None) => (None, "missing".to_string()),
         Err(_) => (None, "corrupt".to_string()),
     };
+    if probe_storage_root(root).is_err() {
+        state_health = "degraded".to_string();
+        read.diagnostics.push(AuditReadDiagnostic {
+            kind: AuditDiagnosticKind::StorageUnavailable,
+            source: safe_basename(root),
+            line: None,
+        });
+    }
     Ok(AuditStatus {
         root_source,
         root_label: "audit/v1".to_string(),
@@ -378,6 +442,14 @@ pub fn audit_status(
         legacy_files: read.legacy_files,
         diagnostics: read.diagnostics,
         safety_truncated: read.truncated,
+        integrity_boundary: AuditIntegrityBoundary {
+            cryptographic_tamper_evidence: false,
+            sequence_continuity_check: true,
+            non_repudiation: false,
+            note: "Local audit files are not tamper-proof against a same-uid or privileged \
+attacker; do not use them as non-repudiation evidence. Compliance-grade immutability requires an \
+externally managed sink correlated by local trace IDs.",
+        },
     })
 }
 
@@ -762,5 +834,130 @@ mod tests {
 
         assert!(gaps.is_empty());
         assert_eq!(durations.len(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_status_surfaces_unsafe_and_unwritable_storage_roots() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let base = tempfile::tempdir().unwrap();
+        let base_path = base.path().canonicalize().unwrap();
+        std::fs::set_permissions(&base_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Healthy 0700 root reports no storage diagnostics.
+        let private = base_path.join("private");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let healthy = audit_status(
+            &private,
+            AuditRootSource::Environment,
+            AuditSettings::default(),
+        )
+        .unwrap();
+        assert_eq!(healthy.state_health, "missing");
+        assert!(healthy.diagnostics.is_empty());
+
+        // Non-existent root under writable parent stays missing and is not created.
+        let uninitialized = base_path.join("new_root");
+        let missing = audit_status(
+            &uninitialized,
+            AuditRootSource::Environment,
+            AuditSettings::default(),
+        )
+        .unwrap();
+        assert_eq!(missing.state_health, "missing");
+        assert!(missing.diagnostics.is_empty());
+        assert!(!uninitialized.exists());
+
+        // World-readable 0755 root surfaces degraded state_health and StorageUnavailable.
+        let unsafe_755 = base_path.join("unsafe755");
+        std::fs::create_dir(&unsafe_755).unwrap();
+        std::fs::set_permissions(&unsafe_755, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let loose = audit_status(
+            &unsafe_755,
+            AuditRootSource::Environment,
+            AuditSettings::default(),
+        )
+        .unwrap();
+        assert_eq!(loose.state_health, "degraded");
+        assert!(loose.diagnostics.iter().any(|d| {
+            d.kind == AuditDiagnosticKind::StorageUnavailable && d.source == "unsafe755"
+        }));
+
+        // Symlink root surfaces degraded state_health and StorageUnavailable.
+        let real_root = base_path.join("realroot");
+        std::fs::create_dir(&real_root).unwrap();
+        std::fs::set_permissions(&real_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link_root = base_path.join("linkroot");
+        symlink(&real_root, &link_root).unwrap();
+        let linked = audit_status(
+            &link_root,
+            AuditRootSource::Environment,
+            AuditSettings::default(),
+        )
+        .unwrap();
+        assert_eq!(linked.state_health, "degraded");
+        assert!(linked.diagnostics.iter().any(|d| {
+            d.kind == AuditDiagnosticKind::StorageUnavailable && d.source == "linkroot"
+        }));
+
+        // Read-only 0500 root surfaces degraded state_health and StorageUnavailable.
+        let readonly_root = base_path.join("readonly500");
+        std::fs::create_dir(&readonly_root).unwrap();
+        std::fs::set_permissions(&readonly_root, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let ro = audit_status(
+            &readonly_root,
+            AuditRootSource::Environment,
+            AuditSettings::default(),
+        )
+        .unwrap();
+        assert_eq!(ro.state_health, "degraded");
+        assert!(ro.diagnostics.iter().any(|d| {
+            d.kind == AuditDiagnosticKind::StorageUnavailable && d.source == "readonly500"
+        }));
+        std::fs::set_permissions(&readonly_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Symlinked or overly permissive current UTC segment-date directory under
+        // otherwise private 0700 root/v1/segments must surface degraded health.
+        let date_str = Utc::now().format("%Y-%m-%d").to_string();
+        let dated_root = base_path.join("dated_symlink_root");
+        let dated_v1 = dated_root.join("v1");
+        let dated_segments = dated_v1.join("segments");
+        std::fs::create_dir_all(&dated_segments).unwrap();
+        for dir in [&dated_root, &dated_v1, &dated_segments] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let date_target = base_path.join("date_target");
+        std::fs::create_dir(&date_target).unwrap();
+        std::fs::set_permissions(&date_target, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let today_link = dated_segments.join(&date_str);
+        symlink(&date_target, &today_link).unwrap();
+
+        let dated_linked = audit_status(
+            &dated_root,
+            AuditRootSource::Environment,
+            AuditSettings::default(),
+        )
+        .unwrap();
+        assert_eq!(dated_linked.state_health, "degraded");
+        assert!(dated_linked.diagnostics.iter().any(|d| {
+            d.kind == AuditDiagnosticKind::StorageUnavailable && d.source == "dated_symlink_root"
+        }));
+
+        // Replace symlink with an overly permissive 0755 current-date directory.
+        std::fs::remove_file(&today_link).unwrap();
+        std::fs::create_dir(&today_link).unwrap();
+        std::fs::set_permissions(&today_link, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dated_755 = audit_status(
+            &dated_root,
+            AuditRootSource::Environment,
+            AuditSettings::default(),
+        )
+        .unwrap();
+        assert_eq!(dated_755.state_health, "degraded");
+        assert!(dated_755.diagnostics.iter().any(|d| {
+            d.kind == AuditDiagnosticKind::StorageUnavailable && d.source == "dated_symlink_root"
+        }));
     }
 }

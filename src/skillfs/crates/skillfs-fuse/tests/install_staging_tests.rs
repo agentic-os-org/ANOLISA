@@ -249,6 +249,18 @@ fn staging_root_not_in_skills_listing() {
 }
 
 #[test]
+fn staging_lookup_requires_a_real_directory() {
+    skip_if_no_fuse!();
+    let stage = ".openclaw-install-stage-alias";
+    let fixture = StagingMountFixture::new(|src| {
+        create_skill(src, "alpha");
+        std::os::unix::fs::symlink("alpha", src.join(stage)).unwrap();
+    });
+    let err = std::fs::metadata(fixture.skill_path(stage)).unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
+}
+
+#[test]
 fn staging_root_hidden_from_listing_but_accessible_for_writes() {
     skip_if_no_fuse!();
 

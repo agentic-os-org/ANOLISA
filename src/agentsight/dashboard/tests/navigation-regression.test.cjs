@@ -11,6 +11,7 @@ const {
   OBSERVABILITY_PATH,
   defaultPath,
   pathAllowed,
+  savingsRouteKey,
 } = require(process.env.AGENTSIGHT_NAVIGATION_BUILD);
 
 const readSource = (relativePath) => readFileSync(join(process.cwd(), relativePath), 'utf8');
@@ -77,6 +78,12 @@ test('the bare root renders no page of its own', () => {
   assert.ok(NAV_ROUTES.every((route) => route.path !== '/'));
 });
 
+test('resource alerts stay off local viewers without process sampling', () => {
+  assert.equal(pathAllowed('/resources', ['agent_health', 'sessions']), false);
+  assert.equal(pathAllowed('/resources', ['resource_anomalies']), true);
+  assert.match(readSource('src/App.tsx'), /<Route path="\/resources" element=\{<ResourceAnomaliesPage \/>\} \/>/);
+});
+
 test('every nav entry keeps its capability gate, sub-paths included', () => {
   for (const route of NAV_ROUTES) {
     assert.equal(pathAllowed(route.path, EVERY_CAPABILITY), true, route.path);
@@ -104,6 +111,20 @@ test('the nav model covers every capability the dashboard advertises', () => {
   assert.equal(new Set(NAV_ROUTES.map((route) => route.path)).size, NAV_ROUTES.length);
 });
 
+test('a new savings link resets the query snapshot even on the same route', () => {
+  const query = '?session_id=A&start=100&end=200&agent=alpha';
+  const key = savingsRouteKey(query);
+  for (const [name, value] of Object.entries({ session_id: 'B', start: '110', end: '210', agent: 'beta' })) {
+    const params = new URLSearchParams(query);
+    params.set(name, value);
+    assert.notEqual(savingsRouteKey(params.toString()), key, name);
+  }
+  assert.notEqual(savingsRouteKey(''), key);
+  // Equivalent links should keep the user's current selection for CSV export.
+  assert.equal(savingsRouteKey('?agent=alpha&end=200&start=100&session_id=A&extra=1'), key);
+  assert.match(readSource('src/App.tsx'), /<TokenSavingsPage key=\{savingsRouteKey\(location\.search\)\}/);
+});
+
 // ── Wiring (the pure functions above cannot see the router) ──────────────────
 
 test('App.tsx redirects the bare root and serves observability at its own path', () => {
@@ -128,4 +149,37 @@ test('NavBar renders the shared nav model instead of keeping its own copy', () =
   assert.match(source, /NAV_ROUTES/);
   assert.doesNotMatch(source, /labelKey: 'nav\./);
   assert.doesNotMatch(source, /path: '\//);
+});
+
+// ── Enforcement evidence link (#9240) ────────────────────────────────────────
+
+test('the enforcement page only links to audit evidence it can show', () => {
+  const source = readSource('src/pages/RiskEnforcementPage.tsx');
+
+  // A constant `#/audit` promised an evidence chain and delivered an empty
+  // System Audit whenever the violation list held only file-deletion hits,
+  // which carry no case to open.
+  assert.ok(
+    !source.includes('href="#/audit"'),
+    'the header must not send operators to a bare audit route',
+  );
+  assert.ok(
+    source.includes('href={`#/audit?case_id=${firstViolationCaseId}`}'),
+    'the header link must deep-link to the correlated case',
+  );
+  assert.ok(
+    source.includes('{firstViolationCaseId && ('),
+    'the header link must be conditional on a case existing',
+  );
+});
+
+test('the audit page honours the case deep link the enforcement page emits', () => {
+  // Otherwise hiding the bare link while emitting an unhandled query string
+  // would only move the dead end one click further.
+  const source = readSource('src/pages/SystemAuditPage.tsx');
+
+  assert.ok(
+    source.includes("searchParams.get('case_id')"),
+    'the audit page must open the case named by the deep link',
+  );
 });

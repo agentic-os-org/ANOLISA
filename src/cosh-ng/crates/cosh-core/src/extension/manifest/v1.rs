@@ -245,11 +245,8 @@ pub(super) fn discover_skill_records(
     let mut records = Vec::new();
     let mut ids = BTreeSet::new();
     for relative in skill_dirs {
-        let path = if Path::new(relative).is_absolute() {
-            Path::new(relative).to_path_buf()
-        } else {
-            package_root.join(relative)
-        };
+        validate_relative_package_path(package_root, relative)?;
+        let path = package_root.join(relative);
         for skill in load_skills_from_dir(&path, SkillLevel::Extension) {
             if strict {
                 validate_local_id(&skill.name)
@@ -308,11 +305,25 @@ fn discover_agent_records(
         })
 }
 
-pub(super) fn legacy_hook_records(config: &ExtensionConfig) -> Vec<CapabilityRecord> {
+pub(super) fn legacy_hook_records(
+    package_root: &Path,
+    config: &ExtensionConfig,
+    host_executables: &mut BTreeSet<String>,
+) -> Result<Vec<CapabilityRecord>, ManifestError> {
     let mut records = Vec::new();
     for (event, groups) in hook_events(&config.hooks) {
         for (group_index, group) in groups.iter().enumerate() {
             for (hook_index, hook) in group.hooks.iter().enumerate() {
+                validate_hook_command(package_root, &hook.command)?;
+                record_host_executable(&hook.command, host_executables);
+                for name in hook.env.keys() {
+                    if !crate::config::is_valid_env_name(name) {
+                        return Err(ManifestError::new(
+                            "extension_hook_env_name_invalid",
+                            format!("legacy hook declares invalid env name: {name}"),
+                        ));
+                    }
+                }
                 let local = hook.name.clone().unwrap_or_else(|| {
                     format!(
                         "legacy-{}-{group_index}-{hook_index}",
@@ -341,6 +352,9 @@ pub(super) fn legacy_hook_records(config: &ExtensionConfig) -> Vec<CapabilityRec
                 if hook.fail_open {
                     projection["fail_open"] = Value::Bool(true);
                 }
+                if let Some(name) = &hook.require_output_when_env {
+                    projection["require_output_when_env"] = json!(name);
+                }
                 records.push(CapabilityRecord {
                     id: id.canonical(),
                     projection,
@@ -348,7 +362,7 @@ pub(super) fn legacy_hook_records(config: &ExtensionConfig) -> Vec<CapabilityRec
             }
         }
     }
-    records
+    Ok(records)
 }
 
 fn validate_and_convert_hooks(
@@ -433,6 +447,9 @@ fn validate_and_convert_hooks(
                 if hook.fail_open {
                     projection["fail_open"] = Value::Bool(true);
                 }
+                if let Some(name) = &hook.require_output_when_env {
+                    projection["require_output_when_env"] = json!(name);
+                }
                 records.push(CapabilityRecord {
                     id: id.canonical(),
                     projection,
@@ -444,6 +461,7 @@ fn validate_and_convert_hooks(
                     description: hook.description,
                     timeout: hook.timeout,
                     fail_open: hook.fail_open,
+                    require_output_when_env: hook.require_output_when_env,
                     env: hook.env,
                 });
             }
@@ -471,7 +489,7 @@ fn hook_events(hooks: &ExtensionHooks) -> [(&'static str, &Vec<HookGroup>); 8] {
     ]
 }
 
-fn validate_relative_package_path(
+pub(super) fn validate_relative_package_path(
     package_root: &Path,
     relative: &str,
 ) -> Result<(), ManifestError> {
@@ -796,6 +814,8 @@ struct CommandHookV1 {
     timeout: Option<u64>,
     #[serde(default)]
     fail_open: bool,
+    #[serde(default)]
+    require_output_when_env: Option<String>,
     #[serde(default)]
     env: BTreeMap<String, String>,
 }

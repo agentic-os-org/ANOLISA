@@ -2,13 +2,15 @@
 
 [English](POLICY_FRONTEND_AST_AND_TRANSLATION.md)
 
+下文的 revision 1 和 2 约定记录了早期前端集成。请求授权、进程部署和 cgroup 部署共用 `seccore.system` revision 3。`SecCore::Cgroup` 主体仅用于文件防护部署。见[统一 revision 后的部署约定](CEDAR_PRINCIPAL_POLICY_DEPLOYMENT_zh.md#统一-revision-后的部署约定)。
+
 本文整理 AgentSecCore V2 的现有策略链路与 Cedar 集成设计。第 1–4 节说明现有实现，
 第 5–7 节保留早期 Cedar/Dogwood 导入评估，第 8 节记录当前选定的架构、数据结构、
 版本与持久化约定。选定方案采用双前端，不实施 Cedar 与原有 JSON 策略之间的转换器。
 
 Cedar 准入与 PAP/RPC 源码持久化已接入；
 测试通过已有 `pst` 接口重新解析保存的源码。
-Cedar 删除/普通写保护已接入现有 PEP Adapter 的翻译与部署；sandbox 运行时授权使用 PAP 当前策略及 schema revision 1。
+Cedar 删除、普通写和文件禁读保护通过现有 PEP Adapter 翻译和部署。Sandbox 运行时授权使用 PAP 当前策略及 schema revision 1。
 具体能力边界及流程见 [专属 Adapter 契约](AGENTSIGHT_CEDAR_TRANSLATION_zh.md)。
 
 原有 JSON 链路与早期导入评估的核查基线：
@@ -285,7 +287,7 @@ AST 外，不需要为本次评估引入第二套策略模型。通用 Cedar 授
 
 本节作为当前本地设计约定。前期讨论见
 [SecCore 集成 Cedar：剩余设计问题与待定选项](https://alidocs.dingtalk.com/i/nodes/gvNG4YZ7Jnxop15OCoadooMLW2LD0oRE)。
-以下架构包含尚未实现的请求决策路径；代码现状见 8.6，接入顺序见 8.9。
+OS sandbox 请求决策路径已接入；更广的 PIP 与动态约束映射仍是目标设计。库接口见 8.6。
 
 ### 8.1 组件职责与两条处理链路
 
@@ -299,9 +301,9 @@ Cedar 原生授权结果是 Allow/Deny 与诊断信息；策略部署和业务�
 |---|---|---|
 | 策略前端与共享 schema | 原有 JSON 反序列化；Cedar 解析、类型校验与公共子集检查；定义 action/resource/context 的字段契约 | `asc-policy-types`、`asc-policy-cedar`；PAP 已接入 Cedar 准入 |
 | PAP 策略管理 | 保存源码及 revision，关联 Scope，保留分配和 Binding 快照 | `asc-pap`、repository 管理双前端源码；策略组合待设计 |
-| PDP 请求决策 | 加载适用策略，接收具体请求，按需组织 PIP 信息并执行授权 | 目标设计；可以与 PAP 同处 SecCore daemon，逻辑职责独立 |
+| PDP 请求决策 | 加载适用策略，接收具体请求，按需组织 PIP 信息并执行授权 | `asc-pdp-runtime` 与 daemon sandbox 授权使用 PAP 选定策略；HTTP 凭据注入仍由 Gateway 编译器和数据面负责 |
 | 部署编排 | 生成或更新 Binding、选择目标，由 Reconciler 驱动安装、更新、撤销与恢复 | 现有 Scope/Binding 与 `asc-pcp`；从授权结果生成部署输入仍待接入 |
-| 后端适配 | Translator 负责目标能力检查与翻译；Deployment Client 负责后端协议和部署调用 | 原生 DSL 与 Cedar 删除/普通写结构化翻译已接入；Client 检查目标运行能力 |
+| 后端适配 | Translator 负责目标能力检查与翻译；Deployment Client 负责后端协议和部署调用 | 支持原生 DSL 与 Cedar 删除、普通写和文件禁读的结构化翻译。Client 检查目标运行能力。 |
 | PEP 与后端 PDP | PEP 捕获请求并落实决策；部分后端还包含自己的 PDP，持续判断系统操作 | 按 Hook、sandbox、系统调用拦截等具体场景确定；不能由 schema 推断支持情况 |
 
 ![AgentSecCore 策略管理、请求决策与部署](diagrams/CEDAR_ARCHITECTURE_zh.png)
@@ -343,7 +345,28 @@ SecCore 以该接口的成功回执记录部署成功，具体生效保证由后
 
 Translator 表示纯翻译组件；Adapter 包括 Translator 和 Deployment Client，翻译端口仍名为 `TargetBindingAdapter`。
 职责对应参见[目标接口](../../v2/crates/asc-policy-target-contracts/src/lib.rs)和
-[Reconciler](../../v2/crates/asc-pcp/src/reconciler.rs)。目标接口携带源码快照；PEP Translator 在翻译时调用 `pst`。
+[Reconciler](../../v2/crates/asc-pcp/src/reconciler.rs)。对于同时含文件和网络规则的 Cedar Binding，
+daemon 对源码快照做一次校验，再将解析后的语法树（PST）按文件域和网络域分别交给对应的翻译器。
+
+#### 8.2.1 Cedar 语义与后端能力
+
+切换文件后端必须保持已准入策略的含义。新增文件条件或后端时，按下表确定责任归属。
+
+| 要判断的事 | 负责方 |
+|---|---|
+| SecCore 能否接受这份源码？ | Cedar 前端检查语法、引用的 schema 和公共编写规则。PAP 据此保存源码，准入结果与选用哪个文件后端无关。 |
+| 文件规则要求保护什么？ | 共享文件翻译逻辑从文件域 PST 提取操作、路径条件和排除项，保留原有的匹配、取反和转义语义。 |
+| 所选后端能否完整执行规则？ | 该后端的 Translator 作出判断并生成计划。任何必要条件无法表达时，Translator 在部署前拒绝翻译。共享表达式解析层应独立于后端能力开关。 |
+| 这台主机现在能否安装计划？ | Deployment Client 检查主机条件并报告部署结果。例如，目标路径缺失时仍可下发 Lua-LSM 策略；已有内存映射与策略冲突时会阻止部署。 |
+
+例如，Cedar 的 `resource.path like "/work/*.txt"` 同时匹配 `/work/a.txt` 和
+`/work/sub/a.txt`。Lua-LSM Translator 只接受 Cedar 策略，保留匹配条件并交由
+内核模块执行。AgentSight Translator 当前拒绝这一通用模式。
+混合 Binding 用例用同一份策略验证两种文件后端的翻译结果，同时核对 Gateway 收到的网络规则。[后端选择用例](../../v2/apps/asc-daemon/src/reconciliation/mixed_tests.rs)
+
+共享解析器为两个后端提取同一组文件条件。例如，对 `resource.path like "/work/*" && resource.path like "*.txt"`，
+Lua-LSM Translator 选取 `/work` 作为扫描目录，把两个条件都交给 Lua 匹配。
+AgentSight Translator 遇到通用模式会在生成计划前拒绝翻译。
 
 ### 8.3 表示选择与剩余设计问题
 
@@ -353,13 +376,13 @@ Translator 表示纯翻译组件；Adapter 包括 Translator 和 Deployment Clie
 `PolicyTemplate` 和 Cedar PST；[目标契约](AGENTSIGHT_CEDAR_TRANSLATION_zh.md)列明支持范围。
 不新增旧 JSON 转 Cedar、Cedar 转旧 AST 的公共转换层。第 5–7 节仅保留早期方案评估。
 
-前端检查语法、schema 和公共支持子集；Translator 检查后端能否表达条件、效果、匹配方式
-和容量约束。当前支持范围之外的语义须整体拒绝，不能删除不支持的语句后继续下发。
+每个 Translator 都要处理所属域中的全部语句。只要有一个条件或效果无法按原意执行，
+该 Binding 的计划生成就应失败，避免向任一目标下发不完整的策略。
 
 | 设计问题 | 对应阶段 | 已确定与待定边界 |
 |---|---|---|
 | D1：系统防护语义映射 | 前端 schema、运行时请求构造、Translator | 文件/程序调用/整体网络字段已定义；删除/普通写翻译已接入现有 PEP Adapter；运行时字段可信来源、请求映射和授权结果到约束的接口待实现；Hook 契约另议 |
-| D2：多 PEP 选择与协同 | 目标规划、部署编排、PEP 实施 | 按 Scope 与策略要求匹配能力；替代/协同关系、必需目标集合及回执汇总待定 |
+| D2：多 PEP 选择与协同 | 目标规划、部署编排、PEP 实施 | HTTP/文件混合部署使用 Gateway 和选定的文件后端，并汇总就绪状态。通用能力选择、替代关系及 Sandbox 协同仍待设计。 |
 | D3：基础与运行时策略叠加 | PAP 组织策略、PDP 加载与决策 | 权限上限、组合方式、冲突、有效期、撤销后的恢复仍需单独设计；动态策略不能默认扩权 |
 | D4：AST 与检查位置 | 前端准入、加载、Translator | 原生 `PolicyTemplate` 与 Cedar PST；PAP 校验并保存源码，`pst` 重新解析保存的 Cedar 源码；Cedar 文件翻译已接入现有 PEP Adapter |
 
@@ -386,6 +409,7 @@ pub struct PreparedPolicy {
     pub policy_name: String,
     pub revision: Revision,
     pub template: PolicySource,
+    pub credential_bindings: Vec<CredentialBinding>,
 }
 ```
 
@@ -445,7 +469,9 @@ SQL 表结构，但仍需保持对应旧版本可解析、可执行。
 
 `authoring::source_serde` 在 CLI、RPC 和快照边界统一读取裸 `PolicyTemplate` 或
 `language/content` 封装；原生分支仍以旧形状写出，Cedar 保存封装。类型化解析拒绝
-重复字段及未知语言。三处旧快照不需要改写，SQLite 存储版本保持 1；新增 Cedar 数据
+重复字段及未知语言。三处历史文件策略快照不需要改写，SQLite 存储版本保持 1。
+HTTP 快照额外固定服务端 `credentialBindings: [{ruleId,pairId}]`，文件策略为空时省略，
+作者请求不可提交派生关联。旧 Gateway 凭据快照明确拒绝，无迁移（见 §8.6.1）；新增 Cedar 数据
 不能由旧二进制读取，回滚需保留升级前数据库。SQL `phase` 的取值写在 CHECK 约束中，
 修改它需要存储迁移；这与修改 Cedar `WriteOperation` 枚举是两类变更。
 
@@ -469,14 +495,15 @@ Dogwood 事件派生，`events.dwschema` 属于该时序扩展。SecCore 需要�
 
 ### 8.6 Cedar 前端库
 
-[`asc-policy-cedar`](../../v2/crates/asc-policy-cedar/src/lib.rs)提供两个接收源码的接口：
+[`asc-policy-cedar`](../../v2/crates/asc-policy-cedar/src/lib.rs)提供以下源码校验与 PST 投影接口：
 
 | 接口 | 调用场景 | 成功结果 |
 |---|---|---|
 | `validate(&CedarPolicySource) -> Result<Vec<ValidationWarning>, CedarError>` | 创建/更新策略 | 非阻断的 SDK warnings；不生成 PST |
 | `pst(&CedarPolicySource) -> Result<cedar_policy::pst::PolicySet, CedarError>` | 为 Translator 加载策略 | 通过相同准入校验后的 SDK 官方 PST |
+| `project_pst(&PolicySet, PolicyDomain) -> Option<PolicySet>` | 动作域规划与翻译 | file 或 network SDK PST 视图；为空时返回 `None` |
 
-两个接口都要求原始文本和精确 schema 引用，均解析 schema 和源码、检查公共支持范围，
+`validate` 和 `pst` 要求原始文本和精确 schema 引用，解析 schema 和源码、检查公共支持范围，
 并执行 SDK 严格校验。`pst` 独立完成校验，调用方无需先调用 `validate`。
 `pst` 仅返回 PST；需要展示 warnings 的调用方使用 `validate`。
 新增公共 validator 放在这条共享校验流程内部。
@@ -486,19 +513,49 @@ Dogwood 事件派生，`events.dwschema` 属于该时序扩展。SecCore 需要�
 非阻断的 SDK warnings 在 `validate` 成功时返回。错误枚举区分失败类别，SDK 诊断保留
 可获得的策略 ID 和源码位置。失败时不返回部分 PST。Translator 检查语义支持范围，Client 检查运行时能力。
 
-仅 `pst` 将校验后的策略集转换为 SDK 的公共语法树，供后端使用。
+`pst` 返回完整的 SDK 公共语法树。`project_pst` 根据资源约束和语句头的动作约束，将整条语句复制到匹配的视图。
+`PolicyDomain::File` 识别 `file.read`、`file.write` 和 `file.exec`。
+`PolicyDomain::Network` 识别 `network.use` 和 `network.send`，与语句是否带凭据注解无关。
+显式动作列表中只要有一个动作匹配该视图，视图就保留整条语句，包括语句 ID、注解、effect 和全部条件。
+仅含两个视图都不识别的动作时，语句只保留在完整 PST 中。未限定动作时，语句进入资源约束允许的每个视图。
+投影直接借用 `pst(source)?` 返回的已校验 `cedar_policy::pst::PolicySet`。
+
+AgentSight 翻译文件视图。PAP 登记凭据时使用 `http::registrations(&source)` 校验注解，
+并识别每条凭据规则对应的真、假 Token 文件。凭据注解要求语句的 effect 为 permit、
+动作为 `network.send`、资源为 `SecCore::HttpEndpoint`。
+Gateway 编译 Scope 或 Binding 时，对选中的网络视图调用 `http::lower(&network_pst, &schema_ref)`。
+Gateway 取规则中的固定 HTTP 方法集合与自身支持的方法集合的交集。如果某项限制可能影响受支持的请求，
+而 Gateway 无法执行这项限制，它会拒绝整个视图。源码编辑和导出工具使用 `http::compile(&source)`
+编译带凭据注解的语句中的完整 HTTP 规则。
+
+Binding reconciliation 通过一次 `with_plan_builder` 调用生成全部 route 的目标计划。
+组合层对每份 Cedar 快照只解析和校验一次，域投影、AgentSight 的 `translate_cedar_pst`
+和 Gateway 翻译共用这一份 PST。HTTP lowering 直接读取 PST 语句，不再重建 SDK policy set。
+独立消费者的源码入口仍校验自己的输入。`compile_binding(GatewayBindingView)` 接收 network
+PST、schema、来源身份及已登记的凭据关联，不接收策略源码；输出的 `GatewayBindingPlan`
+只包含来源元数据和已降低的 network 贡献。Client 接收 `agent-sec-gateway-binding/v2`，
+拒绝原始混合 Binding 和旧内部 v1 载荷。保存的 Binding 快照及 cleanup 引用形状不变，
+prepared request 字节本就不持久化。
+
+Gateway 仍分两层处理：Scope execution 保留 `compile_scope`，按现有代理格式发布聚合 network
+Plan；Binding deployment 核对收到的网络贡献与该 Policy 在规范 Scope 中的编译结果一致，
+再挂接对应进程实例。运行时 Scope 检查仍独立编译规范存储快照。
+
+`fixtures/reconciliation/mixed-file-network.json` 固定同一份混合源码和两端预期目标载荷。
+daemon 测试覆盖生产分流、重试和清理；Gateway Runtime 的混合投递测试使用两端生产 Client，
+捕获 AgentSight 请求和实际发布的 Gateway Plan，并核对两条部署记录及清理。Host 和 HTTP
+transport 使用受控替身；这不等于 CLI/daemon 进程 E2E 或内核防护证据。
 
 | 文件 | 职责 |
 |---|---|
 | `schema/seccore.cedarschema` | revision 1 实体、动作及各动作 input 字段定义 |
 | `src/schema.rs` | 精确解析内置 schema 标识及版本 |
 | `src/validation.rs` | 共用的解析、schema 校验及公共子集检查 |
-| `src/lib.rs` | `validate`、`pst` 公开函数、PST 转换与类型化诊断 |
+| `src/lib.rs` | 源码校验、完整 PST 与目标视图接口、类型化诊断 |
 
 revision 1 schema 覆盖文件访问、程序调用和整体网络权限，保留 `SecCore::File` 与
 `file.read/write/exec` 命名。`file.exec` 继续表示程序调用，不是 Linux 文件系统 X 权限检查。
-`SecCore::Subject` 是由集成层提供的请求主体类型，带可选的 `agent_type` 属性，具体进程身份仍由 Scope/Binding
-管理。`SecCore::File.path` 表示具体文件或程序路径，不保存策略中的路径模式；
+schema 1、2 的 `SecCore::Subject` 声明可选属性 `agentType`。schema 3 使用 `agentType` 和 `ownerUid`。具体进程身份由 Scope/Binding 管理。`SecCore::File.path` 表示具体文件或程序路径，不保存策略中的路径模式；
 路径条件直接写在策略中。`SecCore::Network::"all"` 表示整体网络使用权限，
 尚未定义主机、IP、端口或协议过滤。
 
@@ -550,7 +607,8 @@ when {
 若要求完整参数列表相等，还需限制 `context.input.arg_count`。
 旧 `where.file` 可用 `resource.path` 表达，`cwd` 保留在 `context.input`。
 
-前端接受非空静态策略集、主体条件、非空 `@id` 和 permit 上经过校验的 `@advice`。
+前端接受非空静态策略集、主体条件、非空 `@id`、permit 上经过校验的 `@advice`
+以及 forbid 上可选的静态 `@message`。仅 Sandbox PDP 使用该文案解释拒绝原因。
 未知 schema 版本、模板 slot 和不支持的注解会被拒绝。各后端分别检查可执行的规则。
 
 系统操作分别使用 `FileReadContext`、`FileWriteContext`、`FileExecContext`。
@@ -559,10 +617,12 @@ when {
 schema 插件加载器。Hook 扩展仅在测试中定义，内嵌 schema 拒绝这些动作。
 
 这是 V2 前端与策略管理契约。PAP/RPC 与源码快照已接入，测试将恢复的源码传给 `pst`；
-现有 PEP Adapter 已翻译受支持的 Cedar forbid 删除/普通写条件，Client 下发目标防护策略。
+现有 PEP Adapter 翻译受支持的 Cedar forbid 删除、普通写和文件禁读条件，Client 下发目标防护策略。
 完整边界见[目标契约](AGENTSIGHT_CEDAR_TRANSLATION_zh.md)；sandbox 运行时请求使用 schema revision 1。
-校验成功只证明前端接受该策略。SDK 的深层嵌套输入栈溢出限制仍未解决，
-当前应使用管理员审阅的策略，接入不可信生成输入前需补齐防护。
+校验成功只证明前端接受该策略。SDK 解析前由非递归 scanner 限制源码 256 KiB、
+嵌套及连续前缀操作符 64、每 statement 64 个 `if` 及 512 token；结构计数跳过字符串和
+注释。平坦二元条件由 token 上限约束，不按操作符总数误判为嵌套。
+凭据 lowering 另限制 AST 16 层/4096 节点；这些限额不代表运行时授权。
 
 验收由 [`tests/validation.rs`](../../v2/crates/asc-policy-cedar/tests/validation.rs)执行：
 `validate`/`pst` 准入一致性、warnings 返回、官方 PST 往返、文件与网络字段、
@@ -581,11 +641,103 @@ PAP 是创建/更新的直接消费者，CLI 进程测试覆盖 RPC 往返及拒
 SQLite contracts 覆盖三处快照、更新/删除后的修订固定及关闭重开后的 PST 加载。
 撤销 Cedar 支持前需处理已有 Cedar 源码快照；本次未增加 SQL 迁移。
 
-Sandbox PDP 对 `Subject.agent_type`、主体条件、`process.spawn` 和 permit 上通过校验的
-`warn`/`escalate`/`transform` advice 求值。它通过 `pst` 加载 PAP 所选策略的当前源码，
-重建 SDK `PolicySet` 后在进程内求值。基线和可选任务策略一起读取；更新影响后续请求，
-Scope/Binding 快照仍保留原 revision。配置选择 Policy ID，不接收策略快照文件。
+Sandbox PDP 将传入的类别映射到 `Subject.agentType`，对主体条件、`process.spawn` 和 permit 上通过校验的
+`warn`/`escalate`/`transform` advice 求值。它通过 `pst` 加载 PAP 推导的当前有效策略集，
+合并为一个 SDK `PolicySet` 后在进程内求值。PAP 纳入每份 v3 Policy 的完整原文。schema 1 和 2 继续要求所有语句都带显式 principal header，拒绝同一策略混用裸 header 与显式约束。
+更新、删除和集合资格变化影响后续请求，手工 Scope/Binding 快照仍保留原 revision。
+daemon 默认启用授权，无需独立配置文件；申请权限和 Cedar 共同确定有效权限，决定接收
+期限固定为 60 秒。升级时移除 `--authorization-config`，并将必要的环境约束迁移为 Cedar。
+旧 baseline/task 快照接口已删除。调整旧请求策略时须核对原来的交集语义：
+合并集合中的 permit 可以增加授权，整个集合中匹配的 forbid 优先于 permit。
+迁移见 [Sandbox 使用指南](../../../../docs/user-guide/zh/agent-sec-core/sandbox.md)，
 决策与回执见 [Sandbox 授权设计](LINUX_SANDBOX_PEP_DESIGN_zh.md)。
+
+### 8.6.1 HTTP 注入扩展
+
+V2 HTTP 前端保留 `seccore.system@1`，
+原生 JSON **文件**策略和既有 OS PDP 不变。revision 2（`schema/seccore-v2.cedarschema`）
+新增 `SecCore::HttpEndpoint {host: String}`、含实际 `scheme/method/path` 的
+`HttpRequestContext.input` 和 `SecCore::Action::"network.send"`。两个 revision 精确解析，
+不得静默升级保存的 revision 1 引用。HTTP 注入降低为 Gateway plan，不进入 OS PDP，
+也不提供通用网络 allow/deny 服务。
+
+revision 2 部署源码允许凭据注入 permit 与独立的 `file.read`/`file.write` forbid 混写。
+完整源码统一校验并保存；`project_pst` 返回 file 和 network PST 视图，部署按动作域分流。
+AgentSight 翻译 file 视图，Gateway 通过 `http::lower` 降低 network 视图。
+只要一条 HTTP 限制可能影响受支持的路由，即使它没有凭据注解，Gateway 也会在准入时检查它。
+
+手工混合 Binding 保留该手工 Scope 的 Policy 快照，负责两端部署。每个 PEP 准备自己的计划，
+Reconciler 在修改该目标前保存其清理责任。文件翻译失败或文件部署返回 `UNKNOWN` 时，
+只要凭据校验通过，Gateway 仍可为该进程启用路由。`status.deployments[]` 分别报告两端结果。
+两端部署均在当前 Binding revision 成功后，Binding 才进入 `READY`。
+重试可能重新应用已成功目标；Delete 按目标原 Client 清理，保留未确认
+移除的目标。这不是分布式原子事务，也不构成运行时防护证据。已支持的纯文件和纯凭据源码保持原行为，
+Sandbox 请求授权不变。混合 Binding 复用已有 SQL 表。策略数据库的升级和备份要求见
+[Policy CLI 指南](../../../../docs/user-guide/zh/agent-sec-core/policy-cli.md)。回滚到不支持混合部署的版本前，先删除
+混合 Scope 并确认清理完成，再删除对应混合 Policy 记录，恢复所需旧策略及分配。
+
+每条注入 permit 必须含六个注解：
+
+```cedar
+@modify("inject_credential")
+@real_token_file("/secure/github-real")
+@fake_token_file("/secure/github-fake")
+@inject_header("Authorization")
+@inject_format("auto")
+@response_rewrite("true")
+```
+
+`auto` 要求指定 header 中恰好一次完整 fake；`basic` 匹配解码后的密码并保留用户名；
+其它格式必须为含唯一 `{fake}` 的整值模板，如 `Bearer {fake}`。header、format 无默认值。
+`@response_rewrite` 必须为精确注解字符串 `"true"` 或 `"false"`，降低为 Plan/Decision 的
+必填 JSON bool；缺失、空值、旧 `buffered/none` 及其它值、孤立注解、inline Token 和未知
+组合均拒绝。公共前端保留 `@id`、主体条件及合法 permit `@advice`；Gateway 单独拒绝
+主体限制/引用、advice、forbid、slot 和任何未消费条件。
+
+本内部终态以 ANOLISA `89fe4fec0` 为基线，结合 `46738d58d` Cedar 注入设计，并沿用
+`46e2a8682` 流式行为。开启时仅重写实际注入响应的 headers、identity 正文和 trailers；
+identity 匹配跨 chunk，仅保留有界未决尾部。gzip 等压缩正文原样透传，仍可能暴露 real。
+关闭时所有响应字段不改写，请求注入独立。固定分块及 HTTP/2 队列限制在故障/超预算时
+中止已注入流，不退回未经检查的响应、不整包缓存、不新增可配置限制；已发字节不可撤回。
+详见[响应契约](V2_SECRET_GATEWAY_DESIGN_zh.md#43-响应改写)。Gateway 尚未对外开放，
+这不是本轮运行验证通过记录。
+
+Gateway 仅接受有界合取：精确 host、HTTPS scheme、method 字面相等/固定集合 contains、
+path 字面相等/Cedar like。host 必填，省略 method 放宽至既有六种方法，省略 path 不增加
+限制，不补写请求 GET 或 `/`。Cedar `*` 跨 `/`，不是原生分段 glob；实际 path 歧义、
+HTTPS、Host/SNI/authority、退役检查独立于 permit。同一有效 pair/header/format/response
+候选去重，不同指令冲突拒绝，不按首条优先或递归改写。无托管凭据的请求通过安全检查后
+原样转发；托管 fake 即使位于未匹配 host/header/格式也不得降级为无凭据。无 fake 不注入。
+
+前端校验是纯函数。两个文件注解必须是 daemon 主机的规范绝对路径；相对路径、`~`、
+环境展开、NUL、`.`/`..` 在 I/O 前拒绝。凭据元数据校验及 root 授权完成后，管理入口安全读取
+root-owned/private/regular/single-link 文件，一次登记配对。Store 原子登记；PAP 保存可信
+非秘密规则→opaque pair ID 关联，Scope/Binding 与源码一起固定该关联，作者输入不可伪造。
+路径只是导入来源，不是身份或轮换触发器。部署/恢复不得重读源文件；CAS 重试和回执丢失
+须核对权威 revision/关联，不删除并发共享配对或假定提交成功。
+
+Scope 可显式共用指定 fake；撤销一个不影响其它 Active Scope，最后 Active Scope 删除
+永久 tombstone，包括零实例 Scope。恢复先核对全部 canonical 关联，再恢复缓存成员。
+生成与登记共用等长可见 ASCII 校验：整串 `mismatch_count * 5 >= length * 4`，前缀及标点
+均计入。本地 `key generate-fake` 默认 `--format auto`，独占创建 0600 输出且不打印 Token；
+未知启发式明确失败。
+
+原生凭据执行、KeyAdd、`gateway credentials` 及 RPC 全部删除。旧 Gateway 策略/Store/
+plan/快照数据明确拒绝，不迁移、不覆盖、不推断转换。root pair list/remove 使用 opaque ID。
+无 Scope 参数的 `gateway ca` 仅在真实 Gateway ready 时返回共享公开 CA 的 `{caBundlePath}`，
+不提供 GitHub 环境映射。remove 返回 `{pairid}`，list 返回 `{pairids: string[]}`。
+仅 `github.cedar` 资产覆盖八条 auto/basic REST/Smart HTTP 规则；source/raw/RPM 不交付
+`github.json` 或 `github-policy.json` wrapper。八条规则均开启响应改写，包括流式
+ git-upload-pack 响应。源码资产不自动注册：[`policy.rs`](../../v2/apps/asc-cli/src/commands/policy.rs)
+的 `PolicyInput::template()` 缺省以 `--language cedar` 读取 raw Cedar，不依据文件扩展名
+推断格式，将 UTF-8 原文完整保留在 Cedar envelope 中。可选 `--schema-id`、`--schema-revision`
+指定 schema；省略值使用 `embedded_reference()`（`seccore.system`、revision 1）。
+HTTP 凭据 Policy 输入使用 `--file github.cedar --schema-revision 2`，不会隐式选择 revision 2。
+无效 UTF-8 被拒绝，raw 与 JSON 文件读取均保留 4 MiB 上限。`--language json` 选择原生
+JSON 模板或 Cedar envelope，禁止两个 schema option，并保留 `source_serde::from_slice`
+类型化解码及重复键拒绝。
+[`PermissionInput::parse`](../../v2/crates/asc-pep-runtime/src/permissions.rs) 仍是独立的
+revision 1 OS 权限输入路径。详见 [Gateway 契约](V2_SECRET_GATEWAY_DESIGN_zh.md)。
 
 ### 8.7 Schema 版本与策略加载
 
@@ -658,9 +810,9 @@ Binding，必须保留其版本支持，或先完成显式迁移和目标重新�
 
 | 部分 | 当前状态 | 下一步 |
 |---|---|---|
-| 类型与 Cedar 前端 | 源码联合类型；内置 revision 1；`validate` 返回非阻断 warnings，`pst` 校验并返回 SDK PST | schema 文件元数据及读取；保持公共子集诊断 |
-| Policy/PAP/RPC/SQLite | `template: PolicySource`；Cedar 准入和源码持久化；旧请求与三处快照兼容 | 保持版本与快照契约 |
-| 策略加载与目标翻译 | 保存的 Cedar 源码经 `pst` 加载；删除/普通写翻译和 Client 部署已接入现有 PEP Adapter | 按声明边界验证真实后端防护；逐目标扩展支持范围 |
+| 类型与 Cedar 前端 | 源码联合类型；精确内置 revision 1、2；`validate` 返回非阻断 warnings，`pst` 校验并返回 SDK PST；revision 2 HTTP 注入终态使用两值响应开关 | schema 文件元数据及读取；保持公共子集诊断；单独验证最终 HTTP 实现 |
+| Policy/PAP/RPC/SQLite | `template: PolicySource`；Cedar 准入和源码持久化；历史文件请求与三处文件快照兼容；HTTP 快照固定 pair 关联，旧 Gateway 数据拒绝且不迁移 | 保持版本与快照契约 |
+| 策略加载与目标翻译 | 保存的 Cedar 源码经 `pst` 加载。现有 PEP Adapter 翻译和部署删除、普通写和文件禁读规则。 | 按声明边界验证真实后端防护；逐目标扩展支持范围 |
 | Sandbox 运行时授权 | PAP 当前版本读取、OS 授权 PDP、五态、本地 PEP 审批/执行与检查写入的回执 | 按最终修订确认 Linux 和 CI 结果；保留独立的 Binding 部署语义 |
 | Agent Hook/PIP | 内置 schema 尚未支持 | 另定资源、动作、请求字段与检测契约，再发布对应 schema 版本 |
 

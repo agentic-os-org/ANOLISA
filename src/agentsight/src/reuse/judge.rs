@@ -22,6 +22,7 @@
 use agentsight_atif::{AtifTrajectory, Step, StepSource};
 use agentsight_opt::llm::{ChatMessage, LlmClient};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use super::label::TrajectoryLabel;
@@ -115,7 +116,10 @@ fn prompt_with_evidence(
     let steps = &doc.steps[round];
 
     let mut facts = String::new();
-    let mut visible: HashSet<_> = visible_steps(steps).map(|step| step.step_id).collect();
+    let mut visible: HashSet<_> = visible_steps(steps)
+        .into_iter()
+        .map(|step| step.step_id)
+        .collect();
     for verdict in index
         .call_verdicts
         .iter()
@@ -152,12 +156,51 @@ fn prompt_with_evidence(
     (messages, visible)
 }
 
+/// Whether a step is purely an IDE/CLI-injected user bookkeeping step (such as
+/// `<local-command-stdout>` or `<command-message>clear</command-message>`) with
+/// no user-authored text and no tool activity.
+///
+/// Excluding these from the transcript window keeps trailing slash-command
+/// noise from displacing the agent's final answer past [`MAX_STEPS_PER_ROUND`]
+/// and keeps injected output from appearing under the `用户` speaker label.
+fn is_injected_only_user_step(step: &Step) -> bool {
+    step.source == StepSource::User
+        && !super::summarize::is_user_turn(step)
+        && step.tool_calls.as_deref().is_none_or(<[_]>::is_empty)
+        && step
+            .observation
+            .as_ref()
+            .is_none_or(|obs| obs.results.is_empty())
+}
+
+/// Steps eligible for transcript rendering and head/tail windowing.
+///
+/// Falls back to every step when the slice contains only injected user steps so
+/// a pathological single-step round still produces a non-empty transcript.
+fn renderable_steps(steps: &[Step]) -> Vec<&Step> {
+    let filtered: Vec<&Step> = steps
+        .iter()
+        .filter(|step| !is_injected_only_user_step(step))
+        .collect();
+    if filtered.is_empty() {
+        steps.iter().collect()
+    } else {
+        filtered
+    }
+}
+
 /// The same head/tail selection drives rendering and citation validation.
-fn visible_steps(steps: &[Step]) -> impl Iterator<Item = &Step> {
+fn visible_steps(steps: &[Step]) -> Vec<&Step> {
+    let eligible = renderable_steps(steps);
+    if eligible.len() <= MAX_STEPS_PER_ROUND {
+        return eligible;
+    }
     let half = MAX_STEPS_PER_ROUND / 2;
-    steps.iter().enumerate().filter_map(move |(i, step)| {
-        (steps.len() <= MAX_STEPS_PER_ROUND || i < half || i >= steps.len() - half).then_some(step)
-    })
+    eligible
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &step)| (i < half || i >= eligible.len() - half).then_some(step))
+        .collect()
 }
 
 /// Renders the round, keeping both ends when it is long.
@@ -171,7 +214,12 @@ fn render_window(steps: &[Step]) -> Vec<String> {
             StepSource::Agent => "Agent",
             _ => "系统",
         };
-        let mut line = format!("step{} {}: {}", step.step_id, who, excerpt(&step.message));
+        let text = if step.source == StepSource::User {
+            user_visible_text(step)
+        } else {
+            Cow::Borrowed(step.message.as_str())
+        };
+        let mut line = format!("step{} {}: {}", step.step_id, who, excerpt(&text));
         let tools: Vec<&str> = step
             .tool_calls
             .iter()
@@ -184,18 +232,35 @@ fn render_window(steps: &[Step]) -> Vec<String> {
         line
     };
 
-    if steps.len() <= MAX_STEPS_PER_ROUND {
-        return visible_steps(steps).map(render).collect();
+    let eligible = renderable_steps(steps);
+    if eligible.len() <= MAX_STEPS_PER_ROUND {
+        return eligible.into_iter().map(render).collect();
     }
     let half = MAX_STEPS_PER_ROUND / 2;
-    let mut visible = visible_steps(steps);
+    let mut visible = visible_steps(steps).into_iter();
     let mut out: Vec<String> = visible.by_ref().take(half).map(render).collect();
     out.push(format!(
         "…（省略 {} 步）",
-        steps.len() - MAX_STEPS_PER_ROUND
+        eligible.len() - MAX_STEPS_PER_ROUND
     ));
     out.extend(visible.map(render));
     out
+}
+
+/// Strips IDE/CLI-injected context tags from a user step when user-authored
+/// text remains, so a long `<system-reminder>` prefix cannot crowd out the
+/// user's request before [`excerpt`] truncates to [`EXCERPT_CHARS`].
+/// Injected-only user steps keep their raw text rather than rendering blank.
+fn user_visible_text(step: &Step) -> Cow<'_, str> {
+    if !step.message_is_content_parts && !step.message.contains('<') {
+        return Cow::Borrowed(step.message.as_str());
+    }
+    let cleaned = super::summarize::user_authored_text_of(step);
+    if cleaned.is_empty() {
+        Cow::Borrowed(step.message.as_str())
+    } else {
+        Cow::Owned(cleaned)
+    }
 }
 
 /// Trims a message to [`EXCERPT_CHARS`], counting characters rather than bytes so
@@ -311,20 +376,15 @@ pub async fn judge_last_round(
     interpret_visible(&response, &visible)
 }
 
-/// Range of the final round.
+/// Range of the final round, using the same user-turn boundary rule as
+/// [`super::summarize::round_ranges`].
 ///
-/// Falls back to the whole trajectory when no user step exists at all, which is
-/// the shape real Qoder transcripts take: they record only the tool loop.
+/// Ignores empty and system-injected user steps (such as trailing
+/// `<command-message>clear</command-message>` or mid-round
+/// `<system-reminder>` blocks), and falls back to the whole trajectory when no
+/// genuine user turn exists at all (the shape real Qoder transcripts take).
 fn last_round(doc: &AtifTrajectory) -> Option<std::ops::Range<usize>> {
-    if doc.steps.is_empty() {
-        return None;
-    }
-    let start = doc
-        .steps
-        .iter()
-        .rposition(|step| step.source == StepSource::User)
-        .unwrap_or(0);
-    Some(start..doc.steps.len())
+    super::summarize::round_ranges(doc).into_iter().last()
 }
 
 #[cfg(test)]

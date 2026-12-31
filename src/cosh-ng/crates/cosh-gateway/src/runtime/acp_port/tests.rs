@@ -25,8 +25,8 @@ use serde_json::json;
 
 use super::*;
 use crate::runtime::{
-    AcpSessionObservation, AcpSessionTerminal, AcpV1AdapterProfile, AcpV1ClientConfig, AcpV1Codec,
-    AcpV1PermissionOption, RuntimeLaunchSpec,
+    AcpSessionObservation, AcpSessionTerminal, AcpToolAccumulatorLimits, AcpV1AdapterProfile,
+    AcpV1ClientConfig, AcpV1Codec, AcpV1PermissionOption, AcpV1RequestKind, RuntimeLaunchSpec,
 };
 
 #[derive(Default)]
@@ -35,6 +35,8 @@ struct FakeState {
     prompts: Vec<String>,
     answers: Vec<(AcpV1RequestId, AcpV1PermissionDecision)>,
     cancelled: bool,
+    cancel_fails: bool,
+    prompt_returns_after: Option<Instant>,
     shutdown: bool,
     disconnected: bool,
 }
@@ -49,6 +51,11 @@ impl AcpSessionBackend for FakeBackend {
         Ok(())
     }
     fn prompt(&self, text: String) -> Result<(), AcpSessionDriverError> {
+        if let Some(deadline) = self.0.lock().unwrap().prompt_returns_after {
+            while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                std::thread::sleep(remaining);
+            }
+        }
         self.0.lock().unwrap().prompts.push(text);
         Ok(())
     }
@@ -73,6 +80,9 @@ impl AcpSessionBackend for FakeBackend {
     }
     fn cancel(&self) -> Result<(), AcpSessionDriverError> {
         let mut state = self.0.lock().unwrap();
+        if state.cancel_fails {
+            return Err(AcpSessionDriverError::CancellationPending);
+        }
         state.cancelled = true;
         state
             .events
@@ -561,6 +571,123 @@ fn limit_result_keeps_session_open_for_another_turn() {
             }
         } if observed == second_turn
     ));
+}
+
+#[test]
+fn request_failure_releases_the_failed_turns_tool_state() {
+    let events = vec![
+        observed(AcpV1Observation::Initialized {
+            agent_info: None,
+            capabilities: Default::default(),
+        }),
+        observed(AcpV1Observation::SessionOpened {
+            session_id: "session".into(),
+        }),
+        observed_tool_call("session", "tool-1", "Run tests"),
+        observed(AcpV1Observation::RequestFailed {
+            request: AcpV1RequestKind::Prompt,
+            code: -32603,
+            message: "provider request failed".into(),
+        }),
+    ];
+    let (mut port, _state, identity) = test_port(
+        events,
+        Normalizer {
+            request_id: RequestId::new(),
+            mismatch: false,
+        },
+    );
+    open(&mut port, &identity);
+    port.next_event(Instant::now() + Duration::from_secs(1))
+        .unwrap();
+    let turn_id = prompt(&mut port, &identity);
+    let updated = port
+        .next_event(Instant::now() + Duration::from_secs(1))
+        .unwrap();
+    assert!(matches!(
+        updated.event,
+        AgentRuntimeEvent::ToolInvocationUpdated { .. }
+    ));
+    let failed = port
+        .next_event(Instant::now() + Duration::from_secs(1))
+        .unwrap();
+    assert!(matches!(
+        failed.event,
+        AgentRuntimeEvent::Completed {
+            outcome: TurnOutcome::Failed { .. },
+            ..
+        }
+    ));
+    // The failed turn is terminal, so its retained tool invocations must be
+    // released exactly like the other terminal observations. Otherwise every
+    // failed prompt permanently consumes the accumulator's bounded capacity.
+    assert!(port.tools.snapshot("session", &turn_id, "tool-1").is_none());
+}
+
+#[test]
+fn request_failures_do_not_exhaust_the_tool_capacity() {
+    // One tool call per turn, every turn ending in a failed prompt request:
+    // without a per-turn release the accumulator would fill after its bounded
+    // invocation count and kill the transport on the next tool observation.
+    let capacity = AcpToolAccumulatorLimits::default().max_invocations;
+    let events = vec![
+        observed(AcpV1Observation::Initialized {
+            agent_info: None,
+            capabilities: Default::default(),
+        }),
+        observed(AcpV1Observation::SessionOpened {
+            session_id: "session".into(),
+        }),
+    ];
+    let (mut port, state, identity) = test_port(
+        events,
+        Normalizer {
+            request_id: RequestId::new(),
+            mismatch: false,
+        },
+    );
+    open(&mut port, &identity);
+    port.next_event(Instant::now() + Duration::from_secs(1))
+        .unwrap();
+    for index in 0..=capacity {
+        {
+            let mut backend = state.lock().unwrap();
+            backend.events.push_back(observed_tool_call(
+                "session",
+                &format!("tool-{index}"),
+                "Run tests",
+            ));
+            backend
+                .events
+                .push_back(observed(AcpV1Observation::RequestFailed {
+                    request: AcpV1RequestKind::Prompt,
+                    code: -32603,
+                    message: "provider request failed".into(),
+                }));
+        }
+        prompt(&mut port, &identity);
+        let updated = port
+            .next_event(Instant::now() + Duration::from_secs(1))
+            .unwrap();
+        assert!(
+            matches!(
+                updated.event,
+                AgentRuntimeEvent::ToolInvocationUpdated { .. }
+            ),
+            "tool observation {index} was rejected"
+        );
+        let failed = port
+            .next_event(Instant::now() + Duration::from_secs(1))
+            .unwrap();
+        assert!(matches!(
+            failed.event,
+            AgentRuntimeEvent::Completed {
+                outcome: TurnOutcome::Failed { .. },
+                ..
+            }
+        ));
+    }
+    assert!(!state.lock().unwrap().shutdown);
 }
 
 #[test]
@@ -1904,6 +2031,113 @@ fn cancellation_waits_for_terminal_before_public_completion() {
             turn_id: observed,
             outcome: TurnOutcome::Cancelled
         } if observed == turn_id
+    ));
+    assert_eq!(
+        port.next_event(Instant::now() + Duration::from_millis(1)),
+        Err(AgentRuntimePortError::Terminal)
+    );
+}
+
+#[test]
+fn expired_prompt_deadline_settles_the_port() {
+    let events = vec![
+        observed(AcpV1Observation::Initialized {
+            agent_info: None,
+            capabilities: Default::default(),
+        }),
+        observed(AcpV1Observation::SessionOpened {
+            session_id: "session".into(),
+        }),
+    ];
+    let (mut port, state, identity) = test_port(
+        events,
+        Normalizer {
+            request_id: RequestId::new(),
+            mismatch: false,
+        },
+    );
+    let deadline = Instant::now() + Duration::from_secs(1);
+    state.lock().unwrap().prompt_returns_after = Some(deadline);
+    open(&mut port, &identity);
+    port.next_event(deadline + Duration::from_secs(1)).unwrap();
+
+    assert_eq!(
+        port.dispatch(
+            AgentRuntimeCommand::Prompt {
+                run_id: identity.run_id,
+                turn_id: TurnId::new(),
+                input: vec![ContentPart::Text {
+                    text: BoundedText::new("inspect").unwrap(),
+                }],
+            },
+            deadline,
+        ),
+        Err(AgentRuntimePortError::Deadline {
+            operation: "prompt"
+        })
+    );
+    assert!(state.lock().unwrap().cancelled);
+    let terminal = port
+        .next_event(Instant::now() + Duration::from_secs(1))
+        .unwrap();
+    assert!(matches!(
+        terminal.event,
+        AgentRuntimeEvent::TransportFailed { ref error }
+            if error.code.as_str() == "acp_prompt_deadline"
+    ));
+    assert_eq!(
+        port.next_event(Instant::now() + Duration::from_millis(1)),
+        Err(AgentRuntimePortError::Terminal)
+    );
+}
+
+#[test]
+fn prompt_deadline_settles_the_port_when_cancel_fails() {
+    let events = vec![
+        observed(AcpV1Observation::Initialized {
+            agent_info: None,
+            capabilities: Default::default(),
+        }),
+        observed(AcpV1Observation::SessionOpened {
+            session_id: "session".into(),
+        }),
+    ];
+    let (mut port, state, identity) = test_port(
+        events,
+        Normalizer {
+            request_id: RequestId::new(),
+            mismatch: false,
+        },
+    );
+    let deadline = Instant::now() + Duration::from_secs(1);
+    {
+        let mut state = state.lock().unwrap();
+        state.prompt_returns_after = Some(deadline);
+        state.cancel_fails = true;
+    }
+    open(&mut port, &identity);
+    port.next_event(deadline + Duration::from_secs(1)).unwrap();
+
+    assert_eq!(
+        port.dispatch(
+            AgentRuntimeCommand::Prompt {
+                run_id: identity.run_id,
+                turn_id: TurnId::new(),
+                input: vec![ContentPart::Text {
+                    text: BoundedText::new("inspect").unwrap(),
+                }],
+            },
+            deadline,
+        ),
+        Err(AgentRuntimePortError::Transport)
+    );
+    let terminal = port
+        .next_event(Instant::now() + Duration::from_secs(1))
+        .unwrap();
+    assert!(matches!(
+        terminal.event,
+        AgentRuntimeEvent::TransportFailed { ref error }
+            if error.code.as_str() == "acp_prompt_deadline"
     ));
     assert_eq!(
         port.next_event(Instant::now() + Duration::from_millis(1)),

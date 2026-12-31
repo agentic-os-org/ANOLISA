@@ -77,6 +77,10 @@ pub(crate) fn provider_allow_response(input: ProviderResponseInput<'_>) -> Appro
     provider_response(input, ApprovalDecision::Allow)
 }
 
+pub(crate) fn provider_allow_always_response(input: ProviderResponseInput<'_>) -> ApprovalResponse {
+    provider_response(input, ApprovalDecision::AllowAlways)
+}
+
 pub(crate) fn provider_deny_response(
     input: ProviderResponseInput<'_>,
     message: String,
@@ -281,6 +285,9 @@ mod tests {
             assert_eq!(response.tool_input.as_ref(), Some(&tool_input));
             match response.decision {
                 ApprovalDecision::Allow => assert_eq!(case.expected, "allow"),
+                ApprovalDecision::AllowAlways => {
+                    panic!("status response must not build persistent allow response")
+                }
                 ApprovalDecision::Deny { message } => assert!(message.contains(case.expected)),
                 ApprovalDecision::HostExecutedShell { .. } => {
                     panic!("status response must not build host-executed result")

@@ -2,15 +2,17 @@
 //!
 //! Pipeline (run once at process startup):
 //!
-//! 1. `unshare(CLONE_NEWUSER | CLONE_NEWNS)` — enter fresh `(user, mount)`
+//! 1. In `auto` mode, probe unshare and mapping writes in a disposable child.
+//!    A mapping failure there permits fallback without stranding the caller.
+//! 2. `unshare(CLONE_NEWUSER | CLONE_NEWNS)` — enter fresh `(user, mount)`
 //!    namespaces. Inside, our uid is 0 (mapped to the real uid on host).
-//! 2. Write `/proc/self/setgroups = "deny"` (required before gid_map on
+//! 3. Write `/proc/self/setgroups = "deny"` (required before gid_map on
 //!    kernels 4.6+) and `/proc/self/{uid_map,gid_map}` with a single
 //!    line `0 <real> 1`.
-//! 3. `mount("none", "/mnt", "tmpfs", ...)` — overlay a private tmpfs on
+//! 4. `mount("none", "/mnt", "tmpfs", ...)` — overlay a private tmpfs on
 //!    the host `/mnt` so we can create directories without touching real
 //!    `/mnt`.
-//! 4. `mkdir -p /mnt/memory/<ns>` and bind-mount `<base>/<ns>/` onto it.
+//! 5. `mkdir -p /mnt/memory/<ns>` and bind-mount `<base>/<ns>/` onto it.
 //!
 //! After this, every subsequent file IO that targets `/mnt/memory/<ns>/`
 //! is transparently redirected to `<base>/<ns>/` on the home filesystem,
@@ -21,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use nix::libc;
 use nix::mount::{MsFlags, mount};
 use nix::sched::{CloneFlags, unshare};
 use nix::unistd::{getegid, geteuid};
@@ -70,6 +73,27 @@ impl LinuxUserNsMount {
     /// namespace, so every later call fails the same way rather than mounting
     /// on top of it.
     pub fn enter() -> Result<Self> {
+        Self::enter_inner(false)
+    }
+
+    /// Attempt automatic userns selection without stranding the caller if
+    /// the host denies a mapping write after a successful unshare.
+    ///
+    /// An inconclusive probe leaves the existing direct-entry behaviour in
+    /// place. A successful probe also cannot guarantee the caller can enter:
+    /// in particular, a forked child is single-threaded even if the caller is
+    /// not, and host conditions may change between probing and entry.
+    ///
+    /// # Errors
+    /// Returns an error when the probe detects a mapping failure or when the
+    /// caller's own unshare, mapping, or mount setup fails. A mapping failure
+    /// after the caller's own unshare returns [`MemoryError::UserNsUnrecoverable`]
+    /// and must not be followed by userland fallback.
+    pub fn enter_auto() -> Result<Self> {
+        Self::enter_inner(true)
+    }
+
+    fn enter_inner(preflight: bool) -> Result<Self> {
         if MOUNTS_READY.load(Ordering::Acquire) {
             return Ok(Self);
         }
@@ -102,6 +126,20 @@ impl LinuxUserNsMount {
 
                 let real_uid = geteuid().as_raw();
                 let real_gid = getegid().as_raw();
+
+                if preflight {
+                    match probe_userns(real_uid, real_gid) {
+                        ProbeOutcome::Ready => {}
+                        ProbeOutcome::MappingFailed(phase) => {
+                            return Err(MemoryError::Other(format!(
+                                "userns preflight failed at {phase}"
+                            )));
+                        }
+                        ProbeOutcome::Inconclusive(reason) => tracing::warn!(
+                            "userns preflight inconclusive ({reason}); attempting direct entry"
+                        ),
+                    }
+                }
 
                 // A failure here happens before the namespace exists, so the
                 // process is still usable and `auto` may fall back.
@@ -155,6 +193,85 @@ impl LinuxUserNsMount {
 
         MOUNTS_READY.store(true, Ordering::Release);
         Ok(Self)
+    }
+}
+
+enum ProbeOutcome {
+    Ready,
+    MappingFailed(&'static str),
+    Inconclusive(String),
+}
+
+/// Try the irreversible userns/map sequence in a disposable child. Only a
+/// mapping failure is a reason to fall back before the caller enters. Failure
+/// to obtain a verdict retains the original direct-entry behaviour, including
+/// fail-closed handling if the caller's own mapping writes then fail.
+fn probe_userns(real_uid: u32, real_gid: u32) -> ProbeOutcome {
+    let uid_map = format!("0 {real_uid} 1");
+    let gid_map = format!("0 {real_gid} 1");
+    let writes: [(&std::ffi::CStr, &[u8]); 3] = [
+        (c"/proc/self/setgroups", b"deny"),
+        (c"/proc/self/uid_map", uid_map.as_bytes()),
+        (c"/proc/self/gid_map", gid_map.as_bytes()),
+    ];
+
+    // SAFETY: In the child, only unshare/open/write/close/_exit are used.
+    // These calls do not touch Rust locks or allocate after fork, which matters
+    // when a library consumer reaches automatic selection from another thread.
+    // All buffers and C paths were prepared before fork; the child has its own
+    // copy even if another thread reaps it before this parent can wait.
+    let child = unsafe { libc::fork() };
+    if child < 0 {
+        return ProbeOutcome::Inconclusive(format!(
+            "fork userns preflight: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    if child == 0 {
+        unsafe {
+            if libc::unshare((CloneFlags::CLONE_NEWUSER | CloneFlags::CLONE_NEWNS).bits()) != 0 {
+                libc::_exit(1);
+            }
+            for (index, (path, body)) in writes.iter().enumerate() {
+                let fd = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                if fd < 0 {
+                    libc::_exit(index as i32 + 2);
+                }
+                let count = libc::write(fd, body.as_ptr().cast(), body.len());
+                libc::close(fd);
+                if count != body.len() as isize {
+                    libc::_exit(index as i32 + 2);
+                }
+            }
+            libc::_exit(0);
+        }
+    }
+
+    let mut status = 0;
+    loop {
+        // SAFETY: `child` is the PID returned by fork and status is writable.
+        let waited = unsafe { libc::waitpid(child, &mut status, 0) };
+        if waited == child {
+            break;
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return ProbeOutcome::Inconclusive(format!("wait for userns preflight: {error}"));
+        }
+    }
+    if libc::WIFEXITED(status) {
+        match libc::WEXITSTATUS(status) {
+            0 => ProbeOutcome::Ready,
+            // An unshare failure leaves the caller untouched. Trying it in the
+            // caller preserves the previous behaviour if the failure was transient.
+            1 => ProbeOutcome::Inconclusive("unshare userns preflight failed".to_string()),
+            2 => ProbeOutcome::MappingFailed("setgroups"),
+            3 => ProbeOutcome::MappingFailed("uid_map"),
+            4 => ProbeOutcome::MappingFailed("gid_map"),
+            code => ProbeOutcome::Inconclusive(format!("unexpected userns preflight exit {code}")),
+        }
+    } else {
+        ProbeOutcome::Inconclusive("userns preflight child terminated unexpectedly".to_string())
     }
 }
 

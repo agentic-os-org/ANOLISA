@@ -2,12 +2,15 @@
 
 use crate::{filesystem as paths, require, Result};
 use std::{
-    ffi::CStr,
+    ffi::{CStr, OsStr},
     fs::{self, File, Metadata, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     os::{
         fd::AsRawFd,
-        unix::fs::{fchown, MetadataExt, OpenOptionsExt, PermissionsExt},
+        unix::{
+            ffi::OsStrExt,
+            fs::{fchown, MetadataExt, OpenOptionsExt, PermissionsExt},
+        },
     },
     path::{Component, Path, PathBuf},
 };
@@ -46,17 +49,64 @@ impl From<&Metadata> for Identity {
 }
 
 pub(super) fn read(path: &Path) -> Result<Snapshot> {
+    read_snapshot(path, false)
+}
+
+pub(super) fn deployment_bytes(path: &Path) -> Result<Vec<u8>> {
+    Ok(read_snapshot(path, true)?.bytes)
+}
+
+fn file_name(path: &Path) -> Result<&OsStr> {
+    let bytes = path.as_os_str().as_bytes();
+    require(
+        !bytes.ends_with(b"/") && !bytes.ends_with(b"/."),
+        "configuration path must not have a trailing directory component",
+    )?;
+    path.file_name()
+        .ok_or_else(|| crate::Error::Invalid("configuration path has no file name".into()))
+}
+
+fn read_snapshot(path: &Path, deployment: bool) -> Result<Snapshot> {
     let parent = pin_parent(path)?;
-    let anchored = descriptor_path(&parent).join(
-        path.file_name()
-            .ok_or_else(|| crate::Error::Invalid("configuration path has no file name".into()))?,
-    );
+    let anchored = descriptor_path(&parent).join(file_name(path)?);
     let mut file = open(&anchored, false)?;
+    if deployment {
+        check_deployment_filesystem(&parent)?;
+        check_deployment_filesystem(&file)?;
+    }
     snapshot(&anchored, &mut file, &parent)
+}
+
+fn check_deployment_filesystem(file: &File) -> Result<()> {
+    let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: the live fd pins the mount and fstatfs fills info on success.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), info.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: fstatfs succeeded above.
+    let kind = unsafe { info.assume_init() }.f_type;
+    require(
+        matches!(
+            kind,
+            libc::EXT4_SUPER_MAGIC
+                | libc::XFS_SUPER_MAGIC
+                | libc::BTRFS_SUPER_MAGIC
+                | libc::TMPFS_MAGIC
+                | libc::OVERLAYFS_SUPER_MAGIC
+        ),
+        "unsupported filesystem for deployment configuration",
+    )
 }
 
 fn descriptor_path(directory: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()))
+}
+
+fn open_directory(path: impl AsRef<Path>) -> std::io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
 }
 
 fn pin_parent(path: &Path) -> Result<File> {
@@ -65,16 +115,10 @@ fn pin_parent(path: &Path) -> Result<File> {
         .parent()
         .ok_or_else(|| crate::Error::Invalid("configuration path has no parent".into()))?;
     let expected = parent.metadata()?;
-    let mut held = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open("/")?;
+    let mut held = open_directory("/")?;
     for component in parent.components() {
         if let Component::Normal(name) = component {
-            held = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
-                .open(descriptor_path(&held).join(name))?;
+            held = open_directory(descriptor_path(&held).join(name))?;
         }
     }
     let current = held.metadata()?;
@@ -206,10 +250,7 @@ fn publish_using(
     write: impl FnOnce(&mut File, &[u8]) -> std::io::Result<()>,
 ) -> Result<Option<Snapshot>> {
     let parent = descriptor_path(&original.parent);
-    let anchored = parent.join(
-        path.file_name()
-            .ok_or_else(|| crate::Error::Invalid("configuration path has no file name".into()))?,
-    );
+    let anchored = parent.join(file_name(path)?);
     let path = anchored.as_path();
     let changed = bytes.is_some();
     let mut held = open(path, changed)?;
@@ -229,10 +270,7 @@ fn publish_using(
     let staging = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(&parent)?;
-    let staging_directory = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(staging.path())?;
+    let staging_directory = open_directory(staging.path())?;
     check_parent(&staging_directory)?;
     let mut temporary = tempfile::NamedTempFile::new_in(staging.path())?;
     // Inherited named ACL entries must not become readable when the mode is restored.
@@ -282,17 +320,33 @@ fn unchanged(path: &Path, held: &mut File, original: &Snapshot) -> Result<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn acl_probes_support_pinned_directory_descriptors() {
+    fn test_directory() -> tempfile::TempDir {
         let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/config-edit");
         fs::create_dir_all(&target).unwrap();
-        let directory = tempfile::tempdir_in(target.canonicalize().unwrap()).unwrap();
+        tempfile::tempdir_in(target.canonicalize().unwrap()).unwrap()
+    }
+
+    fn staged_config(dir_mode: u32, mode: u32) -> (tempfile::TempDir, PathBuf, Snapshot) {
+        let directory = test_directory();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(dir_mode)).unwrap();
+        let path = directory.path().join("aw.yaml");
+        fs::write(&path, b"original").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        let original = read(&path).unwrap();
+        (directory, path, original)
+    }
+
+    #[test]
+    fn procfs_is_not_a_deployment_input_filesystem() {
+        let proc_dir = File::open("/proc/self").unwrap();
+        assert!(check_deployment_filesystem(&proc_dir).is_err());
+    }
+
+    #[test]
+    fn acl_probes_support_pinned_directory_descriptors() {
+        let directory = test_directory();
         let writable = File::open(directory.path()).unwrap();
-        let pinned = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(directory.path())
-            .unwrap();
+        let pinned = open_directory(directory.path()).unwrap();
         let attribute = c"user.aw-test-directory-acl";
         reject_acl(&pinned, attribute).unwrap();
         let bytes = b"directory-only ACE";
@@ -317,9 +371,7 @@ mod tests {
 
     #[test]
     fn acl_presence_is_rejected_even_for_empty_attributes() {
-        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/config-edit");
-        fs::create_dir_all(&target).unwrap();
-        let directory = tempfile::tempdir_in(target.canonicalize().unwrap()).unwrap();
+        let directory = test_directory();
         let path = directory.path().join("aw.yaml");
         fs::write(&path, b"original").unwrap();
         let file = File::open(&path).unwrap();
@@ -349,16 +401,9 @@ mod tests {
 
     #[test]
     fn new_hard_links_during_staging_abort_publication() {
-        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/config-edit");
-        fs::create_dir_all(&target).unwrap();
-        let directory = tempfile::tempdir_in(target.canonicalize().unwrap()).unwrap();
-        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let path = directory.path().join("aw.yaml");
-        let alias = directory.path().join("backup.yaml");
-        fs::write(&path, b"original").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        let original = read(&path).unwrap();
+        let (directory, path, original) = staged_config(0o700, 0o600);
         let mut held = open(&path, false).unwrap();
+        let alias = directory.path().join("backup.yaml");
         fs::hard_link(&path, &alias).unwrap();
         assert!(snapshot(&path, &mut held, &original.parent).is_err());
         fs::remove_file(&alias).unwrap();
@@ -375,14 +420,7 @@ mod tests {
 
     #[test]
     fn mutations_use_write_capable_locks_and_noops_share_read_locks() {
-        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/config-edit");
-        fs::create_dir_all(&target).unwrap();
-        let directory = tempfile::tempdir_in(target.canonicalize().unwrap()).unwrap();
-        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let path = directory.path().join("aw.yaml");
-        fs::write(&path, b"original").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        let original = read(&path).unwrap();
+        let (directory, path, original) = staged_config(0o700, 0o600);
         let published = publish_using(&path, &original, Some(b"new document"), |file, bytes| {
             let held = fs::read_dir("/proc/self/fd")?
                 .filter_map(|entry| entry.ok())
@@ -410,14 +448,7 @@ mod tests {
 
     #[test]
     fn failed_staging_preserves_original_and_removes_temporary_file() {
-        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/config-edit");
-        fs::create_dir_all(&target).unwrap();
-        let directory = tempfile::tempdir_in(target.canonicalize().unwrap()).unwrap();
-        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o750)).unwrap();
-        let path = directory.path().join("aw.yaml");
-        fs::write(&path, b"original").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
-        let original = read(&path).unwrap();
+        let (directory, path, original) = staged_config(0o750, 0o640);
         let result = publish_using(&path, &original, Some(b"new document"), |file, _| {
             file.write_all(b"partial")?;
             for entry in fs::read_dir(directory.path())? {
@@ -438,14 +469,7 @@ mod tests {
 
     #[test]
     fn noncooperating_replacement_during_staging_is_detected() {
-        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/config-edit");
-        fs::create_dir_all(&target).unwrap();
-        let directory = tempfile::tempdir_in(target.canonicalize().unwrap()).unwrap();
-        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let path = directory.path().join("aw.yaml");
-        fs::write(&path, b"original").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        let original = read(&path).unwrap();
+        let (directory, path, original) = staged_config(0o700, 0o600);
         let result = publish_using(&path, &original, Some(b"our edits"), |file, bytes| {
             file.write_all(bytes)?;
             let replacement = directory.path().join("other.yaml");
@@ -456,5 +480,56 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(fs::read(&path).unwrap(), b"another writer");
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn trailing_directory_components_are_rejected_without_touching_the_file() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir_in(root.path().canonicalize().unwrap()).unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let path = directory.path().join("aw.yaml");
+        fs::write(&path, b"original").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let original = read(&path).unwrap();
+        for suffix in ["/", "///", "/.", "//.", "/./", "/./."] {
+            let spelled = PathBuf::from(format!("{}{suffix}", path.display()));
+            assert!(File::open(&spelled).is_err(), "{spelled:?}");
+            assert!(read(&spelled).is_err(), "read accepted {spelled:?}");
+            assert!(
+                deployment_bytes(&spelled).is_err(),
+                "deployment_bytes accepted {spelled:?}"
+            );
+            assert!(
+                publish(&spelled, &original, None).is_err(),
+                "noop publish accepted {spelled:?}"
+            );
+            assert!(
+                publish(&spelled, &original, Some(b"mutated")).is_err(),
+                "mutating publish accepted {spelled:?}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), b"original");
+            assert_eq!(fs::metadata(&path).unwrap().ino(), original.identity.inode);
+            assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+        }
+        for spelled in [
+            PathBuf::from(format!("{}//aw.yaml", directory.path().display())),
+            PathBuf::from(format!("{}/./aw.yaml", directory.path().display())),
+        ] {
+            assert!(File::open(&spelled).is_ok(), "{spelled:?}");
+            assert_eq!(deployment_bytes(&spelled).unwrap(), b"original");
+            assert!(publish(&spelled, &original, None).unwrap().is_none());
+        }
+        for name in [".aw.yaml", "aw.", "..yaml", "..."] {
+            let dotted = directory.path().join(name);
+            fs::write(&dotted, b"original").unwrap();
+            fs::set_permissions(&dotted, fs::Permissions::from_mode(0o600)).unwrap();
+            let snapshot = read(&dotted).unwrap();
+            assert_eq!(deployment_bytes(&dotted).unwrap(), b"original");
+            assert!(publish(&dotted, &snapshot, Some(b"updated"))
+                .unwrap()
+                .is_some());
+            assert_eq!(fs::read(&dotted).unwrap(), b"updated");
+            fs::remove_file(&dotted).unwrap();
+        }
     }
 }

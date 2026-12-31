@@ -109,19 +109,24 @@ pub(super) fn run(args: &Arguments) -> Result<Exit> {
     } else if action == "invoke" {
         // Policy discovery shares the native call's transport allowance.
         started + hook::TRANSPORT_ALLOWANCE
+    } else if root.native_fallback()
+        && matches!(
+            action,
+            "register" | "finish" | "close" | "reserve" | "release"
+        )
+    {
+        started + hook::TRANSPORT_ALLOWANCE
     } else {
         Instant::now() + Duration::from_secs(if action == "open" { 30 } else { 5 })
     };
     let input = hook::read_input(deadline)?;
-    let client = Client::connect(&root.socket, deadline)?;
-    if client.identity() != &root.binding.identity {
-        return Err("stale SDK host binding".into());
-    }
+    let client = Client::from_identity(&root.socket, root.binding.identity.clone());
     if action == "ready" {
         let ready: Ready = serde_json::from_slice(&input)?;
         if !resident_policy || ready.pid != owner_pid {
             return Err("invalid resident worker readiness".into());
         }
+        super::native::ready(&root, owner_pid, deadline)?;
         client.call(
             Operation::BridgeLifecycle {
                 instance_id: root.binding.instance_id,
@@ -139,6 +144,9 @@ pub(super) fn run(args: &Arguments) -> Result<Exit> {
             return Err("invalid resident policy reservation".into());
         }
         if action == "reserve" {
+            // Direct Queries and prewarm have no daemon readiness callback. Complete
+            // the same owner/registration checks before taking the first root claim.
+            super::native::ready(&root, owner_pid, deadline)?;
             client.call(
                 Operation::BridgeLifecycle {
                     instance_id: root.binding.instance_id.clone(),
@@ -227,6 +235,32 @@ pub(super) fn run(args: &Arguments) -> Result<Exit> {
         return Err("SDK task handle does not belong to this host".into());
     }
     match action {
+        "activate" => {
+            // Keep the handoff, invocation gate and watch on one bounded transport.
+            client.call(
+                Operation::AcknowledgeScope {
+                    instance_id: scope.binding.instance_id.clone(),
+                },
+                deadline,
+            )?;
+            let invocations = client.call(
+                Operation::EnableInvocations {
+                    instance_id: scope.binding.instance_id.clone(),
+                },
+                deadline,
+            )?;
+            let watch = client.call(
+                Operation::WatchScope {
+                    instance_id: scope.binding.instance_id,
+                    pid: owner_pid,
+                },
+                deadline,
+            )?;
+            serde_json::to_writer(
+                std::io::stdout().lock(),
+                &serde_json::json!({"invocations": invocations, "watch": watch}),
+            )?;
+        }
         "watch" => {
             let result = client.call(
                 Operation::WatchScope {

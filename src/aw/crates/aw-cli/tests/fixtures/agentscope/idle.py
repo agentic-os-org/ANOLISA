@@ -17,6 +17,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--aw", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--native-start", action="store_true")
     args = parser.parse_args()
     assert version("agentscope") == "2.0.6"
     output = args.output.resolve()
@@ -34,7 +35,7 @@ def main():
                 "daemon": {"startup": "external", "endpoint": "auto", "state_dir": str(root / "state")},
                 "execution": {"guarantee": "native_hook", "default_event_budget_ms": 5000},
                 "audit": {"enabled": True, "payload": "metadata_only"},
-                "agents": {"sdk": {"adapter": "agentscope", "argv": [sys.executable, str(fixture / "idle_worker.py")]}},
+                "agents": {"sdk": {"adapter": "agentscope", "argv": [sys.executable, str(fixture / ("native_start.py" if args.native_start else "idle_worker.py"))]}},
                 "providers": {}, "events": {}}}
         blocked = copy.deepcopy(document)
         blocked["spec"]["providers"]["deny"] = {"protocol": "native-hook/v1alpha1", "transport": {
@@ -43,7 +44,7 @@ def main():
         blocked["spec"]["events"]["tool.before"] = {"enabled": True, "steps": [{
             "id": "deny", "provider": "deny", "native": {}, "on_error": "block"}]}
         submitted = copy.deepcopy(document)
-        submitted["spec"]["providers"]["scan"] = {"protocol": "aw-provider/v1alpha1", "transport": {
+        submitted["spec"]["providers"]["scan"] = {"protocol": "aw-provider/v1alpha2", "transport": {
             "type": "stdio", "location": "agent", "argv": [sys.executable, str(fixture / "submission_provider.py"), str(root)]},
             "timeout_ms": 500, "max_output_bytes": 4096, "config": {}}
         submitted["spec"]["events"]["input.submit"] = {"enabled": True, "steps": [{
@@ -52,11 +53,18 @@ def main():
         results = []
 
         def status():
-            return json.loads(checked([aw, "status", "--config", config], env=env).stdout)["result"]
+            return json.loads(checked([aw, "service", "status", "--config", config], env=env).stdout)["result"]
+
+        def worker_instance(snapshot):
+            # Active replies add child Scopes in no guaranteed order.
+            (instance,) = [row for row in snapshot["instances"] if row["parent_instance_id"] is None]
+            return instance
 
         def update(value, busy=False):
             save(candidate, value)
-            completed = subprocess.run([aw, "update", "--config", config, "--agent", "sdk", "--policy", candidate],
+            command = ([aw, "update", "--instance", worker_instance(status())["instance_id"]]
+                       if args.native_start else [aw, "update", "--agent", "sdk"])
+            completed = subprocess.run([*command, "--config", config, "--policy", candidate],
                                        env=env, capture_output=True, text=True, timeout=15)
             assert (completed.returncode != 0) == busy, completed
             if busy:
@@ -71,7 +79,7 @@ def main():
             result = root / f"result-{index}.json"
             await_condition(result.exists, 30, "reply result")
             value = json.loads(result.read_text())
-            await_condition(lambda: status()["instances"][0]["requests"] == 0, 10, "reply drain")
+            await_condition(lambda: worker_instance(status())["requests"] == 0, 10, "reply drain")
             return value
 
         def executed():
@@ -79,12 +87,16 @@ def main():
             return len(path.read_text().splitlines()) if path.exists() else 0
 
         try:
-            daemon = processes.start("daemon", [aw, "serve", "--config", config, "--state-dir", root / "state"])
+            daemon = processes.start("daemon", [aw, "service", "serve", "--config", config, "--state-dir", root / "state"])
             await_condition(lambda: (root / "state/aw.sock").exists(), 10, "service startup")
-            worker = processes.start("worker", [aw, "run", "--config", config, "--agent", "sdk"])
+            if args.native_start:
+                env.update(AW_TEST_EXECUTABLE=str(aw), AW_TEST_CONFIG=str(config))
+                worker = processes.start("worker", [sys.executable, fixture / "native_start.py"])
+            else:
+                worker = processes.start("worker", [aw, "run", "--config", config, "--agent", "sdk"])
             await_condition(lambda: (root / "worker-ready").exists() or processes.exited(worker), 30, "factory ready")
             assert not processes.exited(worker)
-            identity = status()["instances"][0]["process"]
+            identity = worker_instance(status())["process"]
             start(0)
             assert finish(0)["outcome"] == "ok" and executed() == 1
             update(blocked)
@@ -110,13 +122,16 @@ def main():
             start(6, text="risk")
             assert finish(6)["outcome"] == "ok" and executed() == 5
             final = status()
-            assert final["instances"][0]["process"] == identity
-            assert final["events"] == final["instances"][0]["requests"] == final["instances"][0]["tools"] == 0
+            instance = worker_instance(final)
+            assert instance["process"] == identity
+            assert final["events"] == instance["requests"] == instance["tools"] == 0
             (root / "stop-worker").touch()
             await_condition(lambda: processes.exited(worker), 15, "worker exit")
             assert status()["bindings"] == 0
+            if args.native_start:
+                assert not list((root / "state").glob("native-*"))
             save(output / "result.json", {"sdk_version": version("agentscope"), "turns": 7,
-                "updates": len(results), "busy_rejections": 2, "executed": executed(), "same_worker": True})
+                "updates": len(results), "busy_rejections": 2, "executed": executed(), "same_worker": True, "native_start": args.native_start})
             save(output / "updates.json", results)
         finally:
             processes.close()

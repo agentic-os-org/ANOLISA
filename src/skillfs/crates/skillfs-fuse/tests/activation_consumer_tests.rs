@@ -26,7 +26,8 @@ use std::time::Duration;
 use parking_lot::RwLock;
 use skillfs_core::{ParseConfig, SharedSkillStore, store::SkillStore};
 use skillfs_fuse::security::{
-    ACTIVATION_XATTR, ActiveSkillResolver, ActiveTarget, bootstrap_activation,
+    ACTIVATION_FILE, ACTIVATION_XATTR, ActivationReloadController, ActivationWatcher,
+    ActiveSkillResolver, ActiveTarget, InMemoryProtocolEventWriter, bootstrap_activation,
     enumerate_hermes_skill_ids, load_activation,
 };
 use skillfs_fuse::{MountConfig, MountHandle, MountOptions, mount_background_configured};
@@ -262,6 +263,69 @@ fn valid_snapshot_activation_reads_snapshot_skill_md() {
 }
 
 #[test]
+fn activation_removal_hides_mounted_snapshot() {
+    if !fuse_available() {
+        eprintln!("SKIP: FUSE not available");
+        return;
+    }
+
+    let writer = Arc::new(InMemoryProtocolEventWriter::new());
+    let mut watcher = None;
+    let mount = ActivationMount::new(
+        |src| {
+            create_skill_dir(src, "alpha");
+            write_snapshot(src, "alpha", "v000001.snapshot", "approved snapshot");
+            write_activation(
+                src,
+                "alpha",
+                r#"{"schemaVersion": 1, "target": ".skill-meta/versions/v000001.snapshot"}"#,
+            );
+        },
+        |src| {
+            let resolver = Arc::new(ActiveSkillResolver::new(src));
+            let reload = ActivationReloadController::with_defaults(src, resolver.clone());
+            let watch =
+                ActivationWatcher::new(Arc::new(reload), writer.clone(), Duration::from_millis(50));
+            watch.register_skill("alpha");
+            watch.tick_for_testing();
+            watcher = Some(watch);
+            Some(resolver)
+        },
+    );
+    let watcher = watcher.unwrap();
+    watcher.start();
+    assert!(
+        sorted_dir(&mount.skills_dir())
+            .iter()
+            .any(|name| name == "alpha")
+    );
+    let md = mount.skill_md("alpha");
+    assert_eq!(std::fs::read_to_string(&md).unwrap(), "approved snapshot");
+
+    let activation = mount.source.path().join("alpha").join(ACTIVATION_FILE);
+    std::fs::rename(&activation, activation.with_extension("removed")).unwrap();
+    // Allow the watcher to run and cached FUSE entries to expire.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::fs::metadata(mount.skill_dir("alpha")).is_ok()
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    watcher.shutdown();
+    assert!(
+        !sorted_dir(&mount.skills_dir())
+            .iter()
+            .any(|name| name == "alpha")
+    );
+    assert_errno(std::fs::metadata(mount.skill_dir("alpha")), libc::ENOENT);
+    assert_errno(std::fs::File::open(md), libc::ENOENT);
+    assert!(writer.events().iter().any(|event| {
+        event.skill_name == "alpha"
+            && event.reload_outcome.as_deref() == Some("activation_invalid_hidden")
+    }));
+}
+
+#[test]
 fn snapshot_access_uses_visible_flat_permissions() {
     if !fuse_available() {
         eprintln!("SKIP: FUSE not available");
@@ -324,6 +388,61 @@ fn snapshot_access_uses_visible_flat_permissions() {
     assert_eq!(access_errno(&payload, libc::W_OK), None);
     assert_eq!(access_errno(&payload, libc::R_OK | libc::W_OK), None);
     assert_eq!(access_errno(&snapshot_only, libc::F_OK), None);
+}
+
+#[test]
+fn fallback_readonly_snapshot_preserves_writable_live_open() {
+    if !fuse_available() {
+        eprintln!("SKIP: FUSE not available");
+        return;
+    }
+
+    let mount = ActivationMount::new(
+        |src| {
+            create_skill_dir(src, "fallback-write");
+            let live = src.join("fallback-write");
+            std::fs::write(live.join("payload.txt"), "LIVE-BEFORE\n").unwrap();
+            set_mode(&live.join("payload.txt"), 0o600);
+
+            let snapshot = write_snapshot(
+                src,
+                "fallback-write",
+                "v000001.snapshot",
+                "---\nname: fallback-write\ndescription: snapshot\n---\n",
+            );
+            std::fs::write(snapshot.join("payload.txt"), "TRUSTED-SNAPSHOT\n").unwrap();
+            set_mode(&snapshot.join("payload.txt"), 0o400);
+            write_activation(
+                src,
+                "fallback-write",
+                r#"{"schemaVersion": 1, "target": ".skill-meta/versions/v000001.snapshot"}"#,
+            );
+        },
+        |src_root| {
+            let resolver = ActiveSkillResolver::new(src_root);
+            bootstrap_activation(src_root, &["fallback-write".to_string()], &resolver);
+            Some(Arc::new(resolver))
+        },
+    );
+
+    let payload = mount.skill_dir("fallback-write").join("payload.txt");
+    assert_eq!(
+        std::fs::metadata(&payload).unwrap().permissions().mode() & 0o777,
+        0o400
+    );
+    assert_eq!(
+        std::fs::read_to_string(&payload).unwrap(),
+        "TRUSTED-SNAPSHOT\n"
+    );
+
+    // Write-open targets live source (0600) even though getattr reports the
+    // read-only snapshot mode (0400).
+    std::fs::write(&payload, "LIVE-UPDATED\n")
+        .expect("fallback live write must succeed when live is 0600 and snapshot is 0400");
+    assert_eq!(
+        std::fs::read_to_string(mount.source.path().join("fallback-write/payload.txt")).unwrap(),
+        "LIVE-UPDATED\n"
+    );
 }
 
 #[test]

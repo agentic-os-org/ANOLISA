@@ -16,6 +16,10 @@ use agentsight_enforcement_protocol::{
 use thiserror::Error;
 use uuid::Uuid;
 
+// 独立扩展文件保持现有传输和截止时间逻辑不变。
+#[path = "cgroup_client.rs"]
+mod cgroup_client;
+
 /// Client-side failures for the enforcement trust boundary.
 #[derive(Debug, Error)]
 pub enum EnforcementError {

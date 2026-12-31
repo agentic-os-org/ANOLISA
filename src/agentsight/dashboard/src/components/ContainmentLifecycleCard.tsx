@@ -50,28 +50,36 @@ export const ContainmentLifecycleCard: React.FC<ContainmentLifecycleCardProps> =
   const { t } = useI18n();
   const localeTag = useLocaleTag();
 
-  const [nowMs, setNowMs] = useState(Date.now());
-  const expiryMs = action?.expires_at_ns ? action.expires_at_ns / 1_000_000 : null;
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const mayRetry = action?.lifecycle_state === 'failed' || action?.lifecycle_state === 'expired';
+  const activeExpiryMs = action && !mayRetry && action.expires_at_ns
+    ? action.expires_at_ns / 1_000_000
+    : null;
 
   useEffect(() => {
-    let timer: number | undefined;
+    if (activeExpiryMs === null) return undefined;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const tick = () => {
+      if (cancelled) return;
       const current = Date.now();
       setNowMs(current);
-      const remaining = expiryMs === null ? 0 : expiryMs - current;
-      if (remaining > 0) timer = window.setTimeout(tick, Math.min(1_000, remaining));
+      const remaining = activeExpiryMs - current;
+      if (remaining > 0) {
+        timer = setTimeout(tick, Math.min(1_000, Math.ceil(remaining)));
+      }
     };
     tick();
     return () => {
-      if (timer !== undefined) window.clearTimeout(timer);
+      cancelled = true;
+      if (timer !== undefined) clearTimeout(timer);
     };
-  }, [expiryMs]);
+  }, [activeExpiryMs]);
 
   const presentation = useMemo(
     () => (action ? containmentLifecyclePresentation(action) : null),
     [action],
   );
-  const mayRetry = action?.lifecycle_state === 'failed' || action?.lifecycle_state === 'expired';
 
   return (
     <section
@@ -104,7 +112,8 @@ export const ContainmentLifecycleCard: React.FC<ContainmentLifecycleCardProps> =
           <button
             type="button"
             onClick={onUpgrade}
-            className="rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-700"
+            disabled={reviewing}
+            className="rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-700 disabled:bg-red-300"
           >
             {mayRetry ? t('cont.lifecycle.upgrade.retry') : t('cont.lifecycle.upgrade')}
           </button>
@@ -132,9 +141,11 @@ export const ContainmentLifecycleCard: React.FC<ContainmentLifecycleCardProps> =
           <div>
             <dt className="text-xs text-gray-500">{t('cont.lifecycle.field.remaining')}</dt>
             <dd className="mt-1 text-gray-900">
-              {action.expires_at_ns
-                ? formatRemaining(action.expires_at_ns, nowMs, t('cont.remaining.waitRefresh'))
-                : t('cont.lifecycle.remaining.persistent')}
+              {mayRetry
+                ? '—'
+                : action.expires_at_ns
+                  ? formatRemaining(action.expires_at_ns, nowMs, t('cont.remaining.waitRefresh'))
+                  : t('cont.lifecycle.remaining.persistent')}
             </dd>
           </div>
           <div>
@@ -144,7 +155,9 @@ export const ContainmentLifecycleCard: React.FC<ContainmentLifecycleCardProps> =
           <div>
             <dt className="text-xs text-gray-500">{t('cont.lifecycle.field.failureStage')}</dt>
             <dd className="mt-1 text-gray-900">
-              {action.failure_stage ? t(failureStageLabel[action.failure_stage]) : '—'}
+              {action.failure_stage && Object.prototype.hasOwnProperty.call(failureStageLabel, action.failure_stage)
+                ? t(failureStageLabel[action.failure_stage])
+                : '—'}
             </dd>
           </div>
           {action.failure_summary && (

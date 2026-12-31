@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import sys
@@ -124,7 +125,7 @@ def write_run_inventory(
         for path, run in sorted(
             items, key=lambda item: item[0].relative_to(results).as_posix()
         ):
-            evaluation = run.get("evaluation") or {}
+            evaluation = campaign_evidence.evaluation_dict(run)
             row = {field: run.get(field, "") for field in fields[:7]}
             row.update(
                 verdict=evaluation.get("verdict", ""),
@@ -139,16 +140,80 @@ def write_run_inventory(
             writer.writerow(row)
 
 
+def report_levels(
+    results: Path, campaign_data: dict[str, Any], capacities: dict[str, dict[str, Any]]
+) -> tuple[list[int], str | None]:
+    """Keep the runner's frozen levels even if capacity evidence is lost."""
+    expected = campaign_evidence.matrix_levels(campaign_data, capacities)
+    fallback = expected or campaign_data["matrix"].get("qps") or []
+    path = results / "campaign-resolution.json"
+    if not path.exists():
+        return fallback, None
+    data = read_json(path)
+    levels = data.get("matrix_qps")
+    schema = data.get("schema_version")
+    if (
+        not campaign_evidence.positive_int(schema)
+        or schema != 1
+        or not isinstance(levels, list)
+        or len(levels) != 5
+        or not all(campaign_evidence.positive_int(qps) for qps in levels)
+        or len(set(levels)) != 5
+    ):
+        return fallback, "invalid frozen campaign matrix"
+    if fallback and levels != fallback:
+        return levels, "matrix levels differ from the frozen campaign resolution"
+    return levels, None
+
+
+def planned_matrix_items(
+    items: list[tuple[Path, dict[str, Any]]], levels: list[int], repetitions: int
+) -> list[tuple[Path, dict[str, Any]]]:
+    """Only unambiguous planned slots may contribute to the medians."""
+    # Keep partial measurements if there is no plan. The audit blocks claims.
+    if not levels:
+        return items
+    slots: dict[tuple[str, int, int], list[tuple[Path, dict[str, Any]]]]
+    slots = defaultdict(list)
+    for path, run in items:
+        if run.get("scenario") != "matrix":
+            continue
+        version = run.get("version")
+        qps = run.get("qps")
+        rep = run.get("repetition")
+        if (
+            not isinstance(version, str)
+            or version not in campaign_evidence.VERSIONS
+            or isinstance(qps, bool)
+            or qps not in levels
+            or run.get("label") != f"qps-{int(qps)}"
+            or isinstance(rep, bool)
+            or not isinstance(rep, (int, float))
+            or not 1 <= rep <= repetitions
+            or int(rep) != rep
+        ):
+            continue
+        slots[version, int(qps), int(rep)].append((path, run))
+    return [matches[0] for matches in slots.values() if len(matches) == 1]
+
+
 def matrix_rows(items: list[tuple[Path, dict[str, Any]]]) -> list[dict[str, Any]]:
     """Aggregate matrix repetitions by absolute QPS and version."""
     grouped: dict[tuple[int, str], list[dict[str, Any]]] = defaultdict(list)
     for _, run in items:
         if run.get("scenario") == "matrix":
+            raw_qps = run.get("qps")
             try:
-                qps = int(run["qps"])
-            except (KeyError, TypeError, ValueError, OverflowError):
-                # Keep the record in the inventory and final audit, but do not
-                # invent a load level for unusable evidence in comparisons.
+                qps = int(raw_qps)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            # Keep malformed levels in the inventory without turning them into
+            # another load level in the performance comparison.
+            if (
+                qps <= 0
+                or isinstance(raw_qps, bool)
+                or (isinstance(raw_qps, float) and raw_qps != qps)
+            ):
                 continue
             version = run.get("version")
             if not isinstance(version, str):
@@ -161,7 +226,7 @@ def matrix_rows(items: list[tuple[Path, dict[str, Any]]]) -> list[dict[str, Any]
             "version": version,
             "repetitions": len(runs),
             "pass_count": sum(
-                (run.get("evaluation") or {}).get("verdict") == "PASS"
+                campaign_evidence.evaluation_dict(run).get("verdict") == "PASS"
                 for run in runs
             ),
         }
@@ -346,8 +411,7 @@ def write_soak(results: Path, items: list[tuple[Path, dict[str, Any]]]) -> None:
     for _, run in runs:
         summary = run.get("summary")
         summary = summary if isinstance(summary, dict) else {}
-        evaluation = run.get("evaluation")
-        verdict = evaluation.get("verdict", "—") if isinstance(evaluation, dict) else "—"
+        verdict = campaign_evidence.evaluation_dict(run).get("verdict", "—")
         version = display(run.get("version"))
         duration = display(run.get("duration_seconds"), "s")
         lines.append(
@@ -782,6 +846,28 @@ def matrix_comparison_lines(rows: list[dict[str, Any]]) -> list[str]:
     return lines
 
 
+def _read_report_manifest(
+    path: Path, configured_mode: str, issues: list[str]
+) -> tuple[dict[str, Any], str]:
+    """Read the manifest and resolve the mode used to label the measurements."""
+    manifest = read_json(path)
+    frozen = manifest.get("frozen", {})
+    if not isinstance(frozen, dict):
+        issues.append("manifest frozen inputs must be an object")
+        return {**manifest, "frozen": {}}, configured_mode
+
+    # --allow-identical-versions can turn an A/B template into a calibration.
+    # The runner never performs the reverse conversion.
+    mode = frozen.get("comparison_mode", configured_mode)
+    if mode not in ("aa_calibration", "ab_comparison"):
+        issues.append("invalid frozen comparison_mode")
+        return manifest, configured_mode
+    if configured_mode == "aa_calibration" and mode != configured_mode:
+        issues.append("frozen comparison_mode contradicts the A/A campaign")
+        return manifest, configured_mode
+    return manifest, mode
+
+
 def write_final(
     results: Path,
     campaign_data: dict[str, Any],
@@ -791,19 +877,27 @@ def write_final(
     recovery: dict[tuple[str, int], dict[str, Any]],
     faults: dict[str, dict[str, Any]],
     regression: dict[str, Any],
+    *,
+    matrix_issue: str | None = None,
+    campaign_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Write the campaign-level final verdict and reproducibility pointers."""
     issues = campaign_evidence.audit_campaign(
         campaign_data, items, capacities, recovery, faults, regression
     )
-    manifest = read_json(results / "manifest.json")
+    if matrix_issue:
+        issues.append(matrix_issue)
+    manifest, comparison_mode = _read_report_manifest(
+        results / "manifest.json", campaign_data.get("comparison_mode", "ab_comparison"), issues
+    )
     if manifest.get("_artifact_error"):
         issues.append("manifest could not be read; frozen inputs are unverified")
-    complete = not issues
     host = manifest.get("host", {})
     frozen = manifest.get("frozen", {})
+    if "campaign_sha256" in frozen and frozen["campaign_sha256"] != campaign_sha256:
+        issues.append("campaign SHA-256 does not match the frozen manifest")
+    complete = not issues
     frozen_versions = frozen.get("versions", {})
-    comparison_mode = frozen.get("comparison_mode", "ab_comparison")
     aa_calibration = comparison_mode == "aa_calibration"
     comparison = comparison_summary(rows, capacities, items)
     capacity_lines = [
@@ -969,7 +1063,7 @@ def write_final(
         "schema_version": 1,
         "verdict": "PASS" if complete else "INCONCLUSIVE",
         "comparison_mode": comparison_mode,
-        "optimization_claim_allowed": complete and not aa_calibration,
+        "optimization_claim_allowed": complete and comparison_mode == "ab_comparison",
         "issues": issues,
         "comparison": comparison,
     }
@@ -984,13 +1078,21 @@ def main() -> int:
     parser.add_argument("--campaign", type=Path, required=True)
     parser.add_argument("--results", type=Path, required=True)
     args = parser.parse_args()
-    campaign_data = campaign.read_json(args.campaign)
+    # Score and hash the same bytes, even if the file changes during aggregation.
+    campaign_bytes = args.campaign.read_bytes()
+    campaign_data = json.loads(campaign_bytes.decode("utf-8"))
+    if not isinstance(campaign_data, dict):
+        raise TypeError(f"expected a JSON object: {args.campaign}")
     campaign.validate_campaign(campaign_data)
     items = discover(args.results)
     write_run_inventory(args.results, items)
-    rows = matrix_rows(items)
-    write_performance(args.results, rows)
     capacities = write_capacity(args.results)
+    levels, matrix_issue = report_levels(args.results, campaign_data, capacities)
+    planned = planned_matrix_items(
+        items, levels, campaign_data["matrix"]["repetitions"]
+    )
+    rows = matrix_rows(planned)
+    write_performance(args.results, rows)
     write_soak(args.results, items)
     recovery = write_recovery(
         args.results,
@@ -1014,6 +1116,8 @@ def main() -> int:
         recovery,
         faults,
         regression,
+        matrix_issue=matrix_issue,
+        campaign_sha256=hashlib.sha256(campaign_bytes).hexdigest(),
     )
     print(f"final report: {args.results / 'final-report.md'}")
     return 0

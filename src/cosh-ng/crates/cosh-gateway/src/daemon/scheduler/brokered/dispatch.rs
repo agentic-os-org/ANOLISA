@@ -14,13 +14,22 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
                 .reject_replayed_brokered_dispatch(prepared, now_ms)
                 .map(Some);
         }
+        #[cfg(test)]
+        if std::mem::take(&mut self.expire_lease_before_brokered_dispatch_start) {
+            self.active
+                .as_mut()
+                .ok_or_else(no_active_run)?
+                .lease_expires_at_ms = now_ms;
+        }
+        let dispatch_now_ms = refreshed_now_ms(now_ms)?;
+        self.require_active_lease_time(dispatch_now_ms)?;
         let start_command = brokered_dispatch_command(
             actor_id,
             "start",
             BrokeredRuntimeDispatchKind::Acknowledgement,
             brokered,
             prepared.revision,
-            now_ms,
+            dispatch_now_ms,
         )?;
         let started = match self.coordinator.store.start_brokered_runtime_dispatch(
             &start_command,
@@ -43,8 +52,44 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
             .ok_or_else(no_active_run)?
             .handle
             .acknowledge_brokered_request(brokered, acknowledgement);
-        let dispatched_at_ms = refreshed_now_ms(now_ms)?;
-        self.require_active_lease_time(dispatched_at_ms)?;
+        #[cfg(test)]
+        if std::mem::take(&mut self.expire_lease_after_brokered_dispatch_write) {
+            self.active
+                .as_mut()
+                .ok_or_else(no_active_run)?
+                .lease_expires_at_ms = dispatch_now_ms;
+        }
+        let post_write_now = {
+            #[cfg(test)]
+            if self.fail_brokered_post_write_clock {
+                Err(GatewayDaemonError::Protocol(
+                    "injected post-write clock failure".to_owned(),
+                ))
+            } else {
+                refreshed_now_ms(dispatch_now_ms)
+            }
+            #[cfg(not(test))]
+            refreshed_now_ms(dispatch_now_ms)
+        };
+        let dispatched_at_ms =
+            match post_write_now.and_then(|ts| self.require_active_lease_time(ts).map(|()| ts)) {
+                Ok(ts) => ts,
+                Err(_) => {
+                    return self
+                        .fail_unknown_brokered_dispatch_with_time(
+                            actor_id,
+                            lease,
+                            &started,
+                            runtime_lost_error(
+                                "brokered_acknowledgement_lease_lost",
+                                "Runtime acknowledgement delivery lost its active lease",
+                            )?,
+                            dispatch_now_ms,
+                            false,
+                        )
+                        .map(Some);
+                }
+            };
         if let Err(error) = write {
             return self
                 .fail_unknown_brokered_dispatch(actor_id, lease, &started, error, dispatched_at_ms)
@@ -104,13 +149,22 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
                 .reject_replayed_brokered_dispatch(prepared, now_ms)
                 .map(Some);
         }
+        #[cfg(test)]
+        if std::mem::take(&mut self.expire_lease_before_brokered_dispatch_start) {
+            self.active
+                .as_mut()
+                .ok_or_else(no_active_run)?
+                .lease_expires_at_ms = now_ms;
+        }
+        let dispatch_now_ms = refreshed_now_ms(now_ms)?;
+        self.require_active_lease_time(dispatch_now_ms)?;
         let start_command = brokered_dispatch_command(
             actor_id,
             "start",
             BrokeredRuntimeDispatchKind::Result,
             brokered,
             prepared.revision,
-            now_ms,
+            dispatch_now_ms,
         )?;
         let started = match self.coordinator.store.start_brokered_runtime_dispatch(
             &start_command,
@@ -133,8 +187,44 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
             .ok_or_else(no_active_run)?
             .handle
             .deliver_brokered_result(brokered, delivery);
-        let dispatched_at_ms = refreshed_now_ms(now_ms)?;
-        self.require_active_lease_time(dispatched_at_ms)?;
+        #[cfg(test)]
+        if std::mem::take(&mut self.expire_lease_after_brokered_dispatch_write) {
+            self.active
+                .as_mut()
+                .ok_or_else(no_active_run)?
+                .lease_expires_at_ms = dispatch_now_ms;
+        }
+        let post_write_now = {
+            #[cfg(test)]
+            if self.fail_brokered_post_write_clock {
+                Err(GatewayDaemonError::Protocol(
+                    "injected post-write clock failure".to_owned(),
+                ))
+            } else {
+                refreshed_now_ms(dispatch_now_ms)
+            }
+            #[cfg(not(test))]
+            refreshed_now_ms(dispatch_now_ms)
+        };
+        let dispatched_at_ms =
+            match post_write_now.and_then(|ts| self.require_active_lease_time(ts).map(|()| ts)) {
+                Ok(ts) => ts,
+                Err(_) => {
+                    return self
+                        .fail_unknown_brokered_dispatch_with_time(
+                            actor_id,
+                            lease,
+                            &started,
+                            runtime_lost_error(
+                                "brokered_result_lease_lost",
+                                "Runtime brokered result delivery lost its active lease",
+                            )?,
+                            dispatch_now_ms,
+                            false,
+                        )
+                        .map(Some);
+                }
+            };
         if let Err(error) = write {
             return self
                 .fail_unknown_brokered_dispatch(actor_id, lease, &started, error, dispatched_at_ms)

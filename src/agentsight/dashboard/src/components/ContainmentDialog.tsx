@@ -3,6 +3,7 @@ import {
   containmentTargetCandidates,
   containSecurityCase,
   defaultContainmentTargetPid,
+  EnforcementApiError,
   enforcementSupportsContainment,
   fetchEnforcementHealth,
   fetchContainmentPlan,
@@ -40,16 +41,14 @@ const containmentErrorMessages: Record<string, MessageKey> = {
   health_store_unavailable: 'cont.error.healthStoreUnavailable',
 };
 
-function safeErrorMessage(
-  error: unknown,
-  t: (key: MessageKey) => string,
-): string {
-  if (error instanceof SecurityApiClientError) {
-    const key = containmentErrorMessages[error.code];
-    if (key) return t(key);
-    return error.retryable ? t('cont.error.retryable') : t('cont.error.nonRetryable');
+function containmentErrorKey(error: unknown): MessageKey {
+  if (error instanceof SecurityApiClientError || error instanceof EnforcementApiError) {
+    if (Object.prototype.hasOwnProperty.call(containmentErrorMessages, error.code)) {
+      return containmentErrorMessages[error.code];
+    }
+    return error.retryable ? 'cont.error.retryable' : 'cont.error.nonRetryable';
   }
-  return t('cont.error.generic');
+  return 'cont.error.generic';
 }
 
 function existingActionNotice(action: SecurityContainmentAction): {
@@ -107,30 +106,37 @@ export const ContainmentDialog: React.FC<ContainmentDialogProps> = ({
   const localeTag = useLocaleTag();
   void localeTag;
 
-  const [plan, setPlan] = useState<SecurityContainmentPlan | null>(null);
+  const [planState, setPlanState] = useState<{
+    caseId: string;
+    plan: SecurityContainmentPlan;
+    health: EnforcementHealth;
+  } | null>(null);
   const [selectedPid, setSelectedPid] = useState<number | null>(null);
-  const [enforcementHealth, setEnforcementHealth] = useState<EnforcementHealth | null>(null);
   const [durationMode, setDurationMode] = useState<DurationMode>('temporary');
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState('');
+  const [errorState, setErrorState] = useState<{ caseId: string; key: MessageKey } | null>(null);
   const requestVersion = useRef(0);
+  const submittingRef = useRef(false);
   const dialogRef = useRef<HTMLDivElement>(null);
   const headerCloseRef = useRef<HTMLButtonElement>(null);
   const firstDecisionRef = useRef<HTMLElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
+  const onContainedRef = useRef(onContained);
+
+  useEffect(() => {
+    onContainedRef.current = onContained;
+  }, [onContained]);
 
   useEffect(() => {
     requestVersion.current += 1;
     const version = requestVersion.current;
-    setPlan(null);
+    submittingRef.current = false;
+    setPlanState(null);
     setSelectedPid(null);
-    setEnforcementHealth(null);
     setDurationMode('temporary');
     setSubmitting(false);
-    setError('');
+    setErrorState(null);
     if (!open) {
       setLoading(false);
       return undefined;
@@ -141,20 +147,22 @@ export const ContainmentDialog: React.FC<ContainmentDialogProps> = ({
       .then(([response, health]) => {
         if (requestVersion.current !== version) return;
         const nextPlan = response.data;
-        setPlan(nextPlan);
-        setEnforcementHealth(health);
+        setPlanState({ caseId, plan: nextPlan, health });
         setSelectedPid(defaultContainmentTargetPid(nextPlan, health));
       })
       .catch((nextError) => {
-        if (requestVersion.current === version) setError(safeErrorMessage(nextError, t));
+        if (requestVersion.current === version) {
+          setErrorState({ caseId, key: containmentErrorKey(nextError) });
+        }
       })
       .finally(() => {
         if (requestVersion.current === version) setLoading(false);
       });
     return () => {
       if (requestVersion.current === version) requestVersion.current += 1;
+      submittingRef.current = false;
     };
-  }, [caseId, open, t]);
+  }, [caseId, open]);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -167,6 +175,9 @@ export const ContainmentDialog: React.FC<ContainmentDialogProps> = ({
     };
   }, [open]);
 
+  const plan = planState && planState.caseId === caseId ? planState.plan : null;
+  const enforcementHealth = planState && planState.caseId === caseId ? planState.health : null;
+  const errorKey = errorState && errorState.caseId === caseId ? errorState.key : null;
   const existingNotice = plan?.existing_action
     ? existingActionNotice(plan.existing_action)
     : null;
@@ -205,9 +216,14 @@ export const ContainmentDialog: React.FC<ContainmentDialogProps> = ({
   const targetStale = Boolean(plan && !plan.original_target_valid);
   const durationMinutes = Math.round((plan?.default_duration_secs ?? 900) / 60);
 
+  const requestClose = () => {
+    if (submitting || submittingRef.current) return;
+    onClose();
+  };
+
   const handleDialogKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
     if (event.key === 'Escape') {
-      if (!submitting) onCloseRef.current();
+      requestClose();
       return;
     }
     if (event.key !== 'Tab') return;
@@ -232,27 +248,26 @@ export const ContainmentDialog: React.FC<ContainmentDialogProps> = ({
   };
 
   const submit = async () => {
-    if (
-      !plan
-      || selectedPid === null
-      || !targetCandidates.some((candidate) => candidate.root_pid === selectedPid)
-      || !containmentAvailable
-      || loading
-      || submitting
-    ) return;
+    if (!canSubmit || submittingRef.current || !plan || selectedPid === null) return;
     const version = requestVersion.current;
+    submittingRef.current = true;
     setSubmitting(true);
-    setError('');
+    setErrorState(null);
     try {
       const response = await containSecurityCase(caseId, {
         root_pid: selectedPid,
         duration_secs: durationMode === 'temporary' ? plan.default_duration_secs : null,
       });
-      if (requestVersion.current === version) onContained(response.data);
+      if (requestVersion.current === version) onContainedRef.current(response.data);
     } catch (nextError) {
-      if (requestVersion.current === version) setError(safeErrorMessage(nextError, t));
+      if (requestVersion.current === version) {
+        setErrorState({ caseId, key: containmentErrorKey(nextError) });
+      }
     } finally {
-      if (requestVersion.current === version) setSubmitting(false);
+      if (requestVersion.current === version) {
+        submittingRef.current = false;
+        setSubmitting(false);
+      }
     }
   };
 
@@ -261,7 +276,7 @@ export const ContainmentDialog: React.FC<ContainmentDialogProps> = ({
       data-testid="containment-backdrop"
       className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4"
       onClick={(event) => {
-        if (event.target === event.currentTarget && !submitting) onCloseRef.current();
+        if (event.target === event.currentTarget) requestClose();
       }}
     >
       <div
@@ -286,7 +301,7 @@ export const ContainmentDialog: React.FC<ContainmentDialogProps> = ({
             ref={headerCloseRef}
             type="button"
             aria-label={t('cont.dialog.closeAria')}
-            onClick={onClose}
+            onClick={requestClose}
             disabled={submitting}
             className="rounded-lg px-2 py-1 text-xl text-gray-400 hover:bg-gray-100 hover:text-gray-700 disabled:opacity-40"
           >
@@ -358,6 +373,7 @@ export const ContainmentDialog: React.FC<ContainmentDialogProps> = ({
                   <select
                     id="containment-target"
                     value={selectedPid ?? ''}
+                    disabled={submitting}
                     onChange={(event) => {
                       setSelectedPid(event.target.value === '' ? null : Number(event.target.value));
                     }}
@@ -403,6 +419,7 @@ export const ContainmentDialog: React.FC<ContainmentDialogProps> = ({
                       name="containment-duration"
                       aria-label={t('cont.duration.temporaryAria', { minutes: durationMinutes })}
                       checked={durationMode === 'temporary'}
+                      disabled={submitting}
                       onChange={() => setDurationMode('temporary')}
                       className="mt-1"
                     />
@@ -421,6 +438,7 @@ export const ContainmentDialog: React.FC<ContainmentDialogProps> = ({
                       name="containment-duration"
                       aria-label={t('cont.duration.persistentAria')}
                       checked={durationMode === 'persistent'}
+                      disabled={submitting}
                       onChange={() => setDurationMode('persistent')}
                       className="mt-1"
                     />
@@ -438,12 +456,12 @@ export const ContainmentDialog: React.FC<ContainmentDialogProps> = ({
             </>
           )}
 
-          {error && (
+          {errorKey && (
             <p
               role="alert"
               className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700"
             >
-              {error}
+              {t(errorKey)}
             </p>
           )}
         </div>
@@ -451,7 +469,7 @@ export const ContainmentDialog: React.FC<ContainmentDialogProps> = ({
         <footer className="flex justify-end gap-3 border-t border-gray-200 px-6 py-4">
           <button
             type="button"
-            onClick={onClose}
+            onClick={requestClose}
             disabled={submitting}
             className="rounded-lg border border-gray-300 bg-white px-4 py-2 text-sm text-gray-700 disabled:opacity-40"
           >

@@ -2,7 +2,7 @@ manifest_version = 2
 
 [component]
 name = "sec-core"
-version = "1.2.0"
+version = "1.5.1"
 layer = "runtime"
 domain = "security"
 display_name = "Agent Security Core"
@@ -71,6 +71,12 @@ type = "executable"
 [[component.layout.files]]
 source = "bin/agent-sec-daemon-health"
 target = "{bindir}/agent-sec-daemon-health"
+mode = "0755"
+type = "executable"
+
+[[component.layout.files]]
+source = "bin/asc-sandbox-docker-guard"
+target = "{bindir}/asc-sandbox-docker-guard"
 mode = "0755"
 type = "executable"
 
@@ -144,6 +150,18 @@ render = "anolisa-paths-v1"
 source = "share/doc/sec-core/LICENSE"
 target = "{datadir}/doc/sec-core/LICENSE"
 mode = "0644"
+
+[[component.layout.files]]
+source = "share/anolisa/sec-core/sandbox/permissions.json.template"
+target = "{etcdir}/sec-core/sandbox/permissions.json.template"
+mode = "0644"
+type = "config"
+
+[[component.layout.files]]
+source = "share/anolisa/sec-core/sandbox_paths.py.in"
+target = "{datadir}/extensions/agent-sec-core/hooks/sandbox_paths.py"
+mode = "0644"
+render = "anolisa-paths-v1"
 
 [[component.services]]
 unit = "agent-sec-core.service"

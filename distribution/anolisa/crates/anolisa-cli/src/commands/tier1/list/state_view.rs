@@ -39,10 +39,10 @@ impl LocalState {
 
     pub(super) const fn matches_installed_filter(self) -> bool {
         match self {
-            Self::Observed | Self::Tracked | Self::Installed | Self::Degraded => true,
-            Self::Drifted | Self::Missing | Self::Failed | Self::Disabled | Self::NotInstalled => {
-                false
+            Self::Observed | Self::Tracked | Self::Installed | Self::Drifted | Self::Degraded => {
+                true
             }
+            Self::Missing | Self::Failed | Self::Disabled | Self::NotInstalled => false,
         }
     }
 }

@@ -87,17 +87,19 @@ def main(args):
             (profile / "config.yaml").write_text(hermes_yaml.safe_dump({
                 "updates": {"check": False}, "memory": {"memory_enabled": False, "user_profile_enabled": False},
                 "model": {"provider": "custom", "default": "fixture", "key_env": "AW_FIXTURE_KEY", "base_url": url,
-                          "api_mode": "chat_completions"}, "plugins": {"enabled": []}}))
+                          "api_mode": "chat_completions"}, "plugins": {"enabled": [], "hook_callback_timeout": 60}}))
+            (profile / "config.yaml").chmod(0o600)
             for name in CASES:
                 directory = profile / "skills" / name
                 directory.mkdir(parents=True)
                 (directory / "SKILL.md").write_text(f"---\nname: {name}\ndescription: fixture\n---\nPRIVATE_SKILL_BODY\n")
             env = {key: value for key, value in os.environ.items()
                    if not key.startswith(("AW_", "HERMES_", "OPENAI_")) and not key.lower().endswith("_proxy")}
-            env.update(HOME=str(root / "home"), HERMES_HOME=str(profile), AW_FIXTURE_KEY="fixture",
+            env.update(PATH=str(args.hermes.parent) + ":/usr/bin:/bin", HOME=str(root / "home"), HERMES_HOME=str(profile), AW_FIXTURE_KEY="fixture",
                        OPENAI_API_KEY="fixture", OPENAI_BASE_URL=url, PYTHONDONTWRITEBYTECODE="1", FAKE_ROOT=str(root))
             processes = Processes(root, args.output, env)
             reports = []
+            assets = []
             try:
                 for case in CASES:
                     combined = case.startswith("input-")
@@ -111,7 +113,7 @@ def main(args):
                         "agents": {"hermes": {"adapter": "hermes", "argv": [str(args.hermes), "chat", "--oneshot",
                             "--max-turns", "3", "--run-budget", "60", "--provider", "custom", "--model", "fixture",
                             "--accept-hooks", "--ignore-rules", "--toolsets", "skills", "--quiet", "--query", "Load the requested Skill once."]}},
-                        "providers": {"security": {"protocol": "aw-provider/v1alpha1", "transport": {"type": "stdio", "location": "agent",
+                        "providers": {"security": {"protocol": "aw-provider/v1alpha2", "transport": {"type": "stdio", "location": "agent",
                             "argv": [str(args.provider), "--cli", str(Path(__file__).resolve()), "--socket", str(root / "ledger.sock")]},
                             "timeout_ms": 800, "max_output_bytes": 4096, "config": {"version": 1, "mode": "block", "skill": True}}},
                         "events": {"tool.before": {"enabled": True, "required": True, "steps": [{"id": "trust", "provider": "security",
@@ -119,7 +121,7 @@ def main(args):
                     if combined:
                         scanner = Path(__file__).resolve().parent.parent / "pi" / "submission-scanner.py"
                         config["spec"]["providers"]["input"] = {
-                            "protocol": "aw-provider/v1alpha1",
+                            "protocol": "aw-provider/v1alpha2",
                             "transport": {"type": "stdio", "location": "agent", "argv": [
                                 str(args.provider), "--cli", str(scanner), "--socket", str(root / "scanner.sock")]},
                             "timeout_ms": 2000, "max_output_bytes": 4096,
@@ -128,16 +130,25 @@ def main(args):
                             "enabled": True, "required": True, "steps": [{"id": "prompt", "provider": "input",
                                 "operation": "scan_prompt", "effects": ["observe", "block"], "on_error": "block"}]}
                         config["spec"]["agents"]["hermes"]["argv"][-1] = "risk" if case == "input-denied" else "hello"
+                    if args.native_site_packages:
+                        config["spec"]["agents"]["hermes"]["argv"].insert(2, "--cli")
                     path = root / "aw.json"
                     save(path, config)
                     base = [args.aw, "--config", path, "--agent", "hermes", "--native-profile", profile]
                     if case == CASES[0]:
-                        child = processes.start("install", [base[0], "install", *base[1:]])
+                        child = processes.start("install", [base[0], "connect", *base[1:]])
                         assert processes.wait(child, 60) == 0
                         processes.stop(child)
-                    service = processes.start("service-" + case, [args.aw, "serve", "--config", path, "--state-dir", state])
+                    service = processes.start("service-" + case, [args.aw, "service", "serve", "--config", path, "--state-dir", state])
                     await_condition(lambda: (state / "aw.sock").exists(), 10, "AW socket")
-                    child = processes.start("native-" + case, [base[0], "run", *base[1:]])
+                    if args.native_site_packages:
+                        if not assets:
+                            setup = json.loads(checked([args.aw, "instance", "setup", *base[1:], "--directory", args.native_site_packages], env=env).stdout)
+                            assets = [args.native_site_packages / name for name in ("aw-native-bootstrap.pth", "aw_native_startup.py", "aw-native-bootstrap.json")]
+                            env.update(setup["environment"])
+                        child = processes.start("native-" + case, config["spec"]["agents"]["hermes"]["argv"])
+                    else:
+                        child = processes.start("native-" + case, [base[0], "run", *base[1:]])
                     assert processes.wait(child, 120) == (2 if case == "input-denied" else 0), case
                     save(args.output / (case + "-model.json"), server.requests)
                     save(args.output / (case + "-audit.json"), [json.loads(line) for file in state.rglob("*.jsonl") for line in file.read_text().splitlines()])
@@ -151,7 +162,7 @@ def main(args):
                     delivered = json.dumps(server.requests[-1]["messages"]) if server.requests else ""
                     expected_delivery = skill == "signed" and not denied
                     assert ("PRIVATE_SKILL_BODY" in delivered) == expected_delivery, (case, delivered)
-                    status = json.loads(checked([args.aw, "status", "--socket", state / "aw.sock"], env=env).stdout)["result"]
+                    status = json.loads(checked([args.aw, "service", "status", "--socket", state / "aw.sock"], env=env).stdout)["result"]
                     assert status["bindings"] == status["events"] == 0, status
                     reports.append({"case": case, "instructions_delivered": expected_delivery,
                                     "model_requests": len(server.requests), "http_posts": server.posts})
@@ -160,6 +171,8 @@ def main(args):
                 save(args.output / "result.json", {"case_count": len(reports), "cases": reports, "bindings": 0, "events": 0})
             finally:
                 processes.close()
+                for asset in assets:
+                    asset.unlink(missing_ok=True)
     finally:
         server.shutdown()
         server.server_close()
@@ -170,4 +183,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     for name in ("aw", "provider", "hermes", "source", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--native-site-packages", type=Path)
     main(parser.parse_args())

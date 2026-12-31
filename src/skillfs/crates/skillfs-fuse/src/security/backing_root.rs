@@ -28,10 +28,15 @@
 //! root access is controlled by OS ownership, permissions, and mount setup.
 
 use std::ffi::CString;
+use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use tracing::{info, warn};
+
+mod ownership;
+use ownership::DirectoryId;
+pub use ownership::{BackingIdentity, BackingOwnership};
 
 // ---------------------------------------------------------------------------
 // Error
@@ -214,11 +219,8 @@ pub struct LedgerBackingRoot {
     path: PathBuf,
     /// Agent-visible mount that must be released before removing its live alias.
     mountpoint: PathBuf,
-    /// Whether SkillFS created a bind mount that needs unmount on cleanup.
-    created_bind_mount: bool,
-    /// If SkillFS created the backing root directory, the path to remove
-    /// on cleanup.
-    created_temp_dir: Option<PathBuf>,
+    managed_fsname: Option<String>,
+    pending: parking_lot::Mutex<BackingOwnership>,
 }
 
 impl LedgerBackingRoot {
@@ -253,6 +255,18 @@ impl LedgerBackingRoot {
         backing_root_path: &Path,
         mount_canon: &Path,
         in_place: bool,
+    ) -> Result<Self, BackingRootError> {
+        Self::setup_with_fsname(source_canon, backing_root_path, mount_canon, in_place, None)
+    }
+
+    /// Set up a backing root whose cleanup waits for the named FUSE session.
+    /// Foreground callers without a session name wait for any FUSE at the mountpoint.
+    pub fn setup_with_fsname(
+        source_canon: &Path,
+        backing_root_path: &Path,
+        mount_canon: &Path,
+        in_place: bool,
+        managed_fsname: Option<String>,
     ) -> Result<Self, BackingRootError> {
         if backing_root_path.as_os_str().is_empty() {
             return Err(BackingRootError::EmptyPath);
@@ -307,8 +321,8 @@ impl LedgerBackingRoot {
             return Ok(Self {
                 path: source_canon.to_path_buf(),
                 mountpoint: mount_canon.to_path_buf(),
-                created_bind_mount: false,
-                created_temp_dir: None,
+                managed_fsname,
+                pending: Default::default(),
             });
         }
 
@@ -326,25 +340,25 @@ impl LedgerBackingRoot {
 
         // Backing root is different from source. We need to either create
         // a new directory + bind mount, or verify a pre-existing alias.
-        let exists = expected_canonical.is_dir();
-        let mut created_temp_dir: Option<PathBuf> = None;
-
-        if !exists {
-            // Create the directory with restrictive permissions (P1-2).
-            use std::os::unix::fs::DirBuilderExt;
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&expected_canonical)
-                .map_err(BackingRootError::CreateFailed)?;
-            created_temp_dir = Some(expected_canonical.clone());
-        }
+        use std::os::unix::fs::DirBuilderExt;
+        let created_temp_dir = match std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&expected_canonical)
+        {
+            Ok(()) => Some(expected_canonical.clone()),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AlreadyExists && expected_canonical.is_dir() =>
+            {
+                None
+            }
+            Err(e) => return Err(BackingRootError::CreateFailed(e)),
+        };
 
         // Canonicalize the (now existing) backing root.
         let backing_canon = expected_canonical.canonicalize().map_err(|e| {
             // Clean up if we created the dir.
             if let Some(ref dir) = created_temp_dir {
-                let _ = std::fs::remove_dir_all(dir);
+                let _ = std::fs::remove_dir(dir);
             }
             BackingRootError::CanonicalizeFailed {
                 path: expected_canonical.clone(),
@@ -376,8 +390,8 @@ impl LedgerBackingRoot {
             return Ok(Self {
                 path: source_canon.to_path_buf(),
                 mountpoint: mount_canon.to_path_buf(),
-                created_bind_mount: false,
-                created_temp_dir: None,
+                managed_fsname,
+                pending: Default::default(),
             });
         }
 
@@ -398,15 +412,27 @@ impl LedgerBackingRoot {
         // have owner-only access (mode & 0o077 == 0) and correct ownership.
         if let Err(e) = Self::validate_permissions(&parent_canon) {
             if let Some(ref dir) = created_temp_dir {
-                let _ = std::fs::remove_dir_all(dir);
+                let _ = std::fs::remove_dir(dir);
             }
             return Err(e);
         }
 
         // Try to create a bind mount from source to backing root.
         // This gives the daemon a private alias of the live source.
+        let directory = created_temp_dir
+            .as_deref()
+            .map(std::fs::symlink_metadata)
+            .transpose()
+            .map_err(|error| {
+                if let Some(dir) = &created_temp_dir {
+                    let _ = std::fs::remove_dir(dir);
+                }
+                BackingRootError::CreateFailed(error)
+            })?
+            .as_ref()
+            .map(DirectoryId::from);
         match Self::do_bind_mount(source_canon, &backing_canon) {
-            Ok(()) => {
+            Ok(bind) => {
                 // Isolate propagation before the FUSE over-mount.
                 if let Err(e) = Self::do_make_private(&backing_canon) {
                     warn!(
@@ -463,8 +489,11 @@ impl LedgerBackingRoot {
                 Ok(Self {
                     path: backing_canon,
                     mountpoint: mount_canon.to_path_buf(),
-                    created_bind_mount: true,
-                    created_temp_dir,
+                    managed_fsname,
+                    pending: parking_lot::Mutex::new(BackingOwnership {
+                        bind: Some(bind),
+                        directory,
+                    }),
                 })
             }
             Err(e) => {
@@ -496,14 +525,17 @@ impl LedgerBackingRoot {
                         Ok(Self {
                             path: backing_canon,
                             mountpoint: mount_canon.to_path_buf(),
-                            created_bind_mount: false,
-                            created_temp_dir,
+                            managed_fsname,
+                            pending: parking_lot::Mutex::new(BackingOwnership {
+                                bind: None,
+                                directory,
+                            }),
                         })
                     }
                     Err(id_err) => {
                         // Not an alias — fail-closed. Clean up if we created it.
                         if let Some(ref dir) = created_temp_dir {
-                            let _ = std::fs::remove_dir_all(dir);
+                            let _ = std::fs::remove_dir(dir);
                         }
                         Err(id_err)
                     }
@@ -521,14 +553,19 @@ impl LedgerBackingRoot {
         &self.path
     }
 
-    /// Whether SkillFS created a bind mount for this backing root.
+    /// Whether this backing root still owns a bind mount to release.
     pub fn created_bind_mount(&self) -> bool {
-        self.created_bind_mount
+        self.pending.lock().bind.is_some()
     }
 
-    /// Whether SkillFS created the backing root directory (needs cleanup).
+    /// Whether this backing root still owns the directory to remove.
     pub fn created_temp_dir(&self) -> bool {
-        self.created_temp_dir.is_some()
+        self.pending.lock().directory.is_some()
+    }
+
+    /// Capture the cleanup obligations while the owning worker is alive.
+    pub fn ownership(&self) -> BackingOwnership {
+        self.pending.lock().clone()
     }
 
     /// Clean up resources created by [`Self::setup`].
@@ -538,85 +575,32 @@ impl LedgerBackingRoot {
     /// and removes the empty temporary directory created by SkillFS. Errors
     /// are logged but do not propagate — cleanup must not block process exit.
     pub fn cleanup(&self) {
-        self.cleanup_with_mounts(std::fs::read("/proc/mounts"));
+        if let Err(error) = self.try_cleanup() {
+            warn!(%error, path = %self.path.display(), "leaving backing root resources in place");
+        }
     }
 
-    fn cleanup_with_mounts(&self, mounts: std::io::Result<Vec<u8>>) {
-        if !self.created_bind_mount && self.created_temp_dir.is_none() {
-            return;
+    /// Release the owned bind mount and directory, remembering each completed
+    /// step so a managed worker can retry after its client reports a busy stop.
+    pub fn try_cleanup(&self) -> io::Result<()> {
+        self.cleanup_with_mounts(std::fs::read("/proc/mounts"))
+    }
+
+    fn cleanup_with_mounts(&self, mounts: io::Result<Vec<u8>>) -> io::Result<()> {
+        let mut pending = self.pending.lock();
+        if pending.bind.is_none() && pending.directory.is_none() {
+            return Ok(());
         }
-        let mounts = match mounts {
-            Ok(mounts) => mounts,
-            Err(e) => {
-                warn!(
-                    backing_root = %self.path.display(),
-                    error = %e,
-                    "leaving backing root in place: cannot read FUSE mount state"
-                );
-                return;
-            }
-        };
-        // A worker can exit before managed stop discovers that FUSE is busy.
-        // Keep the live alias, not merely its empty directory, for recovery.
-        let fuse_active = mounts.split(|&b| b == b'\n').any(|line| {
-            let fs_type = line
-                .split(|b| b.is_ascii_whitespace())
-                .filter(|field| !field.is_empty())
-                .nth(2)
-                .unwrap_or_default();
-            (fs_type == b"fuse" || fs_type.starts_with(b"fuse."))
-                && crate::proc_mounts::mounts_contain_target(
-                    line,
-                    self.mountpoint.as_os_str().as_bytes(),
-                )
-        });
-        if fuse_active {
-            warn!(
-                backing_root = %self.path.display(),
-                mountpoint = %self.mountpoint.display(),
-                "leaving backing root in place: FUSE mount still active"
-            );
-            return;
+        let mounts = mounts?;
+        let mut layers =
+            crate::proc_mounts::sources_at(&mounts, self.mountpoint.as_os_str().as_bytes());
+        let fsname = self.managed_fsname.as_deref().map(str::as_bytes);
+        if layers.any(|(source, ty)| {
+            (ty == b"fuse" || ty.starts_with(b"fuse.")) && fsname.is_none_or(|name| name == source)
+        }) {
+            return Err(io::Error::from_raw_os_error(libc::EBUSY));
         }
-        // The temp dir IS the bind mount point. Removing it while the mount
-        // is still live would make remove_dir_all recurse through the bind
-        // and unlink the source tree it aliases (the mount point itself
-        // survives with EBUSY, masking the damage). Remove only after the
-        // mount is confirmed released, and only the empty dir we created.
-        let mount_released = if self.created_bind_mount {
-            match Self::do_umount(&self.path) {
-                Ok(()) => {
-                    info!(backing_root = %self.path.display(), "backing root bind mount unmounted");
-                    true
-                }
-                Err(e) => {
-                    warn!(
-                        backing_root = %self.path.display(),
-                        error = %e,
-                        "failed to unmount backing root bind mount during cleanup"
-                    );
-                    false
-                }
-            }
-        } else {
-            true
-        };
-        if let Some(ref dir) = self.created_temp_dir {
-            if !mount_released {
-                warn!(
-                    path = %dir.display(),
-                    "leaving backing root directory in place: bind mount still active"
-                );
-                return;
-            }
-            if let Err(e) = std::fs::remove_dir(dir) {
-                warn!(
-                    path = %dir.display(),
-                    error = %e,
-                    "failed to remove backing root temp dir during cleanup"
-                );
-            }
-        }
+        pending.release(&self.path)
     }
 
     // -----------------------------------------------------------------------
@@ -689,8 +673,8 @@ impl LedgerBackingRoot {
 
     // Isolate the detached bind before any copy reaches another mount namespace.
     #[cfg(target_os = "linux")]
-    fn do_bind_mount(source: &Path, target: &Path) -> std::io::Result<()> {
-        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    fn do_bind_mount(source: &Path, target: &Path) -> std::io::Result<BackingIdentity> {
+        use std::os::fd::{AsRawFd, FromRawFd};
 
         let src_c = CString::new(source.as_os_str().as_bytes())
             .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
@@ -710,8 +694,10 @@ impl LedgerBackingRoot {
             return Err(std::io::Error::last_os_error());
         }
         // SAFETY: successful open_tree returns an owned int fd, even through syscall.
-        let mount = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
-        Self::do_make_private(Path::new(&format!("/proc/self/fd/{}", mount.as_raw_fd())))?;
+        let mount = unsafe { std::fs::File::from_raw_fd(fd as libc::c_int) };
+        let fd_path = format!("/proc/self/fd/{}", mount.as_raw_fd());
+        Self::do_make_private(Path::new(&fd_path))?;
+        let bind = BackingIdentity::from_file(&mount)?;
 
         // SAFETY: the owned mount fd and target C string remain valid for this call.
         // Dropping the fd also destroys an unpublished mount on any failure above/below.
@@ -726,14 +712,14 @@ impl LedgerBackingRoot {
             )
         };
         if ret == 0 {
-            Ok(())
+            Ok(bind)
         } else {
             Err(std::io::Error::last_os_error())
         }
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn do_bind_mount(_source: &Path, _target: &Path) -> std::io::Result<()> {
+    fn do_bind_mount(_source: &Path, _target: &Path) -> std::io::Result<BackingIdentity> {
         Err(std::io::Error::from_raw_os_error(libc::ENOSYS))
     }
 
@@ -838,18 +824,20 @@ mod tests {
 
     #[test]
     fn cleanup_keeps_temp_dir_when_bind_mount_cannot_be_released() {
-        // umount on a path that is not a mount point fails under any
-        // privilege level (EPERM without CAP_SYS_ADMIN, EINVAL with it), so
-        // cleanup must fail closed and leave the directory alone — removing
-        // under a live mount would recurse through the bind into the source
-        // tree it aliases.
+        // The recorded mount still exists elsewhere in the namespace. The
+        // path alone cannot authorize an unmount or directory removal.
         let temp = tempfile::tempdir().expect("tempdir");
         let path = temp.path().to_path_buf();
+        let dir = std::fs::File::open(&path).unwrap();
+        let directory = DirectoryId::from(&dir.metadata().unwrap());
         let root = LedgerBackingRoot {
             path: path.clone(),
             mountpoint: temp.path().join("mount"),
-            created_bind_mount: true,
-            created_temp_dir: Some(path.clone()),
+            managed_fsname: None,
+            pending: parking_lot::Mutex::new(BackingOwnership {
+                bind: Some(BackingIdentity::from_file(&dir).unwrap()),
+                directory: Some(directory),
+            }),
         };
         root.cleanup();
         assert!(
@@ -866,11 +854,34 @@ mod tests {
         let root = LedgerBackingRoot {
             path: inner.clone(),
             mountpoint: temp.path().join("mount"),
-            created_bind_mount: false,
-            created_temp_dir: Some(inner.clone()),
+            managed_fsname: None,
+            pending: parking_lot::Mutex::new(BackingOwnership {
+                bind: None,
+                directory: Some(DirectoryId::from(&inner.metadata().unwrap())),
+            }),
         };
         root.cleanup();
         assert!(!inner.exists(), "empty created dir must be removed");
+    }
+
+    #[test]
+    fn recovered_cleanup_preserves_a_replacement_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("backing");
+        std::fs::create_dir(&path).unwrap();
+        let mut owned = BackingOwnership {
+            bind: None,
+            directory: Some(DirectoryId::from(&path.metadata().unwrap())),
+        };
+        std::fs::rename(&path, temp.path().join("previous")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(owned.release(&path).is_err());
+        assert!(path.is_dir());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(temp.path().join("previous"), &path).unwrap();
+        owned.release(&path).unwrap();
+        owned.release(&path).unwrap();
+        assert!(!path.exists());
     }
 
     #[test]
@@ -878,27 +889,39 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let path = temp.path().join("backing");
         std::fs::create_dir(&path).unwrap();
-        let root = LedgerBackingRoot {
+        let mut root = LedgerBackingRoot {
             path: path.clone(),
             mountpoint: PathBuf::from("/mnt/my skills"),
-            created_bind_mount: false,
-            created_temp_dir: Some(path.clone()),
+            managed_fsname: None,
+            pending: parking_lot::Mutex::new(BackingOwnership {
+                bind: None,
+                directory: Some(DirectoryId::from(&path.metadata().unwrap())),
+            }),
         };
         for mounts in [
             b"skillfs /mnt/my\\040skills fuse rw 0 0\n".as_slice(),
             b"skillfs /mnt/my\\040skills fuse.skillfs rw 0 0\n".as_slice(),
         ] {
-            root.cleanup_with_mounts(Ok(mounts.to_vec()));
+            root.cleanup_with_mounts(Ok(mounts.to_vec())).unwrap_err();
             assert!(path.is_dir(), "backing must survive an active FUSE mount");
         }
-        root.cleanup_with_mounts(Err(std::io::Error::from_raw_os_error(libc::EACCES)));
+        root.cleanup_with_mounts(Err(std::io::Error::from_raw_os_error(libc::EACCES)))
+            .unwrap_err();
         assert!(path.is_dir(), "unknown mount state must preserve backing");
 
-        // An underlying source mount is not the FUSE over-mount. It must not
-        // prevent cleanup after an in-place FUSE mount has been released.
-        root.cleanup_with_mounts(Ok(b"/dev/root /mnt/my\\040skills ext4 rw 0 0\n\
-                                     skillfs /mnt/other fuse rw 0 0\n"
-            .to_vec()));
+        root.managed_fsname = Some("skillfs-own".into());
+        let own = b"skillfs-own /mnt/my\\040skills fuse rw 0 0\n".as_slice();
+        let other = b"foreign /mnt/my\\040skills fuse.sshfs rw 0 0\n".as_slice();
+        for stack in [[own, other], [other, own]] {
+            let error = root.cleanup_with_mounts(Ok(stack.concat())).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(libc::EBUSY));
+            assert!(path.is_dir());
+        }
+
+        // Once our session is gone, unrelated layers may remain at the path.
+        let underlying = b"/dev/root /mnt/my\\040skills ext4 rw 0 0\n".as_slice();
+        root.cleanup_with_mounts(Ok([underlying, other].concat()))
+            .unwrap();
         assert!(!path.exists(), "released FUSE must allow normal cleanup");
     }
 
@@ -1026,8 +1049,8 @@ mod tests {
             .expect("backing root == source should be accepted in non-in-place mode");
 
         assert_eq!(br.path(), source_canon);
-        assert!(!br.created_bind_mount);
-        assert!(br.created_temp_dir.is_none());
+        assert!(!br.created_bind_mount());
+        assert!(!br.created_temp_dir());
     }
 
     #[test]

@@ -13,9 +13,10 @@ import unittest
 
 import native_resident as native
 from native_resident_policy import ResidentPolicyTests
+from native_model import ResidentModelTests
 
 
-class NativeResidentServiceTests(ResidentPolicyTests, unittest.IsolatedAsyncioTestCase):
+class NativeResidentServiceTests(ResidentPolicyTests, ResidentModelTests, unittest.IsolatedAsyncioTestCase):
     async def command(self, *args, operation=None):
         process = await asyncio.create_subprocess_exec(
             str(self.binary), *map(str, args), cwd=self.root,
@@ -51,7 +52,7 @@ class NativeResidentServiceTests(ResidentPolicyTests, unittest.IsolatedAsyncioTe
                 "audit": {"enabled": True, "payload": "metadata_only"},
                 "agents": {"native": {"adapter": "qwenpaw", "argv": [sys.executable]}},
                 "providers": {"policy": {
-                    "protocol": "aw-provider/v1alpha1",
+                    "protocol": "aw-provider/v1alpha2",
                     "transport": {"type": "stdio", "location": "agent", "argv": [sys.executable, str(Path(__file__).with_name("action.py")), str(self.root), "provider", "policy"]},
                     "timeout_ms": 3000, "max_output_bytes": 65536, "config": {},
                 }},
@@ -72,9 +73,36 @@ class NativeResidentServiceTests(ResidentPolicyTests, unittest.IsolatedAsyncioTe
                 skipped = {**steps[0], "id": "skipped", "provider": "skipped", "match": {"tools": ["native:qwenpaw:another"]}}
                 steps.insert(0, skipped)
         config = self.root / "aw.json"
-        config.write_text(json.dumps(document))
+        if self._testMethodName == "test_nonempty_split_reaches_the_provider_in_the_reply_scope":
+            hooks = {}
+            for event, rule in document["spec"]["events"].items():
+                step, = rule["steps"]
+                mode = "enforce" if step.pop("on_error") == "block" else "best_effort"
+                hooks[event] = [{**step, "mode": mode}]
+            document["spec"]["events"] = {}
+            manifest = {
+                "apiVersion": "aw-provider-capabilities/v1alpha1", "version": "1",
+                "capabilities": {"save_context": {
+                    "modes": ["best_effort"], "tool_class": "all",
+                    "bindings": [{"id": "before", "event": "compact.before",
+                                  "operation": "compact", "effects": ["observe"]}],
+                }},
+            }
+            binding = self.root / "aw.deployment.json"
+            binding.write_text(json.dumps({"apiVersion": "aw-deployment/v1alpha1",
+                                           "configuration": document, "capabilities": {"policy": manifest}}))
+            binding.chmod(0o600)
+            config.write_text(json.dumps({"apiVersion": "aw/v1alpha2",
+                                          "providers": {"policy": {"save_context": "best_effort"}},
+                                          "hooks": hooks}))
+            config.chmod(0o600)
+            (out, err), code = await self.command("config", "show", "--config", config)
+            self.assertEqual(code, 0, err.decode())
+            document = json.loads(out)
+        else:
+            config.write_text(json.dumps(document))
         log = native.OUTPUT / f"{self._testMethodName}.service.log"
-        command = [str(self.binary), "serve", "--config", str(config), "--state-dir", str(self.root / "s")]
+        command = [str(self.binary), "service", "serve", "--config", str(config), "--state-dir", str(self.root / "s")]
         with log.open("wb") as stream:
             self.service = await asyncio.create_subprocess_exec(*command, cwd=self.root, stdout=stream, stderr=stream)
         self.addAsyncCleanup(self.stop)
@@ -90,7 +118,9 @@ class NativeResidentServiceTests(ResidentPolicyTests, unittest.IsolatedAsyncioTe
             await asyncio.sleep(0.02)
         binding = await self.rpc("bind", target="native", cwd=str(self.root), environment={}, capabilities={
             "adapter": "qwenpaw", "version": "2.2.2.post1", "entrypoint": "app",
-            "events": {"tool.before": ["observe", "block"], "tool.after": ["observe", "replace_result"]},
+            "events": {"tool.before": ["observe", "block"], "tool.after": ["observe", "replace_result"],
+                       "compact.before": ["observe"],
+                       "model.before_request": ["observe", "block"]},
             "failure_actions": {"tool.after": ["withhold_result"]},
         })
         self.parent = binding["instance_id"]
@@ -122,7 +152,7 @@ class NativeResidentServiceTests(ResidentPolicyTests, unittest.IsolatedAsyncioTe
                 await self.service.wait()
         self.assertFalse(self.socket.exists(), "service left its socket behind")
 
-    async def run_native(self, deny, reason="security policy denied the tool"):
+    async def run_native(self, deny, reason="security policy denied the tool", *, compact=False):
         executed, finalized = [], []
         async def tool(tool_call):
             try:
@@ -150,6 +180,35 @@ class NativeResidentServiceTests(ResidentPolicyTests, unittest.IsolatedAsyncioTe
         agent._reply = MethodType(native.Agent._reply, agent)
         native.bind_agent(agent)
         async def reply():
+            if compact:
+                from unittest.mock import AsyncMock
+                from agentscope.message import UserMsg
+
+                from agentscope.state import AgentState
+
+                agent.name = "fixture"
+                agent.state = AgentState(session_id="session", reply_id="native-reply")
+                agent.state.context.append(UserMsg("user", "private"))
+                agent._get_system_prompt = AsyncMock(return_value="private")
+                agent.model = SimpleNamespace(count_tokens=AsyncMock(return_value=1))
+                agent._split_context_for_compression = MethodType(
+                    native.Agent._split_context_for_compression, agent
+                )
+                agent._compress_context_middlewares = [mw]
+
+                async def split(**kwargs):
+                    await agent._split_context_for_compression(100, [])
+                    self.assertFalse((self.root / "compact.before-provider.json").exists())
+                    await agent._split_context_for_compression(0, [])
+
+                agent._compress_context_impl = split
+                await native.Agent.compress_context(agent)
+                event = json.loads((self.root / "compact.before-provider.json").read_text())
+                self.assertEqual(event["session_id"], "session")
+                self.assertEqual(event["turn_id"], "native-reply")
+                self.assertEqual(event["compaction"]["trigger"], "unknown")
+                self.assertEqual(event["native"], {})
+                self.assertNotIn("private", json.dumps(event))
             call = native.ToolCallBlock(id="original-native-id", name="tool", input=json.dumps({"deny": deny, "reason": reason}))
             async for item in native.Agent._acting(agent, call):
                 yield item
@@ -170,6 +229,87 @@ class NativeResidentServiceTests(ResidentPolicyTests, unittest.IsolatedAsyncioTe
         await self.rpc("release_instance", instance_id=self.parent)
         self.assertEqual((await self.rpc("status"))["instances"], [])
         await coordinator.shutdown()
+
+    async def check_slow_model_validation(self, agent, *, report_first):
+        import signal
+        from unittest.mock import patch
+        from agentscope.message import UserMsg
+        from aw_resident_test.aw_submission import SubmissionDenied
+
+        await self.install_model_policy(report_first=report_first, budget_ms=100)
+        before = len(self.received)
+        spawn = asyncio.create_subprocess_exec
+        callbacks = []
+        started = delayed = None
+
+        async def delay_check(*args, **kwargs):
+            nonlocal started, delayed
+            if "--action" in args:
+                action = args[args.index("--action") + 1]
+                if action == "check" and started is None:
+                    # Let the periodic monitor run normally during the first check.
+                    started = time.monotonic()
+                    delayed = await spawn(
+                        sys.executable, "-c",
+                        "import os, sys, time; time.sleep(3.3); os.execv(sys.argv[1], sys.argv[1:])",
+                        *args, **kwargs,
+                    )
+                    return delayed
+                if action == "invoke":
+                    callbacks.append(args[args.index("--on-error") + 1])
+                    if report_first:
+                        return await spawn(sys.executable, "-c", "import time; time.sleep(10)", **kwargs)
+            return await spawn(*args, **kwargs)
+
+        with patch.object(asyncio, "create_subprocess_exec", delay_check), self.assertLogs(
+            "aw_resident_test.aw_submission", level="ERROR",
+        ) as log:
+            with self.assertRaisesRegex(SubmissionDenied, "AW model check failed"):
+                await asyncio.wait_for(agent.reply(UserMsg("user", "slow check")), 5)
+        self.assertIsNotNone(started)
+        elapsed = time.monotonic() - started
+        self.assertGreaterEqual(elapsed, 3.0)
+        self.assertLess(elapsed, 4)
+        self.assertEqual(delayed.returncode, -signal.SIGKILL)
+        self.assertEqual([record.getMessage().split("on_error=")[-1] for record in log.records],
+                         ["report", "block"] if report_first else ["block"])
+        self.assertEqual(callbacks, [])
+        self.assertEqual(len(self.received), before)
+        self.assertFalse(self.middleware.failed)
+        self.assertTrue(self.middleware.scope.closed and self.middleware.request_released)
+        await self.install_model_policy()
+        await agent.reply(UserMsg("user", "recover"))
+        self.assertEqual(len(self.received), before + 1)
+
+    async def test_same_agent_recovers_after_model_preflight_failures(self):
+        from importlib.metadata import version
+        from unittest.mock import patch
+        from agentscope.message import UserMsg
+        from aw_resident_test.aw_submission import SubmissionDenied
+
+        await self.start_resident_policy()
+        mw = self.middleware
+        agent = await self.factory_agent("allowed")
+        await agent.reply(UserMsg("user", "before"))
+        self.assertEqual(len(self.received), 1)
+        await self.install_model_policy()
+
+        def changed(name):
+            return "unsupported" if name == "openai" else version(name)
+
+        with patch("importlib.metadata.version", changed):
+            with self.assertRaisesRegex(SubmissionDenied, "QwenPaw model stack"):
+                await agent.reply(UserMsg("user", "denied"))
+            self.assertEqual(len(self.received), 1)
+            self.assertFalse(mw.failed)
+            self.assertTrue(mw.scope.closed and mw.request_released)
+            await self.update_policy(self.document)
+            await agent.reply(UserMsg("user", "restored"))
+            self.assertEqual(len(self.received), 2)
+        for report_first in (False, True):
+            with self.subTest(report_first=report_first):
+                await self.check_slow_model_validation(agent, report_first=report_first)
+        await self.rpc("release_instance", instance_id=self.parent)
 
     async def test_idle_seam_loss_blocks_next_dispatch_and_preserves_sibling(self):
         config = {**self.middleware.root_config, "adapter": "qwenpaw"}
@@ -229,6 +369,9 @@ class NativeResidentServiceTests(ResidentPolicyTests, unittest.IsolatedAsyncioTe
 
     async def test_tokenless_retry_text_reaches_native_denial(self):
         await self.run_native(True, '[tokenless:rewrite] Retry this tool with arguments: {"command":"rtk git status"}')
+
+    async def test_nonempty_split_reaches_the_provider_in_the_reply_scope(self):
+        await self.run_native(False, compact=True)
 
     async def test_native_completion_drains_real_scope_and_provider_callbacks(self):
         await self.run_native(False)

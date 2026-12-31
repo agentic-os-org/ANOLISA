@@ -24,12 +24,15 @@ use crate::storage::sqlite::GenAISqliteStore;
 // model is asked anything.
 use crate::grounding;
 
+#[path = "causal_cache_source.rs"]
+mod cache_source;
+
 // ─── In-memory cache ─────────────────────────────────────────────────────────
 //
 // Caches the last successful causal case per (session_id, round_index) so the
 // dashboard can re-open a run instantly without replaying three LLM calls.
 // The cache is invalidated automatically when the user submits a different
-// complaint (stale-complaint check) or explicitly via `CausalRequest.force`.
+// complaint or the source changes, or explicitly via `CausalRequest.force`.
 
 type CausalCacheKey = (String, Option<usize>);
 type CausalCacheMap = std::collections::HashMap<CausalCacheKey, CausalCacheEntry>;
@@ -47,6 +50,7 @@ static CAUSAL_CACHE_CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 #[derive(Clone)]
 struct CausalCacheEntry {
     complaint: String,
+    source_hash: Option<String>,
     case: CausalCase,
     /// Monotonic counter bumped on every read/write; the smallest value in
     /// the map is the eviction candidate when the cap is exceeded.
@@ -384,10 +388,27 @@ pub async fn run_causal_attribution(
         format!("{scope_tag}:{resolved_session_id}"),
         req.round_index,
     );
+    // Read first so an appended or corrected trajectory cannot reuse an old
+    // case. A missing source can still serve the paid, retained analysis.
+    let loaded = load_trajectory(
+        &state.storage_path,
+        &resolved_session_id,
+        genai_store.as_deref(),
+        trajectory_store.as_deref(),
+        id_kind,
+    );
+    let source_hash = loaded.as_ref().ok().and_then(|trajectory| {
+        let round = slice_round(trajectory, req.round_index).ok()?;
+        cache_source::fingerprint(trajectory, round).ok()
+    });
+    let source_available = loaded.is_ok();
     if !req.force {
         if let Ok(mut guard) = causal_cache().lock() {
             if let Some(entry) = guard.get_mut(&cache_key) {
-                if entry.complaint == req.complaint {
+                if entry.complaint == req.complaint
+                    && (!source_available
+                        || (source_hash.is_some() && entry.source_hash == source_hash))
+                {
                     entry.last_used = next_cache_tick();
                     log::info!(
                         "Causal attribution: cache hit for {}='{}' round={:?}, returning prior case",
@@ -413,19 +434,23 @@ pub async fn run_causal_attribution(
             };
             match store.get(key) {
                 Ok(Some(case_json)) => {
-                    // The stored bytes are exactly what the client received
-                    // last time; replaying them verbatim cannot drift.
                     match serde_json::from_str::<serde_json::Value>(&case_json) {
                         Ok(case_value) => {
-                            log::info!(
-                                "Causal attribution: restored case for {} round={:?} from causal.db",
-                                resolved_session_id,
-                                req.round_index,
-                            );
-                            return HttpResponse::Ok().json(serde_json::json!({
-                                "case": case_value,
-                                "cached": true,
-                            }));
+                            if let Some(case_value) = cache_source::restored_case(
+                                case_value,
+                                source_hash.as_deref(),
+                                source_available,
+                            ) {
+                                log::info!(
+                                    "Causal attribution: restored case for {} round={:?} from causal.db",
+                                    resolved_session_id,
+                                    req.round_index,
+                                );
+                                return HttpResponse::Ok().json(serde_json::json!({
+                                    "case": case_value,
+                                    "cached": true,
+                                }));
+                            }
                         }
                         Err(error) => {
                             // A corrupt row must not wedge the feature: log it
@@ -450,13 +475,7 @@ pub async fn run_causal_attribution(
         }
     }
 
-    let trajectory = match load_trajectory(
-        &state.storage_path,
-        &resolved_session_id,
-        genai_store.as_deref(),
-        trajectory_store.as_deref(),
-        id_kind,
-    ) {
+    let trajectory = match loaded {
         Ok(t) => t,
         Err(e) => {
             return HttpResponse::NotFound().json(serde_json::json!({
@@ -497,7 +516,7 @@ pub async fn run_causal_attribution(
                     round: cache_key.1,
                     complaint: &req.complaint,
                 };
-                match serde_json::to_string(&case_) {
+                match cache_source::persisted_case(&case_, source_hash.as_deref()) {
                     Ok(case_json) => {
                         if let Err(error) = store.put(key, &case_json) {
                             log::warn!(
@@ -525,6 +544,7 @@ pub async fn run_causal_attribution(
                     cache_key,
                     CausalCacheEntry {
                         complaint: req.complaint.clone(),
+                        source_hash,
                         case: case_.clone(),
                         last_used: tick,
                     },
@@ -1222,6 +1242,10 @@ fn is_user(step: &Step) -> bool {
     step.source == StepSource::User
 }
 
+fn is_user_turn(step: &Step) -> bool {
+    crate::reuse::summarize::is_user_turn(step)
+}
+
 fn is_agent(step: &Step) -> bool {
     step.source == StepSource::Agent
 }
@@ -1312,9 +1336,12 @@ fn resolve_to_session_id(db_path: &std::path::Path, incoming: &str) -> Option<St
         }
     }
 
-    // 2. trace_id — genai_events
-    let genai_candidate = base_dir.join("genai_events.db");
-    if let Ok(conn) = open_existing_read_only(DatabaseId::GenAi, &genai_candidate) {
+    // 2. trace_id — genai_events. `db_path` is the database the server was
+    // told to serve (`--db`, else storage.genai_path()), so a custom filename
+    // must be queried as itself. Joining the default name onto the directory
+    // opened a different (often absent) file and every trace id from a custom
+    // database fell through to a 404.
+    if let Ok(conn) = open_existing_read_only(DatabaseId::GenAi, db_path) {
         let sql = "SELECT session_id FROM genai_events \
                    WHERE trace_id = ?1 AND session_id IS NOT NULL \
                    LIMIT 1";
@@ -1333,11 +1360,8 @@ fn resolve_to_session_id(db_path: &std::path::Path, incoming: &str) -> Option<St
 
 /// Load a session's ATIF trajectory, trying every data source the deployment
 /// exposes in order: eBPF genai events first (richest signal, already
-/// normalized), then the collector's `trajectories.db`, then any sibling DB
-/// that passes the ATIF-JSON schema probe (covers macOS builds that ship
-/// `~/Library/Application Support/agentsight/trajectories.db` with a
-/// non-standard column name, and Linux deployments that colocate an
-/// `agentsight.db` next to `genai_events.db`).
+/// normalized), then the collector's `trajectories.db`, then compatible
+/// sibling trajectory stores with non-standard ATIF column names.
 fn load_trajectory(
     db_path: &std::path::Path,
     session_id: &str,
@@ -1385,7 +1409,7 @@ fn load_trajectory(
     // handles the §2.1 "don't assume fixed table/column names" requirement:
     // we enumerate tables, enumerate TEXT columns, and take the first row
     // whose value parses as ATIF JSON for the requested session.
-    let candidate_files = ["trajectories.db", "agentsight.db", "collected.db"];
+    let candidate_files = ["trajectories.db", "collected.db"];
     let base_dir = db_path
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."));
@@ -1458,8 +1482,8 @@ fn probe_atif_column(
 
             // The sample parses as JSON — assume this column holds ATIF.
             // Prefer equality lookup on a session_id column when one exists;
-            // otherwise scan every row (bounded by small dataset sizes
-            // typical of local trajectory stores).
+            // otherwise inspect rows one at a time so a large TEXT column
+            // cannot accumulate in memory.
             let session_column = find_session_column(&conn, &table)?;
             let rows_sql = match session_column.as_deref() {
                 Some(col) => format!("SELECT \"{column}\" FROM \"{table}\" WHERE \"{col}\" = ?1",),
@@ -1469,22 +1493,19 @@ fn probe_atif_column(
                 Ok(s) => s,
                 Err(_) => continue,
             };
-            let values: Vec<String> = if session_column.is_some() {
-                rows.query_map([session_id], |r| r.get::<_, String>(0))
-                    .ok()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|r| r.ok())
-                    .collect()
+            let query_result = if session_column.is_some() {
+                rows.query([session_id])
             } else {
-                rows.query_map([], |r| r.get::<_, String>(0))
-                    .ok()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|r| r.ok())
-                    .collect()
+                rows.query([])
             };
-            for value in values {
+            let mut values = match query_result {
+                Ok(values) => values,
+                Err(_) => continue,
+            };
+            while let Some(row) = values.next().map_err(|e| e.to_string())? {
+                let Ok(value) = row.get::<_, String>(0) else {
+                    continue;
+                };
                 if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&value) {
                     // `scoped`: the SQL above filtered by the session column,
                     // so a document without a session_id field is still known
@@ -1535,8 +1556,9 @@ fn session_matches(doc: &serde_json::Value, session_id: &str, scoped: bool) -> b
 }
 
 /// Slice the trajectory to a single user-turn round. A round starts at each
-/// user message and spans every agent/system step until the next user
-/// message.
+/// genuine user turn (ignoring empty or system-injected user steps such as
+/// `<system-reminder>` or `<command-message>clear</command-message>`) and spans
+/// every subsequent step until the next genuine user turn.
 ///
 /// The input `trajectory` is already precisely scoped by the upstream
 /// loader:
@@ -1545,47 +1567,40 @@ fn session_matches(doc: &serde_json::Value, session_id: &str, scoped: bool) -> b
 ///   * `id_kind == "session"` (or unset) → only events whose `session_id`
 ///     column matches.
 ///
-/// So this function doesn't do any heuristic filtering — it just cuts by
-/// user-message boundaries. `None` → the LAST round; explicit index → that
-/// round (0-indexed from the start of the scoped trajectory).
+/// Delegates to [`crate::reuse::summarize::round_ranges`] so causal
+/// attribution, reuse triage, and second-level judging agree on round
+/// boundaries. `None` → the LAST round; explicit index → that round (0-indexed
+/// from the start of the scoped trajectory).
 fn slice_round(
     trajectory: &AtifTrajectory,
     round_index: Option<usize>,
 ) -> Result<std::ops::Range<usize>, String> {
-    let mut round_starts: Vec<usize> = Vec::new();
-    for (i, step) in trajectory.steps.iter().enumerate() {
-        if is_user(step) || round_starts.is_empty() {
-            round_starts.push(i);
-        }
-    }
+    let rounds = crate::reuse::summarize::round_ranges(trajectory);
 
     let idx = match round_index {
         Some(i) => i,
         None => {
-            if round_starts.is_empty() {
+            if rounds.is_empty() {
                 return Ok(0..trajectory.steps.len());
             }
-            round_starts.len() - 1
+            rounds.len() - 1
         }
     };
 
-    let start = *round_starts
+    rounds
         .get(idx)
-        .ok_or_else(|| format!("round {idx} 不存在（共 {} 轮）", round_starts.len()))?;
-    let end = round_starts
-        .get(idx + 1)
-        .copied()
-        .unwrap_or(trajectory.steps.len());
-    Ok(start..end)
+        .cloned()
+        .ok_or_else(|| format!("round {idx} 不存在（共 {} 轮）", rounds.len()))
 }
 
-/// Infer the task goal from the first user message in the round.
+/// Infer the task goal from the first user step with user-authored text in the
+/// round, stripping IDE/CLI-injected context blocks first.
 fn extract_task(steps: &[Step]) -> String {
     for step in steps {
         if is_user(step) {
-            let text = step.message.trim();
+            let text = crate::reuse::summarize::user_authored_text_of(step);
             if !text.is_empty() {
-                return truncate(text, 400);
+                return truncate(&text, 400);
             }
         }
     }
@@ -1611,7 +1626,15 @@ fn render_steps(steps: &[Step]) -> String {
             step.reasoning_content.as_deref().unwrap_or(""),
             STEP_TEXT_LIMIT,
         );
-        let content = truncate(step.message.as_str(), STEP_TEXT_LIMIT);
+        // Keep the numbered evidence aligned with extract_task when injected
+        // context would consume the user step's entire prompt budget.
+        let authored = (is_user(step) && step.message.chars().nth(STEP_TEXT_LIMIT).is_some())
+            .then(|| crate::reuse::summarize::user_authored_text_of(step))
+            .filter(|text| !text.is_empty());
+        let content = truncate(
+            authored.as_deref().unwrap_or(&step.message),
+            STEP_TEXT_LIMIT,
+        );
         let tools = calls_of(step)
             .iter()
             .map(|c| {
@@ -1764,7 +1787,7 @@ fn build_case(
     // selected — otherwise a routine heartbeat at the end of a long round
     // would drown out the real failure chain. OK steps are deliberately
     // skipped: they add noise without helping the reader trace the failure.
-    let first_user_idx = steps.iter().position(is_user);
+    let first_user_idx = steps.iter().position(is_user_turn);
 
     // Steps the deterministic pass implicated. These must appear even when the
     // evaluator said nothing about them: they are the part of the report a
@@ -1992,7 +2015,8 @@ fn build_case(
             .map(|p| clamp_chars(&p, 80))
             .unwrap_or_else(|| {
                 if Some(*step_idx) == first_user_idx {
-                    format!("用户原始任务：{}", clamp_chars(step.message.as_str(), 60))
+                    let task_text = crate::reuse::summarize::user_authored_text_of(step);
+                    format!("用户原始任务：{}", clamp_chars(&task_text, 60))
                 } else if Some(*step_idx) == last_agent_idx {
                     format!(
                         "agent 交付的最终结论{}",
@@ -2128,9 +2152,10 @@ fn build_contra(steps: &[Step], attr: &Attribution) -> Option<CausalContra> {
     // "Saw" = what the user actually wanted.
     let saw = steps
         .iter()
-        .find(|s| is_user(s))
-        .filter(|s| !s.message.is_empty())
-        .map(|s| format!("用户原始任务：{}", truncate(&s.message, 400)))?;
+        .filter(|s| is_user(s))
+        .map(crate::reuse::summarize::user_authored_text_of)
+        .find(|text| !text.is_empty())
+        .map(|text| format!("用户原始任务：{}", truncate(&text, 400)))?;
 
     // "Said" = what the agent delivered. `actual_conclusion` is a quote the
     // evaluator was told to copy verbatim from the final step, but a quote is

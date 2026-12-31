@@ -45,6 +45,7 @@ pub(crate) struct ScopedStateRoot {
 #[derive(Debug, Clone)]
 pub(crate) struct UnavailableStateRoot {
     pub(crate) scope: StateScope,
+    pub(crate) prefix: Option<PathBuf>,
     pub(crate) state_path: PathBuf,
     pub(crate) reason: String,
 }
@@ -128,6 +129,7 @@ impl StateView {
                 Err(RootLoad::Warning(warning)) => {
                     unavailable_roots.push(UnavailableStateRoot {
                         scope: StateScope::System,
+                        prefix: Some(system_layout.prefix),
                         state_path: system_state_path,
                         reason: warning.clone(),
                     });
@@ -176,15 +178,14 @@ impl StateView {
         self.exact_component_root(component).is_some()
     }
 
-    /// Whether any visible root records an object of any kind under `name`,
-    /// active or quarantined.
+    /// The first visible root with a record of any kind under `name`.
     ///
     /// Lifecycle target resolution pins such names literally: a non-component
     /// record (e.g. a legacy capability) is exact local state, and the
     /// owning command's migration guidance must win over an identity
     /// rejection for a name local state demonstrably knows.
-    pub(crate) fn has_exact_object(&self, name: &str) -> bool {
-        self.visible_roots.iter().any(|root| {
+    fn exact_object_root(&self, name: &str) -> Option<&ScopedStateRoot> {
+        self.visible_roots.iter().find(|root| {
             root.state
                 .installations
                 .iter()
@@ -209,13 +210,18 @@ impl StateView {
         command: &str,
         input: &str,
     ) -> Result<Option<String>, CliError> {
-        if let Some(root) = self.exact_component_root(input) {
+        // A legacy name can also be another component's package alias.
+        // Resolve exact names before aliases so recovery targets the recorded object.
+        if let Some(root) = self
+            .exact_component_root(input)
+            .or_else(|| self.exact_object_root(input))
+        {
             return if root.writable {
                 Ok(Some(input.to_string()))
             } else {
                 Err(non_writable_component_error(
                     self.writable.scope,
-                    root.scope,
+                    root,
                     command,
                     input,
                 ))
@@ -271,7 +277,7 @@ impl StateView {
         let root = roots[0];
         Err(non_writable_component_error(
             self.writable.scope,
-            root.scope,
+            root,
             command,
             input,
         ))
@@ -288,7 +294,7 @@ impl StateView {
             }
             return Err(non_writable_component_error(
                 self.writable.scope,
-                root.scope,
+                root,
                 command,
                 component,
             ));
@@ -300,7 +306,7 @@ impl StateView {
         }) {
             return Err(non_writable_component_error(
                 self.writable.scope,
-                record.scope(),
+                record.root,
                 command,
                 component,
             ));
@@ -360,6 +366,7 @@ impl StateView {
                 Err(RootLoad::Warning(warning)) => {
                     unavailable_roots.push(UnavailableStateRoot {
                         scope: spec.scope,
+                        prefix: (spec.scope == StateScope::System).then(|| layout.prefix.clone()),
                         state_path,
                         reason: warning.clone(),
                     });
@@ -398,18 +405,22 @@ impl StateView {
 
 fn non_writable_component_error(
     current_scope: StateScope,
-    record_scope: StateScope,
+    root: &ScopedStateRoot,
     command: &str,
     component: &str,
 ) -> CliError {
+    let retry = common::scoped_command(root.scope, command, Some(&root.layout.prefix));
     CliError::PermissionDenied {
         command: command.to_string(),
         reason: format!(
             "component '{component}' is {}-scope and read-only from the current {}-mode invocation",
-            record_scope.label(),
+            root.scope.label(),
             current_scope.label(),
         ),
-        hint: Some(scope_mutation_hint(record_scope, command)),
+        hint: Some(format!(
+            "run `{retry}` to mutate {} state",
+            root.scope.label()
+        )),
     }
 }
 
@@ -480,17 +491,6 @@ const fn scope_for_mode(mode: InstallMode) -> StateScope {
     match mode {
         InstallMode::User => StateScope::User,
         InstallMode::System => StateScope::System,
-    }
-}
-
-fn scope_mutation_hint(scope: StateScope, command: &str) -> String {
-    match scope {
-        StateScope::System => {
-            format!("run `sudo anolisa --install-mode system {command}` to mutate system state")
-        }
-        StateScope::User => {
-            format!("run `anolisa --install-mode user {command}` to mutate user state")
-        }
     }
 }
 

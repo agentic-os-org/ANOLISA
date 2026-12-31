@@ -1,19 +1,46 @@
 //! Invocation-transparency dispatch for the `/usr/bin/cosh` entry.
 //!
 //! Single source of truth for the installed entry: the reserved `agent`
-//! namespace enters the Gateway, the TUI is an allowlist, and other shapes
+//! namespace enters the Gateway, the standalone `--help` and `--version`
+//! flags are cosh-owned, the TUI is an allowlist, and other shapes
 //! preserve shell-owned argv unless a leading cosh-owned `--isolated` requests
 //! target-specific startup suppression or fail-closed handling.
 
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 
+use super::cli_args::{parse_raw_shell, LaunchOptions, RawShellKind, ResumeLaunch};
+
+mod exec;
+mod public_headless;
+mod raw;
+pub(crate) use exec::{exec_gateway, exec_shell};
+use public_headless::PublicHeadlessPlan;
+pub(crate) use public_headless::{exec as exec_public_headless, exec_aliyun_cli_credentials};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Invocation {
+    Help,
+    /// Exact standalone `--version`: the entry reports the Cosh product
+    /// version instead of the inner shell's, matching `cosh-shell --version`.
+    Version,
     /// Allowlist hit: start the interactive TUI.
     Tui(TuiEntry),
     /// Everything else: replace this process with the inner shell.
     ExecShell(ExecPlan),
+    UsageError(&'static str),
+    Guide(Vec<OsString>),
+    Login(Vec<OsString>),
+    ShellIntegration(&'static str),
+    HealthWorker,
+    LoginInvitationWorker,
+    LoginShellPlanWorker,
+    LoginEditor,
+    LoginGuideWorker(String),
+    LoginLifecycle(Vec<OsString>),
+    Health(Vec<OsString>),
+    PublicHeadless(PublicHeadlessPlan),
+    AliyunCliCredentials,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,15 +49,23 @@ pub(crate) struct GatewayPlan {
     pub(crate) args: Vec<OsString>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct TuiEntry {
-    pub(crate) login: bool,
-    /// Arguments consumed by the TUI after any entry subcommand is removed.
-    pub(crate) launch_args: Vec<OsString>,
+    pub(crate) login_argv0: bool,
+    pub(crate) adapter_name: Option<String>,
+    pub(crate) shell_kind: Option<RawShellKind>,
+    pub(crate) launch_options: LaunchOptions,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExecOrigin {
+    Primary,
+    Raw,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ExecPlan {
+    pub(crate) origin: ExecOrigin,
     /// `--shell` override consumed from the cosh-owned leading options.
     pub(crate) shell_override: Option<OsString>,
     /// argv[0] passed through verbatim (login `-` prefix included) so the
@@ -70,22 +105,11 @@ fn login_argv0(argv0: &OsStr) -> bool {
 }
 
 /// Standalone allowlist flags recognized by the classifier. Single vocabulary
-/// source shared by the classifier scan, the launch-side adapter scan
-/// (`cli_args::adapter_name_from_args`), and the vocabulary-contract test, so
-/// adding a flag here mechanically updates all three. Exec handling remains
+/// source used by the classifier and the launch-parser vocabulary-contract
+/// test, so adding a flag also checks that launch parsing consumes it.
+/// Exec handling remains
 /// flag-specific; value-carrying flags (`--shell`, `--resume`) stay explicit.
 pub(crate) const TUI_STANDALONE_FLAGS: &[&str] = &["-l", "--login", "--isolated"];
-
-/// Single source of truth for the login-shell bit: argv[0] carries the
-/// login `-` prefix (login(1)/su convention) or an explicit `-l`/`--login`
-/// flag appears anywhere in argv. Shared by the classifier and the TUI
-/// bootstrap so the two sites cannot drift.
-pub(crate) fn is_login_invocation<A: AsRef<OsStr>>(argv0: &OsStr, args: &[A]) -> bool {
-    login_argv0(argv0)
-        || args
-            .iter()
-            .any(|arg| matches!(arg.as_ref().to_str(), Some("-l") | Some("--login")))
-}
 
 /// Classify one invocation of the transparency contract entry.
 ///
@@ -115,20 +139,96 @@ pub(crate) fn classify_invocation(
     stdout_tty: bool,
     stderr_tty: bool,
 ) -> Invocation {
+    if is_cosh_entry(argv0) && matches!(args, [flag] if flag == "--help") {
+        return Invocation::Help;
+    }
+    if is_cosh_entry(argv0) && matches!(args, [flag] if flag == "--version") {
+        return Invocation::Version;
+    }
+    if let Some(invocation) = public_headless::plan(argv0, args) {
+        return invocation;
+    }
+    if args.first().and_then(|arg| arg.to_str())
+        == Some(crate::diagnostics::health::runtime::PRIVATE_HEALTH_WORKER_FLAG)
+    {
+        return if args.len() == 1 {
+            Invocation::HealthWorker
+        } else {
+            Invocation::UsageError("private health worker does not accept arguments")
+        };
+    }
+    if args.first().and_then(|arg| arg.to_str())
+        == Some(crate::runtime::login::invitation::WORKER_FLAG)
+    {
+        return if args.len() == 1 {
+            Invocation::LoginInvitationWorker
+        } else {
+            Invocation::UsageError("private login invitation worker does not accept arguments")
+        };
+    }
+    if args.first().and_then(|arg| arg.to_str()) == Some(crate::runtime::login::editor::EDITOR_FLAG)
+    {
+        return if args.len() == 3
+            && args[1].to_str() == Some("3")
+            && args[2] == OsStr::new(crate::runtime::login::editor::TEMP_PATH)
+        {
+            Invocation::LoginEditor
+        } else {
+            Invocation::UsageError("invalid private login editor invocation")
+        };
+    }
+    if args.first().and_then(|arg| arg.to_str()) == Some(crate::runtime::login::probe::WORKER_FLAG)
+    {
+        return if args.len() == 1 {
+            Invocation::LoginShellPlanWorker
+        } else {
+            Invocation::UsageError("private login shell query does not accept arguments")
+        };
+    }
+    if args.first().and_then(|arg| arg.to_str())
+        == Some(crate::runtime::login::guide_protocol::WORKER_FLAG)
+    {
+        return match args.get(1).and_then(|arg| arg.to_str()) {
+            Some(path) if args.len() == 2 => Invocation::LoginGuideWorker(path.to_string()),
+            _ => Invocation::UsageError("private login guide worker requires a request path"),
+        };
+    }
+    if args.first().and_then(|arg| arg.to_str()) == Some("--__cosh-login-lifecycle-v1") {
+        return Invocation::LoginLifecycle(args[1..].to_vec());
+    }
     if args.first().and_then(|arg| arg.to_str()) == Some("raw") {
-        // Keep the legacy non-interactive escape hatches (`raw -c` and
-        // `raw --`) transparent, but treat every other raw shape as the
-        // explicit TUI request that the direct cosh-shell entry accepts.
-        if let Some(args) = normalize_raw_invocation(args) {
-            return classify_invocation(argv0, &args, stdin_tty, stdout_tty, stderr_tty);
-        }
-
-        return Invocation::Tui(TuiEntry {
-            login: is_login_invocation(argv0, args),
-            launch_args: args[1..].to_vec(),
-        });
+        return raw::classify_raw_invocation(
+            argv0,
+            &args[1..],
+            stdin_tty && stdout_tty && stderr_tty,
+        );
     }
 
+    if args.first().and_then(|arg| arg.to_str()) == Some("shell-integration") {
+        return match (args.get(1).and_then(|arg| arg.to_str()), args.len()) {
+            (Some("compat"), 2) => Invocation::ShellIntegration("compat"),
+            (Some("advise"), 2) => Invocation::ShellIntegration("advise"),
+            (Some("--__compat-worker-v2"), 2) => {
+                Invocation::ShellIntegration("--__compat-worker-v2")
+            }
+            _ => Invocation::UsageError("usage: cosh shell-integration compat|advise"),
+        };
+    }
+    if args.first().and_then(|arg| arg.to_str()) == Some("login") {
+        return Invocation::Login(args[1..].to_vec());
+    }
+    if args.first().and_then(|arg| arg.to_str()) == Some("health") {
+        return Invocation::Health(args[1..].to_vec());
+    }
+    if args.first().and_then(|arg| arg.to_str()) == Some("guide") {
+        return Invocation::Guide(args[1..].to_vec());
+    }
+
+    let mut entry = TuiEntry {
+        login_argv0: login_argv0(argv0),
+        ..Default::default()
+    };
+    entry.launch_options.login = entry.login_argv0;
     let mut kept: Vec<OsString> = Vec::new();
     let mut shell_override: Option<OsString> = None;
     let mut isolated = false;
@@ -138,9 +238,11 @@ pub(crate) fn classify_invocation(
         match arg.to_str() {
             Some("--isolated") => {
                 isolated = true;
+                entry.launch_options.isolated = true;
                 idx += 1;
             }
             Some(text) if TUI_STANDALONE_FLAGS.contains(&text) => {
+                entry.launch_options.login = true;
                 kept.push(arg.clone());
                 idx += 1;
             }
@@ -150,6 +252,9 @@ pub(crate) fn classify_invocation(
                     .and_then(|value| value.to_str())
                     .is_some_and(|value| !value.is_empty() && !value.starts_with('-')) =>
             {
+                entry
+                    .shell_kind
+                    .get_or_insert_with(|| parse_raw_shell(&args[idx + 1].to_string_lossy()));
                 shell_override = Some(args[idx + 1].clone());
                 idx += 2;
             }
@@ -158,10 +263,33 @@ pub(crate) fn classify_invocation(
                     && !text["--shell=".len()..].is_empty()
                     && !text["--shell=".len()..].starts_with('-') =>
             {
+                entry
+                    .shell_kind
+                    .get_or_insert_with(|| parse_raw_shell(&text["--shell=".len()..]));
                 shell_override = Some(OsString::from(&text["--shell=".len()..]));
                 idx += 1;
             }
+            Some("--context") => {
+                if let Err(error) =
+                    parse_failure_context(&mut entry.launch_options, args.get(idx + 1))
+                {
+                    return Invocation::UsageError(error);
+                }
+                idx += 2;
+            }
+            Some("--ask") => {
+                if let Err(error) =
+                    parse_initial_question(&mut entry.launch_options, args.get(idx + 1))
+                {
+                    return Invocation::UsageError(error);
+                }
+                idx += 2;
+            }
             Some("--resume") => {
+                if entry.launch_options.initial_question.is_some() {
+                    return Invocation::UsageError("--ask cannot be combined with --resume");
+                }
+                entry.launch_options.resume = Some(ResumeLaunch::Picker);
                 kept.push(arg.clone());
                 idx += 1;
                 if args
@@ -169,21 +297,39 @@ pub(crate) fn classify_invocation(
                     .and_then(|value| value.to_str())
                     .is_some_and(|value| !value.starts_with('-'))
                 {
+                    entry.launch_options.resume = Some(ResumeLaunch::Session(
+                        args[idx].to_string_lossy().into_owned(),
+                    ));
                     kept.push(args[idx].clone());
                     idx += 1;
                 }
             }
             Some(text) if text.starts_with("--resume=") => {
+                if entry.launch_options.initial_question.is_some() {
+                    return Invocation::UsageError("--ask cannot be combined with --resume");
+                }
+                let value = &text["--resume=".len()..];
+                entry.launch_options.resume = Some(if value.is_empty() {
+                    ResumeLaunch::Picker
+                } else {
+                    ResumeLaunch::Session(value.to_string())
+                });
                 kept.push(arg.clone());
                 idx += 1;
             }
             _ => {
+                if entry.launch_options.initial_question.is_some()
+                    || entry.launch_options.failure_context.is_some()
+                {
+                    return Invocation::UsageError("--ask cannot be combined with shell arguments");
+                }
                 // First non-cosh token (including a `--shell` without a
                 // usable value): the rest of argv belongs to the inner shell
                 // byte-for-byte (no reordering, no interpretation).
                 let mut rest = kept;
                 rest.extend(args[idx..].iter().cloned());
                 return Invocation::ExecShell(ExecPlan {
+                    origin: ExecOrigin::Primary,
                     shell_override,
                     arg0: argv0.to_os_string(),
                     args: rest,
@@ -193,13 +339,19 @@ pub(crate) fn classify_invocation(
         }
     }
 
+    if entry.launch_options.failure_context.is_some()
+        && entry.launch_options.initial_question.is_none()
+    {
+        return Invocation::UsageError("--context requires --ask");
+    }
+    if entry.launch_options.initial_question.is_some() && !(stdin_tty && stdout_tty && stderr_tty) {
+        return Invocation::UsageError("--ask requires an interactive terminal");
+    }
     if stdin_tty && stdout_tty && stderr_tty {
-        Invocation::Tui(TuiEntry {
-            login: is_login_invocation(argv0, args),
-            launch_args: args.to_vec(),
-        })
+        Invocation::Tui(entry)
     } else {
         Invocation::ExecShell(ExecPlan {
+            origin: ExecOrigin::Primary,
             shell_override,
             arg0: argv0.to_os_string(),
             args: kept,
@@ -208,482 +360,50 @@ pub(crate) fn classify_invocation(
     }
 }
 
-/// Extract the passthrough candidate from a `cosh-shell raw [adapter] …`
-/// invocation. `raw` is an explicit TUI request, so only an explicit `-c`
-/// command string or a leading `--` diverts to passthrough (legacy
-/// contract); every other shape — including unknown raw-surface flags such
-/// as `--run` — returns `None` and stays on the TUI launch path.
-pub(crate) fn normalize_raw_invocation(args: &[OsString]) -> Option<Vec<OsString>> {
-    if args.first().and_then(|arg| arg.to_str()) != Some("raw") {
-        return None;
+fn parse_failure_context(
+    options: &mut LaunchOptions,
+    value: Option<&OsString>,
+) -> Result<(), &'static str> {
+    if options.failure_context.is_some() || options.resume.is_some() {
+        return Err("--context requires one --ask invocation");
     }
-
-    let mut out: Vec<OsString> = Vec::new();
-    let mut skipped_adapter = false;
-    let mut idx = 1;
-    while idx < args.len() {
-        let arg = &args[idx];
-        match arg.to_str() {
-            // Legacy gate: `--` only diverts when it is the first normalized
-            // token; after cosh-owned flags it stays a TUI launch error
-            // surface, matching the pre-classifier scan.
-            Some("--") => {
-                if !out.is_empty() {
-                    return None;
-                }
-                out.extend(args[idx..].iter().cloned());
-                return Some(out);
-            }
-            Some("-c") => {
-                out.extend(args[idx..].iter().cloned());
-                return Some(out);
-            }
-            Some("--shell") => {
-                out.push(arg.clone());
-                if let Some(value) = args.get(idx + 1) {
-                    out.push(value.clone());
-                    idx += 2;
-                } else {
-                    idx += 1;
-                }
-            }
-            Some("--isolated") | Some("--login") | Some("-l") => {
-                out.push(arg.clone());
-                idx += 1;
-            }
-            Some(text) if text.starts_with("--shell=") => {
-                out.push(arg.clone());
-                idx += 1;
-            }
-            Some(text) if !text.starts_with('-') && !skipped_adapter => {
-                skipped_adapter = true;
-                idx += 1;
-            }
-            _ => return None,
-        }
-    }
-
-    None
+    let id = value
+        .and_then(|value| value.to_str())
+        .filter(|id| crate::config::guide::valid_context_id(id))
+        .ok_or("--context requires a valid event ID")?;
+    options.failure_context = Some(id.to_string());
+    Ok(())
 }
 
-/// Execute the inner-shell plan, preserving shell-owned argv and SIGPIPE state
-/// outside the cosh-owned isolation contract. Isolated Bash execs suppress its
-/// startup inputs and reject login shells (Bash cannot suppress logout files);
-/// isolated Zsh execs use `-f` only with no shell arguments and
-/// reject arguments before exec; unsupported targets retain `--isolated` and
-/// fail loudly. Returns 2 for isolation rejection, or 127/126 when exec fails.
-pub(crate) fn exec_shell(plan: ExecPlan) -> i32 {
-    use std::os::unix::process::CommandExt;
-
-    let shell = plan
-        .shell_override
-        .or_else(|| std::env::var_os("COSH_SHELL_DEFAULT_SHELL").filter(|value| !value.is_empty()))
-        .unwrap_or_else(|| OsString::from("bash"));
-    let mut command = std::process::Command::new(&shell);
-    if plan.isolated {
-        match entry_basename(&shell) {
-            b"bash" | b"cosh-shell-bash" => {
-                if bash_login_requested(&plan.arg0, &plan.args) {
-                    let program = String::from_utf8_lossy(entry_basename(&plan.arg0));
-                    eprintln!("{program}: isolated Bash login shells are not supported");
-                    return 2;
-                }
-                // Bash long options must precede single-character options.
-                // `--norc` also covers bash's remote-daemon startup path.
-                command.args(["--noprofile", "--norc"]);
-                command.env_remove("BASH_ENV");
-                command.env_remove("ENV");
-            }
-            b"zsh" | b"cosh-shell-zsh" => {
-                if !plan.args.is_empty() {
-                    let program = String::from_utf8_lossy(entry_basename(&plan.arg0));
-                    eprintln!("{program}: isolated Zsh shell arguments are not supported");
-                    return 2;
-                }
-                command.arg("-f");
-            }
-            _ => {
-                // Unsupported targets retain the fail-loud contract instead
-                // of silently claiming isolation that was not established.
-                command.arg("--isolated");
-            }
-        }
+fn parse_initial_question(
+    options: &mut LaunchOptions,
+    value: Option<&OsString>,
+) -> Result<(), &'static str> {
+    if options.resume.is_some() {
+        return Err("--ask cannot be combined with --resume");
     }
-    command.args(&plan.args).arg0(&plan.arg0);
-    unsafe {
-        command.pre_exec(crate::shell_host::sigpipe::restore_in_child);
+    if options.initial_question.is_some() {
+        return Err("--ask may only be specified once");
     }
-    let error = command.exec();
-
-    let program = String::from_utf8_lossy(entry_basename(&plan.arg0)).into_owned();
-    let shell = shell.to_string_lossy();
-    // Match the shell wording for exec failures instead of Rust's
-    // "(os error N)" suffix, keeping stderr bytes shell-shaped.
-    let reason = match error.kind() {
-        std::io::ErrorKind::NotFound => "No such file or directory".to_string(),
-        std::io::ErrorKind::PermissionDenied => "Permission denied".to_string(),
-        _ => error.to_string(),
-    };
-    eprintln!("{program}: {shell}: {reason}");
-    if error.kind() == std::io::ErrorKind::NotFound {
-        127
-    } else {
-        126
-    }
-}
-
-fn bash_login_requested(argv0: &OsStr, args: &[OsString]) -> bool {
-    if login_argv0(argv0) {
-        return true;
-    }
-    let mut args = args.iter();
-    let mut long_options = true;
-    while let Some(arg) = args.next() {
-        let bytes = arg.as_bytes();
-        match bytes {
-            b"-" | b"--" => break,
-            b"--login" | b"-login" => return true,
-            b"--rcfile" | b"-rcfile" | b"--init-file" | b"-init-file" if long_options => {
-                args.next();
-            }
-            // Bash accepts long names with one dash before its short options.
-            b"-debug" | b"-debugger" | b"-dump-po-strings" | b"-dump-strings" | b"-help"
-            | b"-noediting" | b"-noprofile" | b"-norc" | b"-posix" | b"-pretty-print"
-            | b"-protected" | b"-restricted" | b"-verbose" | b"-version" | b"-wordexp"
-                if long_options => {}
-            _ if bytes.starts_with(b"--") => {}
-            _ if matches!(bytes.first(), Some(b'-' | b'+')) => {
-                long_options = false;
-                for option in &bytes[1..] {
-                    match option {
-                        // Bash treats both -l and +l as a login request.
-                        b'l' => return true,
-                        b'o' | b'O' => {
-                            args.next();
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            // Bash finishes option parsing before the command/script operand.
-            _ => break,
-        }
-    }
-    false
-}
-
-/// Replace the installed `cosh` entry with its sibling Gateway binary.
-pub(crate) fn exec_gateway(plan: GatewayPlan) -> i32 {
-    use std::os::unix::process::CommandExt;
-
-    let gateway = match std::env::current_exe().ok().and_then(|executable| {
-        executable
-            .parent()
-            .map(|parent| parent.join("cosh-gateway"))
-    }) {
-        Some(gateway) => gateway,
-        None => {
-            eprintln!("cosh: cosh-gateway: cannot resolve sibling executable");
-            return 126;
-        }
-    };
-    let mut command = std::process::Command::new(&gateway);
-    command.args(&plan.args);
-    unsafe {
-        command.pre_exec(crate::shell_host::sigpipe::restore_in_child);
-    }
-    let error = command.exec();
-    let reason = match error.kind() {
-        std::io::ErrorKind::NotFound => "No such file or directory".to_string(),
-        std::io::ErrorKind::PermissionDenied => "Permission denied".to_string(),
-        _ => error.to_string(),
-    };
-    eprintln!("cosh: {}: {reason}", gateway.display());
-    if error.kind() == std::io::ErrorKind::NotFound {
-        127
-    } else {
-        126
-    }
+    let question = value
+        .and_then(|value| value.to_str())
+        .filter(|value| !value.trim().is_empty())
+        .ok_or("--ask requires a non-empty question")?;
+    options.initial_question = Some(question.to_string());
+    Ok(())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::unix::ffi::OsStringExt;
+#[path = "invocation/help_tests.rs"]
+mod help_tests;
 
-    fn os(args: &[&str]) -> Vec<OsString> {
-        args.iter().map(OsString::from).collect()
-    }
+#[cfg(test)]
+#[path = "invocation/version_tests.rs"]
+mod version_tests;
 
-    fn classify(argv0: &str, args: &[&str], tty: (bool, bool, bool)) -> Invocation {
-        classify_invocation(OsStr::new(argv0), &os(args), tty.0, tty.1, tty.2)
-    }
-
-    const ALL_TTY: (bool, bool, bool) = (true, true, true);
-
-    fn exec_args(invocation: Invocation) -> Vec<OsString> {
-        match invocation {
-            Invocation::ExecShell(plan) => plan.args,
-            Invocation::Tui(entry) => panic!("expected ExecShell, got Tui({entry:?})"),
-        }
-    }
-
-    #[test]
-    fn classify_row_1_bare_terminal_enters_tui() {
-        assert_eq!(
-            classify("cosh", &[], ALL_TTY),
-            Invocation::Tui(TuiEntry {
-                login: false,
-                launch_args: os(&[]),
-            })
-        );
-    }
-
-    #[test]
-    fn classify_row_2_bare_without_all_three_terminals_execs_shell() {
-        for stdin_tty in [true, false] {
-            for stdout_tty in [true, false] {
-                for stderr_tty in [true, false] {
-                    if stdin_tty && stdout_tty && stderr_tty {
-                        continue;
-                    }
-                    let invocation = classify("cosh", &[], (stdin_tty, stdout_tty, stderr_tty));
-                    assert_eq!(
-                        exec_args(invocation),
-                        Vec::<OsString>::new(),
-                        "fd topology ({stdin_tty},{stdout_tty},{stderr_tty})"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn classify_row_3_login_argv0_sets_login_and_preserves_arg0() {
-        assert_eq!(
-            classify("-cosh", &[], ALL_TTY),
-            Invocation::Tui(TuiEntry {
-                login: true,
-                launch_args: os(&[]),
-            })
-        );
-        match classify("-cosh", &["-c", "id"], ALL_TTY) {
-            Invocation::ExecShell(plan) => assert_eq!(plan.arg0, OsString::from("-cosh")),
-            other => panic!("expected ExecShell, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn classify_row_4_login_flags_enter_tui_and_pass_through_on_exec() {
-        for flag in ["-l", "--login"] {
-            assert_eq!(
-                classify("cosh", &[flag], ALL_TTY),
-                Invocation::Tui(TuiEntry {
-                    login: true,
-                    launch_args: os(&[flag]),
-                })
-            );
-            assert_eq!(
-                exec_args(classify("cosh", &[flag], (false, false, false))),
-                os(&[flag])
-            );
-        }
-    }
-
-    #[test]
-    fn classify_rows_5_6_command_string_and_combined_flags_exec_verbatim() {
-        for args in [
-            vec!["-c", "printf ok"],
-            vec!["-lc", "printf ok"],
-            vec!["-cl", "printf ok"],
-            vec!["-ic", "printf ok"],
-            vec!["-i", "-c", "printf ok"],
-        ] {
-            assert_eq!(
-                exec_args(classify("cosh", &args, ALL_TTY)),
-                os(&args),
-                "args {args:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn classify_rows_7_8_bash_options_exec_verbatim() {
-        for args in [
-            vec!["--posix", "-c", "set -o"],
-            vec!["--norc", "-i"],
-            vec!["--noprofile", "--norc", "-i"],
-            vec!["--restricted", "-c", "cd /"],
-            vec!["--dump-strings", "-c", "true"],
-            vec!["--debugger", "-c", "true"],
-            vec!["--noediting", "-i"],
-            vec!["--rcfile", "/tmp/rc", "-i"],
-            vec!["-O", "extglob", "-c", "shopt -q extglob"],
-            vec!["+O", "extglob", "-c", "shopt -q extglob"],
-        ] {
-            assert_eq!(
-                exec_args(classify("cosh", &args, ALL_TTY)),
-                os(&args),
-                "args {args:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn classify_rows_9_to_13_operands_and_edge_options_exec_verbatim() {
-        for args in [
-            vec!["-s", "name", "a", "b"],
-            vec!["/definitely/not/present"],
-            vec!["script.sh", "arg1"],
-            vec!["--definitely-invalid"],
-            vec!["-c"],
-            vec!["--", "operand"],
-        ] {
-            assert_eq!(
-                exec_args(classify("cosh", &args, ALL_TTY)),
-                os(&args),
-                "args {args:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn classify_row_14_force_interactive_flags_exec_even_on_terminals() {
-        for args in [
-            vec!["-i"],
-            vec!["--norc", "-i"],
-            vec!["--noprofile", "--norc", "-i"],
-            vec!["--login", "-i"],
-        ] {
-            let invocation = classify("cosh", &args, ALL_TTY);
-            assert!(
-                matches!(invocation, Invocation::ExecShell(_)),
-                "args {args:?} classified {invocation:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn classify_row_15_shell_override_is_consumed_before_the_trigger_only() {
-        match classify("cosh", &["--shell", "zsh", "-c", "true"], ALL_TTY) {
-            Invocation::ExecShell(plan) => {
-                assert_eq!(plan.shell_override, Some(OsString::from("zsh")));
-                assert_eq!(plan.args, os(&["-c", "true"]));
-            }
-            other => panic!("expected ExecShell, got {other:?}"),
-        }
-        // Past the trigger the remainder is inner-shell argv ($0/$@ under
-        // `-c`), so a later `--shell` is data, not a cosh flag.
-        assert_eq!(
-            exec_args(classify("cosh", &["-c", "true", "--shell", "zsh"], ALL_TTY)),
-            os(&["-c", "true", "--shell", "zsh"])
-        );
-    }
-
-    #[test]
-    fn classify_shell_guard_never_consumes_options_or_empty_values() {
-        // A `--shell` without a usable value is not a cosh flag anymore: it
-        // goes to the inner shell verbatim (invalid option, exit 2) instead
-        // of eating the next token or silently vanishing.
-        for args in [
-            vec!["--shell"],
-            vec!["--shell", "-c", "echo hi"],
-            vec!["--shell", "--isolated"],
-            vec!["--shell="],
-        ] {
-            match classify("cosh", &args, ALL_TTY) {
-                Invocation::ExecShell(plan) => {
-                    assert_eq!(plan.shell_override, None, "args {args:?}");
-                    assert_eq!(plan.args, os(&args), "args {args:?}");
-                }
-                other => panic!("expected ExecShell for {args:?}, got {other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn classify_rows_18_20_version_help_and_future_flags_exec_verbatim() {
-        for args in [vec!["--version"], vec!["--help"], vec!["--future-flag"]] {
-            assert_eq!(
-                exec_args(classify("cosh", &args, ALL_TTY)),
-                os(&args),
-                "args {args:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn classify_row_19_non_utf8_argv_execs_verbatim() {
-        let raw = OsString::from_vec(b"\xff\xfe".to_vec());
-        let args = vec![raw.clone()];
-        match classify_invocation(OsStr::new("cosh"), &args, true, true, true) {
-            Invocation::ExecShell(plan) => assert_eq!(plan.args, vec![raw]),
-            other => panic!("expected ExecShell, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn invariant_i1_tui_requires_all_three_terminals_for_every_allowlist_shape() {
-        for args in [
-            vec![],
-            vec!["-l"],
-            vec!["--login"],
-            vec!["--resume"],
-            vec!["--isolated"],
-            vec!["--shell", "zsh"],
-        ] {
-            for stdin_tty in [true, false] {
-                for stdout_tty in [true, false] {
-                    for stderr_tty in [true, false] {
-                        let invocation =
-                            classify("cosh", &args, (stdin_tty, stdout_tty, stderr_tty));
-                        assert_eq!(
-                            matches!(invocation, Invocation::Tui(_)),
-                            stdin_tty && stdout_tty && stderr_tty,
-                            "args {args:?} fd topology ({stdin_tty},{stdout_tty},{stderr_tty})"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn invariant_i2_i4_arguments_survive_byte_for_byte_in_order() {
-        let args = os(&["-l", "-lc", "", "printf %s", "--", "-c", "später"]);
-        match classify_invocation(OsStr::new("cosh"), &args, true, true, true) {
-            Invocation::ExecShell(plan) => assert_eq!(plan.args, args),
-            other => panic!("expected ExecShell, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn invariant_i3_arg0_is_preserved_verbatim() {
-        for argv0 in ["cosh", "-cosh", "/usr/bin/cosh"] {
-            match classify(argv0, &["-c", "true"], ALL_TTY) {
-                Invocation::ExecShell(plan) => assert_eq!(plan.arg0, OsString::from(argv0)),
-                other => panic!("expected ExecShell, got {other:?}"),
-            }
-        }
-        let raw0 = OsString::from_vec(b"-c\xffosh".to_vec());
-        match classify_invocation(&raw0, &os(&["-c", "true"]), true, true, true) {
-            Invocation::ExecShell(plan) => assert_eq!(plan.arg0, raw0),
-            other => panic!("expected ExecShell, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn login_invocation_shares_one_truth_for_argv0_and_flags() {
-        assert!(is_login_invocation(OsStr::new("-cosh"), &os(&[])));
-        assert!(is_login_invocation(OsStr::new("cosh"), &os(&["-l"])));
-        assert!(is_login_invocation(
-            OsStr::new("cosh"),
-            &os(&["--isolated", "--login"])
-        ));
-        assert!(!is_login_invocation(OsStr::new("cosh"), &os(&["-lc"])));
-        assert!(!is_login_invocation(OsStr::new("/usr/bin/cosh"), &os(&[])));
-    }
-}
+#[cfg(test)]
+#[path = "invocation/classify_tests.rs"]
+mod classify_tests;
 
 #[cfg(test)]
 #[path = "invocation_tests.rs"]

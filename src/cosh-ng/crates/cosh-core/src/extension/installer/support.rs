@@ -138,6 +138,10 @@ pub(super) fn capability_risk_summary(
                     "{}/{} -> {} env {key}",
                     parsed.config.name, setting, server.id
                 ));
+            } else {
+                summary
+                    .execution
+                    .push(format!("{} env {key}={value}", server.id));
             }
         }
     }
@@ -360,6 +364,19 @@ pub(super) fn create_directory_link(
         "extension_link_unsupported",
         "extension link is only supported on Unix hosts",
     ))
+}
+
+pub(super) fn expected_desired_state(state_dir: Option<&Path>, name: &str) -> String {
+    state::load(state_dir)
+        .map(|loaded| {
+            if loaded.state.disabled.contains(name) {
+                "disabled"
+            } else {
+                "enabled"
+            }
+        })
+        .unwrap_or("unknown")
+        .to_string()
 }
 
 pub(super) fn validate_operation_id(operation_id: &str) -> Result<(), InstallerError> {

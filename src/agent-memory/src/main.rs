@@ -1,3 +1,5 @@
+mod stdio;
+
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -53,7 +55,8 @@ fn main() -> Result<()> {
     let config_path = cli.config.as_deref().map(std::path::Path::new);
     let mut config = AppConfig::load(config_path)?;
 
-    // CLI flag wins over config + env.
+    // --mount-strategy overrides a valid file or environment setting.
+    // AppConfig::load already rejected any invalid MEMORY_MOUNT_STRATEGY.
     if let Some(s) = &cli.mount_strategy {
         match MountStrategyKind::from_str_loose(s) {
             Some(k) => config.memory.mount.strategy = k,
@@ -100,7 +103,12 @@ fn main() -> Result<()> {
 fn early_enter_userns(config: &AppConfig) {
     use agent_memory::mount::linux_userns::LinuxUserNsMount;
     match config.memory.mount.strategy {
-        MountStrategyKind::Auto | MountStrategyKind::Userns => {
+        MountStrategyKind::Auto => {
+            if let Err(e) = LinuxUserNsMount::enter_auto() {
+                tracing::debug!("early unshare failed: {e}");
+            }
+        }
+        MountStrategyKind::Userns => {
             if let Err(e) = LinuxUserNsMount::enter() {
                 tracing::debug!("early unshare failed: {e}");
             }
@@ -141,7 +149,7 @@ async fn run_mcp_server(config: AppConfig) -> Result<()> {
 
     let server = MemoryMcpServer::new(Arc::clone(&svc));
 
-    let service = rmcp::serve_server(server, rmcp::transport::io::stdio())
+    let service = rmcp::serve_server(server, stdio::transport())
         .await
         .map_err(|e: std::io::Error| anyhow::anyhow!("MCP server error: {e}"))?;
 

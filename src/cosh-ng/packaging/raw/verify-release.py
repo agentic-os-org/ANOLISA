@@ -9,15 +9,39 @@ import tomllib
 from pathlib import Path
 
 
-SEMVER = re.compile(
-    r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
-    r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
-    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
-)
+CORE_VERSION_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+IDENTIFIER_RE = re.compile(r"[0-9A-Za-z-]+")
+
+
+def valid_semver_identifiers(value: str, *, prerelease: bool) -> bool:
+    for identifier in value.split("."):
+        if IDENTIFIER_RE.fullmatch(identifier) is None:
+            return False
+        if (
+            prerelease
+            and identifier.isdigit()
+            and len(identifier) > 1
+            and identifier[0] == "0"
+        ):
+            return False
+    return True
+
+
+def is_semver(version: object) -> bool:
+    if not isinstance(version, str):
+        return False
+    core, separator, build = version.partition("+")
+    if separator and not valid_semver_identifiers(build, prerelease=False):
+        return False
+    core, separator, prerelease = core.partition("-")
+    if separator and not valid_semver_identifiers(prerelease, prerelease=True):
+        return False
+    return CORE_VERSION_RE.fullmatch(core) is not None
+
+
 REQUIRED_SOURCES = {
     "bin/cosh-cli",
     "bin/cosh",
-    "bin/cosh-switch",
     "libexec/anolisa/cosh-ng/cosh-core",
     "libexec/anolisa/cosh-ng/cosh-shell",
     "libexec/anolisa/cosh-ng/resources.conf",
@@ -32,8 +56,50 @@ def read_toml(path: Path) -> dict[str, object]:
     try:
         with path.open("rb") as stream:
             return tomllib.load(stream)
-    except (OSError, tomllib.TOMLDecodeError) as error:
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
         raise SystemExit(f"ERROR: cannot read {path}: {error}") from error
+
+
+def workspace_member_names(root: Path, workspace: object) -> list[str]:
+    """Return package names declared by the workspace member manifests."""
+    members = workspace.get("members") if isinstance(workspace, dict) else None
+    if not isinstance(members, list) or not members:
+        raise SystemExit(f"ERROR: {root / 'Cargo.toml'} has no workspace members")
+    names: list[str] = []
+    for member in members:
+        if not isinstance(member, str) or not member:
+            raise SystemExit(f"ERROR: {root / 'Cargo.toml'} has an invalid workspace member")
+        manifest_path = root / member / "Cargo.toml"
+        manifest = read_toml(manifest_path)
+        package = manifest.get("package")
+        name = package.get("name") if isinstance(package, dict) else None
+        if not isinstance(name, str) or not name:
+            raise SystemExit(f"ERROR: {manifest_path} has no package name")
+        names.append(name)
+    return names
+
+
+def verify_lockfile(root: Path, member_names: list[str], version: str) -> None:
+    """Require one matching Cargo.lock entry per workspace member."""
+    lock_path = root / "Cargo.lock"
+    lock = read_toml(lock_path)
+    packages = lock.get("package")
+    if not isinstance(packages, list) or not all(
+        isinstance(entry, dict) for entry in packages
+    ):
+        raise SystemExit(f"ERROR: {lock_path} has no valid package entries")
+    for name in member_names:
+        entries = [entry for entry in packages if entry.get("name") == name]
+        if not entries:
+            raise SystemExit(f"ERROR: {lock_path} is missing workspace package {name}")
+        if len(entries) > 1:
+            raise SystemExit(f"ERROR: {lock_path} has duplicate workspace package {name}")
+        locked_version = entries[0].get("version")
+        if locked_version != version:
+            raise SystemExit(
+                f"ERROR: {lock_path} {name} version {locked_version!r} does not match "
+                f"Cargo.toml workspace version {version!r}"
+            )
 
 
 def release_key(version: str) -> tuple[int, int, int, bool]:
@@ -50,8 +116,9 @@ def verify_release(root: Path, contract_path: Path, os_name: str, arch: str) -> 
     workspace = cargo.get("workspace")
     package = workspace.get("package") if isinstance(workspace, dict) else None
     source_version = package.get("version") if isinstance(package, dict) else None
-    if not isinstance(source_version, str) or SEMVER.fullmatch(source_version) is None:
+    if not is_semver(source_version):
         raise SystemExit(f"ERROR: {root / 'Cargo.toml'} has no valid workspace version")
+    verify_lockfile(root, workspace_member_names(root, workspace), source_version)
 
     contract = read_toml(contract_path)
     component = contract.get("component")
@@ -72,7 +139,7 @@ def verify_release(root: Path, contract_path: Path, os_name: str, arch: str) -> 
         if isinstance(contract_spec, dict)
         else None
     )
-    if not isinstance(minimum_version, str) or SEMVER.fullmatch(minimum_version) is None:
+    if not is_semver(minimum_version):
         raise SystemExit(
             f"ERROR: {contract_path} has no valid component.contract.min_anolisa_version"
         )

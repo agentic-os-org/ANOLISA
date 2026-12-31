@@ -8,6 +8,7 @@ import gzip
 import json
 import logging
 import math
+import os
 import re
 import sqlite3
 import time
@@ -17,6 +18,148 @@ from pathlib import Path
 from typing import Any
 
 Captured = dict[str, list[tuple[str, int | None]]]
+
+
+CAPACITY_REJECTED_PATTERN = re.compile(
+    r"^agentsight_http_conn_removed_total\{([^}]*)\}\s+(\S+)(?:\s+\S+)?$"
+)
+
+
+def _capacity_rejected_series(path: Path | None) -> dict[tuple[tuple[str, str], ...], int] | None:
+    """Parse capacity rejection counters keyed by their full label set."""
+    if path is None or not path.is_file():
+        return None
+    series: dict[tuple[tuple[str, str], ...], int] = {}
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        match = CAPACITY_REJECTED_PATTERN.match(line.strip())
+        if not match:
+            continue
+        labels = dict(re.findall(r'(\w+)="((?:\\.|[^"\\])*)"', match.group(1)))
+        if labels.get("reason") != "capacity_rejected":
+            continue
+        try:
+            value = float(match.group(2))
+        except ValueError:
+            return None
+        if not value.is_integer() or value < 0:
+            return None
+        key = tuple(sorted(labels.items()))
+        series[key] = series.get(key, 0) + int(value)
+    return series
+
+
+def load_capacity_rejected_events(
+    path: Path | None, baseline: Path | None = None
+) -> int | None:
+    """Return capacity rejections observed since the pre-load baseline snapshot.
+
+    Prometheus counters are cumulative for the AgentSight process. Without a
+    baseline they include startup and pre-load traffic, so they cannot be
+    attributed to the measured run.
+    """
+    current = _capacity_rejected_series(path)
+    if current is None:
+        return None
+    if baseline is None:
+        if current:
+            logging.warning(
+                "No capacity-rejection baseline snapshot; capacity_rejected_events is unavailable"
+            )
+        return None
+    previous = _capacity_rejected_series(baseline)
+    if previous is None:
+        if current:
+            logging.warning("Cannot read capacity-rejection baseline: %s", baseline)
+        return None
+    for key in sorted(previous):
+        if previous[key] > 0 and key not in current:
+            logging.warning(
+                "Capacity rejection series missing from final snapshot for %s; run attribution is unavailable",
+                dict(key),
+            )
+            return None
+    if not current:
+        return None
+    total = 0
+    for key, value in current.items():
+        delta = value - previous.get(key, 0)
+        if delta < 0:
+            logging.warning(
+                "Capacity rejection counter reset for %s; run attribution is unavailable",
+                dict(key),
+            )
+            return None
+        total += delta
+    return total
+
+
+def resolve_metrics_path(load_results: Path, metrics_file: Path | None) -> Path | None:
+    """Resolve metrics using CLI, environment, then the run artifact directory."""
+    if metrics_file is not None:
+        return metrics_file
+    configured = os.environ.get("AGENTSIGHT_METRICS_FILE")
+    if configured:
+        return Path(configured)
+    candidate = load_results.parent / "internal-metrics.prom"
+    return candidate if candidate.is_file() else None
+
+
+def resolve_metrics_baseline(
+    load_results: Path, baseline_file: Path | None
+) -> Path | None:
+    """Resolve the pre-load counter snapshot from the CLI or run artifacts."""
+    if baseline_file is not None:
+        return baseline_file
+    candidate = load_results.parent / "internal-metrics-baseline.prom"
+    return candidate if candidate.is_file() else None
+
+
+def incomplete_reason(value: Any) -> str | None:
+    """Return the abandonment reason from a semantic event's top-level metadata.
+
+    Nested request/response content may contain user-provided keys such as
+    ``metadata.abandon_reason``; only the event envelope's metadata is authoritative.
+    """
+    if not isinstance(value, dict):
+        return None
+    metadata = value.get("metadata")
+    if not isinstance(metadata, dict):
+        return None
+    reason = metadata.get("abandon_reason")
+    if reason:
+        return str(reason)
+    if metadata.get("incomplete") in (True, "true", "True", 1):
+        return "incomplete"
+    return None
+
+
+def capture_status_from_event(status: str, event: Any) -> str:
+    """Tag explicit abandonment from a semantic event's top-level metadata."""
+    if status in {"incomplete", "interrupted"}:
+        return f"incomplete:{status}"
+    if event is None:
+        return status
+    reason = incomplete_reason(event)
+    if reason is None:
+        return status
+    if reason == "capacity_rejected":
+        return "rejected:capacity_rejected"
+    return f"incomplete:{reason}"
+
+
+def capture_status(status: str, event_json: str | None) -> str:
+    """Tag explicit abandonment without changing ordinary statuses."""
+    if not event_json:
+        return capture_status_from_event(status, None)
+    try:
+        event = json.loads(event_json)
+    except (json.JSONDecodeError, TypeError):
+        return capture_status_from_event(status, None)
+    return capture_status_from_event(status, event)
 
 
 def load_ffi_captured(
@@ -38,6 +181,7 @@ def load_ffi_captured(
                 identifiers = {request_id}
                 tokens = int(total) if usage == "1" else None
                 complete = 200 <= int(status) < 400
+                receipt_status = "complete" if complete else "error"
             elif kind == "J":
                 call = json.loads(payload)
                 identifiers = set(re.findall(r"\[agentsight-benchmark:([A-Za-z0-9_-]+)\]", payload))
@@ -45,7 +189,9 @@ def load_ffi_captured(
                 tokens = usage.get("total_tokens")
                 if type(tokens) is not int or tokens < 0:
                     tokens = None
-                metadata = call.get("metadata", {})
+                metadata = call.get("metadata")
+                if not isinstance(metadata, dict):
+                    metadata = {}
                 request_id = metadata.get("request_id")
                 if isinstance(request_id, str) and request_id:
                     identifiers.add(request_id)
@@ -55,13 +201,19 @@ def load_ffi_captured(
                     and metadata.get("incomplete") not in (True, "true")
                     and 200 <= status < 400
                 )
+                receipt_status = "complete" if complete else "error"
+                # An explicit abandonment reason is terminal, so it can be
+                # attributed to a request immediately. A bare incomplete flag
+                # may still be superseded by a later complete receipt.
+                if metadata.get("abandon_reason"):
+                    receipt_status = capture_status_from_event(receipt_status, call)
             else:
                 raise ValueError(f"unknown FFI callback receipt type: {kind}")
             for request_id in identifiers:
                 if (not prefix or request_id.startswith(prefix)) and (
                     expected is None or request_id in expected
                 ):
-                    merge_capture(captured, request_id, "complete" if complete else "error", tokens)
+                    merge_capture(captured, request_id, receipt_status, tokens)
     return captured, offset
 
 
@@ -209,20 +361,22 @@ def load_captured(
                     identifiers = {
                         str(record[name]) for name in ("call_id", "trace_id") if record.get(name)
                     }
+                    event: Any = None
                     if record.get("event_json"):
                         try:
-                            identifiers.update(find_request_ids(json.loads(record["event_json"])))
+                            event = json.loads(record["event_json"])
+                            identifiers.update(find_request_ids(event))
                         except (json.JSONDecodeError, TypeError):
                             pass
+                    status = capture_status_from_event(
+                        str(record.get("status") or "complete"), event
+                    )
                     for request_id in identifiers:
                         if (not prefix or request_id.startswith(prefix)) and (
                             expected is None or request_id in expected
                         ):
                             captured.setdefault(request_id, []).append(
-                                (
-                                    str(record.get("status") or "complete"),
-                                    record.get("total_tokens"),
-                                )
+                                (status, record.get("total_tokens"))
                             )
     return captured
 
@@ -243,12 +397,16 @@ def load_captured_incremental(
     token_after_rowid: int,
     pending_genai_ids: set[int],
     expected_total_tokens: int | None = None,
+    *,
+    pending_captures: dict[int, Captured] | None = None,
 ) -> tuple[Captured, int, int, set[int]]:
-    """Read newly inserted records and refresh GenAI rows still pending."""
+    """Read new records and replace observations for GenAI rows still changing."""
     captured: Captured = {}
     next_genai_id = genai_after_id
     next_token_rowid = token_after_rowid
     next_pending_ids = set(pending_genai_ids)
+    retired_genai_ids: set[int] = set()
+    refreshed_captures: dict[int, Captured] = {}
     uri = db_path.resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=0.5)) as connection:
         tables = {
@@ -321,6 +479,7 @@ def load_captured_incremental(
                             missing.discard(row[0])
                             yield row
                         # Retention-deleted rows cannot receive a later completion.
+                        retired_genai_ids.update(missing)
                         next_pending_ids.difference_update(missing)
 
                 for row in rows():
@@ -329,36 +488,47 @@ def load_captured_incremental(
                     identifiers = {
                         str(record[name]) for name in ("call_id", "trace_id") if record.get(name)
                     }
+                    event: Any = None
                     if record.get("event_json"):
                         try:
-                            identifiers.update(find_request_ids(json.loads(record["event_json"])))
+                            event = json.loads(record["event_json"])
+                            identifiers.update(find_request_ids(event))
                         except (json.JSONDecodeError, TypeError):
                             pass
-                    status = str(record.get("status") or "complete")
-                    for request_id in identifiers:
-                        if not prefix or request_id.startswith(prefix):
-                            merge_capture(
-                                captured,
-                                request_id,
-                                status,
-                                record.get("total_tokens"),
-                            )
+                    db_status = str(record.get("status") or "complete")
+                    status = capture_status_from_event(db_status, event)
+                    total = record.get("total_tokens")
+                    matching = {
+                        identifier
+                        for identifier in identifiers
+                        if not prefix or identifier.startswith(prefix)
+                    }
+                    evidence = captured
                     if row_id is not None:
                         # GenAI rows may receive their final token totals after
                         # becoming complete; keep refreshing requested evidence.
-                        if status == "pending" or (
-                            status == "complete"
+                        if db_status == "pending" or (
+                            db_status == "complete"
                             and expected_total_tokens is not None
-                            and record.get("total_tokens") != expected_total_tokens
-                            and any(
-                                not prefix or identifier.startswith(prefix)
-                                for identifier in identifiers
-                            )
+                            and total != expected_total_tokens
+                            and matching
                         ):
                             next_pending_ids.add(row_id)
+                            if pending_captures is not None:
+                                # This row can still be corrected in place, so
+                                # keep its latest observation separate.
+                                evidence = refreshed_captures.setdefault(row_id, {})
                         else:
                             next_pending_ids.discard(row_id)
                         next_genai_id = max(next_genai_id, row_id)
+                    for request_id in matching:
+                        merge_capture(evidence, request_id, status, total)
+    if pending_captures is not None:
+        for row_id in pending_genai_ids - next_pending_ids:
+            previous = pending_captures.pop(row_id, None)
+            if row_id in retired_genai_ids and previous is not None:
+                merge_captured(captured, previous)
+        pending_captures.update(refreshed_captures)
     return (
         captured,
         next_genai_id,
@@ -412,37 +582,42 @@ def make_report(
         for request_id in matched
         if any(status == "complete" for status, _ in captured[request_id])
     }
-    token_correct = set()
-    captured_token_totals: list[int] = []
-    if expected_total_tokens is not None:
-        token_correct = {
-            request_id
-            for request_id in matched
-            if any(
-                status == "complete" and total == expected_total_tokens
-                for status, total in captured[request_id]
-            )
-        }
-    for request_id in complete:
-        total = next(
-            (
-                total
-                for status, total in captured[request_id]
-                if status == "complete" and total == expected_total_tokens
-            ),
-            None,
+    rejected = {
+        request_id
+        for request_id in matched
+        if request_id not in complete
+        and any(
+            status == "rejected:capacity_rejected" or status == "capacity_rejected"
+            for status, _ in captured[request_id]
         )
-        if total is None:
-            total = next(
-                (
-                    total
-                    for status, total in captured[request_id]
-                    if status == "complete" and total is not None
-                ),
-                None,
-            )
-        if total is not None:
+    }
+    conflicts = {
+        request_id
+        for request_id in complete
+        if any(
+            status.startswith(("rejected:", "incomplete:"))
+            or status in {"capacity_rejected", "interrupted"}
+            for status, _ in captured[request_id]
+        )
+    }
+    admitted_sent = len(expected) - len(rejected)
+    token_correct: set[str] = set()
+    captured_token_totals: list[int] = []
+    for request_id in complete:
+        totals = {
+            total
+            for status, total in captured[request_id]
+            if status == "complete" and total is not None
+        }
+        # Count identical observations once. Disagreeing totals provide no
+        # usable token measurement for this request.
+        if len(totals) > 1:
+            conflicts.add(request_id)
+        elif totals:
+            (total,) = totals
             captured_token_totals.append(total)
+            if total == expected_total_tokens:
+                token_correct.add(request_id)
     report = {
         "sent": len(expected),
         "http_success": len(successful),
@@ -454,6 +629,15 @@ def make_report(
             expected_total_tokens * len(successful) if expected_total_tokens is not None else None
         ),
         "captured_total_tokens": (sum(captured_token_totals) if captured_token_totals else None),
+        "rejected": len(rejected),
+        "rejected_request_count": len(rejected),
+        "capacity_rejected_events": None,
+        "conflicts": len(conflicts),
+        "admitted_sent": admitted_sent,
+        "admitted_completeness": (
+            len(complete) / admitted_sent if admitted_sent > 0 else None
+        ),
+        "unexplained_loss": len(expected) - len(complete) - len(rejected),
         "missing_ids": sorted(expected - captured.keys()),
         "extra_ids": sorted(captured.keys() - expected),
     }
@@ -466,9 +650,38 @@ def make_report(
     return report
 
 
+def apply_capacity_rejected_metrics(report: dict[str, Any], count: int | None) -> None:
+    """Apply aggregate capacity rejections while preserving the request-level count."""
+    report["capacity_rejected_events"] = count
+    if report.get("rejected_request_count") is None:
+        report["rejected_request_count"] = report.get("rejected", 0)
+    sent = report["sent"]
+    complete = report["complete"]
+    missing = max(0, sent - complete)
+    rejected_count = report["rejected_request_count"]
+    if count is not None and count > missing:
+        logging.warning(
+            "capacity_rejected_events=%d exceeds missing requests=%d; "
+            "the excess may be retries or pre-load traffic and is not attributed to request loss",
+            count,
+            missing,
+        )
+    # Rejections cannot outnumber requests that never completed; clamping here
+    # keeps admitted_sent >= complete instead of hiding an impossible ratio
+    # behind min(1.0, ...).
+    rejected = min(missing, max(rejected_count, count or 0))
+    admitted_sent = sent - rejected
+    report["rejected"] = rejected
+    report["admitted_sent"] = admitted_sent
+    report["admitted_completeness"] = complete / admitted_sent if admitted_sent else None
+    report["unexplained_loss"] = missing - rejected
+
+
 def _validation_passed(report: dict[str, Any], minimum: float) -> bool:
-    return report["completeness_ratio"] >= minimum and (
-        report["token_accuracy"] is None or report["token_accuracy"] >= minimum
+    return (
+        report["completeness_ratio"] >= minimum
+        and (report["token_accuracy"] is None or report["token_accuracy"] >= minimum)
+        and report.get("conflicts", 0) == 0
     )
 
 
@@ -528,9 +741,13 @@ def wait_for_streaming_report(
     genai_after_id = 0
     token_after_rowid = 0
     pending_genai_ids: set[int] = set()
+    pending_captures: dict[int, Captured] = {}
     completion_deadline: float | None = None
     ffi_offset = 0
     while True:
+        # A producer can append a conflicting row or receipt and then publish
+        # the marker during this read. Only decide from a poll begun after it.
+        load_complete = completion_marker.exists()
         try:
             if ffi_events is not None:
                 incremental, ffi_offset = load_ffi_captured(ffi_events, prefix, offset=ffi_offset)
@@ -539,12 +756,14 @@ def wait_for_streaming_report(
                     load_captured_incremental(
                         db_path,
                         prefix,
-                        # Run IDs are authoritative across capture clock domains.
-                        None,
+                        # Run IDs are authoritative across capture clock domains;
+                        # fall back to since_ns when no prefix isolates historical rows.
+                        None if prefix else since_ns,
                         genai_after_id,
                         token_after_rowid,
                         pending_genai_ids,
                         expected_total_tokens=expected_total_tokens,
+                        pending_captures=pending_captures,
                     )
                 )
         except sqlite3.OperationalError as error:
@@ -556,13 +775,22 @@ def wait_for_streaming_report(
             logging.warning("Capture database busy; retrying within validation deadline: %s", error)
             incremental = {}
         merge_captured(captured, incremental)
-        if completion_marker.exists():
+        if load_complete:
             expected, successful = (
                 load_request_log(request_log, prefix)
                 if request_log is not None
                 else load_expected(load_results)
             )
-            report = make_report(expected, successful, captured, expected_total_tokens)
+            current = captured
+            if pending_captures:
+                pending: Captured = {}
+                for observations in pending_captures.values():
+                    merge_captured(pending, observations)
+                current = captured | {
+                    request_id: captured.get(request_id, []) + observations
+                    for request_id, observations in pending.items()
+                }
+            report = make_report(expected, successful, current, expected_total_tokens)
             report["validation_mode"] = "streaming_incremental"
             report["retention_safe"] = True
             report["capture_source"] = "ffi_callbacks" if ffi_events is not None else "sqlite"
@@ -573,6 +801,9 @@ def wait_for_streaming_report(
                 completion_deadline = now + wait_seconds
             if now >= completion_deadline:
                 return report
+        elif completion_marker.exists():
+            # Read the last batch immediately, even with a long poll interval.
+            continue
         time.sleep(
             min(poll_interval, completion_deadline - now)
             if completion_deadline is not None
@@ -597,9 +828,15 @@ def main() -> int:
     parser.add_argument(
         "--since-ns",
         type=int,
-        help="ignore database records with an earlier Unix timestamp",
+        help="ignore older timestamped database records unless streaming with a prefix",
     )
     parser.add_argument("--expected-total-tokens", type=int)
+    parser.add_argument("--metrics-file", type=Path)
+    parser.add_argument(
+        "--metrics-baseline",
+        type=Path,
+        help="pre-load Prometheus snapshot used to scope cumulative counters to this run",
+    )
     parser.add_argument("--min-completeness", type=float, default=0.999)
     parser.add_argument(
         "--wait-seconds",
@@ -625,6 +862,8 @@ def main() -> int:
         raise SystemExit("poll-interval must be finite and positive")
     if args.since_ns is not None and args.since_ns < 0:
         raise SystemExit("since-ns must be non-negative")
+    if args.since_ns is not None and args.since_ns >= 2**63:
+        raise SystemExit("since-ns must fit in a signed 64-bit SQLite integer")
     if args.completion_marker:
         report = wait_for_streaming_report(
             args.db,
@@ -658,6 +897,11 @@ def main() -> int:
             args.ffi_events,
         )
     report["capture_source"] = "ffi_callbacks" if args.ffi_events is not None else "sqlite"
+    metrics_path = resolve_metrics_path(args.load_results, args.metrics_file)
+    baseline_path = resolve_metrics_baseline(args.load_results, args.metrics_baseline)
+    apply_capacity_rejected_metrics(
+        report, load_capacity_rejected_events(metrics_path, baseline_path)
+    )
     text = json.dumps(report, indent=2, sort_keys=True)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -668,6 +912,9 @@ def main() -> int:
                 "sent": report["sent"],
                 "matched": report["matched"],
                 "complete": report["complete"],
+                "rejected": report["rejected"],
+                "capacity_rejected_events": report["capacity_rejected_events"],
+                "unexplained_loss": report["unexplained_loss"],
                 "completeness_ratio": report["completeness_ratio"],
                 "token_accuracy": report["token_accuracy"],
                 "missing_count": len(report["missing_ids"]),

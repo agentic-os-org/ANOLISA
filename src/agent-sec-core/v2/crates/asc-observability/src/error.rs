@@ -32,7 +32,7 @@ pub enum ObservabilityError {
     NaiveTimestamp,
 
     /// `observedAt` was not a parseable timestamp at all.
-    #[error("observedAt is not a valid timestamp: {value}")]
+    #[error("observedAt must be a timezone-aware date-time string, got {value}")]
     InvalidTimestamp {
         /// The rejected raw value.
         value: String,

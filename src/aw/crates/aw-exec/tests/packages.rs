@@ -47,6 +47,13 @@ impl Fixture {
         prefix
     }
 
+    fn aliased_prefix(&self) -> (PathBuf, PathBuf) {
+        let prefix = self.prefix("installation");
+        let alias = self.0.join("alias");
+        symlink(prefix.join("bin"), &alias).unwrap();
+        (prefix, alias)
+    }
+
     fn lock(prefix: &Path) -> File {
         File::open(prefix.join(".local-install.lock")).unwrap()
     }
@@ -91,9 +98,7 @@ fn exclusive_mutation_rejects_new_runtime_and_drops_partial_shared_leases() {
 #[test]
 fn path_resolution_and_symbolic_aliases_hold_the_actual_managed_executable() {
     let fixture = Fixture::new();
-    let prefix = fixture.prefix("installation");
-    let alias = fixture.0.join("alias");
-    symlink(prefix.join("bin"), &alias).unwrap();
+    let (prefix, alias) = fixture.aliased_prefix();
     let mut command = CommandSpec {
         program: "runtime".into(),
         args: Vec::new(),
@@ -105,6 +110,59 @@ fn path_resolution_and_symbolic_aliases_hold_the_actual_managed_executable() {
     assert!(Fixture::lock(&prefix).try_lock().is_err());
     drop(lease);
     Fixture::lock(&prefix).try_lock().unwrap();
+}
+
+fn agent_command(cwd: &Path) -> CommandSpec {
+    CommandSpec {
+        program: "agent".into(),
+        args: Vec::new(),
+        cwd: cwd.to_owned(),
+        environment: BTreeMap::from([("PATH".into(), "first:second".into())]),
+    }
+}
+
+fn write_agent(directory: &Path, mode: u32) {
+    let path = directory.join("agent");
+    fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[test]
+fn path_lookup_requires_execute_access_for_the_effective_user() {
+    // SAFETY: geteuid reads the effective UID without touching caller memory.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let fixture = Fixture::new();
+    let first = fixture.0.join("first");
+    let second = fixture.0.join("second");
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&second).unwrap();
+    write_agent(&first, 0o601);
+    let mut command = agent_command(&fixture.0);
+    assert!(matches!(
+        PackageLeases::acquire([&mut command]),
+        Err(LeaseError::Executable(path)) if path == Path::new("agent")
+    ));
+
+    write_agent(&second, 0o700);
+    PackageLeases::acquire([&mut command]).unwrap();
+    assert_eq!(command.program, second.join("agent"));
+}
+
+#[test]
+fn path_lookup_skips_searchable_directories() {
+    let fixture = Fixture::new();
+    let directory = fixture.0.join("first/agent");
+    fs::create_dir_all(&directory).unwrap();
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o755)).unwrap();
+    let second = fixture.0.join("second");
+    fs::create_dir(&second).unwrap();
+    write_agent(&second, 0o700);
+
+    let mut command = agent_command(&fixture.0);
+    PackageLeases::acquire([&mut command]).unwrap();
+    assert_eq!(command.program, second.join("agent"));
 }
 
 #[test]
@@ -135,26 +193,21 @@ fn absolute_argument_paths_protect_backends_even_when_the_executable_is_unmanage
 fn missing_symbolic_hardlinked_and_writable_locks_are_never_treated_as_unmanaged() {
     let fixture = Fixture::new();
     let prefix = fixture.prefix("installation");
+    let acquire = || PackageLeases::for_paths([prefix.join("bin/runtime")]);
     let lock = prefix.join(".local-install.lock");
     fs::remove_file(&lock).unwrap();
-    assert!(PackageLeases::for_paths([prefix.join("bin/runtime")]).is_err());
+    assert!(acquire().is_err());
     let outside = fixture.0.join("outside");
     fs::write(&outside, []).unwrap();
     symlink(&outside, &lock).unwrap();
-    assert!(PackageLeases::for_paths([prefix.join("bin/runtime")]).is_err());
+    assert!(acquire().is_err());
     fs::remove_file(&lock).unwrap();
     fs::hard_link(&outside, &lock).unwrap();
-    assert!(matches!(
-        PackageLeases::for_paths([prefix.join("bin/runtime")]),
-        Err(LeaseError::Unsafe(_))
-    ));
+    assert!(matches!(acquire(), Err(LeaseError::Unsafe(_))));
     fs::remove_file(&lock).unwrap();
     fs::write(&lock, []).unwrap();
     fs::set_permissions(&lock, fs::Permissions::from_mode(0o666)).unwrap();
-    assert!(matches!(
-        PackageLeases::for_paths([prefix.join("bin/runtime")]),
-        Err(LeaseError::Unsafe(_))
-    ));
+    assert!(matches!(acquire(), Err(LeaseError::Unsafe(_))));
 }
 
 #[test]
@@ -180,9 +233,7 @@ fn shared_lease_lookup_does_not_create_records_or_locks() {
 #[test]
 fn absent_arguments_retain_managed_symbolic_ancestor_protection() {
     let fixture = Fixture::new();
-    let prefix = fixture.prefix("installation");
-    let alias = fixture.0.join("alias");
-    symlink(prefix.join("bin"), &alias).unwrap();
+    let (prefix, alias) = fixture.aliased_prefix();
     let lease = PackageLeases::for_paths([alias.join("missing/child")]).unwrap();
     assert!(Fixture::lock(&prefix).try_lock().is_err());
     drop(lease);
@@ -195,9 +246,7 @@ fn absent_arguments_retain_managed_symbolic_ancestor_protection() {
 #[test]
 fn symbolic_parent_components_follow_filesystem_resolution() {
     let fixture = Fixture::new();
-    let prefix = fixture.prefix("installation");
-    let alias = fixture.0.join("alias");
-    symlink(prefix.join("bin"), &alias).unwrap();
+    let (prefix, alias) = fixture.aliased_prefix();
     let lease = PackageLeases::for_paths([alias.join("../bin/runtime")]).unwrap();
     assert!(Fixture::lock(&prefix).try_lock().is_err());
     drop(lease);

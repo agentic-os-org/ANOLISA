@@ -8,6 +8,49 @@
 
 set -euo pipefail
 
+# Escape a value for interpolation into a JSON string.
+#
+# The jq branch at the bottom gets this from `jq --arg`; the no-jq fallback has
+# to do it itself. A filesystem path may legally contain double quotes,
+# backslashes and control characters, and interpolating one of those verbatim
+# yields JSON that either fails to parse or silently decodes to a *different*
+# path (a binary under a directory named `a\tb` came back as `a<TAB>b`).
+# Builtins only, so the fallback still introduces no runtime dependency, and
+# it produces the same escapes jq does: the five short forms JSON defines,
+# \u00XX for the remaining C0 controls and for DEL, everything else passed
+# through — which keeps multi-byte UTF-8 intact, because no UTF-8 continuation
+# byte is below 0x80.
+json_escape() {
+    local s=$1
+    local i ch hex oct
+
+    # Backslash first: every substitution below introduces backslashes of its
+    # own, and those must not be escaped a second time.
+    s=${s//\\/\\\\}
+    s=${s//\"/\\\"}
+    s=${s//$'\b'/\\b}
+    s=${s//$'\f'/\\f}
+    s=${s//$'\n'/\\n}
+    s=${s//$'\r'/\\r}
+    s=${s//$'\t'/\\t}
+    # The remaining C0 controls have no short form. Start at 1: a bash string
+    # cannot hold NUL, and an empty search pattern matches at every position.
+    # Build the byte to look for with `printf -v` rather than a command
+    # substitution: 26 iterations of this loop would otherwise fork 26
+    # subshells per escaped value, which dominated the cost of an ordinary
+    # detection for no benefit.
+    for (( i = 1; i < 32; i++ )); do
+        case $i in 8 | 9 | 10 | 12 | 13) continue ;; esac
+        printf -v oct '\\%03o' "$i"
+        printf -v ch '%b' "$oct"
+        printf -v hex '\\u%04x' "$i"
+        s=${s//"$ch"/$hex}
+    done
+    s=${s//$'\177'/\\u007f}
+
+    printf '%s' "$s"
+}
+
 TOKENLESS_BIN=""
 
 # Search PATH first
@@ -17,12 +60,25 @@ fi
 
 # Fallback paths
 if [[ -z "$TOKENLESS_BIN" ]]; then
+    USER_HOME="${HOME:-}"
+    case "$USER_HOME" in
+        /*) ;;
+        *) USER_HOME="" ;;
+    esac
+    USER_BIN=""
+    USER_SHARE_BIN=""
+    USER_LIB_BIN=""
+    if [[ -n "$USER_HOME" ]]; then
+        USER_BIN="$USER_HOME/.local/bin/tokenless"
+        USER_SHARE_BIN="$USER_HOME/.local/share/anolisa/tokenless/tokenless"
+        USER_LIB_BIN="$USER_HOME/.local/lib/anolisa/tokenless/tokenless"
+    fi
     for fp in \
-        "$HOME/.local/bin/tokenless" \
+        "$USER_BIN" \
         "/usr/local/bin/tokenless" \
         "/usr/bin/tokenless" \
-        "$HOME/.local/share/anolisa/tokenless/tokenless" \
-        "$HOME/.local/lib/anolisa/tokenless/tokenless"; do
+        "$USER_SHARE_BIN" \
+        "$USER_LIB_BIN"; do
         if [[ -f "$fp" && -x "$fp" ]]; then
             TOKENLESS_BIN="$fp"
             break
@@ -46,16 +102,20 @@ fi
 VERSION_CLEAN="$(echo "$VERSION" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || echo "unknown")"
 
 # Use jq --arg to safely embed variables into JSON — avoids broken output
-# when paths contain characters that need JSON escaping.
+# when paths contain characters that need JSON escaping. The fallback below
+# promises the same JSON, so it escapes through json_escape instead of
+# interpolating the raw values.
 if command -v jq &>/dev/null; then
   jq -n --arg ver "$VERSION_CLEAN" --arg p "$TOKENLESS_BIN" \
     '{installed: true, version: $ver, path: $p}'
 else
+  VERSION_JSON="$(json_escape "$VERSION_CLEAN")"
+  PATH_JSON="$(json_escape "$TOKENLESS_BIN")"
   cat <<EOF
 {
   "installed": true,
-  "version": "$VERSION_CLEAN",
-  "path": "$TOKENLESS_BIN"
+  "version": "$VERSION_JSON",
+  "path": "$PATH_JSON"
 }
 EOF
 fi

@@ -1,7 +1,10 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::{fs::PermissionsExt, process::CommandExt};
+use std::os::unix::{
+    fs::{OpenOptionsExt, PermissionsExt},
+    process::CommandExt,
+};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -10,6 +13,7 @@ use nix::libc;
 use wait_timeout::ChildExt;
 
 use super::raw_cli::{raw_cli_shared_run_guard, RawCliRunGuard};
+use super::terminal_recording::TerminalRecording;
 
 const ROWS: u16 = 24;
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -26,6 +30,7 @@ pub(crate) struct TerminalSession {
     action_start: usize,
     last_output: Instant,
     root: tempfile::TempDir,
+    recording: Option<TerminalRecording>,
     _gate: RawCliRunGuard,
 }
 
@@ -73,10 +78,42 @@ impl TerminalSession {
         files: &[(&str, &str)],
         extra_envs: &[(&str, &str)],
     ) -> Self {
+        Self::spawn_with_recording(shell, integration, cols, files, extra_envs, None)
+    }
+
+    pub(crate) fn spawn_for_shell_with_recording(
+        shell: &str,
+        integration: &str,
+        cols: u16,
+        files: &[(&str, &str)],
+        extra_envs: &[(&str, &str)],
+        recording_name: &str,
+    ) -> Self {
+        Self::spawn_with_recording(
+            shell,
+            integration,
+            cols,
+            files,
+            extra_envs,
+            Some(recording_name),
+        )
+    }
+
+    fn spawn_with_recording(
+        shell: &str,
+        integration: &str,
+        cols: u16,
+        files: &[(&str, &str)],
+        extra_envs: &[(&str, &str)],
+        recording_name: Option<&str>,
+    ) -> Self {
         let gate = raw_cli_shared_run_guard();
+        let temp_base = std::env::temp_dir()
+            .canonicalize()
+            .expect("canonical screen fixture temp directory");
         let root = tempfile::Builder::new()
             .prefix("cosh-screen-")
-            .tempdir()
+            .tempdir_in(temp_base)
             .expect("screen fixture HOME");
         fs::write(root.path().join(".bashrc"), "PS1='screen$ '\n").unwrap();
         fs::write(
@@ -166,6 +203,22 @@ impl TerminalSession {
                 Ok(())
             });
         }
+        let recording = recording_name.map(|name| {
+            let language = extra_envs
+                .iter()
+                .find_map(|(key, value)| (*key == "COSH_SHELL_LANG").then_some(*value))
+                .unwrap_or("en");
+            let mut recording = TerminalRecording::new(name, shell, language, ROWS, cols);
+            let adapter = expanded_envs
+                .iter()
+                .find_map(|(key, value)| (*key == "COSH_SHELL_ADAPTER").then_some(value.as_str()))
+                .unwrap_or("fake");
+            let provider = expanded_envs
+                .iter()
+                .find_map(|(key, value)| (*key == "COSH_CORE_PATH").then_some(value.as_str()));
+            recording.provider_fixture(adapter, provider);
+            recording
+        });
         let child = command.spawn().expect("spawn screen session");
         let mut session = Self {
             child,
@@ -178,8 +231,12 @@ impl TerminalSession {
             action_start: 0,
             last_output: Instant::now(),
             root,
+            recording,
             _gate: gate,
         };
+        if let Some(recording) = &mut session.recording {
+            recording.bind_process(session.child.id());
+        }
         let mut expected = vt100::Parser::new(ROWS, cols, 0);
         expected.process(session.published_prompt().as_bytes());
         session.wait_screen("initial prompt", |screen| {
@@ -220,11 +277,60 @@ impl TerminalSession {
             assert!(Instant::now() < deadline, "PTY write timeout");
             match self.master.write(&bytes[written..]) {
                 Ok(0) => panic!("PTY write closed"),
-                Ok(count) => written += count,
+                Ok(count) => {
+                    if let Some(recording) = &mut self.recording {
+                        recording.bytes("input", &bytes[written..written + count]);
+                    }
+                    written += count;
+                }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => self.read_output(),
                 Err(error) => panic!("PTY write: {error}"),
             }
         }
+    }
+
+    /// Sends a line so that cosh finds the shell's whole answer waiting, as on
+    /// a busy host: the shell answers while cosh is stopped. Each step waits
+    /// for evidence, so a slow host fails here instead of skipping the case.
+    pub(crate) fn send_with_batched_answer(&mut self, bytes: &[u8]) {
+        let cosh = self.child.id() as i32;
+        let children = fs::read_to_string(format!("/proc/{cosh}/task/{cosh}/children"))
+            .expect("list cosh children");
+        let shell: i32 = children.trim().parse().expect("one shell child");
+        let shell_terminal = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
+            .open(format!("/proc/{shell}/fd/0"))
+            .expect("open shell terminal");
+        let queued = || {
+            let mut count: libc::c_int = 0;
+            let result =
+                unsafe { libc::ioctl(shell_terminal.as_raw_fd(), libc::FIONREAD as _, &mut count) };
+            assert_eq!(result, 0, "read shell input queue");
+            count
+        };
+
+        signal(shell, libc::SIGSTOP);
+        wait_steady("shell stops", || all_threads_stopped(shell));
+        assert_eq!(queued(), 0, "shell input before the line");
+        self.send(bytes);
+        wait_steady("cosh forwards the line", || queued() > 0);
+        signal(cosh, libc::SIGSTOP);
+        // A sent signal has not stopped anything yet, and each thread stops on
+        // its own. The shell may answer only once none of them can read.
+        wait_steady("cosh stops", || all_threads_stopped(cosh));
+        signal(shell, libc::SIGCONT);
+        // Readline leaves canonical mode only while it waits at a prompt.
+        wait_steady("shell returns to its prompt", || {
+            queued() == 0
+                && read_termios(&shell_terminal).c_lflag & libc::ICANON == 0
+                && process_state(shell) == 'S'
+        });
+        assert!(
+            all_threads_stopped(cosh),
+            "cosh ran while the shell answered"
+        );
+        signal(cosh, libc::SIGCONT);
     }
 
     pub(crate) fn resize(&mut self, cols: u16) {
@@ -247,6 +353,9 @@ impl TerminalSession {
             0,
             "resize parent PTY"
         );
+        if let Some(recording) = &mut self.recording {
+            recording.resize(rows, cols);
+        }
     }
 
     pub(crate) fn wait_screen(&mut self, label: &str, predicate: impl Fn(&vt100::Screen) -> bool) {
@@ -257,6 +366,9 @@ impl TerminalSession {
                 && self.last_output.elapsed() >= QUIET
                 && predicate(self.screen())
             {
+                if let Some(recording) = &mut self.recording {
+                    recording.point(label);
+                }
                 eprintln!(
                     "{label}: cursor={:?}, screen={:?}",
                     self.screen().cursor_position(),
@@ -296,6 +408,9 @@ impl TerminalSession {
         match self.master.read(&mut bytes) {
             Ok(0) => panic!("screen PTY closed unexpectedly"),
             Ok(count) => {
+                if let Some(recording) = &mut self.recording {
+                    recording.bytes("output", &bytes[..count]);
+                }
                 self.raw.extend_from_slice(&bytes[..count]);
                 self.parser.process(&bytes[..count]);
                 self.last_output = Instant::now();
@@ -336,11 +451,35 @@ impl TerminalSession {
             self.original_flags,
             "parent terminal file flags"
         );
+        if self.recording.is_some() {
+            let mut bytes = [0; 8192];
+            loop {
+                match self.master.read(&mut bytes) {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        self.recording
+                            .as_mut()
+                            .unwrap()
+                            .bytes("output", &bytes[..count]);
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock
+                            || error.raw_os_error() == Some(libc::EIO) =>
+                    {
+                        break
+                    }
+                    Err(error) => panic!("drain closed recording PTY: {error}"),
+                }
+            }
+            self.recording.take().unwrap().emit(true, status.code());
+        }
     }
 }
 
 impl Drop for TerminalSession {
     fn drop(&mut self) {
+        let recording = self.recording.take();
         if self.child.try_wait().ok().flatten().is_none() {
             unsafe {
                 libc::kill(self.child.id() as i32, libc::SIGTERM);
@@ -358,6 +497,48 @@ impl Drop for TerminalSession {
                 let _ = self.child.wait_timeout(Duration::from_secs(1));
             }
         }
+        if let Some(recording) = recording {
+            recording.emit(false, None);
+        }
+    }
+}
+
+fn signal(pid: i32, signal: libc::c_int) {
+    assert_eq!(unsafe { libc::kill(pid, signal) }, 0, "signal {pid}");
+}
+
+fn process_state(pid: i32) -> char {
+    read_state(&format!("/proc/{pid}/stat"))
+}
+
+/// Whether every thread of the process is stopped by a job-control signal.
+fn all_threads_stopped(pid: i32) -> bool {
+    fs::read_dir(format!("/proc/{pid}/task"))
+        .expect("list threads")
+        .all(|thread| {
+            let stat = thread.expect("read thread entry").path().join("stat");
+            read_state(&stat.to_string_lossy()) == 'T'
+        })
+}
+
+fn read_state(path: &str) -> char {
+    let stat = fs::read_to_string(path).expect("read process state");
+    let (_, fields) = stat.rsplit_once(") ").expect("process state field");
+    fields.chars().next().expect("process state")
+}
+
+/// Waits until `condition` has held for one `QUIET` period without a break.
+fn wait_steady(label: &str, condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + DEADLINE;
+    let mut since = None;
+    loop {
+        if !condition() {
+            since = None;
+        } else if since.get_or_insert_with(Instant::now).elapsed() >= QUIET {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{label}: timeout");
+        std::thread::sleep(Duration::from_millis(2));
     }
 }
 

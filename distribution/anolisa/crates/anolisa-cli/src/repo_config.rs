@@ -36,9 +36,10 @@
 //!      `~/.config/anolisa/repo.toml` for user mode). The user-editable
 //!      location; unlike the execution policy this file is configuration,
 //!      not a packaged asset, so it is probed first.
-//!   2. **Packaged** — `<datadir>/templates/repo.toml`.
-//!   3. **Dev-tree** — `<workspace>/templates/repo.toml` via
-//!      `CARGO_MANIFEST_DIR` (what `cargo run` / `cargo test` see).
+//!   2. **Packaged** — `templates/repo.toml` under the packaged data
+//!      directory, then under the active layout's data directory.
+//!   3. **Debug builds only** — `<workspace>/templates/repo.toml` via
+//!      `CARGO_MANIFEST_DIR` for local development.
 //!
 //! [`RepoConfig::load`] uses the discovery chain first and provisions a site
 //! config only when every local source is missing. Callers do not need separate
@@ -137,12 +138,11 @@ pub enum RepoConfigError {
     #[error("backend '{name}' is not configured — add a [backends.{name}] table to repo.toml")]
     BackendNotConfigured { name: String },
 
-    /// `base_url` violated the scheme/shape rules.
-    #[error("backend '{backend}': invalid base_url '{url}': {reason}")]
+    /// `base_url` violated the scheme/shape rules. The rejected URL may contain credentials.
+    #[error("backend '{backend}': invalid base_url '<redacted>': {reason}")]
     InvalidBaseUrl {
         backend: String,
-        url: String,
-        reason: String,
+        reason: &'static str,
     },
 
     /// `base_url` referenced a `$variable` outside the supported set.
@@ -614,8 +614,7 @@ pub fn normalize_override_url(url: &str) -> Result<String, RepoConfigError> {
     if url.contains('$') {
         return Err(RepoConfigError::InvalidBaseUrl {
             backend: "<cli-override>".to_string(),
-            url: url.to_string(),
-            reason: "variable references ('$') are not substituted in --repo overrides; pass the resolved URL instead".to_string(),
+            reason: "variable references ('$') are not substituted in --repo overrides; pass the resolved URL instead",
         });
     }
     Ok(url.trim_end_matches('/').to_string())
@@ -630,10 +629,9 @@ pub fn normalize_override_url(url: &str) -> Result<String, RepoConfigError> {
 /// the whole base_url, and local paths keep whatever characters the
 /// filesystem allows (a directory named `repo dir` works).
 fn validate_base_url(backend: &str, url: &str, insecure: bool) -> Result<(), RepoConfigError> {
-    let invalid = |reason: &str| RepoConfigError::InvalidBaseUrl {
+    let invalid = |reason| RepoConfigError::InvalidBaseUrl {
         backend: backend.to_string(),
-        url: url.to_string(),
-        reason: reason.to_string(),
+        reason,
     };
     let Some((scheme, rest)) = url.split_once("://") else {
         return Err(invalid("missing scheme separator '://'"));
@@ -647,10 +645,10 @@ fn validate_base_url(backend: &str, url: &str, insecure: bool) -> Result<(), Rep
                 ));
             }
         }
-        other => {
-            return Err(invalid(&format!(
-                "unsupported scheme '{other}' (supported: file, https, http with insecure = true)"
-            )));
+        _ => {
+            return Err(invalid(
+                "unsupported scheme (supported: file, https, http with insecure = true)",
+            ));
         }
     }
     if rest.is_empty() {
@@ -852,13 +850,13 @@ impl RepoConfigSources {
             etc: Some(layout.etc_dir.join(REPO_FILE)),
             packaged: Some(packaged_root.join(REPO_SUBDIR).join(REPO_FILE)),
             layout_datadir: Some(layout.datadir.join(REPO_SUBDIR).join(REPO_FILE)),
-            dev_tree: Some(
+            dev_tree: cfg!(debug_assertions).then(|| {
                 Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("..")
                     .join("..")
                     .join(REPO_SUBDIR)
-                    .join(REPO_FILE),
-            ),
+                    .join(REPO_FILE)
+            }),
         }
     }
 }
@@ -1195,6 +1193,24 @@ mod tests {
         }
     }
 
+    /// The shipped RPM backend must reach the mirror over TLS.
+    #[test]
+    fn shipped_repo_configs_use_tls_for_rpm() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for relative in ["../../templates/repo.toml", "../../manifests/repo.toml"] {
+            let path = manifest_dir.join(relative);
+            let content = std::fs::read_to_string(&path).expect("read shipped repo config");
+            let cfg = RepoConfig::from_toml_str(&content).expect("shipped repo config");
+            let rpm = cfg.backends.get("rpm").expect("rpm backend");
+            assert!(!rpm.insecure, "{relative}");
+            assert_eq!(rpm.gpgcheck, Some(true), "{relative}");
+            let url = cfg
+                .resolved_base_url("rpm", rpm, &host())
+                .expect("resolve rpm base_url");
+            assert!(url.starts_with("https://"), "{relative}: {url}");
+        }
+    }
+
     /// Configs written by older releases still carry the knobs and must load.
     #[test]
     fn legacy_raw_cache_knobs_still_parse() {
@@ -1230,6 +1246,33 @@ offline_fallback = true
         };
         let err = RepoConfig::load_local_with_sources(sources).expect_err("no fallback");
         assert!(matches!(err, RepoConfigError::NotFound));
+    }
+
+    #[test]
+    fn fresh_user_only_uses_workspace_template_in_debug_builds() {
+        let home = tempfile::tempdir().expect("home");
+        let layout =
+            FsLayout::user_with_overrides(home.path().to_path_buf(), None, None, None, None, None);
+        let sources =
+            RepoConfigSources::for_layout(&layout, &packaged::PackagedDataProbe::default());
+        if cfg!(debug_assertions) {
+            let config = RepoConfig::load_local_with_sources(sources).expect("workspace template");
+            let template = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates/repo.toml");
+            assert_eq!(config.source_path(), Some(template.as_path()));
+        } else {
+            assert!(sources.dev_tree.is_none());
+            let body = "schema_version = 1\ndefault_backend = \"raw\"\n[backends.raw]\nbase_url = \"file:///srv/repo\"\n";
+            let url = serve_once(body.to_string());
+            let result = RepoConfig::load_with_sources(sources, false, &url).expect("bootstrap");
+            assert!(matches!(
+                result.provisioning,
+                RepoConfigProvisioning::Downloaded { .. }
+            ));
+            assert_eq!(
+                std::fs::read_to_string(layout.etc_dir.join(REPO_FILE)).expect("config"),
+                body
+            );
+        }
     }
 
     #[test]
@@ -1446,7 +1489,7 @@ agentsight = "anolis-agentsight"
                 r#"schema_version = 1
 default_backend = "raw"
 [backends.raw]
-base_url = "http://10.0.0.8/anolisa"
+base_url = "http://test-user:test-password@example.com/anolisa"
 {insecure}
 "#
             )
@@ -1455,6 +1498,10 @@ base_url = "http://10.0.0.8/anolisa"
         assert!(
             matches!(err, RepoConfigError::InvalidBaseUrl { .. }),
             "got: {err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "backend 'raw': invalid base_url '<redacted>': plaintext http requires `insecure = true` on the backend entry"
         );
         RepoConfig::from_toml_str(&body("insecure = true")).expect("insecure http must load");
     }
@@ -1465,11 +1512,15 @@ base_url = "http://10.0.0.8/anolisa"
             r#"schema_version = 1
 default_backend = "raw"
 [backends.raw]
-base_url = "https://example.com/repo?token=x"
+base_url = "https://test-user:test-password@example.com/repo?token=test-token"
 "#,
         )
         .expect_err("must reject");
         assert!(matches!(err, RepoConfigError::InvalidBaseUrl { .. }));
+        assert_eq!(
+            err.to_string(),
+            "backend 'raw': invalid base_url '<redacted>': query strings and fragments are not allowed"
+        );
     }
 
     #[test]
@@ -1620,16 +1671,21 @@ base_url = "file:///tmp/repo $channel/v1/"
         for url in [
             "file:///tmp/repo/$arch",
             "http://example.com/anolisa/$arch/v1/",
-            "https://example.com/anolisa/$arch/v1/",
+            "https://test-user:test-password@example.com/anolisa/$arch/v1/",
             "https://example.com/${arch}/",
             "https://example.com/$typo/",
             "file:///tmp/repo/$",
         ] {
             let err = normalize_override_url(url).expect_err("override must reject '$'");
             assert!(matches!(err, RepoConfigError::InvalidBaseUrl { .. }));
-            let reason = err.to_string();
-            assert!(reason.contains("not substituted"), "{reason}");
-            assert!(reason.contains("pass the resolved URL"), "{reason}");
+            assert_eq!(
+                err.to_string(),
+                concat!(
+                    "backend '<cli-override>': invalid base_url '<redacted>': ",
+                    "variable references ('$') are not substituted in --repo overrides; ",
+                    "pass the resolved URL instead"
+                )
+            );
         }
         for url in [
             "file:///tmp/repo/",

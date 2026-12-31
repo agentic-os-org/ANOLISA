@@ -8,7 +8,7 @@ pub(super) fn install_command(
     profile: &std::path::Path,
     state: &str,
 ) -> Command {
-    let mut command = command(fixture, profile, "install");
+    let mut command = command(fixture, profile, "connect");
     if state.starts_with("context-ceiling-") {
         command.current_dir(profile.parent().unwrap().join("ceiling/launch"));
     }
@@ -282,11 +282,7 @@ pub(super) fn configure(
     }
     if state == "context-hook-disabled-safe" {
         git(source, &["config", "core.hooksPath", "/dev/null"]);
-        fs::set_permissions(
-            source.join(".git/config"),
-            fs::Permissions::from_mode(0o600),
-        )
-        .unwrap();
+        private_git_config(source);
     } else if state.starts_with("context-hook-") {
         let hooks = if state.contains("custom") {
             let path = source.parent().unwrap().join("custom-hooks");
@@ -294,11 +290,7 @@ pub(super) fn configure(
                 source,
                 &["config", "core.hooksPath", path.to_str().unwrap()],
             );
-            fs::set_permissions(
-                source.join(".git/config"),
-                fs::Permissions::from_mode(0o600),
-            )
-            .unwrap();
+            private_git_config(source);
             path
         } else {
             source.join(".git/hooks")

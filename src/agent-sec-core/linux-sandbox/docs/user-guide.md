@@ -81,12 +81,27 @@ linux-sandbox 通过两种策略控制沙箱行为：
 }
 ```
 
+在可写目录内保护已有文件或目录时，请将 `read` 配置为其真实绝对路径。若路径解析经过位于可写根目录内的符号链接，沙箱会在启动命令前报错，并指出对应的链接。链接出现在路径中间时也适用此规则。
+
+例如，若 `/work/docs-link` 指向 `/work/docs`，且 `/work` 已授权可写，请为 `/work/docs` 配置 `read`。命令仍可通过 `/work/docs-link` 读取原目录。若另外为 `/work/docs/output` 配置 `write`，该子目录仍可写。
+
 ## 网络策略
 
 | 值 | 说明 |
 |------|------|
 | `"restricted"` | 禁止网络访问（seccomp 阻止 socket/connect） |
 | `"enabled"` | 允许网络访问 |
+
+## 退出状态与错误诊断
+
+`linux-sandbox` 先解析命令行选项。成功解析后，若缺少要执行的目标命令，或构造 bubblewrap 参数时发生策略错误（例如可写根目录路径不存在，或 `--sandbox-policy-cwd` 指向的目录不存在且策略将其作为可写条目），它不会执行目标命令，而是向标准错误输出以 `linux-sandbox:` 开头的诊断信息并返回下表中的非零状态，不会以 Rust panic（退出状态 101）或内部源码位置作为错误输出。选项解析失败（例如缺少必需选项或策略 JSON 格式错误）时仍由 CLI 解析器输出其自身的错误诊断。
+
+| 退出状态 | 场景 | 标准错误示例 |
+|----------|------|--------------|
+| `2` | 成功解析参数后缺少要执行的命令 | `linux-sandbox: No command specified to execute.` |
+| `1` | 构造 bubblewrap 参数时发生策略错误，例如可写根目录路径不存在，或 `--sandbox-policy-cwd` 指向的目录不存在且策略将其作为可写条目（如 `current_working_directory`） | `linux-sandbox: cannot resolve writable root /nonexistent/root: ...` |
+
+正常启动后，目标命令的退出状态会原样返回。
 
 ## 配置示例
 

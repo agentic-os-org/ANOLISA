@@ -1075,11 +1075,11 @@ fn ws_error_to_cosh(code: WsCkptErrorCode, message: String) -> CoshError {
     let (error_code, hint) = match code {
         WsCkptErrorCode::WorkspaceNotFound => (
             ErrorCode::CheckpointNotFound,
-            Some("Workspace not initialized. Run: cosh checkpoint init --workspace <path>"),
+            Some("Workspace not initialized. Run: cosh-cli checkpoint init --workspace <path>"),
         ),
         WsCkptErrorCode::SnapshotNotFound => (
             ErrorCode::CheckpointNotFound,
-            Some("Use 'cosh checkpoint list' to see available snapshots"),
+            Some("Use 'cosh-cli checkpoint list' to see available snapshots"),
         ),
         WsCkptErrorCode::AlreadyInitialized => (
             ErrorCode::CheckpointCreateFailed,
@@ -1109,7 +1109,7 @@ fn ws_error_to_cosh(code: WsCkptErrorCode, message: String) -> CoshError {
         ),
         WsCkptErrorCode::DiskSpaceInsufficient => (
             ErrorCode::CheckpointCreateFailed,
-            Some("Not enough disk space. Run 'cosh checkpoint cleanup' to free space"),
+            Some("Not enough disk space. Run 'cosh-cli checkpoint cleanup --workspace <path>' to free space"),
         ),
         WsCkptErrorCode::CwdOccupied => (
             ErrorCode::CheckpointRestoreFailed,
@@ -1119,6 +1119,10 @@ fn ws_error_to_cosh(code: WsCkptErrorCode, message: String) -> CoshError {
         WsCkptErrorCode::UnsupportedWorkspacePath => (
             ErrorCode::CheckpointRestoreFailed,
             Some("This is not retryable until the filename is fixed. Inspect the operation and escaped path token in the diagnostic and use a valid UTF-8 filename."),
+        ),
+        WsCkptErrorCode::PermissionDenied => (
+            ErrorCode::PermissionDenied,
+            Some("Ensure you own the workspace or run with root privileges"),
         ),
     };
 
@@ -1405,6 +1409,27 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn ws_error_hints_name_the_cosh_cli_binary() {
+        let hint = |code| {
+            ws_error_to_cosh(code, String::new())
+                .hint
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            hint(WsCkptErrorCode::WorkspaceNotFound),
+            "Workspace not initialized. Run: cosh-cli checkpoint init --workspace <path>"
+        );
+        assert_eq!(
+            hint(WsCkptErrorCode::SnapshotNotFound),
+            "Use 'cosh-cli checkpoint list' to see available snapshots"
+        );
+        assert_eq!(
+            hint(WsCkptErrorCode::DiskSpaceInsufficient),
+            "Not enough disk space. Run 'cosh-cli checkpoint cleanup --workspace <path>' to free space"
+        );
+    }
 
     const GUARDED_ROLLBACK_OPERATION_ID: &str = "ckp_00000000-0000-0000-0000-000000000009";
 
@@ -2155,6 +2180,7 @@ mod tests {
             WsCkptErrorCode::CwdOccupied,
             WsCkptErrorCode::CwdScanFailed,
             WsCkptErrorCode::UnsupportedWorkspacePath,
+            WsCkptErrorCode::PermissionDenied,
         ] {
             let daemon_message = format!(
                 "/secret/workspace\n\u{1b}[31m{}",
@@ -2209,14 +2235,18 @@ mod tests {
             command.uid(65_534);
         }
         let mut daemon = command.spawn().unwrap();
+        let socket_ready = || {
+            fs::metadata(&socket_path)
+                .is_ok_and(|metadata| metadata.permissions().mode() & 0o777 == 0o666)
+        };
         for _ in 0..100 {
-            if socket_path.exists() {
+            if socket_ready() {
                 break;
             }
             assert!(daemon.try_wait().unwrap().is_none());
             thread::sleep(Duration::from_millis(10));
         }
-        assert!(socket_path.exists());
+        assert!(socket_ready());
 
         let trusted_owner = if test_uid == 0 {
             0
@@ -2241,7 +2271,8 @@ mod tests {
         let Ok(socket_path) = std::env::var("COSH_TEST_UNTRUSTED_PEER_SOCKET") else {
             return;
         };
-        let listener = UnixListener::bind(socket_path).unwrap();
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o666)).unwrap();
         let (mut stream, _) = listener.accept().unwrap();
         let mut byte = [0_u8; 1];
         assert_eq!(stream.read(&mut byte).unwrap(), 0);
@@ -2613,6 +2644,13 @@ mod tests {
         let err = ws_error_to_cosh(WsCkptErrorCode::DiskSpaceInsufficient, "no space".into());
         assert_eq!(err.code, ErrorCode::CheckpointCreateFailed);
         assert!(err.hint.unwrap().contains("cleanup"));
+
+        let err = ws_error_to_cosh(
+            WsCkptErrorCode::PermissionDenied,
+            "permission denied".into(),
+        );
+        assert_eq!(err.code, ErrorCode::PermissionDenied);
+        assert!(err.hint.is_some());
     }
 
     #[test]

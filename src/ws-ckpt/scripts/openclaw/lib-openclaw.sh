@@ -2,6 +2,87 @@
 
 OPENCLAW_MIN_VERSION="2026.2.13"
 OPENCLAW_CONDITIONAL_CONFIG_VERSION="2026.9.1"
+# OpenClaw's plugin hook policy schema was added in openclaw/openclaw#71221.
+OPENCLAW_CONVERSATION_ACCESS_VERSION="2026.4.24"
+
+verify_openclaw_gateway_config() {
+    local openclaw_bin="$1"
+    local state_dir="$2"
+    local config_path="$3"
+    local status decision
+
+    OPENCLAW_GATEWAY_CONFIG_ERROR=""
+    OPENCLAW_GATEWAY_RESTART_NEEDED=1
+    if ! status="$(env -u OPENCLAW_HOME OPENCLAW_STATE_DIR="$state_dir" \
+        OPENCLAW_CONFIG_PATH="$config_path" \
+        "$openclaw_bin" gateway status --json --no-probe 2>/dev/null)"; then
+        OPENCLAW_GATEWAY_CONFIG_ERROR="gateway status --json --no-probe failed for config $config_path"
+        return 1
+    fi
+
+    # Status config paths identify the instance even when the unit omits HOME
+    # and config selectors. A saved explicit config selector can expose drift.
+    if decision="$(node -e '
+const fs = require("fs");
+const path = require("path");
+try {
+    const status = JSON.parse(fs.readFileSync(0, "utf8"));
+    const service = status.service;
+    function canonical(value, field, home) {
+        if (typeof value !== "string" || !value) throw new Error(`${field} is missing`);
+        if (value === "~" || value.startsWith("~/")) {
+            if (!home) throw new Error(`${field}=${value} requires a known HOME`);
+            value = path.join(home, value.slice(2));
+        }
+        if (!path.isAbsolute(value)) throw new Error(`${field}=${value} is not absolute`);
+        try {
+            return fs.realpathSync(value);
+        } catch (error) {
+            throw new Error(`${field}=${value} cannot be resolved (${error.code})`);
+        }
+    }
+    const expected = canonical(process.argv[1], "installation config", process.env.HOME);
+    function matches(value, field, home) {
+        const actual = canonical(value, field, home);
+        if (actual !== expected) throw new Error(`${field} resolves to ${actual}, expected ${expected}`);
+    }
+    matches(status.config?.cli?.path, "config.cli.path", process.env.HOME);
+    if (status.config.cli.valid === false) throw new Error(`config.cli.valid=false for ${expected}`);
+    if (!service) throw new Error("gateway status is missing service");
+
+    const runtime = service.runtime?.status;
+    const ports = [status.port, status.portCli].filter(Boolean);
+    const portsFree = status.port?.status === "free" &&
+        ports.every(port => port.status === "free" && !(port.listeners?.length > 0));
+    const stopped = runtime === "stopped" ||
+        (service.loaded === false && runtime !== "running");
+    if (stopped && portsFree) {
+        console.log("defer");
+        process.exit(0);
+    }
+    if (service.loaded !== true) {
+        throw new Error(`service.loaded=${service.loaded}, service.runtime.status=${runtime ?? "missing"}, port.status=${status.port?.status ?? "missing"}; no managed restart target and gateway inactivity is unconfirmed`);
+    }
+    matches(status.config?.daemon?.path, "config.daemon.path", process.env.HOME);
+    if (status.config.daemon.valid === false) throw new Error(`config.daemon.valid=false for ${expected}`);
+    const env = service.command?.environment || {};
+    if (env.OPENCLAW_CONFIG_PATH) {
+        matches(env.OPENCLAW_CONFIG_PATH, "service.command.environment.OPENCLAW_CONFIG_PATH", env.HOME);
+    }
+    console.log("restart");
+} catch (error) {
+    console.log(error instanceof SyntaxError ? "gateway status is not valid JSON" : error.message);
+    process.exit(1);
+}
+' "$config_path" <<<"$status")"; then
+        if [ "$decision" = "defer" ]; then
+            OPENCLAW_GATEWAY_RESTART_NEEDED=0
+        fi
+    else
+        OPENCLAW_GATEWAY_CONFIG_ERROR="$decision"
+        return 1
+    fi
+}
 
 help_lists_flag() {
     local help_text="$1"
@@ -14,6 +95,51 @@ is_unset_config_path() {
     local output="$1"
 
     [[ "$output" == *"valid but unset"* ]] || [[ "$output" == *"Config path not found"* ]]
+}
+
+# Capture stdout and stderr separately so CLI warnings on stderr (for example
+# Node.js security warnings) never corrupt JSON payloads when `config get`
+# succeeds, while legacy "Config path not found" messages written to stderr are
+# still recognized on non-zero exits.
+read_openclaw_config_json() {
+    local openclaw_bin="$1"
+    local state_dir="$2"
+    local config_path="$3"
+    local err_file stdout stderr="" rc read_ok=1 rm_ok=1
+
+    err_file="$(mktemp)" || return 1
+    stdout="$(env -u OPENCLAW_HOME OPENCLAW_STATE_DIR="$state_dir" \
+        "$openclaw_bin" config get "$config_path" --json 2>"$err_file")" && rc=0 || rc=$?
+    if ! stderr="$(cat "$err_file")"; then
+        echo "ERROR: failed to read stderr log for 'openclaw config get $config_path --json'" >&2
+        read_ok=0
+    fi
+    if ! rm -f "$err_file"; then
+        echo "ERROR: failed to remove temporary stderr log '$err_file'" >&2
+        rm_ok=0
+    fi
+    if [ "$read_ok" != "1" ] || [ "$rm_ok" != "1" ]; then
+        OPENCLAW_CONFIG_STATE="error"
+        OPENCLAW_CONFIG_VALUE=""
+        return 1
+    fi
+
+    if [ "$rc" = "0" ]; then
+        OPENCLAW_CONFIG_STATE="value"
+        OPENCLAW_CONFIG_VALUE="$stdout"
+    elif is_unset_config_path "$stdout" || is_unset_config_path "$stderr"; then
+        OPENCLAW_CONFIG_STATE="absent"
+        OPENCLAW_CONFIG_VALUE=""
+    else
+        OPENCLAW_CONFIG_STATE="error"
+        OPENCLAW_CONFIG_VALUE="$stdout"
+        if [ -n "$stderr" ]; then
+            if [ -n "$OPENCLAW_CONFIG_VALUE" ]; then
+                OPENCLAW_CONFIG_VALUE+=$'\n'
+            fi
+            OPENCLAW_CONFIG_VALUE+="$stderr"
+        fi
+    fi
 }
 
 root_config_uses_include() {

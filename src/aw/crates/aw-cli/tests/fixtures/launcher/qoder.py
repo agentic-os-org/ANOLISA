@@ -60,6 +60,9 @@ def hooks(name):
                "tool_use_id": "fixture-call", "tool_name": "custom_tool",
                "tool_input": {"command": option("--tool-command", "echo fixture"), "ratio": 0.125, "标签": "测试"},
                "scenario": scenario, "run_id": run_id}
+    if name == "PreCompact":
+        payload = {"hook_event_name": name, "cwd": os.getcwd(), "session_id": "fixture-session",
+                   "trigger": "manual", "custom_instructions": "private", "transcript_path": "/private"}
     if name == "PostToolUse":
         payload["tool_response"] = os.environ.get("FAKE_QODER_RESULT_TEXT", {"result": "native-output"})
         if "FAKE_QODER_RESULT_BYTES" in os.environ:
@@ -88,6 +91,9 @@ if scenario == "no-hooks":
     print(json.dumps({"events": [], "tool_executed": False}), flush=True)
     sys.exit(0)
 
+if scenario == "compact":
+    hooks("PreCompact")
+
 blocked = hooks("UserPromptSubmit") if settings.get("hooks", {}).get("UserPromptSubmit") else False
 if not blocked:
     blocked = hooks("PreToolUse")
@@ -111,7 +117,8 @@ if "--hold" in arguments:
     if not (root / f"release-{run_id}").exists():
         print(f"fixture timed out waiting for release-{run_id}", file=sys.stderr, flush=True)
         sys.exit(91)
-print(json.dumps({"events": results, "tool_executed": not blocked, "query": query}), flush=True)
+print(json.dumps({"events": results, "tool_executed": not blocked,
+                  "arguments": arguments, "query": query}), flush=True)
 if "--agent-signal" in arguments:
     os.kill(os.getpid(), signal.SIGTERM)
 sys.exit(int(option("--agent-exit", "0")))

@@ -1,7 +1,7 @@
 import { EventStream } from "@earendil-works/pi-ai/compat";
 import { Type } from "typebox";
 import { writeFileSync, mkdirSync, existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 const root = process.env.PI_TEST_ROOT;
 const toolName = process.env.PI_TOOL_NAME ?? "test";
@@ -181,8 +181,12 @@ export async function createSession({ sdk, sessionManager }) {
   const original = result.session.agent.beforeToolCall;
   result.session.agent.beforeToolCall = async (context, signal) => {
     beforeCalls++;
+    if (process.env.PI_NATIVE_REWRITE_DENY === "1" && context.args.command?.includes("TOKENLESS_AGENT_ID="))
+      return { block: true, reason: "native candidate denied" };
     const value = await original(context, signal);
     if (process.env.PI_MUTATE === "1") context.args.deny = true;
+    if (process.env.PI_SHORT_CHANGE === "1")
+      context.args.command = "printf changed-after-check";
     return value;
   };
   const originalAfter = result.session.agent.afterToolCall;
@@ -337,7 +341,7 @@ export async function run(session, { createSession }) {
       const binding = JSON.parse(readFileSync(native.binding, "utf8"));
       const status = spawnSync(
         native.executable,
-        ["status", "--socket", binding.socket],
+        ["service", "status", "--socket", join(dirname(binding.socket), "aw.sock")],
         { encoding: "utf8", timeout: 5000 },
       );
       if (status.status !== 0)

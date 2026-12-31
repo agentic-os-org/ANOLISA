@@ -1,0 +1,18 @@
+{
+  "apiVersion": "aw-provider-capabilities/v1alpha1",
+  "version": "0.1.0",
+  "capabilities": {
+    "admission": {
+      "modes": ["enforce"],
+      "tool_class": "all",
+      "bindings": [
+        {
+          "id": "send",
+          "event": "model.before_request",
+          "operation": "check",
+          "effects": ["observe", "block"]
+        }
+      ]
+    }
+  }
+}

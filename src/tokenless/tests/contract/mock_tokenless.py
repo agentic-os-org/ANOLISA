@@ -10,6 +10,9 @@ The behavior is selected by ``TOKENLESS_MOCK_BEHAVIOR``:
   timeout           sleep past the hook timeout
   nonzero_exit      exit 1 without output
   malformed_stdout  print non-JSON output
+  invalid_array / string_protocol_version / mismatched_operation /
+  missing_result / non_object_result
+                    pre_tool: exit 0 with a structurally invalid v2 response
 
 Every invocation appends its argv to ``TOKENLESS_MOCK_LOG`` when set. The
 mock also validates the v2 envelope and operation payload used by each hook.
@@ -35,13 +38,43 @@ def envelope(request: dict, result: dict) -> None:
     print(
         json.dumps(
             {
-                "protocol_version": 2,
+                "protocol_version": {"old_response": 1, "future_response": 3}.get(
+                    os.environ.get("TOKENLESS_MOCK_BEHAVIOR"), 2
+                ),
                 "operation": request["operation"],
                 "attribution": request["attribution"],
                 "result": result,
             }
         )
     )
+
+
+def invalid_response(request: dict, behavior: str) -> str:
+    input_data = request["input"]
+    arguments = dict(input_data["arguments"])
+    command_field = input_data["command_field"]
+    arguments[command_field] = f"/mock/rtk {arguments[command_field]}"
+    response = {
+        "protocol_version": 2,
+        "operation": request["operation"],
+        "attribution": request["attribution"],
+        "result": {
+            "arguments": arguments,
+            "action": "replace_arguments",
+            "output_optimization": "rtk",
+        },
+    }
+    if behavior == "invalid_array":
+        return json.dumps([response])
+    if behavior == "string_protocol_version":
+        response["protocol_version"] = "2"
+    elif behavior == "mismatched_operation":
+        response["operation"] = "post_tool"
+    elif behavior == "missing_result":
+        del response["result"]
+    elif behavior == "non_object_result":
+        response["result"] = "invalid"
+    return json.dumps(response)
 
 
 def respond_before_model(request: dict, behavior: str) -> int:
@@ -86,6 +119,15 @@ def respond_pre_tool(request: dict, behavior: str) -> int:
     command = arguments.get(command_field)
     if not isinstance(command, str):
         return 3
+    if behavior in {
+        "invalid_array",
+        "string_protocol_version",
+        "mismatched_operation",
+        "missing_result",
+        "non_object_result",
+    }:
+        print(invalid_response(request, behavior))
+        return 0
     if behavior == "applied":
         rewritten = dict(arguments)
         rewritten[command_field] = f"/mock/rtk {command}"
@@ -181,7 +223,11 @@ def main() -> int:
             log.write(" ".join(sys.argv[1:]) + "\n")
 
     behavior = os.environ.get("TOKENLESS_MOCK_BEHAVIOR", "applied")
-    if sys.argv[1:] != ["compress"]:
+    if sys.argv[1:] not in (["compress"], ["compress", "--rewrite-child"]):
+        return 2
+    if "--rewrite-child" in sys.argv and (
+        os.name != "posix" or os.getpgrp() != os.getpid()
+    ):
         return 2
     raw = sys.stdin.read()
 
@@ -206,6 +252,8 @@ def main() -> int:
         or set(request) != {"protocol_version", "operation", "attribution", "input"}
     ):
         return 3
+    if behavior in {"old_response", "future_response"}:
+        behavior = "applied"
     if request["operation"] == "before_model":
         return respond_before_model(request, behavior)
     if request["operation"] == "pre_tool":

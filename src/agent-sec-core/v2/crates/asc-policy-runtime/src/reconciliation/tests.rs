@@ -357,6 +357,79 @@ fn status(repo: &SqlitePolicyRepository, n: u32) -> Option<BindingStatus> {
 }
 
 #[test]
+fn restart_retries_automatic_cleanup_after_the_source_is_gone() {
+    for error in [
+        Failure::new(FailureKind::Retryable, "TARGET_UNAVAILABLE"),
+        Failure::new(FailureKind::Rejected, "AGENTSIGHT_AUTHENTICATION_FAILED"),
+        Failure::new(FailureKind::Rejected, "AGENTSIGHT_ENDPOINT_MISMATCH"),
+        Failure::new(FailureKind::Rejected, "AGENTSIGHT_INVALID_BASE_URL"),
+        Failure::new(
+            FailureKind::Rejected,
+            "LUA_LSM_UNREGISTER_PERMISSION_DENIED",
+        ),
+    ] {
+        assert_automatic_cleanup_retries(error);
+    }
+}
+
+fn assert_automatic_cleanup_retries(error: Failure) {
+    let failed = |n, error| {
+        let mut row = record(n);
+        row.binding.spec.policy.template = serde_json::from_value(serde_json::json!({
+            "language": "cedar",
+            "content": {
+                "schema": {"schemaId": "seccore.system", "revision": 3},
+                "text": r#"forbid(principal, action == SecCore::Action::"file.read", resource is SecCore::File)
+                    when {principal has agentType && principal.agentType == "cosh" && resource.path == "/work/data"};"#
+            }
+        })).unwrap();
+        row.binding.spec.policy.deployment = Some(
+            serde_json::from_value(serde_json::json!({
+                "backend": "actPlane", "statementIds": ["policy0"]
+            }))
+            .unwrap(),
+        );
+        row.binding.status.phase = BindingStatus::DeleteFailed;
+        row.binding.status.error = Some(error);
+        row.deployments.push(asc_policy_repository::Deployment {
+            target: TargetRef {
+                route: "test".into(),
+                id: format!("target-{n}"),
+                cleanup: vec![1],
+            },
+            revision: row.binding.spec.binding_revision,
+            presence: Presence::Unknown,
+            last_confirmed: Some(Presence::Present),
+        });
+        row
+    };
+    let transient = failed(1, error);
+    let permanent = failed(2, Failure::new(FailureKind::Rejected, "INVALID_TARGET"));
+    let scope = transient.binding.spec.scope.scope_id.clone();
+    let repo = Arc::new(
+        SqlitePolicyRepository::with_binding_states(vec![transient, permanent, record(3)]).unwrap(),
+    );
+    assert_eq!(repo.list_policies(10, 0).unwrap().total, 0);
+    repo.begin_scope_delete(&scope).unwrap();
+    repo.finish_scope_discovery(&scope).unwrap();
+
+    let clock = Arc::new(TestClock::default());
+    let client = Arc::new(Client::default());
+    let runtime = start(repo.clone(), client.clone(), clock.clone(), 4);
+    wait_until(|| status(&repo, 3) == Some(BindingStatus::Ready));
+    assert_eq!(status(&repo, 1), Some(BindingStatus::DeleteFailed));
+    clock.0.store(30_000, Ordering::SeqCst);
+    wait_until(|| status(&repo, 1).is_none());
+    assert!(repo.get_scope(&scope).is_err());
+    assert_eq!(status(&repo, 2), Some(BindingStatus::DeleteFailed));
+    assert_eq!(
+        *client.calls.lock().unwrap(),
+        [format!("apply:{}", id(3)), "delete:target-1".into()]
+    );
+    runtime.shutdown().unwrap();
+}
+
+#[test]
 fn one_worker_serves_other_bindings_during_retry_and_reprepares_on_deadline() {
     let repo =
         Arc::new(SqlitePolicyRepository::with_binding_states(vec![record(1), record(2)]).unwrap());
@@ -556,6 +629,41 @@ fn shutdown_retains_actual_call_until_join_and_closes_write_admission() {
 }
 
 #[test]
+fn policy_commits_and_shutdown_interrupt_the_scope_cleanup_interval() {
+    let repo = Arc::new(SqlitePolicyRepository::temporary().unwrap());
+    let reconciler = core(
+        repo.clone(),
+        Arc::new(Client::default()),
+        Arc::new(TestClock::default()),
+    );
+    let mut runtime = ReconciliationRuntime::start(
+        repo,
+        reconciler,
+        RuntimeConfig {
+            storage_retry: Duration::from_secs(60),
+            ..RuntimeConfig::default()
+        },
+    )
+    .unwrap();
+    let queue = runtime.enqueuer();
+    let (pass, observed) = mpsc::channel();
+    runtime
+        .set_scope_cleanup(move || pass.send(()).unwrap())
+        .unwrap();
+    observed.recv_timeout(Duration::from_secs(5)).unwrap();
+    queue.request_scope_cleanup();
+    observed.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let (done, stopped) = mpsc::channel();
+    let worker = std::thread::spawn(move || done.send(runtime.shutdown()).unwrap());
+    stopped
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    worker.join().unwrap();
+}
+
+#[test]
 fn scope_compensation_runs_without_bindings_and_shutdown_joins_the_call() {
     let repo = Arc::new(SqlitePolicyRepository::temporary().unwrap());
     let client = Arc::new(Client::default());
@@ -591,8 +699,12 @@ fn scope_compensation_runs_without_bindings_and_shutdown_joins_the_call() {
         let scope = pap
             .create_scope_assignment(&spec.scope.selector, &refs, None)
             .unwrap();
-        asc_pap::ScopeBindingSink::sync_instances(&pap, &scope.scope_id, &[spec.scope.process])
-            .unwrap();
+        asc_pap::ScopeBindingSink::sync_instances(
+            &pap,
+            &scope.scope_id,
+            &[spec.scope.instance.process().unwrap().clone()],
+        )
+        .unwrap();
         let binding_id = pap.list_bindings(1, 0).unwrap().items[0]
             .spec
             .binding_id
@@ -725,7 +837,7 @@ fn pap_notification_observes_committed_state_and_failed_admission_never_notifies
         asc_pap::ScopeBindingSink::sync_instances(
             &pap,
             &id(999),
-            std::slice::from_ref(&spec.scope.process)
+            std::slice::from_ref(spec.scope.instance.process().unwrap())
         )
         .is_err()
     );
@@ -733,12 +845,16 @@ fn pap_notification_observes_committed_state_and_failed_admission_never_notifies
     asc_pap::ScopeBindingSink::sync_instances(
         &pap,
         &scope.scope_id,
-        std::slice::from_ref(&spec.scope.process),
+        std::slice::from_ref(spec.scope.instance.process().unwrap()),
     )
     .unwrap();
     let created = repo.list_bindings(10, 0).unwrap().items.remove(0);
-    asc_pap::ScopeBindingSink::sync_instances(&pap, &scope.scope_id, &[spec.scope.process])
-        .unwrap();
+    asc_pap::ScopeBindingSink::sync_instances(
+        &pap,
+        &scope.scope_id,
+        &[spec.scope.instance.process().unwrap().clone()],
+    )
+    .unwrap();
     pap.delete_scope(&scope.scope_id).unwrap();
     let deleted = pap.get_binding(&created.spec.binding_id).unwrap();
     pap.delete_scope(&scope.scope_id).unwrap();
@@ -1119,7 +1235,14 @@ fn exercise_independent_pap_crud(repo: &Arc<SqlitePolicyRepository>, q: &Arc<Wor
                 None,
             )
             .unwrap();
-        let mut instance = record(1).binding.spec.scope.process;
+        let mut instance = record(1)
+            .binding
+            .spec
+            .scope
+            .instance
+            .process()
+            .unwrap()
+            .clone();
         instance.pid = pid;
         asc_pap::ScopeBindingSink::sync_instances(&pap, &scope.scope_id, &[instance]).unwrap();
         wait_until(|| {
@@ -1246,7 +1369,7 @@ fn storage_backoff_retains_original_write_and_does_not_spend_retry_budget() {
                     clock.as_ref(),
                     &queue,
                     expected,
-                    Duration::from_millis(1000),
+                    Duration::from_secs(1),
                 );
             }
             assert_eq!(status(&inner, 2), Some(BindingStatus::Ready));
@@ -1261,7 +1384,7 @@ fn storage_backoff_retains_original_write_and_does_not_spend_retry_budget() {
                     clock.as_ref(),
                     &queue,
                     id(1),
-                    Duration::from_millis(1000),
+                    Duration::from_secs(1),
                 );
                 let state = queue.state.lock().unwrap();
                 assert_eq!(
@@ -1296,7 +1419,7 @@ fn storage_backoff_retains_original_write_and_does_not_spend_retry_budget() {
                     clock.as_ref(),
                     &queue,
                     id(1),
-                    Duration::from_millis(1000),
+                    Duration::from_secs(1),
                 );
             }
             assert_eq!(status(&inner, 1), Some(BindingStatus::Ready));

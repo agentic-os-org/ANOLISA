@@ -11,10 +11,11 @@ root, protocol, label = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 raw = sys.stdin.buffer.read()
 request = json.loads(raw)
 if protocol == "provider":
-    reply = {"api_version": "aw-provider/v1alpha1", "request_id": request["request_id"], "status": "ok"}
+    reply = {"api_version": "aw-provider/v1alpha2", "request_id": request["request_id"], "status": "ok"}
     if request["method"] == "describe":
         reply["operations"] = [
-            {"name": "check", "events": ["tool.before"], "effects": ["observe", "block"]},
+            {"name": "check", "events": ["tool.before", "model.before_request"], "effects": ["observe", "block"]},
+            {"name": "compact", "events": ["compact.before"], "effects": ["observe"]},
             {"name": "record", "events": ["tool.after"], "effects": ["observe"]},
         ]
     elif request["method"] == "invoke":
@@ -27,6 +28,17 @@ if protocol == "provider":
         reply["effects"] = [{"type": "block", "reason_code": "fixture_denial", "text": event["tool"]["input"].get("reason", "security policy denied the tool")}] if (
             event["name"] == "tool.before" and event["tool"]["input"]["deny"]
         ) else []
+        if event["name"] == "model.before_request":
+            with (root / "model.jsonl").open("a") as output:
+                print(json.dumps(event), file=output)
+            model = event["model_request"]["model"]
+            if model == "denied" or event["session_id"] == "pair-deny":
+                reply["effects"] = [{"type": "block", "reason_code": "policy_denied"}]
+            if model == "fault":
+                raise SystemExit(1)
+            if model == "wait":
+                (root / "waiting").touch()
+                time.sleep(0.5)
     print(json.dumps(reply))
 else:
     if label == "environment":

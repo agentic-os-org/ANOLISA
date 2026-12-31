@@ -11,6 +11,8 @@ mod intent;
 pub use intent::intent_from_environment;
 /// Trusted runtime authorization policy loading.
 pub mod authorization;
+mod host_cgroup;
+mod kubernetes;
 mod scope_discovery;
 pub use scope_discovery::{ScopeDiscoveryJob, ScopeDiscoveryRegistry};
 mod bootstrap;
@@ -27,6 +29,7 @@ mod signals;
 pub use bootstrap::{BootstrapConfig, BootstrapError, default_service_config, serve};
 pub use cli::{Cli, CliError, ParseOutcome};
 pub use reconciliation::{
+    FilePolicyBackend, start_policy_reconciliation_with_backend,
     start_policy_reconciliation_with_client, start_policy_reconciliation_with_gateway,
 };
 pub use retention::{

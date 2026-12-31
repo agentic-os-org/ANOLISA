@@ -9,7 +9,7 @@
 use super::GenAIBuilder;
 use super::semantic::{InputMessage, LLMRequest, MessagePart, OutputMessage};
 use crate::analyzer::message::types::OpenAIChatMessage;
-use crate::analyzer::message::{ResponsesReasoningReplay, ResponsesToolCalls};
+use crate::analyzer::message::{OpenAIParser, ResponsesReasoningReplay, ResponsesToolCalls};
 use crate::analyzer::{HttpRecord, ParsedApiMessage};
 use std::collections::HashMap;
 
@@ -367,39 +367,38 @@ impl GenAIBuilder {
             }
         }
 
-        // 2. SSE fallback: extract "id" field from response body
-        if http.is_sse {
-            if let Some(ref body) = http.response_body {
-                // Try JSON array format first (from HTTP/2 stream aggregation)
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
-                    if let Some(arr) = v.as_array() {
-                        for chunk in arr {
-                            if let Some(id) = chunk.get("id").and_then(|v| v.as_str()) {
-                                if !id.is_empty() {
-                                    return Some(id.to_string());
-                                }
-                            }
-                        }
-                    }
-                }
-                // Try SSE line format (from HTTP/1.1: "data: {...}" per line)
-                for line in body.lines() {
-                    let json_str = line.strip_prefix("data: ").unwrap_or(line).trim();
-                    if json_str.is_empty() || json_str == "[DONE]" {
-                        continue;
-                    }
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str) {
-                        if let Some(id) = v.get("id").and_then(|v| v.as_str()) {
-                            if !id.is_empty() {
-                                return Some(id.to_string());
-                            }
-                        }
-                    }
-                }
-            }
+        if !http.is_sse {
+            return None;
         }
+        Self::parse_response_chunks(http.response_body.as_deref()?)
+            .iter()
+            .find_map(|chunk| Self::chunk_field(chunk, "id"))
+    }
 
-        None
+    /// Accept aggregated JSON and raw HTTP/1 SSE data lines on the fallback path.
+    pub(super) fn parse_response_chunks(body: &str) -> Vec<serde_json::Value> {
+        use serde_json::Value;
+        match serde_json::from_str(body) {
+            Ok(Value::Array(chunks)) => chunks,
+            Ok(chunk @ Value::Object(_)) => vec![chunk],
+            Ok(_) => Vec::new(),
+            Err(_) => body
+                .lines()
+                .filter_map(|line| {
+                    let data = line.strip_prefix("data:").unwrap_or(line).trim();
+                    serde_json::from_str(data).ok()
+                })
+                .collect(),
+        }
+    }
+
+    pub(super) fn chunk_field(chunk: &serde_json::Value, key: &str) -> Option<String> {
+        let resolved = crate::parser::llm::resolve_qoder_chunk(chunk)?;
+        resolved
+            .get(key)?
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
     }
 
     /// Convert OpenAI ChatMessage to parts-based InputMessage
@@ -610,13 +609,7 @@ impl GenAIBuilder {
     pub(super) fn extract_parts_from_sse_body(
         body: &str,
     ) -> Option<(Vec<MessagePart>, Option<String>)> {
-        let parsed: serde_json::Value = serde_json::from_str(body).ok()?;
-        let chunks: Vec<serde_json::Value> = match parsed {
-            serde_json::Value::Array(chunks) => chunks,
-            obj @ serde_json::Value::Object(_) => vec![obj],
-            _ => return None,
-        };
-
+        let chunks = Self::parse_response_chunks(body);
         let (parts, finish_reason) = Self::merge_sse_chunks(&chunks);
         if parts.is_empty() {
             return Self::extract_dashscope_native_parts(&chunks)
@@ -640,17 +633,6 @@ impl GenAIBuilder {
     pub(super) fn merge_sse_chunks(
         chunks: &[serde_json::Value],
     ) -> (Vec<MessagePart>, Option<String>) {
-        if !chunks.iter().any(|c| c.get("choices").is_some()) {
-            if let Some(merged) = Self::merge_responses_sse_chunks(chunks) {
-                return merged;
-            }
-            if let Some(merged) = Self::merge_anthropic_sse_chunks(chunks) {
-                return merged;
-            }
-            if let Some(merged) = Self::merge_gemini_sse_chunks(chunks) {
-                return merged;
-            }
-        }
         let mut content_buf = String::new();
         let mut reasoning_buf = String::new();
         let mut refusal_buf = String::new();
@@ -670,7 +652,13 @@ impl GenAIBuilder {
 
         log::debug!("[GenAI] Merging SSE chunks ({} chunks)", chunks.len());
 
-        for chunk in chunks.iter() {
+        let mut has_choices = false;
+        for chunk in chunks {
+            let Some(resolved) = crate::parser::llm::resolve_qoder_chunk(chunk) else {
+                continue;
+            };
+            let chunk = resolved.as_ref();
+            has_choices |= chunk.get("choices").is_some();
             let choices = chunk.get("choices").and_then(|c| c.as_array());
             let choices = match choices {
                 Some(c) => c,
@@ -821,6 +809,10 @@ impl GenAIBuilder {
                                 } else {
                                     entry.2.push_str(args);
                                 }
+                            } else if let Some(args_obj) =
+                                func.get("arguments").filter(|v| v.is_object())
+                            {
+                                entry.2 = args_obj.to_string();
                             }
                         }
                     }
@@ -852,6 +844,17 @@ impl GenAIBuilder {
             }
         }
 
+        if !has_choices {
+            if let Some(merged) = Self::merge_responses_sse_chunks(chunks) {
+                return merged;
+            }
+            if let Some(merged) = Self::merge_anthropic_sse_chunks(chunks) {
+                return merged;
+            }
+            if let Some(merged) = Self::merge_gemini_sse_chunks(chunks) {
+                return merged;
+            }
+        }
         let mut parts = Vec::new();
 
         // Reasoning first
@@ -1172,26 +1175,42 @@ impl GenAIBuilder {
     /// `candidates[].content.parts[].text`, calls as whole
     /// `parts[].functionCall` objects (not deltas), thinking as parts marked
     /// `thought: true`, and only the terminal chunk carries a non-empty
-    /// `candidates[].finishReason`. `usageMetadata` rides the terminal chunk
-    /// but is a token concern, not a message part. Returns `None` when no
-    /// chunk is Gemini-shaped so the remaining mergers still run.
+    /// `candidates[].finishReason`. When a prompt is rejected by a safety
+    /// policy before generation, Gemini omits `candidates` and reports
+    /// `promptFeedback.blockReason`; safety-class block reasons are surfaced
+    /// as `finish_reason` just like `GeminiParser::aggregate_sse_chunks`.
+    /// `usageMetadata` rides the terminal chunk but is a token concern, not a
+    /// message part. Returns `None` when no chunk is Gemini-shaped so the
+    /// remaining mergers still run.
     pub(super) fn merge_gemini_sse_chunks(
         chunks: &[serde_json::Value],
     ) -> Option<(Vec<MessagePart>, Option<String>)> {
         let mut text_buf = String::new();
         let mut reasoning_buf = String::new();
-        let mut tool_calls: Vec<MessagePart> = Vec::new();
+        let mut calls = crate::analyzer::message::gemini::GeminiFunctionCallCollector::default();
         let mut finish_reason: Option<String> = None;
+        let mut prompt_block: Option<String> = None;
         let mut saw_gemini = false;
 
         for chunk in chunks {
+            if let Some(reason) =
+                crate::analyzer::message::gemini::safety_prompt_block_reason(chunk)
+            {
+                saw_gemini = true;
+                prompt_block = Some(reason.to_string());
+            }
             let Some(candidates) = chunk
                 .get("candidates")
                 .and_then(serde_json::Value::as_array)
             else {
                 continue;
             };
-            for candidate in candidates {
+            for (candidate_pos, candidate) in candidates.iter().enumerate() {
+                let candidate_index = candidate
+                    .get("index")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|index| usize::try_from(index).ok())
+                    .unwrap_or(candidate_pos);
                 if let Some(reason) = candidate
                     .get("finishReason")
                     .and_then(|v| v.as_str())
@@ -1207,7 +1226,7 @@ impl GenAIBuilder {
                 else {
                     continue;
                 };
-                for part in parts {
+                for (part_pos, part) in parts.iter().enumerate() {
                     if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
                         saw_gemini = true;
                         if part.get("thought").and_then(|v| v.as_bool()) == Some(true) {
@@ -1218,15 +1237,7 @@ impl GenAIBuilder {
                     }
                     if let Some(call) = part.get("functionCall") {
                         saw_gemini = true;
-                        tool_calls.push(MessagePart::ToolCall {
-                            id: None,
-                            name: call
-                                .get("name")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or_default()
-                                .to_string(),
-                            arguments: call.get("args").cloned(),
-                        });
+                        calls.push(candidate_index, part_pos, call);
                     }
                 }
             }
@@ -1244,48 +1255,42 @@ impl GenAIBuilder {
         if !text_buf.is_empty() {
             parts.push(MessagePart::Text { content: text_buf });
         }
-        parts.extend(tool_calls);
+        parts.extend(
+            calls
+                .into_calls()
+                .into_iter()
+                .filter(|call| !call.name.is_empty())
+                .map(|call| MessagePart::ToolCall {
+                    id: call.id,
+                    name: call.name,
+                    arguments: call.args,
+                }),
+        );
+        if parts.is_empty() && finish_reason.is_none() {
+            finish_reason = prompt_block;
+        }
         Some((parts, finish_reason))
     }
 
-    /// Answer text of a finished `message` output item, or `None`.
-    ///
-    /// Mirrors `OpenAIParser::closing_message_item_text`: reasoning items
-    /// carry thinking rather than the answer and are skipped, and every
-    /// `text` part of a message item is concatenated in order.
-    fn closing_message_item_text(chunk: &serde_json::Value) -> Option<String> {
-        let item = chunk.get("item")?;
-        if item.get("type").and_then(|t| t.as_str()) == Some("reasoning") {
-            return None;
+    /// Recover any unstreamed reasoning items carried by a terminal Responses
+    /// event (`response.completed` or `response.incomplete`).
+    fn observe_terminal_reasoning(
+        resp: &serde_json::Value,
+        reasoning_replay: &mut ResponsesReasoningReplay,
+        reasoning_buf: &mut String,
+    ) {
+        let Some(output) = resp.get("output").and_then(|o| o.as_array()) else {
+            return;
+        };
+        for (index, item) in output.iter().enumerate() {
+            if item.get("type").and_then(|t| t.as_str()) == Some("reasoning") {
+                if let Some(text) =
+                    reasoning_replay.take_terminal_item_text(item, Some(index as u64))
+                {
+                    reasoning_buf.push_str(&text);
+                }
+            }
         }
-        let parts = item.get("content")?.as_array()?;
-        let text: String = parts
-            .iter()
-            .filter_map(|part| part.get("text").and_then(|t| t.as_str()))
-            .collect();
-        (!text.is_empty()).then_some(text)
-    }
-
-    /// Refusal text of a finished `message` output item, or `None`.
-    ///
-    /// The answer a model declines to give is its own content part, typed
-    /// `refusal` and carrying the text in `refusal` rather than `text` — the
-    /// shape the non-streaming normalizer and the token extractor's
-    /// `read_output_item` read. A capture that attached after the refusal
-    /// deltas has this part as its only copy of the answer, so it is read
-    /// here as well; the deltas win over it, as they do for text.
-    fn closing_message_item_refusal(chunk: &serde_json::Value) -> Option<String> {
-        let item = chunk.get("item")?;
-        if item.get("type").and_then(|t| t.as_str()) == Some("reasoning") {
-            return None;
-        }
-        let parts = item.get("content")?.as_array()?;
-        let refusal: String = parts
-            .iter()
-            .filter(|part| part.get("type").and_then(|t| t.as_str()) == Some("refusal"))
-            .filter_map(|part| part.get("refusal").and_then(|r| r.as_str()))
-            .collect();
-        (!refusal.is_empty()).then_some(refusal)
     }
 
     /// Aggregate OpenAI **Responses** API SSE chunks into parts.
@@ -1304,8 +1309,9 @@ impl GenAIBuilder {
     /// stream lost its entire output (`output_messages = None`) while the same
     /// stream captured live kept it.
     ///
-    /// Shares the analyzer's per-item tool state so interleaved arguments and
-    /// done payloads stay attached to their own call. Incomplete calls survive
+    /// Shares the analyzer's per-item tool state and text channel accumulator
+    /// so interleaved arguments, done payloads, and multi-message terminal
+    /// snapshots stay aligned with live parsing. Incomplete calls survive
     /// without a per-call done event. A done event keyed by an identity no
     /// `output_item.added` carried (a capture that attached after the headers)
     /// cannot be routed by the item state; its complete arguments are still
@@ -1313,23 +1319,12 @@ impl GenAIBuilder {
     pub(super) fn merge_responses_sse_chunks(
         chunks: &[serde_json::Value],
     ) -> Option<(Vec<MessagePart>, Option<String>)> {
-        let mut text_buf = String::new();
-        // Whether a non-empty text delta arrived. Closing events repeat the
-        // deltas, so they are read only when this stays false — the same
-        // delta-wins rule as `aggregate_responses_sse_chunks`.
-        let mut saw_text_delta = false;
-        // Answer text carried by a closing event, kept aside until the whole
-        // stream is read: a delta captured later supersedes it.
-        let mut closing_text: Option<String> = None;
-        let reasoning_replay = ResponsesReasoningReplay::new(chunks);
+        let (text_buf, refusal_buf, saw_text_or_refusal) =
+            OpenAIParser::extract_responses_sse_text_channels(chunks);
+        let mut reasoning_replay = ResponsesReasoningReplay::new(chunks);
         let mut reasoning_buf = String::new();
-        // Whether a non-empty refusal delta arrived, and the refusal a closing
-        // message item carries, on the same delta-wins rule as the text above.
-        let mut saw_refusal_delta = false;
-        let mut closing_refusal: Option<String> = None;
-        let mut refusal_buf = String::new();
         let mut calls = ResponsesToolCalls::default();
-        let mut saw_responses_event = false;
+        let mut saw_responses_event = saw_text_or_refusal;
         // Done payloads the item router cannot attribute: the router matches a
         // done event by the item id / output index its `output_item.added`
         // carried, and a capture that started mid-stream can attach before
@@ -1354,30 +1349,6 @@ impl GenAIBuilder {
             calls.observe(chunk);
             let event_type = chunk.get("type").and_then(|t| t.as_str()).unwrap_or("");
             match event_type {
-                "response.output_text.delta" => {
-                    saw_responses_event = true;
-                    if let Some(delta) = chunk.get("delta").and_then(|d| d.as_str()) {
-                        if !delta.is_empty() {
-                            saw_text_delta = true;
-                        }
-                        text_buf.push_str(delta);
-                    }
-                }
-                // The closing event carries the finalized answer and repeats
-                // what the deltas delivered, so it is read only when no
-                // non-empty delta was captured: a capture that attached after
-                // the deltas has this event as its only copy of the text.
-                "response.output_text.done" => {
-                    if !saw_text_delta
-                        && let Some(text) = chunk
-                            .get("text")
-                            .and_then(|t| t.as_str())
-                            .filter(|text| !text.is_empty())
-                    {
-                        closing_text = Some(text.to_string());
-                        saw_responses_event = true;
-                    }
-                }
                 // Reasoning models stream their thinking as text deltas on the
                 // same event channel (qwen3-coder via dashscope sends
                 // reasoning_text, the o-series summary_text); both become a
@@ -1394,6 +1365,13 @@ impl GenAIBuilder {
                 "response.completed" => {
                     saw_responses_event = true;
                     completed = true;
+                    if let Some(resp) = chunk.get("response") {
+                        Self::observe_terminal_reasoning(
+                            resp,
+                            &mut reasoning_replay,
+                            &mut reasoning_buf,
+                        );
+                    }
                 }
                 "response.output_item.added" => {
                     saw_responses_event = true;
@@ -1419,61 +1397,27 @@ impl GenAIBuilder {
                         ));
                     }
                 }
-                "response.refusal.delta" => {
-                    saw_responses_event = true;
-                    if let Some(delta) = chunk.get("delta").and_then(|d| d.as_str()) {
-                        if !delta.is_empty() {
-                            saw_refusal_delta = true;
-                        }
-                        refusal_buf.push_str(delta);
-                    }
-                }
-                "response.refusal.done" => {
-                    // The done event carries the finalized text; the deltas
-                    // may be missing when capture started mid-stream.
-                    saw_responses_event = true;
-                    if let Some(refusal) = chunk.get("refusal").and_then(|r| r.as_str()) {
-                        refusal_buf.clear();
-                        refusal_buf.push_str(refusal);
-                    }
-                }
                 "response.output_item.done" => {
                     // A capture that started mid-stream may open with a done
                     // item instead of an added one; the item router recovers
-                    // the complete call from it, so a function_call done item
+                    // the complete call from it, so any call-shaped done item
                     // proves this is a Responses stream with recoverable
-                    // content.
-                    if chunk
-                        .get("item")
-                        .and_then(|i| i.get("type"))
-                        .and_then(|t| t.as_str())
-                        == Some("function_call")
-                    {
-                        saw_responses_event = true;
-                    }
-                    // A finished `message` item carries the whole answer in
-                    // its `content[]` parts and is the only copy when capture
-                    // attached after the deltas were emitted. Same delta-wins
-                    // rule as `response.output_text.done` above.
-                    if !saw_text_delta && let Some(text) = Self::closing_message_item_text(chunk) {
-                        closing_text = Some(text);
+                    // content. A custom tool call or a Codex local shell call
+                    // is the same evidence as a function_call.
+                    if matches!(
+                        chunk
+                            .get("item")
+                            .and_then(|i| i.get("type"))
+                            .and_then(|t| t.as_str()),
+                        Some("function_call" | "custom_tool_call" | "local_shell_call")
+                    ) {
                         saw_responses_event = true;
                     }
                     // A `reasoning` item carries the thinking the deltas
                     // streamed; a capture that attached after them has the
                     // item as its only copy. Every item is kept, in order.
-                    if let Some(text) = reasoning_replay.closing_item_text(chunk) {
+                    if let Some(text) = reasoning_replay.take_closing_item_text(chunk) {
                         reasoning_buf.push_str(&text);
-                        saw_responses_event = true;
-                    }
-                    // The answer a model declines to give rides a `refusal`
-                    // part of the same item instead of a `text` part, so it is
-                    // read separately; a capture that attached after the
-                    // refusal deltas has it as the only copy.
-                    if !saw_refusal_delta
-                        && let Some(refusal) = Self::closing_message_item_refusal(chunk)
-                    {
-                        closing_refusal = Some(refusal);
                         saw_responses_event = true;
                     }
                 }
@@ -1520,6 +1464,11 @@ impl GenAIBuilder {
                                 _ => {}
                             }
                         }
+                        Self::observe_terminal_reasoning(
+                            resp,
+                            &mut reasoning_replay,
+                            &mut reasoning_buf,
+                        );
                     }
                 }
                 _ => {}
@@ -1528,15 +1477,6 @@ impl GenAIBuilder {
 
         if !saw_responses_event {
             return None;
-        }
-
-        // Deltas win; a closing event supplies the answer only when no
-        // non-empty delta was captured.
-        if !saw_text_delta && let Some(text) = closing_text {
-            text_buf = text;
-        }
-        if !saw_refusal_delta && let Some(refusal) = closing_refusal {
-            refusal_buf = refusal;
         }
 
         let mut tool_parts: Vec<_> = calls
@@ -2792,6 +2732,60 @@ mod tests {
         assert_eq!(finish.as_deref(), Some("STOP"));
     }
 
+    /// Gemini repeats a candidate's whole `functionCall` part in every chunk.
+    /// The merger appended each copy, so the drain path described one call
+    /// several times, exactly as the token merger did before it folded the
+    /// repeats. Fold by candidate and part position so two genuinely distinct
+    /// identical calls at different positions stay distinct.
+    #[test]
+    fn test_merge_gemini_sse_chunks_folds_a_repeated_tool_call() {
+        let body = r#"[
+            {"candidates":[{"content":{"parts":[{"text":"calling"},{"functionCall":{"id":"call-1","name":"read_file","args":{"path":"/a"}}}]},"index":0}]},
+            {"candidates":[{"content":{"parts":[{"text":" done"},{"functionCall":{"id":"call-1","name":"read_file","args":{"path":"/a"}}}]},"finishReason":"STOP","index":0}]}
+        ]"#;
+        let (parts, finish) = GenAIBuilder::extract_parts_from_sse_body(body).unwrap();
+        let calls = parts
+            .iter()
+            .filter(|part| matches!(part, MessagePart::ToolCall { .. }))
+            .count();
+        assert_eq!(
+            calls, 1,
+            "a call repeated by the stream must be recorded once: {parts:?}"
+        );
+        assert_eq!(finish.as_deref(), Some("STOP"));
+    }
+
+    /// A drained capture can attach after the deltas, leaving only the
+    /// complete `response.output_item.done` event. The item router already
+    /// records a `custom_tool_call` or `local_shell_call` from that event,
+    /// but the drain gate only recognised a `function_call` done item, so
+    /// the merger returned `None` and discarded the call it had observed.
+    #[test]
+    fn test_merge_responses_sse_chunks_keeps_a_done_item_call() {
+        let body = r#"[
+            {"type":"response.output_item.done","output_index":0,"item":{"type":"custom_tool_call","id":"ctc_1","call_id":"call_patch","name":"apply_patch","input":"*** Begin Patch"}},
+            {"type":"response.output_item.done","output_index":1,"item":{"type":"local_shell_call","id":"lsc_1","call_id":"call_ls","action":{"type":"exec","command":["ls","-l"]}}}
+        ]"#;
+        let (parts, finish) =
+            GenAIBuilder::extract_parts_from_sse_body(body).expect("the calls must survive");
+        let calls: Vec<_> = parts
+            .iter()
+            .filter_map(|part| match part {
+                MessagePart::ToolCall { id, name, .. } => Some((
+                    id.as_deref().expect("a done item carries the wire call id"),
+                    name.as_str(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            vec![("call_patch", "apply_patch"), ("call_ls", "shell")],
+            "both calls are complete in the captured done items: {parts:?}"
+        );
+        assert_eq!(finish, None, "no terminal event was captured");
+    }
+
     /// Gemini thinking models mark reasoning parts with `thought: true`;
     /// those must become Reasoning parts, not body text. An explicit null
     /// finishReason on a middle chunk must not be mistaken for a terminator.
@@ -2814,6 +2808,47 @@ mod tests {
     fn test_merge_gemini_sse_chunks_ignores_foreign_shapes() {
         let chunks = vec![serde_json::json!({"output": {"text": "dashscope"}})];
         assert!(GenAIBuilder::merge_gemini_sse_chunks(&chunks).is_none());
+    }
+
+    /// A Gemini prompt blocked by a safety filter carries no candidates and
+    /// reports `promptFeedback.blockReason`. The SSE fallback merger must
+    /// surface safety-class block reasons just like `GeminiParser`, ignore
+    /// non-safety reasons, and never let `promptFeedback` override a real
+    /// candidate answer or candidate `finishReason`.
+    #[test]
+    fn test_merge_gemini_sse_chunks_surfaces_safety_prompt_block_reason() {
+        let body = r#"[{"promptFeedback":{"blockReason":"SAFETY"}}]"#;
+        let (parts, finish) = GenAIBuilder::extract_parts_from_sse_body(body)
+            .expect("safety prompt block must be preserved");
+        assert!(parts.is_empty());
+        assert_eq!(finish.as_deref(), Some("SAFETY"));
+
+        // Empty `candidates` array alongside `promptFeedback` must also surface
+        // the safety block reason.
+        let with_empty_candidates =
+            r#"[{"candidates":[],"promptFeedback":{"blockReason":"PROHIBITED_CONTENT"}}]"#;
+        let (parts, finish) = GenAIBuilder::extract_parts_from_sse_body(with_empty_candidates)
+            .expect("empty candidates with safety block must preserve block reason");
+        assert!(parts.is_empty());
+        assert_eq!(finish.as_deref(), Some("PROHIBITED_CONTENT"));
+
+        // Non-safety block reasons (`OTHER`, `BLOCK_REASON_UNSPECIFIED`) must
+        // not fabricate a finish reason.
+        let other = vec![serde_json::json!({"promptFeedback": {"blockReason": "OTHER"}})];
+        assert!(GenAIBuilder::merge_gemini_sse_chunks(&other).is_none());
+        let unspecified = vec![
+            serde_json::json!({"promptFeedback": {"blockReason": "BLOCK_REASON_UNSPECIFIED"}}),
+        ];
+        assert!(GenAIBuilder::merge_gemini_sse_chunks(&unspecified).is_none());
+
+        // Candidate content and candidate `finishReason` win over `promptFeedback`.
+        let with_candidate = r#"[
+            {"promptFeedback":{"blockReason":"SAFETY"}},
+            {"candidates":[{"content":{"role":"model","parts":[{"text":"allowed"}]},"finishReason":"STOP","index":0}]}
+        ]"#;
+        let (parts, finish) = GenAIBuilder::extract_parts_from_sse_body(with_candidate).unwrap();
+        assert!(matches!(&parts[0], MessagePart::Text { content } if content == "allowed"));
+        assert_eq!(finish.as_deref(), Some("STOP"));
     }
 
     /// Mixed protocol bodies cannot happen (one stream is one protocol), but a
@@ -3022,6 +3057,84 @@ mod tests {
             matches!(&parts[0], MessagePart::Reasoning { content } if content == "think"),
             "deltas must win over their closing copies, got {parts:?}"
         );
+    }
+
+    /// A drained capture that attached after the deltas has the complete final
+    /// Response object in the terminal event. The drain merger read only the
+    /// delta/closing item events, so a terminal-only body persisted no text or
+    /// tool call even though `response.output` carried both.
+    #[test]
+    fn test_responses_sse_terminal_output_recovers_text_and_tool_call() {
+        let body = r#"[
+            {"type":"response.created","response":{"id":"resp_term","model":"gpt-5"}},
+            {"type":"response.completed","response":{
+                "id":"resp_term","model":"gpt-5","status":"completed",
+                "output":[
+                    {"type":"message","id":"msg_term","role":"assistant","content":[
+                        {"type":"output_text","text":"Hello"}
+                    ]},
+                    {"type":"function_call","id":"fc_term","call_id":"call_term",
+                     "name":"read_file","arguments":"{\"path\":\"/tmp/a\"}"}
+                ]
+            }}
+        ]"#;
+        let (parts, finish) = GenAIBuilder::extract_parts_from_sse_body(body)
+            .expect("the terminal output must yield parts");
+        assert!(
+            matches!(&parts[0], MessagePart::Text { content } if content == "Hello"),
+            "got {parts:?}"
+        );
+        assert!(
+            matches!(&parts[1], MessagePart::ToolCall { id, name, arguments }
+                if id.as_deref() == Some("call_term")
+                    && name == "read_file"
+                    && arguments.as_ref() == Some(&serde_json::json!({"path": "/tmp/a"}))),
+            "got {parts:?}"
+        );
+        assert_eq!(finish.as_deref(), Some("tool_calls"));
+    }
+
+    /// The capped/filtered terminal event is a separate arm; it carries the
+    /// same complete `output[]`. A drained delta-less capture must recover
+    /// text, refusal and the tool call there too, and the cap must still win
+    /// over the tool-call finish.
+    #[test]
+    fn test_responses_sse_incomplete_terminal_output_recovers_all_parts() {
+        let body = r#"[
+            {"type":"response.created","response":{"id":"resp_incomplete","model":"gpt-5"}},
+            {"type":"response.incomplete","response":{
+                "id":"resp_incomplete","model":"gpt-5","status":"incomplete",
+                "incomplete_details":{"reason":"max_output_tokens"},
+                "output":[
+                    {"type":"message","id":"msg_text","role":"assistant","content":[
+                        {"type":"output_text","text":"partial answer"}
+                    ]},
+                    {"type":"message","id":"msg_refusal","role":"assistant","content":[
+                        {"type":"refusal","refusal":"I can't continue"}
+                    ]},
+                    {"type":"function_call","id":"fc_incomplete","call_id":"call_incomplete",
+                     "name":"read_file","arguments":"{\"path\":\"/tmp/b\"}"}
+                ]
+            }}
+        ]"#;
+        let (parts, finish) = GenAIBuilder::extract_parts_from_sse_body(body)
+            .expect("the incomplete terminal output must yield parts");
+        assert!(
+            matches!(&parts[0], MessagePart::Text { content } if content == "partial answer"),
+            "got {parts:?}"
+        );
+        assert!(
+            matches!(&parts[1], MessagePart::Text { content } if content == "I can't continue"),
+            "got {parts:?}"
+        );
+        assert!(
+            matches!(&parts[2], MessagePart::ToolCall { id, name, arguments }
+                if id.as_deref() == Some("call_incomplete")
+                    && name == "read_file"
+                    && arguments.as_ref() == Some(&serde_json::json!({"path": "/tmp/b"}))),
+            "got {parts:?}"
+        );
+        assert_eq!(finish.as_deref(), Some("length"));
     }
 
     #[test]
@@ -3717,5 +3830,197 @@ mod tests {
         assert!(
             matches!(&output.parts[0], MessagePart::Text { content } if content == "I can't help with that.")
         );
+    }
+
+    #[test]
+    fn test_responses_drain_recovers_terminal_reasoning_and_multiple_messages_without_duplication()
+    {
+        let terminal_only = r#"[
+            {
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_drain_1",
+                    "status": "completed",
+                    "output": [
+                        {
+                            "type": "reasoning",
+                            "id": "rs_1",
+                            "summary": [{"type": "summary_text", "text": "Plan step."}]
+                        },
+                        {
+                            "type": "message",
+                            "id": "msg_1",
+                            "content": [{"type": "output_text", "text": "First. "}]
+                        },
+                        {
+                            "type": "message",
+                            "id": "msg_2",
+                            "content": [{"type": "output_text", "text": "Second."}]
+                        },
+                        {
+                            "type": "function_call",
+                            "id": "fc_1",
+                            "call_id": "call_1",
+                            "name": "lookup",
+                            "arguments": "{\"id\":1}"
+                        }
+                    ]
+                }
+            }
+        ]"#;
+        let (parts, finish) = GenAIBuilder::extract_parts_from_sse_body(terminal_only)
+            .expect("terminal-only Responses drain must recover all parts");
+        assert_eq!(finish.as_deref(), Some("tool_calls"));
+        assert_eq!(parts.len(), 3);
+        assert!(matches!(
+            &parts[0],
+            MessagePart::Reasoning { content } if content == "Plan step."
+        ));
+        assert!(matches!(
+            &parts[1],
+            MessagePart::Text { content } if content == "First. Second."
+        ));
+        assert!(matches!(
+            &parts[2],
+            MessagePart::ToolCall { name, .. } if name == "lookup"
+        ));
+
+        // Partial deltas for item 0 + terminal snapshot containing items 0 and 1
+        // must keep item 1 without duplicating item 0.
+        let mixed = r#"[
+            {"type":"response.reasoning_summary_text.delta","item_id":"rs_1","output_index":0,"summary_index":0,"delta":"Step 1."},
+            {"type":"response.output_text.delta","item_id":"msg_1","output_index":1,"delta":"First. "},
+            {
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_drain_2",
+                    "status": "completed",
+                    "output": [
+                        {
+                            "type": "reasoning",
+                            "id": "rs_1",
+                            "summary": [
+                                {"type": "summary_text", "text": "Step 1."},
+                                {"type": "summary_text", "text": " Step 2."}
+                            ]
+                        },
+                        {
+                            "type": "message",
+                            "id": "msg_1",
+                            "content": [{"type": "output_text", "text": "First. "}]
+                        },
+                        {
+                            "type": "message",
+                            "id": "msg_2",
+                            "content": [{"type": "output_text", "text": "Second."}]
+                        }
+                    ]
+                }
+            }
+        ]"#;
+        let (parts, finish) = GenAIBuilder::extract_parts_from_sse_body(mixed)
+            .expect("mixed delta/terminal Responses drain must merge cleanly");
+        assert_eq!(finish.as_deref(), Some("stop"));
+        assert_eq!(parts.len(), 2);
+        assert!(matches!(
+            &parts[0],
+            MessagePart::Reasoning { content } if content == "Step 1. Step 2."
+        ));
+        assert!(matches!(
+            &parts[1],
+            MessagePart::Text { content } if content == "First. Second."
+        ));
+    }
+
+    #[test]
+    fn test_responses_sse_partial_refusal_delta_recovers_full_done_text() {
+        for partial in ["I can't", "with that."] {
+            let body = format!(
+                r#"[
+                    {{"type":"response.created","response":{{"id":"resp_r_mid","model":"gpt-5"}}}},
+                    {{"type":"response.refusal.delta","delta":"{partial}"}},
+                    {{"type":"response.refusal.done","refusal":"I can't help with that."}},
+                    {{"type":"response.completed","response":{{"id":"resp_r_mid","status":"completed"}}}}
+                ]"#
+            );
+            let (parts, finish) = GenAIBuilder::extract_parts_from_sse_body(&body)
+                .expect("partial refusal + refusal.done must recover full text");
+            assert_eq!(finish.as_deref(), Some("stop"));
+            assert_eq!(parts.len(), 1);
+            assert!(
+                matches!(&parts[0], MessagePart::Text { content } if content == "I can't help with that."),
+                "partial={partial:?} got {parts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn drained_gemini_sse_preserves_distinct_calls_and_streamed_partial_args() {
+        let chunks = vec![
+            serde_json::json!({
+                "candidates": [
+                    {"index": 0, "content": {"role": "model", "parts": []}},
+                    {"index": 1, "content": {"role": "model", "parts": [
+                        {"functionCall": {
+                            "id": "call-a",
+                            "name": "write_file",
+                            "partialArgs": [{"jsonPath": "$.path", "stringValue": "a.rs"}],
+                            "willContinue": true
+                        }}
+                    ]}}
+                ]
+            }),
+            serde_json::json!({
+                "candidates": [{"index": 1, "content": {"role": "model", "parts": [
+                    {"functionCall": {
+                        "id": "call-a",
+                        "name": "write_file",
+                        "partialArgs": [{"jsonPath": "$.body", "stringValue": "ok"}],
+                        "willContinue": true
+                    }}
+                ]}}]
+            }),
+            serde_json::json!({
+                "candidates": [{"index": 1, "content": {"role": "model", "parts": [
+                    {"functionCall": {}}
+                ]}}]
+            }),
+            serde_json::json!({
+                "candidates": [{"index": 0, "content": {"role": "model", "parts": [
+                    {"functionCall": {"id": "", "name": "read_file", "args": {"path": "b.rs"}}}
+                ]}}]
+            }),
+            serde_json::json!({
+                "candidates": [{"index": 0, "content": {"role": "model", "parts": [
+                    {"functionCall": {"id": "", "name": "grep", "args": {"q": "needle"}}}
+                ]}, "finishReason": "STOP"}]
+            }),
+        ];
+
+        let (parts, finish_reason) =
+            GenAIBuilder::merge_gemini_sse_chunks(&chunks).expect("Gemini drain merges");
+        assert_eq!(finish_reason.as_deref(), Some("STOP"));
+        assert_eq!(
+            parts.len(),
+            3,
+            "all distinct calls must survive drain: {parts:?}"
+        );
+        assert!(matches!(
+            &parts[0],
+            MessagePart::ToolCall { id: Some(id), name, arguments: Some(args) }
+                if id == "call-a"
+                    && name == "write_file"
+                    && *args == serde_json::json!({"path": "a.rs", "body": "ok"})
+        ));
+        assert!(matches!(
+            &parts[1],
+            MessagePart::ToolCall { id: None, name, arguments: Some(args) }
+                if name == "read_file" && *args == serde_json::json!({"path": "b.rs"})
+        ));
+        assert!(matches!(
+            &parts[2],
+            MessagePart::ToolCall { id: None, name, arguments: Some(args) }
+                if name == "grep" && *args == serde_json::json!({"q": "needle"})
+        ));
     }
 }

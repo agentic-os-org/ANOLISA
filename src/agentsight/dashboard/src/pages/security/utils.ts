@@ -21,6 +21,12 @@ export function shortId(value: string | null | undefined, len = 14): string {
   return value.length > len ? `${value.slice(0, len)}...` : value;
 }
 
+const MAX_DATE_MS = 8.64e15;
+
+function validTimestampMs(ms: number): number | null {
+  return Number.isFinite(ms) && Math.abs(ms) <= MAX_DATE_MS ? ms : null;
+}
+
 export function timestampToMs(input: {
   timestamp_ns?: number | null;
   timestamp_epoch?: number | null;
@@ -30,15 +36,32 @@ export function timestampToMs(input: {
   first_seen_ns?: number | null;
   first_seen_epoch?: number | null;
 }): number | null {
-  if (typeof input.timestamp_ns === 'number') return input.timestamp_ns / 1_000_000;
-  if (typeof input.timestamp_epoch === 'number') return input.timestamp_epoch * 1_000;
-  if (typeof input.started_at_ns === 'number') return input.started_at_ns / 1_000_000;
-  if (typeof input.started_at_epoch === 'number') return input.started_at_epoch * 1_000;
-  if (typeof input.first_seen_ns === 'number') return input.first_seen_ns / 1_000_000;
-  if (typeof input.first_seen_epoch === 'number') return input.first_seen_epoch * 1_000;
+  const candidates: Array<number | null> = [
+    typeof input.timestamp_ns === 'number' && Number.isFinite(input.timestamp_ns)
+      ? validTimestampMs(input.timestamp_ns / 1_000_000)
+      : null,
+    typeof input.timestamp_epoch === 'number' && Number.isFinite(input.timestamp_epoch)
+      ? validTimestampMs(input.timestamp_epoch * 1_000)
+      : null,
+    typeof input.started_at_ns === 'number' && Number.isFinite(input.started_at_ns)
+      ? validTimestampMs(input.started_at_ns / 1_000_000)
+      : null,
+    typeof input.started_at_epoch === 'number' && Number.isFinite(input.started_at_epoch)
+      ? validTimestampMs(input.started_at_epoch * 1_000)
+      : null,
+    typeof input.first_seen_ns === 'number' && Number.isFinite(input.first_seen_ns)
+      ? validTimestampMs(input.first_seen_ns / 1_000_000)
+      : null,
+    typeof input.first_seen_epoch === 'number' && Number.isFinite(input.first_seen_epoch)
+      ? validTimestampMs(input.first_seen_epoch * 1_000)
+      : null,
+  ];
+  for (const ms of candidates) {
+    if (ms !== null) return ms;
+  }
   if (input.timestamp) {
     const parsed = Date.parse(input.timestamp);
-    return Number.isNaN(parsed) ? null : parsed;
+    return validTimestampMs(parsed);
   }
   return null;
 }
@@ -125,6 +148,12 @@ const SECURITY_DETAIL_FIELDS: Array<{ id: string; labelKey: MessageKey; keys: st
   { id: 'finding', labelKey: 'sec.detail.finding', keys: ['finding', 'findings'] },
 ];
 
+function isPresentDetailValue(value: unknown): boolean {
+  if (value === null || value === undefined) return false;
+  if (typeof value === 'string') return value.trim().length > 0;
+  return true;
+}
+
 export function findDetailValue(value: unknown, keys: string[], depth = 0): unknown {
   if (depth > 5 || value === null || value === undefined) return undefined;
   if (Array.isArray(value)) {
@@ -136,9 +165,14 @@ export function findDetailValue(value: unknown, keys: string[], depth = 0): unkn
   }
   if (!isRecord(value)) return undefined;
 
-  const wanted = new Set(keys.map((key) => key.toLowerCase()));
-  for (const [key, child] of Object.entries(value)) {
-    if (wanted.has(key.toLowerCase())) return child;
+  const entries = Object.entries(value);
+  for (const wantedKey of keys) {
+    const lower = wantedKey.toLowerCase();
+    for (const [key, child] of entries) {
+      if (key.toLowerCase() === lower && isPresentDetailValue(child)) {
+        return child;
+      }
+    }
   }
   for (const child of Object.values(value)) {
     const found = findDetailValue(child, keys, depth + 1);
@@ -164,7 +198,8 @@ export function securityDetailRows(
 }
 
 export function securityEventVerdict(event: SecurityEventRecord): string {
-  const value = event.verdict
+  const direct = isPresentDetailValue(event.verdict) ? event.verdict : undefined;
+  const value = direct
     ?? findDetailValue(event.details ?? event.details_preview, ['verdict']);
   return value === undefined || value === null ? '-' : recordPreview(value);
 }
@@ -175,40 +210,160 @@ export function normalizeVerdict(value: string | null | undefined): string {
   return (value ?? '').trim().toLowerCase();
 }
 
+const PASS_VERDICT_TOKENS = new Set([
+  'pass',
+  'passed',
+  'allow',
+  'allowed',
+  'ok',
+  'safe',
+  'clean',
+  'success',
+  'succeeded',
+  'successful',
+]);
+
+const NEGATION_TOKENS = new Set([
+  'not',
+  'no',
+  'non',
+  'never',
+  'without',
+]);
+
+const ABSENCE_NEGATION_TOKENS = new Set([
+  'no',
+  'without',
+]);
+
+const NEGATABLE_PROBLEM_TOKENS = new Set([
+  'issue',
+  'issues',
+  'error',
+  'errors',
+  'warn',
+  'warning',
+  'warnings',
+  'fail',
+  'failure',
+  'failures',
+  'risk',
+  'risks',
+  'caution',
+  'violation',
+  'violations',
+  'alert',
+  'alerts',
+  'finding',
+  'findings',
+]);
+
+const NEGATION_BRIDGE_TOKENS = new Set([
+  'a',
+  'an',
+  'yet',
+  'fully',
+]);
+
+function verdictTokens(v: string): string[] {
+  return v.split(/[^a-z0-9]+/).filter(Boolean);
+}
+
+function stripBenignAbsencePhrases(tokens: string[]): string[] {
+  const result: string[] = [];
+  for (let i = 0; i < tokens.length; ) {
+    if (ABSENCE_NEGATION_TOKENS.has(tokens[i])) {
+      let j = i + 1;
+      if (j < tokens.length && tokens[j] === 'any') {
+        j += 1;
+      }
+      if (j < tokens.length && NEGATABLE_PROBLEM_TOKENS.has(tokens[j])) {
+        j += 1;
+        while (
+          j + 1 < tokens.length
+          && (tokens[j] === 'or' || tokens[j] === 'and')
+          && NEGATABLE_PROBLEM_TOKENS.has(tokens[j + 1])
+        ) {
+          j += 2;
+        }
+        i = j;
+        continue;
+      }
+    }
+    result.push(tokens[i]);
+    i += 1;
+  }
+  return result;
+}
+
+function isRiskToken(token: string): boolean {
+  return (
+    token === 'tampered'
+    || token.includes('deny')
+    || token.includes('denied')
+    || token.includes('block')
+    || token.includes('fail')
+    || token.includes('error')
+    || token.includes('risk')
+    || token.includes('unsafe')
+    || token.includes('reject')
+    || token.includes('disallow')
+    || token.includes('unsuccess')
+  );
+}
+
+function isWarningToken(token: string): boolean {
+  return (
+    token === 'drifted'
+    || token === 'unmanaged'
+    || token.includes('warn')
+    || token.includes('review')
+    || token.includes('caution')
+    || token.includes('suspicious')
+  );
+}
+
+function hasNegatedPassSignal(tokens: string[]): boolean {
+  for (let i = 0; i < tokens.length - 1; i += 1) {
+    if (!NEGATION_TOKENS.has(tokens[i])) continue;
+    let next = i + 1;
+    if (next < tokens.length - 1 && NEGATION_BRIDGE_TOKENS.has(tokens[next])) {
+      next += 1;
+    }
+    if (PASS_VERDICT_TOKENS.has(tokens[next])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasRiskSignal(tokens: string[]): boolean {
+  if (tokens.some(isRiskToken)) {
+    return true;
+  }
+  return hasNegatedPassSignal(tokens);
+}
+
+function hasWarningSignal(tokens: string[]): boolean {
+  return tokens.some(isWarningToken);
+}
+
+function hasPassSignal(tokens: string[]): boolean {
+  return tokens.some((token) => PASS_VERDICT_TOKENS.has(token));
+}
+
 export function verdictTone(value: string | null | undefined): VerdictTone {
   const v = normalizeVerdict(value);
   if (!v || v === '-') return 'unknown';
-  if (
-    v === 'pass'
-    || v === 'allow'
-    || v === 'allowed'
-    || v === 'ok'
-    || v === 'safe'
-    || v === 'clean'
-    || v.includes('success')
-  ) {
-    return 'pass';
+  const tokens = stripBenignAbsencePhrases(verdictTokens(v));
+  if (hasRiskSignal(tokens)) {
+    return 'risk';
   }
-  if (
-    v === 'drifted'
-    || v === 'unmanaged'
-    || v.includes('warn')
-    || v.includes('review')
-    || v.includes('caution')
-    || v.includes('suspicious')
-  ) {
+  if (hasWarningSignal(tokens)) {
     return 'warning';
   }
-  if (
-    v === 'tampered'
-    || v.includes('deny')
-    || v.includes('block')
-    || v.includes('fail')
-    || v.includes('error')
-    || v.includes('risk')
-    || v.includes('unsafe')
-  ) {
-    return 'risk';
+  if (hasPassSignal(tokens)) {
+    return 'pass';
   }
   return 'unknown';
 }
@@ -320,13 +475,14 @@ export function stateClasses(state: string): string {
 }
 
 export function badgeClasses(value: string | null | undefined, kind: 'category' | 'result' | 'kind'): string {
-  const v = (value ?? '').toLowerCase();
+  const v = normalizeVerdict(value);
   if (kind === 'result') {
-    if (v.includes('success') || v.includes('allow') || v === 'ok' || v === 'pass') {
-      return 'bg-green-100 text-green-700';
-    }
-    if (v.includes('fail') || v.includes('deny') || v.includes('block') || v.includes('error') || v.includes('risk')) {
+    const tokens = stripBenignAbsencePhrases(verdictTokens(v));
+    if (hasRiskSignal(tokens)) {
       return 'bg-red-100 text-red-700';
+    }
+    if (!hasWarningSignal(tokens) && hasPassSignal(tokens)) {
+      return 'bg-green-100 text-green-700';
     }
     return 'bg-gray-100 text-gray-700';
   }

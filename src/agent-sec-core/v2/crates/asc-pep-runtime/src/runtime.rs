@@ -1,10 +1,11 @@
 //! Optional upper PEP flow: prepare, authorize, approve, enforce and report.
 
-use crate::{PepError, SandboxBackend, prepare_launch, prepare_path_facts};
+use crate::{PepError, PermissionInput, SandboxBackend, prepare_launch, prepare_path_facts};
 use asc_daemon_protocol::authorization::{
-    AcceptedAuthorization, AgentPrincipal, AuthorizationRequest, CommandRequest, Decision,
-    DecisionVerdict, ExecutionReceipt, ExecutionResult, ExecutionSpec, FileRight, LaunchSpec,
-    NetworkMode, OsPermissionSet, PathFact, ReceiptAck, RequestType, RuleEffect, Validate,
+    AcceptedAuthorization, AgentPrincipal, ApprovalTarget, CommandRequest, Decision,
+    DecisionVerdict, ExecutionPlan, ExecutionReceipt, ExecutionResult, ExecutionSpec, FileRight,
+    FileScope, LaunchSpec, NetworkMode, OsAuthorizationRequest, OsPermissionSet, PathFact,
+    ReceiptAck, RuleEffect, Validate,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -17,6 +18,36 @@ pub trait PermissionProvider {
     /// # Errors
     /// Returns an error when no valid permission request can be prepared.
     fn permissions(&self, launch: &LaunchSpec) -> Result<OsPermissionSet, PepError>;
+
+    /// Binds source constraints before permissions can reach either execution or the PDP.
+    ///
+    /// # Errors
+    /// Rejects invalid permissions, unresolved objects and changed source constraints.
+    fn prepare(&self, launch: &LaunchSpec) -> Result<ExecutionSpec, PepError> {
+        let permissions = self.permissions(launch)?;
+        let path_facts = prepare_path_facts(launch, &permissions, &[])?;
+        self.validate_path_facts(launch, &permissions, &path_facts)?;
+        Ok(ExecutionSpec {
+            version: 1,
+            launch: launch.clone(),
+            permissions,
+            path_facts,
+            mount_aliases: Vec::new(),
+        })
+    }
+
+    /// Checks source-specific constraints against the same object facts retained for execution.
+    ///
+    /// # Errors
+    /// Rejects facts that would widen the prepared permission source.
+    fn validate_path_facts(
+        &self,
+        _launch: &LaunchSpec,
+        _permissions: &OsPermissionSet,
+        _facts: &[PathFact],
+    ) -> Result<(), PepError> {
+        Ok(())
+    }
 }
 
 /// Default provider for an explicit fixed permission set.
@@ -34,7 +65,7 @@ pub trait AuthorizationClient {
     ///
     /// # Errors
     /// Returns transport, malformed response or service errors.
-    fn evaluate(&self, request: &AuthorizationRequest) -> Result<Decision, PepError>;
+    fn evaluate(&self, request: &OsAuthorizationRequest) -> Result<Decision, PepError>;
     /// Records one receipt, without retrying execution.
     ///
     /// # Errors
@@ -51,7 +82,7 @@ pub struct DaemonAuthorizationClient {
 }
 
 impl AuthorizationClient for DaemonAuthorizationClient {
-    fn evaluate(&self, request: &AuthorizationRequest) -> Result<Decision, PepError> {
+    fn evaluate(&self, request: &OsAuthorizationRequest) -> Result<Decision, PepError> {
         match asc_daemon_client::authorization_evaluate(&self.socket, request, self.timeout)
             .map_err(|e| PepError::Authorization(e.to_string()))?
         {
@@ -96,12 +127,59 @@ pub struct PepOutcome {
 #[derive(Clone)]
 pub struct PreparedInvocation {
     /// Data sent to the PDP.
-    pub request: AuthorizationRequest,
+    pub request: OsAuthorizationRequest,
     /// Private execution state pinned during initial preparation.
     execution: ExecutionSpec,
 }
 
 impl PreparedInvocation {
+    /// Bind a Cedar command and its explicit additions against one set of path identities.
+    ///
+    /// # Errors
+    /// Rejects additions that exceed the bound Cedar request or cannot be represented safely.
+    pub fn with_additions(
+        principal: &AgentPrincipal,
+        launch: LaunchSpec,
+        proposal: PermissionInput,
+        mut targets: Vec<ApprovalTarget>,
+    ) -> Result<Self, PepError> {
+        let additions = PermissionInput::from_additions(&targets)?;
+        let combined = proposal.clone().with_runtime(additions)?;
+        // Resolver reads belong to the launch baseline even when only the addition needs DNS.
+        let baseline = combined.launch_baseline(&launch)?;
+        let combined = combined.with_runtime(baseline.clone())?;
+        let mut prepared = Self::new(principal, launch, &combined)?;
+        let execution = &mut prepared.execution;
+        let context = &mut prepared.request.context;
+        context.requested_permissions = proposal
+            .with_runtime(baseline)?
+            .resolve_with_facts(&execution.launch, Some(&execution.path_facts))?;
+        // Describe the objects actually bound for execution, never a caller's scope hint.
+        for target in &mut targets {
+            if let ApprovalTarget::Filesystem { path, scope, .. } = target {
+                let fact = execution
+                    .path_facts
+                    .iter()
+                    .find(|fact| fact.path == *path && fact.canonical_path == *path)
+                    .ok_or_else(|| {
+                        PepError::Protocol("missing canonical additional path".into())
+                    })?;
+                *scope = Some(if fact.is_directory {
+                    FileScope::Subtree
+                } else {
+                    FileScope::Point
+                });
+            }
+        }
+        context.additional_permissions = targets;
+        prepared.request.validate()?;
+        let ceiling = prepared.request.context.combined_permissions()?;
+        // Cedar forbids and alias restrictions must survive conversion to explicit targets.
+        verify_ceiling(&ceiling, &execution.permissions, &execution.path_facts)?;
+        execution.permissions = ceiling;
+        Ok(prepared)
+    }
+
     /// Pins the command and permission objects before contacting the PDP.
     ///
     /// # Errors
@@ -117,8 +195,9 @@ impl PreparedInvocation {
             Path::new(&launch.cwd),
             launch.env,
         )?;
-        let mut permissions = provider.permissions(&launch)?;
-        let path_facts = prepare_path_facts(&launch, &permissions, &[])?;
+        let prepared = provider.prepare(&launch)?;
+        let mut permissions = prepared.permissions;
+        let path_facts = prepared.path_facts;
         let mount_aliases = permissions
             .filesystem
             .rules
@@ -130,6 +209,7 @@ impl PreparedInvocation {
                     .any(|f| f.path == rule.path && f.path != f.canonical_path)
             })
             .map(|rule| rule.path.clone())
+            .chain(prepared.mount_aliases)
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
@@ -137,7 +217,7 @@ impl PreparedInvocation {
             .filesystem
             .rules
             .iter_mut()
-            .map(|r| &mut r.path)
+            .flat_map(|r| std::iter::once(&mut r.path).chain(&mut r.excluded_paths))
             .chain(&mut permissions.execution.deny_paths)
         {
             let fact = path_facts
@@ -146,14 +226,17 @@ impl PreparedInvocation {
                 .ok_or_else(|| PepError::Protocol("missing requested path identity".into()))?;
             path.clone_from(&fact.canonical_path);
         }
-        let request = AuthorizationRequest {
-            request_type: RequestType::Os,
-            request_id: uuid::Uuid::new_v4().to_string(),
-            execution_id: uuid::Uuid::new_v4().to_string(),
-            principal: principal.clone(),
-            launch: CommandRequest::from(&launch),
-            requested_permissions: permissions.clone(),
-        };
+        let request = OsAuthorizationRequest::new(
+            uuid::Uuid::new_v4().to_string(),
+            asc_daemon_protocol::authorization::OsAuthorizationContext {
+                execution_id: uuid::Uuid::new_v4().to_string(),
+                shell_handoff: false,
+                additional_permissions: Vec::new(),
+                agent: principal.clone(),
+                launch: CommandRequest::from(&launch),
+                requested_permissions: permissions.clone(),
+            },
+        );
         request.validate()?;
         Ok(Self {
             request,
@@ -170,15 +253,15 @@ impl PreparedInvocation {
 
 /// Upper PEP state; retain one instance across invocations to reject decision replay.
 pub struct PepRuntime {
-    backend: SandboxBackend,
+    backend: Box<dyn SandboxBackend>,
     consumed: HashMap<String, u64>,
 }
 
 impl PepRuntime {
-    /// Uses the same strict backend as the independent CLI.
-    pub fn new(backend: SandboxBackend) -> Self {
+    /// Uses the deployment-selected enforcement backend.
+    pub fn new(backend: impl SandboxBackend + 'static) -> Self {
         Self {
-            backend,
+            backend: Box::new(backend),
             consumed: HashMap::new(),
         }
     }
@@ -213,9 +296,22 @@ impl PepRuntime {
         client: &dyn AuthorizationClient,
     ) -> Result<(PreparedInvocation, Decision), PepError> {
         let prepared = PreparedInvocation::new(principal, launch, provider)?;
+        let decision = self.authorize_prepared(&prepared, client)?;
+        Ok((prepared, decision))
+    }
+
+    /// Evaluates a pinned request, including its caller-supplied correlation ID if set.
+    /// # Errors
+    /// Rejects invalid requests, transport errors and decisions that do not bind the request.
+    pub fn authorize_prepared(
+        &self,
+        prepared: &PreparedInvocation,
+        client: &dyn AuthorizationClient,
+    ) -> Result<Decision, PepError> {
+        prepared.request.validate()?;
         let decision = client.evaluate(&prepared.request)?;
         verify_binding(&prepared.request, &decision, now()?)?;
-        Ok((prepared, decision))
+        Ok(decision)
     }
 
     /// Pins any new policy boundaries before handing the decision to an approval host.
@@ -226,7 +322,7 @@ impl PepRuntime {
         &self,
         prepared: &PreparedInvocation,
         decision: &Decision,
-    ) -> Result<ExecutionSpec, PepError> {
+    ) -> Result<ExecutionPlan, PepError> {
         verify_binding(&prepared.request, decision, now()?)?;
         let permissions = decision.effective_permissions.as_ref().ok_or_else(|| {
             PepError::Protocol("executable decision lacks effective permissions".into())
@@ -259,7 +355,7 @@ impl PepRuntime {
                 )));
             }
         }
-        verify_ceiling(permissions, &prepared.request.requested_permissions, &facts)?;
+        verify_ceiling(permissions, &prepared.execution.permissions, &facts)?;
         let caps = self.backend.capabilities()?;
         if !caps.strict_filesystem
             || (!permissions.execution.deny_paths.is_empty() && !caps.noexec)
@@ -277,10 +373,11 @@ impl PepRuntime {
             mount_aliases: prepared.execution.mount_aliases.clone(),
         };
         decision.validate_execution(&spec)?;
-        #[cfg(target_os = "linux")]
-        linux_sandbox::runtime::check_mount_plan(&spec)
-            .map_err(|e| PepError::Unsupported(e.to_string()))?;
-        Ok(spec)
+        self.backend.preflight(&spec)?;
+        Ok(ExecutionPlan {
+            spec,
+            backend: self.backend.selection(),
+        })
     }
 
     /// Accepts a pushed or pulled decision once, before its deadline, for this invocation.
@@ -345,9 +442,9 @@ impl PepRuntime {
 
     fn apply_at(
         &mut self,
-        request: &AuthorizationRequest,
+        request: &OsAuthorizationRequest,
         decision: Decision,
-        spec: Result<ExecutionSpec, PepError>,
+        plan: Result<ExecutionPlan, PepError>,
         client: &dyn AuthorizationClient,
         approval: Option<&mut dyn ApprovalHandler>,
         time: u64,
@@ -374,7 +471,13 @@ impl PepRuntime {
             ) {
                 return Err(PepError::Authorization(decision.reason.clone()));
             }
-            let spec = spec?;
+            let plan = plan?;
+            if plan.backend != self.backend.selection() {
+                return Err(PepError::Authorization(
+                    "accepted execution backend or options do not match".into(),
+                ));
+            }
+            let spec = plan.spec;
             decision.validate_execution(&spec)?;
             if decision.verdict == DecisionVerdict::StepUp {
                 let channel = approval.ok_or_else(|| {
@@ -441,16 +544,16 @@ fn now() -> Result<u64, PepError> {
 }
 
 fn verify_binding(
-    request: &AuthorizationRequest,
+    request: &OsAuthorizationRequest,
     decision: &Decision,
     time: u64,
 ) -> Result<(), PepError> {
     if decision.decision_id.is_empty()
         || decision.policy_version.is_empty()
         || decision.request_id != request.request_id
-        || decision.execution_id != request.execution_id
-        || decision.principal != request.principal
-        || (decision.launch != request.launch
+        || decision.execution_id != request.context.execution_id
+        || decision.principal != request.context.agent
+        || (decision.launch != request.context.launch
             && !matches!(
                 decision.verdict,
                 DecisionVerdict::Modify | DecisionVerdict::StepUp
@@ -471,6 +574,13 @@ fn verify_ceiling(
     facts: &[PathFact],
 ) -> Result<(), PepError> {
     effective.validate()?;
+    if let Some(path) = &effective.execution.cwd_entry
+        && requested.execution.cwd_entry.as_ref() != Some(path)
+    {
+        return Err(PepError::Authorization(format!(
+            "unrequested cwd entry: {path}"
+        )));
+    }
     if effective.network.mode == NetworkMode::Full && requested.network.mode != NetworkMode::Full {
         return Err(PepError::Authorization(
             "effective network exceeds request".into(),
@@ -483,27 +593,66 @@ fn verify_ceiling(
             ));
         }
     }
+    for denied in requested
+        .filesystem
+        .rules
+        .iter()
+        .filter(|rule| rule.effect == RuleEffect::Deny)
+    {
+        // Logical default-deny equivalence does not preserve hardlink checks.
+        if !denied.rights.iter().all(|right| {
+            effective.filesystem.rules.iter().any(|rule| {
+                rule.effect == RuleEffect::Deny
+                    && rule.path == denied.path
+                    && (rule.rights.contains(right) || rule.rights.contains(&FileRight::Read))
+                    && rule.excluded_paths.iter().all(|excluded| {
+                        denied
+                            .excluded_paths
+                            .iter()
+                            .any(|original| asc_sandbox_types::path_contains(original, excluded))
+                    })
+            })
+        }) {
+            return Err(PepError::Authorization(format!(
+                "effective permissions removed requested exclusion at {}",
+                denied.path
+            )));
+        }
+    }
     let kinds: BTreeMap<_, _> = facts
         .iter()
         .map(|fact| (fact.canonical_path.as_str(), fact.is_directory))
         .collect();
     let mut paths = BTreeSet::new();
-    for rule in requested
+    let boundaries: BTreeSet<_> = requested
         .filesystem
         .rules
         .iter()
         .chain(&effective.filesystem.rules)
-    {
-        let canonical = &rule.path;
+        .flat_map(|rule| std::iter::once(&rule.path).chain(&rule.excluded_paths))
+        .collect();
+    for canonical in &boundaries {
         let directory = kinds.get(canonical.as_str()).ok_or_else(|| {
-            PepError::Authorization("permission path lacks an authorized identity".into())
+            PepError::Authorization(format!(
+                "permission path lacks an authorized identity: {canonical}"
+            ))
         })?;
-        paths.insert(canonical.clone());
+        paths.insert((*canonical).clone());
         if *directory {
-            paths.insert(format!(
-                "{}/.asc-uncreated-child",
-                canonical.trim_end_matches('/')
-            ));
+            // Probe a region outside every explicit descendant boundary, including exclusions.
+            for index in 0..=boundaries.len() {
+                let probe = format!(
+                    "{}/.asc-uncreated-child-{index}",
+                    canonical.trim_end_matches('/')
+                );
+                if !boundaries
+                    .iter()
+                    .any(|boundary| asc_sandbox_types::path_contains(&probe, boundary))
+                {
+                    paths.insert(probe);
+                    break;
+                }
+            }
         }
     }
     for path in paths {
@@ -528,9 +677,7 @@ fn granted(
     let mut allowed = false;
     for rule in &permissions.filesystem.rules {
         let base = rule.path.as_str();
-        let within = path == base
-            || (kinds.get(base) == Some(&true)
-                && path.starts_with(&format!("{}/", base.trim_end_matches('/'))));
+        let within = rule.covers_path(path, kinds.get(base) == Some(&true));
         if !within {
             continue;
         }
@@ -552,4 +699,47 @@ fn granted(
         }
     }
     allowed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn ceiling_checks_exception_boundaries_and_preserves_denial_scopes() {
+        let requested: OsPermissionSet = serde_json::from_value(json!({
+            "version":1, "filesystem":{"default":"deny", "rules":[
+                {"effect":"allow", "path":"/a", "rights":["write"]},
+                {"effect":"deny", "path":"/a", "rights":["read"], "excluded_paths":["/a/b"]}
+            ]}, "execution":{"deny_paths":[]}, "network":{"mode":"off"}
+        }))
+        .unwrap();
+        let facts = ["/a", "/a/b", "/a/c", "/a/b/private"]
+            .into_iter()
+            .map(|path| PathFact {
+                path: path.into(),
+                canonical_path: path.into(),
+                is_directory: true,
+                device: 1,
+                inode: 1,
+            })
+            .collect::<Vec<_>>();
+        verify_ceiling(&requested, &requested, &facts).unwrap();
+        let missing = verify_ceiling(&requested, &requested, &facts[1..]).unwrap_err();
+        assert!(missing.to_string().contains("authorized identity: /a"));
+        let mut forged = requested.clone();
+        forged.filesystem.rules[1]
+            .excluded_paths
+            .push("/a/c".into());
+        assert!(verify_ceiling(&forged, &requested, &facts).is_err());
+        let mut narrowed = requested.clone();
+        narrowed.filesystem.rules[1].excluded_paths = vec!["/a/b/private".into()];
+        verify_ceiling(&narrowed, &requested, &facts).unwrap();
+        let mut unrestricted = requested.clone();
+        unrestricted.filesystem.rules.pop();
+        assert!(verify_ceiling(&unrestricted, &requested, &facts).is_err());
+        // A requested deny hidden in an effective exception must still be checked.
+        assert!(verify_ceiling(&requested, &narrowed, &facts).is_err());
+    }
 }

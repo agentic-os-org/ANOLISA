@@ -12,7 +12,12 @@ pub fn is_indexable(path: &Path, size: u64) -> bool {
     if size > MAX_INDEXABLE_BYTES {
         return false;
     }
-    match path.extension().and_then(|e| e.to_str()) {
+    match path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
         // Common text formats
         Some(
             "md" | "markdown" | "txt" | "rst" | "org" | "json" | "jsonl" | "yaml" | "yml" | "toml"
@@ -48,6 +53,30 @@ mod tests {
         assert!(is_indexable(&PathBuf::from("a.rs"), 100));
         assert!(!is_indexable(&PathBuf::from("img.png"), 100));
         assert!(!is_indexable(&PathBuf::from("a.exe"), 100));
+    }
+
+    #[test]
+    fn supported_extensions_are_case_insensitive() {
+        for path in [
+            "NOTES.MD",
+            "notes.MarkDown",
+            "config.JSON",
+            "settings.YaMl",
+            "source.Rs",
+            "script.PY",
+        ] {
+            assert!(
+                is_indexable(&PathBuf::from(path), 100),
+                "supported text extension should be recognized: {path}"
+            );
+        }
+
+        for path in ["image.PNG", "binary.ExE"] {
+            assert!(
+                !is_indexable(&PathBuf::from(path), 100),
+                "unsupported extension should remain excluded: {path}"
+            );
+        }
     }
 
     #[test]

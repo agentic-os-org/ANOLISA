@@ -1,6 +1,7 @@
 //! Attempt panic isolation with real core bookkeeping and scripted port faults.
 use super::*;
 use asc_policy_repository::{BindingStateWrite, Deployment, ReconcileCandidate, WriteResult};
+use asc_policy_types::binding::{DeployStatus, DeploymentStatus, TranslateStatus};
 
 fn registered(client: &Client, failed: bool) -> BindingStateSnapshot {
     let mut expected = record(1);
@@ -12,6 +13,11 @@ fn registered(client: &Client, failed: bool) -> BindingStateSnapshot {
     };
     expected.binding.status.error =
         failed.then(|| Failure::new(FailureKind::Rejected, "RECONCILE_WORKER_PANICKED"));
+    expected.binding.status.deployments = vec![DeploymentStatus {
+        route: client.requests.lock().unwrap()[0].target.route.clone(),
+        translate: Some(TranslateStatus::Succeeded),
+        deploy: Some(DeployStatus::Unknown { error: None }),
+    }];
     expected.deployments = vec![Deployment {
         target: client.requests.lock().unwrap()[0].target.clone(),
         revision: expected.binding.spec.binding_revision,
@@ -154,6 +160,7 @@ fn committed_success_survives_attempt_panic_without_replay() {
             let mut saved = registered(&client, false);
             saved.binding.status.phase = BindingStatus::Ready;
             saved.status_version += 1;
+            saved.binding.status.deployments[0].deploy = Some(DeployStatus::Succeeded);
             saved.deployments[0].presence = Presence::Present;
             saved.deployments[0].last_confirmed = Some(Presence::Present);
             Some(saved)

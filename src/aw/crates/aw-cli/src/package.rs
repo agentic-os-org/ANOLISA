@@ -29,6 +29,16 @@ fn configure(flags: &BTreeMap<String, String>, check_args: Vec<String>) -> Resul
             "command options require --provider command".into(),
         ));
     }
+    let template_vars: Vec<String> = flags
+        .get("--template-vars")
+        .map(|value| serde_json::from_str(value))
+        .transpose()?
+        .unwrap_or_default();
+    if !template_vars.is_empty() && !flags.contains_key("--template") {
+        return Err(Error::Invalid(
+            "template variables require --template".into(),
+        ));
+    }
     let template = flags
         .get("--template")
         .map(|file| -> Result<_> {
@@ -37,13 +47,8 @@ fn configure(flags: &BTreeMap<String, String>, check_args: Vec<String>) -> Resul
                 return Err(Error::Invalid("template must be an absolute file".into()));
             }
             let definition = config::definition(file)?;
-            let values: Vec<String> = flags
-                .get("--template-vars")
-                .map(|value| serde_json::from_str(value))
-                .transpose()?
-                .unwrap_or_default();
             let mut variables = BTreeMap::new();
-            for item in values {
+            for item in template_vars {
                 let (name, value) = item.split_once('=').ok_or_else(|| {
                     Error::Invalid("template variables must be NAME=VALUE".into())
                 })?;
@@ -84,7 +89,7 @@ fn configure(flags: &BTreeMap<String, String>, check_args: Vec<String>) -> Resul
                     .into(),
             )),
         };
-    aw_package::configure(&Settings {
+    let settings = Settings {
         prefix,
         config: required("--config")?,
         state: required("--state-dir")?,
@@ -92,7 +97,12 @@ fn configure(flags: &BTreeMap<String, String>, check_args: Vec<String>) -> Resul
         qoder: optional("--qoder"),
         node: optional("--node"),
         openclaw: optional("--openclaw"),
-    })?;
+    };
+    if flags.contains_key("--short") {
+        aw_package::configure_short(&settings)?;
+    } else {
+        aw_package::configure(&settings)?;
+    }
     Ok(Outcome::Configured {
         config: required("--config")?.into(),
         provider_template: flags

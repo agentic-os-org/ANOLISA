@@ -108,6 +108,7 @@ mod tests {
             numa_nodes: 1,
             memory_total_gb: 1,
             memory_gb_host: 1,
+            memtotal_kb: None,
             disks: vec![],
             network: vec![],
             sysctl: SysctlValues {
@@ -197,6 +198,45 @@ mod tests {
         let svcs = detect_services(&info);
         for expected in ["PostgreSQL", "MySQL", "Redis", "Valkey", "Nginx"] {
             assert!(svcs.contains(&expected), "missing {expected}: {svcs:?}");
+        }
+    }
+
+    #[test]
+    fn service_name_prefixes_do_not_turn_tools_into_workloads() {
+        let idle = crate::classify(&info_with(&[]));
+        for name in [
+            "kafka_admin",
+            "kafka.tools",
+            "kafka-topics.sh",
+            "nginx-helper",
+            "postgres_check",
+            "etcd.backup",
+            "clickhouse-keeper",
+        ] {
+            let info = info_with(&[name]);
+            assert!(detect_services(&info).is_empty(), "{name}");
+            assert_eq!(crate::classify(&info), idle, "{name}");
+        }
+    }
+
+    #[test]
+    fn service_name_keeps_grafana_server_without_matching_companions() {
+        for name in ["grafana", "grafana-server"] {
+            let info = info_with(&[name]);
+            assert!(info.has_process("grafana"), "{name}");
+            assert_eq!(detect_services(&info), ["Grafana"], "{name}");
+        }
+        for name in ["grafana-agent", "grafana-operator", "grafana-server-helper"] {
+            assert!(!info_with(&[name]).has_process("grafana"), "{name}");
+        }
+    }
+
+    #[test]
+    fn service_name_keeps_clickhouse_server_and_its_truncated_comm() {
+        for name in ["clickhouse-server", "clickhouse-serv"] {
+            let info = info_with(&[name]);
+            assert_eq!(detect_services(&info), ["ClickHouse"], "{name}");
+            assert_eq!(crate::classify(&info), crate::WorkloadType::IoLatency);
         }
     }
 

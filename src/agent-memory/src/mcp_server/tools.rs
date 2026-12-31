@@ -118,7 +118,7 @@ impl MemoryMcpServer {
     }
 
     #[tool(
-        description = "Search files for a regex pattern. Returns matches as JSON: [{path, line, text}]. Honors r#type as a glob filter and max as result cap."
+        description = "Search files for a regex pattern. Returns matches as JSON: [{path, line, text}]. Skips non-UTF-8 lines and continues searching the file, preserving original line numbers. Honors r#type as a glob filter and max as result cap."
     )]
     async fn mem_grep(
         &self,
@@ -205,7 +205,7 @@ impl MemoryMcpServer {
     // ---- Tier B: structured search/write API for weak models or batch use ----
 
     #[tool(
-        description = "Tier B: search the indexed memory store. Default BM25 keyword search. Set mode=vector for semantic (embedding) search, or mode=hybrid for combined ranking. Requires [memory.embedding] config for vector/hybrid. Optional category filters results to a fact category (e.g. 'lesson', 'interest', 'working-context'). Optional agent_scope overrides [memory].agent_scope for this call; accepted values: 'shared' (no filtering), 'isolated:<id>' (only memories tagged with <id>), or 'filter:<id>' (<id>'s own memories plus unscoped ones). When agent_scope is set to isolated/filter, vector/hybrid degrade to scoped BM25 so the isolation boundary is preserved."
+        description = "Tier B: search indexed memories. Default mode is BM25. Vector and hybrid search require embeddings and fall back to BM25 without them or when a scope is supplied. Optional category filters by fact category (e.g. 'lesson', 'interest', 'working-context'). Omit agent_scope to use [memory].agent_scope. Exact, case-sensitive overrides are 'shared' (all memories), 'isolated:<id>' (exact agent ID) and 'filter:<id>' (that ID plus untagged memories). The ID may be empty or contain colons, but cannot contain quotes, semicolons, slashes, backslashes or control characters. An empty or malformed scope is an error."
     )]
     async fn memory_search(
         &self,
@@ -231,7 +231,7 @@ impl MemoryMcpServer {
                 k,
                 mode.as_deref(),
                 category.as_deref().filter(|s| !s.is_empty()),
-                agent_scope.as_deref().filter(|s| !s.is_empty()),
+                agent_scope.as_deref(),
             )
             .map_err(|e| {
                 let mut message = fmt_err(
@@ -375,7 +375,7 @@ impl MemoryMcpServer {
     }
 
     #[tool(
-        description = "Restore a snapshot by id. All current files (except .anolisa/) are replaced by the archive contents. Each top-level entry is swapped via a single rename(2): a crash mid-restore leaves the prior state intact with hidden `.<id>.rollback.*` entries under .anolisa/. Concurrent reads of an individual path see either old or new content (or briefly ENOENT during that path's rename window), never a half-written file."
+        description = "Restore a snapshot by id. All current files (except .anolisa/) are replaced by the archive contents. Fails before changing files if another snapshot restore or reclaim holds this mount's lock, including in another process; retry after it finishes. Each top-level entry is swapped via a single rename(2): a crash mid-restore leaves the prior state intact with hidden `.<id>.rollback.*` entries under .anolisa/. Concurrent reads of an individual path see either old or new content (or briefly ENOENT during that path's rename window), never a half-written file."
     )]
     async fn mem_snapshot_restore(&self, #[tool(param)] id: String) -> ToolResult {
         self.svc
@@ -456,7 +456,7 @@ impl MemoryMcpServer {
             &self.svc,
             &title,
             status.as_deref(),
-            progress.map(|p| p as u8),
+            progress.map(crate::tools::memory_task::clamp_progress),
             next_steps,
             blockers,
             files_modified,

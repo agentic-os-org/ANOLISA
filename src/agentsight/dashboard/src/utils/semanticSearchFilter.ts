@@ -17,9 +17,10 @@ export function applySemanticRanking<T extends RankableSession>(
   search: string,
   semanticMatches: Record<string, RelevanceEntry>,
   semanticLoading: boolean,
+  semanticAvailable = true,
 ): T[] {
   const q = search.trim();
-  if (!q) return base;
+  if (!q || !semanticAvailable) return base;
 
   const ranked: T[] = [];
   const entries = Object.entries(semanticMatches).sort(

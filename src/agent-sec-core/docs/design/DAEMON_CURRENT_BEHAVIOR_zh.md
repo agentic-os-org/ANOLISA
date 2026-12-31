@@ -220,12 +220,16 @@ queue、优先级或每类并发门禁。Rust 实现不能在兼容迁移中把�
 当前 validator 是 no-op 扩展点。除协议字段校验和 method handler 自身校验外，不能宣称
 当前 daemon 已实施额外的通用 authorization、policy 或 schema validation。
 
-当前七个 dashboard query handler 是同步函数，并在 asyncio event-loop task 内直接执行
-SQLite 读取。同步调用返回前没有 await/yield，因此慢查询会阻塞 accept、其它连接和 timeout
-推进；包在 `asyncio.wait_for` 中不能抢占正在执行的同步 SQLite 调用。这是 **[CURRENT]**
-实现缺口而不是必须保持的协议行为。**[TARGET V2]** Rust daemon 必须把 SQLite、文件、模型、
-CPU 和 subprocess 工作放入明确、有界的 blocking resource class，并冻结排队、timeout、
-cancellation 和 shutdown 语义。
+当前七个 dashboard query handler 是同步函数，执行 SQLite 读取。daemon 把同步 handler
+交给 worker thread 运行（`asyncio.to_thread`），event-loop task 只等待其结果，
+`asyncio.wait_for` 因此能在超过 `timeout_ms` 后让调用方收到 timeout 错误，而不是等 handler
+执行完才返回成功响应；慢查询也不再阻塞 accept、其它连接或 timeout 推进。回归证据见
+`tests/unit-test/daemon/test_registry_timeout.py`，覆盖超预算超时、预算内成功、handler
+在 event-loop 之外执行，以及慢 handler 不阻塞并发请求。**[CURRENT]** 该截止时间只约束
+响应等待方：超时不会终止已经在 worker thread 中运行的 handler，也不保证该线程不再产生
+副作用；并发同步 handler 共享同一个有界线程池，慢查询仍会占用执行容量。**[TARGET V2]**
+Rust daemon 必须把 SQLite、文件、模型、CPU 和 subprocess 工作放入明确、有界的
+blocking resource class，并冻结排队、timeout、cancellation 和 shutdown 语义。
 
 handler 可以同步或异步实现，但逻辑结果只能是：
 

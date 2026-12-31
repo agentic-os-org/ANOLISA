@@ -9,12 +9,16 @@ Empty functionCall records must remain skipped rather than counted as
 unnamed tools.
 """
 
+import io
 import json
+import runpy
 import subprocess
 import sys
 import tempfile
 import unittest
+from collections.abc import Iterator
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = (
     Path(__file__).resolve().parents[1]
@@ -29,7 +33,7 @@ TS = "2026-01-01T00:00:00Z"
 
 
 def event(parts):
-    return json.dumps({"timestamp": TS, "message": {"parts": parts}})
+    return json.dumps({"timestamp": TS, "message": {"parts": parts}}, ensure_ascii=False)
 
 
 def skill_call(name):
@@ -57,7 +61,151 @@ class ChatLogsTestCase(unittest.TestCase):
         )
 
 
+class TestUnreadableLogs(ChatLogsTestCase):
+    def test_failed_files_do_not_skew_the_remaining_totals(self) -> None:
+        self.write_log([event([skill_call("triage")])])
+        missing = self.log.with_name("removed.jsonl")
+        broken = self.log.with_name("broken.jsonl")
+        main = runpy.run_path(str(SCRIPT))["main"]
+        parse = main.__globals__["parse_function_calls"]
+
+        def read_calls(path: Path) -> Iterator[tuple]:
+            if path == broken:
+                yield "skill", "partial", TS
+                raise OSError("read interrupted")
+            yield from parse(path)
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.dict(
+                main.__globals__,
+                iter_chat_files=lambda root: [missing, broken, self.log],
+                parse_function_calls=read_calls,
+            ),
+            mock.patch.object(sys, "argv", [str(SCRIPT), "--all-tools"]),
+            mock.patch.object(sys, "stdout", stdout),
+            mock.patch.object(sys, "stderr", stderr),
+            self.assertRaises(SystemExit) as exit_code,
+        ):
+            main()
+        self.assertEqual(exit_code.exception.code, 1)
+        self.assertIn(missing.name, stderr.getvalue())
+        self.assertIn(broken.name, stderr.getvalue())
+        self.assertIn("read interrupted", stderr.getvalue())
+        self.assertIn("Analyzed 1 chat sessions", stdout.getvalue())
+        self.assertIn("1 tool calls total", stdout.getvalue())
+        self.assertIn("skill: 1", stdout.getvalue())
+        self.assertIn("triage: 1", stdout.getvalue())
+        self.assertIn("Total skill invocations: 1", stdout.getvalue())
+        self.assertNotIn("partial", stdout.getvalue())
+
+    def test_all_files_missing_does_not_report_zero_usage(self) -> None:
+        main = runpy.run_path(str(SCRIPT))["main"]
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.dict(main.__globals__, iter_chat_files=lambda root: [self.log]),
+            mock.patch.object(sys, "argv", [str(SCRIPT)]),
+            mock.patch.object(sys, "stdout", stdout),
+            mock.patch.object(sys, "stderr", stderr),
+            self.assertRaises(SystemExit) as exit_code,
+        ):
+            main()
+        self.assertEqual(exit_code.exception.code, 1)
+        self.assertIn(self.log.name, stderr.getvalue())
+        self.assertNotIn("Total skill invocations", stdout.getvalue())
+
+
+class TestSkillArguments(ChatLogsTestCase):
+    def test_invocations_are_distinct_from_list_requests(self):
+        def call(**args):
+            return {"functionCall": {"name": "skill", "args": args}}
+
+        self.write_log([event([
+            skill_call("legacy"),
+            call(action="invoke", name="triage"),
+            call(name="triage"),
+            call(action="list", name="ignored", skill="ignored"),
+            call(action="invoke", name=["bad"]),
+            call(action="invoke", name="triage", skill="legacy"),
+            {"functionCall": {"name": "read", "args": {"name": "ignored"}}},
+        ])])
+        proc = self.run_cli("--all-tools")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("7 tool calls total", proc.stdout)
+        self.assertIn("skill: 6", proc.stdout)
+        self.assertIn("legacy: 1", proc.stdout)
+        self.assertIn("triage: 3", proc.stdout)
+        self.assertNotIn("ignored", proc.stdout)
+        self.assertIn("Total skill invocations: 4", proc.stdout)
+
+
+class TestChatDecoding(ChatLogsTestCase):
+    def test_only_possible_calls_need_json_decoding(self) -> None:
+        self.write_log([
+            event([{"text": "question"}]),
+            event([skill_call("triage")]),
+            event([{"functionResponse": {"name": "skill", "response": [1, 2]}}]),
+            event([{"text": "done"}]),
+        ])
+        parse = runpy.run_path(str(SCRIPT))["parse_function_calls"]
+        with mock.patch.object(json, "loads", wraps=json.loads) as loads:
+            self.assertEqual(list(parse(self.log)), [("skill", "triage", TS)])
+        self.assertEqual(loads.call_count, 1)
+
+    def test_escaped_keys_count_but_lookalikes_do_not(self) -> None:
+        self.write_log([
+            event([{"text": "functionCall"}]),
+            event([{"functionResponse": skill_call("nested")}]),
+            event([skill_call("alpha")]).replace("functionCall", r"function\u0043all"),
+            event([skill_call("beta")]).replace("functionCall", r"\u0066unctionCall"),
+        ])
+        parse = runpy.run_path(str(SCRIPT))["parse_function_calls"]
+        self.assertEqual(
+            list(parse(self.log)), [("skill", "alpha", TS), ("skill", "beta", TS)]
+        )
+
+
 class TestMalformedEntries(ChatLogsTestCase):
+    @mock.patch.dict("os.environ", PYTHONINTMAXSTRDIGITS="4300")
+    def test_json_decoder_limits_do_not_hide_valid_calls(self) -> None:
+        cases = {
+            "integer": '{"functionCall":' + "9" * 4301 + "}",
+            "nesting": '{"functionCall":' + "[" * 2000 + "]" * 2000 + "}",
+        }
+        for case, line in cases.items():
+            with self.subTest(case=case):
+                self.write_log(
+                    [event([skill_call("alpha")]), line, event([skill_call("beta")])]
+                )
+                proc = self.run_cli("--all-tools")
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stderr, "")
+                self.assertIn("2 tool calls total", proc.stdout)
+                self.assertIn("alpha: 1", proc.stdout)
+                self.assertIn("beta: 1", proc.stdout)
+                self.assertIn("Total skill invocations: 2", proc.stdout)
+
+    def test_non_utf8_records_are_skipped(self):
+        valid = [
+            event([skill_call("alpha")]).encode("utf-8"),
+            event([skill_call("béta")]).encode("utf-8"),
+        ]
+        corrupt = event([skill_call("bad")]).encode("utf-8").replace(b"bad", b"bad\xff")
+        for bad_line in (b"\xff\xfe", corrupt, b"\xe2\x82"):
+            for position in range(3):
+                with self.subTest(bad_line=bad_line, position=position):
+                    lines = valid.copy()
+                    lines.insert(position, bad_line)
+                    self.log.write_bytes(b"\n".join(lines))
+                    proc = self.run_cli("--all-tools")
+                    self.assertEqual(proc.returncode, 0, proc.stderr[-400:])
+                    self.assertEqual(proc.stderr, "")
+                    self.assertIn("2 tool calls total", proc.stdout)
+                    self.assertIn("skill: 2", proc.stdout)
+                    self.assertIn("alpha: 1", proc.stdout)
+                    self.assertIn("béta: 1", proc.stdout)
+                    self.assertIn("Total skill invocations: 2", proc.stdout)
+
     def test_unhashable_name_and_skill_do_not_abort(self):
         self.write_log(
             [
@@ -105,6 +253,38 @@ class TestMalformedEntries(ChatLogsTestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr[-400:])
         self.assertIn("1 tool calls total", proc.stdout)
         self.assertIn("after: 1", proc.stdout)
+
+
+class TestTopCounts(ChatLogsTestCase):
+    def test_ties_at_cutoff_do_not_depend_on_encounter_order(self) -> None:
+        parts = [
+            skill_call("zulu"),
+            skill_call("alpha"),
+            skill_call("triage"),
+            skill_call("triage"),
+            {"functionCall": {"name": "write"}},
+            {"functionCall": {"name": "read"}},
+        ]
+        for calls in (parts, parts[::-1]):
+            with self.subTest(first=calls[0]):
+                self.write_log([event(calls)])
+                proc = self.run_cli("--all-tools", "--top", "2")
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("6 tool calls total", proc.stdout)
+                self.assertIn("  skill: 4\n  read: 1\n", proc.stdout)
+                self.assertIn("  triage: 2\n  alpha: 1\n", proc.stdout)
+                self.assertNotIn("  write:", proc.stdout)
+                self.assertNotIn("  zulu:", proc.stdout)
+                self.assertIn("Total skill invocations: 4", proc.stdout)
+
+    def test_nonpositive_top_keeps_totals_without_rows(self) -> None:
+        self.write_log([event([skill_call("alpha"), skill_call("zulu")])])
+        for limit in ("0", "-1"):
+            with self.subTest(limit=limit):
+                proc = self.run_cli("--all-tools", "--top", limit)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertNotIn("\n  ", proc.stdout)
+                self.assertIn("Total skill invocations: 2", proc.stdout)
 
 
 if __name__ == "__main__":

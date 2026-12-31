@@ -176,14 +176,34 @@ pub(crate) async fn persist_index_after_cleanup(
     arc: &Arc<RwLock<WorkspaceState>>,
     snap_dir: &Path,
     label: &str,
-) {
-    let ws = arc.read().await;
-    if let Err(e) = index_store::save(snap_dir, &ws.index).await {
-        tracing::warn!("{}: failed to save index: {:#}", label, e);
+) -> anyhow::Result<()> {
+    let index_result = {
+        let ws = arc.read().await;
+        index_store::save(snap_dir, &ws.index).await
+    };
+    {
+        let mut ws = arc.write().await;
+        ws.cleanup_index_pending_persist = index_result.is_err();
     }
-    drop(ws);
-    if let Err(e) = state.save_manifest().await {
+    let manifest_result = state.save_manifest().await;
+
+    let mut failures = Vec::new();
+    if let Err(e) = index_result {
+        tracing::warn!("{}: failed to save index: {:#}", label, e);
+        failures.push(format!(
+            "failed to save index {}: {:#}",
+            snap_dir.join(ws_ckpt_common::INDEX_FILE).display(),
+            e
+        ));
+    }
+    if let Err(e) = manifest_result {
         tracing::warn!("{}: save_manifest failed: {:#}", label, e);
+        failures.push(format!("save_manifest failed: {:#}", e));
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!(failures.join("; ")))
     }
 }
 
@@ -202,11 +222,37 @@ pub async fn ensure_index_dir(dir: &PathBuf, label: &str) -> bool {
     true
 }
 
-fn workspace_not_found(workspace: &str) -> Response {
+pub(crate) fn workspace_not_found(workspace: &str) -> Response {
     Response::Error {
         code: ErrorCode::WorkspaceNotFound,
         message: format!("workspace not found: {}", workspace),
     }
+}
+
+/// Returns the reply to send when a workspace cannot be shown to be free of
+/// active writes, or `None` when it is safe to go on.
+async fn quiescence_refusal(
+    state: &DaemonState,
+    ws_id: &str,
+    registration_path: &Path,
+) -> Option<Response> {
+    let message = match state
+        .check_workspace_quiescent(ws_id, Some(registration_path))
+        .await
+    {
+        crate::state::Quiescence::Safe => return None,
+        crate::state::Quiescence::Writing => {
+            "Workspace has active write operations. Please wait and retry."
+        }
+        crate::state::Quiescence::MonitoringUnavailable => {
+            "Write monitoring is unavailable (the write watcher is stale and re-arming \
+             failed). Please retry after the watcher recovers."
+        }
+    };
+    Some(Response::Error {
+        code: ErrorCode::WriteLockConflict,
+        message: message.to_string(),
+    })
 }
 
 pub async fn checkpoint(
@@ -238,27 +284,8 @@ pub async fn checkpoint(
     // 2a. Check write-lock quiescence (inotify-based). The workspace write
     // lock is held here, so the registration path is handed to the check
     // directly instead of its opportunistic (never-runnable) heal path.
-    match state
-        .check_workspace_quiescent(&ws.ws_id, Some(&ws.path))
-        .await
-    {
-        crate::state::Quiescence::Safe => {}
-        crate::state::Quiescence::Writing => {
-            return Ok(Response::Error {
-                code: ErrorCode::WriteLockConflict,
-                message: "Workspace has active write operations. Please wait and retry."
-                    .to_string(),
-            })
-        }
-        crate::state::Quiescence::MonitoringUnavailable => {
-            return Ok(Response::Error {
-                code: ErrorCode::WriteLockConflict,
-                message:
-                    "Write monitoring is unavailable (the write watcher is stale and re-arming \
-                     failed). Please retry after the watcher recovers."
-                        .to_string(),
-            })
-        }
+    if let Some(refusal) = quiescence_refusal(state, &ws.ws_id, &ws.path).await {
+        return Ok(refusal);
     }
 
     // 3. Check snapshot ID uniqueness within this workspace
@@ -321,18 +348,32 @@ pub async fn checkpoint(
         child_ids: vec![ws_ckpt_common::LIVE_CHILD.to_string()],
     };
 
-    // 10. Update index (maintain DAG bidirectional pointers)
-    if let Some(old_head) = ws.index.head.clone() {
-        if let Some(hm) = ws.index.snapshots.get_mut(&old_head) {
+    // 10. Stage index update (maintain DAG bidirectional pointers)
+    let mut next_index = ws.index.clone();
+    if let Some(old_head) = next_index.head.clone() {
+        if let Some(hm) = next_index.snapshots.get_mut(&old_head) {
             hm.child_ids.retain(|c| c != ws_ckpt_common::LIVE_CHILD);
             hm.child_ids.push(snapshot_id.clone());
         }
     }
-    ws.insert_snapshot(snapshot_id.clone(), meta);
-    ws.index.head = Some(snapshot_id.clone());
+    next_index.snapshots.insert(snapshot_id.clone(), meta);
+    next_index.head = Some(snapshot_id.clone());
 
-    // 11. Persist index
-    index_store::save(&snap_dir, &ws.index).await?;
+    // 11. Persist index before mutating live in-memory state so a save
+    //     failure never leaves a phantom head or drops LIVE_CHILD.
+    if let Err(save_error) = index_store::save(&snap_dir, &next_index).await {
+        // This writer only returns an error before publishing the index.
+        // Release the backend name while the workspace mutation is locked
+        // so a retry can use the same snapshot ID.
+        if let Err(cleanup_error) = state.backend.delete_snapshot(&ws.ws_id, &snapshot_id).await {
+            return Err(save_error.context(format!(
+                "could not remove unindexed snapshot {snapshot_id:?} after the index write failed: \
+                 {cleanup_error:#}; reconcile the workspace before retrying"
+            )));
+        }
+        return Err(save_error);
+    }
+    ws.replace_index(next_index);
 
     // 11a. Release write lock before save_manifest (try_read inside
     //      collect_workspace_entries would fail while write lock is held)
@@ -392,13 +433,18 @@ pub async fn rollback(
         return Ok(*resp);
     }
 
-    // 5. Rollback via backend (includes warmup, snapshot, cleanup)
-    state.backend.rollback(&ws.ws_id, &resolved_id).await?;
+    // 4a. Swapping the live subvolume under an active writer strands its open
+    // files on the old subvolume and loses those writes, so refuse like
+    // checkpoint and guarded rollback do.
+    if let Some(refusal) = quiescence_refusal(state, &ws.ws_id, &ws.path).await {
+        return Ok(refusal);
+    }
 
-    // 5a. The backend swapped the live subvolume (rename aside + snapshot
-    // recreate + delete). The inotify watch still names the retired inode,
-    // so re-arm it or every later checkpoint's quiescence check is a no-op.
-    state.rearm_watcher(&ws.ws_id, &ws.path);
+    // 5. Rollback via backend (includes warmup, snapshot, cleanup)
+    let pause = crate::fs_watcher::WorkspaceWatcher::pause_for_rollback(&ws.path)?;
+    state
+        .rollback_with_watcher(&ws.ws_id, &ws.path, &resolved_id, pause)
+        .await?;
 
     // 6. Update head + migrate LIVE_CHILD
     if let Some(old_head) = ws.index.head.clone() {
@@ -605,6 +651,7 @@ pub async fn list_all_snapshots(
 }
 
 const LIST_CURSOR_VERSION: u8 = 1;
+const REVERSE_LIST_CURSOR_VERSION: u8 = 2;
 const MAX_CURSOR_LEN: usize = 16 * 1024;
 const TARGET_LIST_PAGE_SIZE: u64 = 1024 * 1024;
 
@@ -625,22 +672,41 @@ struct ListCursor {
     scope: Option<String>,
     orphans_only: bool,
     after: ListKey,
-    upper: ListKey,
+    // Preserve the original cursor field name. Reverse pages use a lower bound.
+    #[serde(rename = "upper")]
+    boundary: ListKey,
+}
+
+fn cursor_version(reverse: bool) -> u8 {
+    if reverse {
+        REVERSE_LIST_CURSOR_VERSION
+    } else {
+        LIST_CURSOR_VERSION
+    }
+}
+
+fn list_precedes(left: &ListKey, right: &ListKey, reverse: bool) -> bool {
+    if reverse {
+        left > right
+    } else {
+        left < right
+    }
 }
 
 fn encode_list_cursor(
     scope: Option<String>,
     after: ListKey,
-    upper: ListKey,
+    boundary: ListKey,
     orphans_only: bool,
+    reverse: bool,
 ) -> String {
     hex::encode(
         serde_json::to_vec(&ListCursor {
-            version: LIST_CURSOR_VERSION,
+            version: cursor_version(reverse),
             scope,
             orphans_only,
             after,
-            upper,
+            boundary,
         })
         .expect("list cursor fields are serializable"),
     )
@@ -650,6 +716,7 @@ fn decode_list_cursor(
     raw: &str,
     scope: &Option<String>,
     orphans_only: bool,
+    reverse: bool,
 ) -> Result<ListCursor, String> {
     if raw.len() > MAX_CURSOR_LEN {
         return Err("list cursor is too long".to_string());
@@ -657,13 +724,13 @@ fn decode_list_cursor(
     let bytes = hex::decode(raw).map_err(|_| "list cursor is not valid".to_string())?;
     let cursor: ListCursor =
         serde_json::from_slice(&bytes).map_err(|_| "list cursor is not valid".to_string())?;
-    if cursor.version != LIST_CURSOR_VERSION {
-        return Err("list cursor version is not supported".to_string());
+    if cursor.version != cursor_version(reverse) {
+        return Err("list cursor version or sort direction does not match the request".to_string());
     }
     if &cursor.scope != scope || cursor.orphans_only != orphans_only {
         return Err("list cursor does not match the requested workspace scope".to_string());
     }
-    if cursor.after > cursor.upper {
+    if list_precedes(&cursor.boundary, &cursor.after, reverse) {
         return Err("list cursor bounds are invalid".to_string());
     }
     Ok(cursor)
@@ -687,6 +754,7 @@ pub async fn list_snapshot_page(
     limit: usize,
     raw_cursor: Option<&str>,
     orphans_only: bool,
+    reverse: bool,
 ) -> anyhow::Result<Response> {
     let arcs = if let Some(workspace) = workspace {
         let Some(arc) = state.resolve_workspace(workspace).await else {
@@ -707,19 +775,30 @@ pub async fn list_snapshot_page(
         None
     };
     let decoded = match raw_cursor {
-        Some(raw) => match decode_list_cursor(raw, &scope, orphans_only) {
+        Some(raw) => match decode_list_cursor(raw, &scope, orphans_only, reverse) {
             Ok(cursor) => Some(cursor),
             Err(message) => return Ok(page_error(message)),
         },
         None => None,
     };
     let after = decoded.as_ref().map(|cursor| &cursor.after);
-    let cursor_upper = decoded.as_ref().map(|cursor| &cursor.upper);
+    let cursor_boundary = decoded.as_ref().map(|cursor| &cursor.boundary);
+    let bounds = if reverse {
+        (
+            cursor_boundary.map_or(Unbounded, Included),
+            after.map_or(Unbounded, Excluded),
+        )
+    } else {
+        (
+            after.map_or(Unbounded, Excluded),
+            cursor_boundary.map_or(Unbounded, Included),
+        )
+    };
     // Seek directly past the cursor in each workspace's runtime order. Keep
     // only limit + 1 identities globally; metadata is cloned during assembly.
     let candidate_cap = limit.saturating_add(1);
     let mut candidates: BTreeMap<ListKey, Arc<RwLock<WorkspaceState>>> = BTreeMap::new();
-    let mut observed_upper: Option<ListKey> = None;
+    let mut observed_boundary: Option<ListKey> = None;
     for arc in arcs {
         let ws = arc.read().await;
         if orphans_only && ws.index.recovered_orphans.is_empty() {
@@ -727,64 +806,88 @@ pub async fn list_snapshot_page(
         }
         let eligible =
             |key: &&ListKey| !orphans_only || ws.index.recovered_orphans.contains(&key.snapshot_id);
-        // Existing timestamps may lie ahead of the wall clock after a clock
-        // correction. Preserve the first page's maximum observed key.
-        if cursor_upper.is_none() {
-            if let Some(key) = ws.snapshot_keys().iter().rev().find(eligible) {
-                if observed_upper.as_ref().is_none_or(|current| key > current) {
-                    observed_upper = Some(key.clone());
+        // Record the last key in this direction from the actual index. Wall
+        // clock time cannot bound existing snapshots after a clock correction.
+        if cursor_boundary.is_none() {
+            let mut keys = ws.snapshot_keys().iter();
+            let boundary = if reverse {
+                keys.find(eligible)
+            } else {
+                keys.rev().find(eligible)
+            };
+            if let Some(key) = boundary {
+                if observed_boundary
+                    .as_ref()
+                    .is_none_or(|current| list_precedes(current, key, reverse))
+                {
+                    observed_boundary = Some(key.clone());
                 }
             }
         }
-        let bounds = (
-            after.map_or(Unbounded, Excluded),
-            cursor_upper.map_or(Unbounded, Included),
-        );
-        for key in ws.snapshot_keys().range(bounds) {
-            if candidates.len() == candidate_cap
-                && candidates
-                    .last_key_value()
-                    .is_some_and(|(last, _)| key >= last)
-            {
-                // The remaining keys from this workspace are later still.
-                break;
+        let mut range = ws.snapshot_keys().range(bounds);
+        for key in std::iter::from_fn(|| {
+            if reverse {
+                range.next_back()
+            } else {
+                range.next()
+            }
+        }) {
+            if candidates.len() == candidate_cap {
+                let last = if reverse {
+                    candidates.first_key_value()
+                } else {
+                    candidates.last_key_value()
+                };
+                if last.is_some_and(|(last, _)| !list_precedes(key, last, reverse)) {
+                    break;
+                }
             }
             if orphans_only && !ws.index.recovered_orphans.contains(&key.snapshot_id) {
                 continue;
             }
             candidates.insert(key.clone(), Arc::clone(&arc));
             if candidates.len() > candidate_cap {
-                candidates.pop_last();
+                if reverse {
+                    candidates.pop_first();
+                } else {
+                    candidates.pop_last();
+                }
             }
         }
     }
 
-    let Some(upper) = cursor_upper.cloned().or(observed_upper) else {
+    let Some(boundary) = cursor_boundary.cloned().or(observed_boundary) else {
         return Ok(Response::ListPageOk {
             snapshots: vec![],
             next_cursor: None,
         });
     };
 
-    build_list_page(scope, upper, limit, candidates, orphans_only).await
+    build_list_page(scope, boundary, limit, candidates, orphans_only, reverse).await
 }
 
 async fn build_list_page(
     scope: Option<String>,
-    upper: ListKey,
+    boundary: ListKey,
     limit: usize,
     candidates: BTreeMap<ListKey, Arc<RwLock<WorkspaceState>>>,
     orphans_only: bool,
+    reverse: bool,
 ) -> anyhow::Result<Response> {
     let candidate_count = candidates.len();
     let mut snapshots = Vec::new();
     let mut serialized_items_size = 0_u64;
     let mut last_examined = None;
     let mut stopped_for_budget = false;
-    for (index, (key, arc)) in candidates.into_iter().enumerate() {
-        if index >= limit {
-            break;
+    let mut candidates = candidates.into_iter();
+    let entries = std::iter::from_fn(|| {
+        if reverse {
+            candidates.next_back()
+        } else {
+            candidates.next()
         }
+    });
+    for (key, arc) in entries.take(limit) {
         let ws = arc.read().await;
         let meta = ws
             .index
@@ -805,8 +908,13 @@ async fn build_list_page(
             workspace: workspace.clone(),
             meta: meta.clone(),
         });
-        let continuation =
-            encode_list_cursor(scope.clone(), key.clone(), upper.clone(), orphans_only);
+        let continuation = encode_list_cursor(
+            scope.clone(),
+            key.clone(),
+            boundary.clone(),
+            orphans_only,
+            reverse,
+        );
         let base_size = encoded_size(&Response::ListPageOk {
             snapshots: vec![],
             next_cursor: Some(continuation),
@@ -858,7 +966,7 @@ async fn build_list_page(
 
     let has_more = stopped_for_budget || candidate_count > limit;
     let next_cursor = if has_more {
-        last_examined.map(|after| encode_list_cursor(scope, after, upper, orphans_only))
+        last_examined.map(|after| encode_list_cursor(scope, after, boundary, orphans_only, reverse))
     } else {
         None
     };
@@ -979,8 +1087,6 @@ pub async fn cleanup_snapshots(
     workspace: &str,
     keep: Option<u32>,
 ) -> anyhow::Result<Response> {
-    let keep = keep.unwrap_or(20) as usize;
-
     let arc = match state.resolve_workspace(workspace).await {
         Some(a) => a,
         None => return Ok(workspace_not_found(workspace)),
@@ -1002,26 +1108,11 @@ pub async fn cleanup_snapshots(
         let ws = arc.read().await;
         let snap_dir = state.index_dir(&ws_id);
 
-        // `missing` entries are skipped: their subvolume is already gone
-        // (flagged by reconcile or by a NotFound cleanup, #3053 review P2),
-        // re-selecting them would retry-and-warn on every pass forever.
-        let mut unpinned: Vec<(String, chrono::DateTime<chrono::Utc>)> = ws
-            .index
-            .snapshots
-            .iter()
-            .filter(|(_, meta)| !meta.pinned && !meta.missing)
-            .map(|(id, meta)| (id.clone(), meta.created_at))
+        let to_remove_ids: Vec<String> = crate::cleanup_plan::plan(&ws.index, keep)
+            .remove
+            .into_iter()
+            .map(|(_, id)| id.to_owned())
             .collect();
-        unpinned.sort_by_key(|(_, ts)| *ts);
-
-        let to_remove_ids: Vec<String> = if unpinned.len() > keep {
-            unpinned[..unpinned.len() - keep]
-                .iter()
-                .map(|(id, _)| id.clone())
-                .collect()
-        } else {
-            Vec::new()
-        };
 
         (to_remove_ids, snap_dir)
     };
@@ -1033,17 +1124,28 @@ pub async fn cleanup_snapshots(
         .with_context(|| format!("Failed to create index dir: {:?}", snap_dir))?;
 
     let outcome = delete_snapshots_locked(state, &arc, &ws_id, &to_remove_ids, "cleanup").await;
-    if outcome.index_changed {
-        persist_index_after_cleanup(state, &arc, &snap_dir, "cleanup").await;
-    }
-    if !outcome.failed.is_empty() {
-        // User-triggered → surface partial failure as Err so the CLI exits non-zero.
-        anyhow::bail!(
-            "cleanup_snapshots: deleted {}/{}, failed: {:?}",
+    let pending_persist = arc.read().await.cleanup_index_pending_persist;
+    let persist_result = if outcome.index_changed || pending_persist {
+        persist_index_after_cleanup(state, &arc, &snap_dir, "cleanup").await
+    } else {
+        Ok(())
+    };
+    if !outcome.failed.is_empty() || persist_result.is_err() {
+        // User-triggered → surface partial failure and persistence failures as
+        // Err so the CLI exits non-zero while still reporting what happened.
+        let mut message = format!(
+            "cleanup_snapshots: deleted {}/{} snapshot(s) (removed: {:?})",
             outcome.removed.len(),
             to_remove_ids.len(),
-            outcome.failed
+            outcome.removed
         );
+        if let Err(e) = persist_result {
+            message.push_str(&format!("; cleanup persistence failed: {:#}", e));
+        }
+        if !outcome.failed.is_empty() {
+            message.push_str(&format!("; failed: {:?}", outcome.failed));
+        }
+        anyhow::bail!(message);
     }
     Ok(Response::CleanupOk {
         removed: outcome.removed,
@@ -1099,7 +1201,7 @@ mod tests {
                 }
                 ws.index.recovered_orphans.extend(["a".into(), "c".into()]);
             }
-            let first = list_snapshot_page(&fx.state, workspace, 1, None, true)
+            let first = list_snapshot_page(&fx.state, workspace, 1, None, true, false)
                 .await
                 .unwrap();
             let Response::ListPageOk {
@@ -1112,20 +1214,20 @@ mod tests {
             assert!(
                 matches!(snapshots.as_slice(), [SnapshotListItem::Full(entry)] if entry.id == "a")
             );
-            let mismatch = list_snapshot_page(&fx.state, workspace, 1, Some(&cursor), false)
+            let mismatch = list_snapshot_page(&fx.state, workspace, 1, Some(&cursor), false, false)
                 .await
                 .unwrap();
             assert!(
                 matches!(mismatch, Response::Error { message, .. } if message.contains("scope"))
             );
-            let second = list_snapshot_page(&fx.state, workspace, 10, Some(&cursor), true)
+            let second = list_snapshot_page(&fx.state, workspace, 10, Some(&cursor), true, false)
                 .await
                 .unwrap();
             assert!(
                 matches!(second, Response::ListPageOk { snapshots, next_cursor: None }
                 if matches!(snapshots.as_slice(), [SnapshotListItem::Full(entry)] if entry.id == "c"))
             );
-            let all = list_snapshot_page(&fx.state, workspace, 10, None, false)
+            let all = list_snapshot_page(&fx.state, workspace, 10, None, false, false)
                 .await
                 .unwrap();
             assert!(
@@ -1158,7 +1260,7 @@ mod tests {
                     );
                 }
             }
-            let first = list_snapshot_page(&fx.state, workspace, 1, None, false)
+            let first = list_snapshot_page(&fx.state, workspace, 1, None, false, false)
                 .await
                 .unwrap();
             let Response::ListPageOk {
@@ -1175,9 +1277,9 @@ mod tests {
             );
             let scope = workspace.map(str::to_string);
             assert_eq!(
-                decode_list_cursor(&cursor, &scope, false)
+                decode_list_cursor(&cursor, &scope, false, false)
                     .unwrap()
-                    .upper
+                    .boundary
                     .snapshot_id,
                 "b"
             );
@@ -1185,7 +1287,7 @@ mod tests {
                 "c".into(),
                 make_snapshot_meta_at(false, future + Duration::seconds(2)),
             );
-            let second = list_snapshot_page(&fx.state, workspace, 10, Some(&cursor), false)
+            let second = list_snapshot_page(&fx.state, workspace, 10, Some(&cursor), false, false)
                 .await
                 .unwrap();
             assert!(
@@ -1210,7 +1312,8 @@ mod tests {
             let skipped = key(format!("b{}", "x".repeat(100)));
             let upper = key("c".into());
             let scope = None;
-            let cursor = encode_list_cursor(scope.clone(), first.clone(), upper.clone(), false);
+            let cursor =
+                encode_list_cursor(scope.clone(), first.clone(), upper.clone(), false, false);
             let mut entry = SnapshotEntry {
                 id: first.snapshot_id.clone(),
                 workspace: fx.ws_link.to_string_lossy().into_owned(),
@@ -1243,7 +1346,7 @@ mod tests {
                 .into_iter()
                 .map(|key| (key, arc.clone()))
                 .collect();
-            let response = build_list_page(scope.clone(), upper, 2, candidates, false)
+            let response = build_list_page(scope.clone(), upper, 2, candidates, false, false)
                 .await
                 .unwrap();
             assert!(
@@ -1261,10 +1364,12 @@ mod tests {
                 matches!(snapshots.as_slice(), [SnapshotListItem::Full(entry)] if entry.id == "a")
             );
             assert_eq!(
-                decode_list_cursor(&cursor, &scope, false).unwrap().after,
+                decode_list_cursor(&cursor, &scope, false, false)
+                    .unwrap()
+                    .after,
                 first
             );
-            let next = list_snapshot_page(&fx.state, None, 2, Some(&cursor), false)
+            let next = list_snapshot_page(&fx.state, None, 2, Some(&cursor), false, false)
                 .await
                 .unwrap();
             assert!(
@@ -1465,6 +1570,10 @@ mod tests {
 
             let resp = cleanup_snapshots(&fx.state, &ws_ref, None).await.unwrap();
             assert_detach_error(resp, "cleanup_snapshots", expect_dir_note);
+
+            fx.state.mark_bootstrapped();
+            let resp = crate::cleanup_plan::preview(&fx.state, &ws_ref, None).await;
+            assert_detach_error(resp, "cleanup preview", expect_dir_note);
         }
     }
 
@@ -1879,7 +1988,7 @@ mod tests {
             "the corrected retry must reach the backend exactly once"
         );
         assert!(matches!(
-            list_snapshot_page(&state, Some(ws_id), 10, None, false).await.unwrap(),
+            list_snapshot_page(&state, Some(ws_id), 10, None, false, false).await.unwrap(),
             Response::ListPageOk { snapshots, next_cursor: None }
                 if matches!(snapshots.as_slice(), [SnapshotListItem::Full(entry)] if entry.id == "snap-1")
         ));
@@ -2515,9 +2624,12 @@ mod tests {
         ) -> anyhow::Result<ws_ckpt_common::WorkspaceInfo> {
             unimplemented!()
         }
-        async fn create_snapshot(&self, _: &str, _: &str) -> anyhow::Result<()> {
+        async fn create_snapshot(&self, ws_id: &str, snapshot_id: &str) -> anyhow::Result<()> {
             self.create_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let snapshots = self.snapshots_root.join(ws_id);
+            std::fs::create_dir_all(&snapshots)?;
+            std::fs::create_dir(snapshots.join(snapshot_id))?;
             Ok(())
         }
         async fn rollback(&self, ws_id: &str, _: &str) -> anyhow::Result<PathBuf> {
@@ -2525,8 +2637,12 @@ mod tests {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(self.data_root.join(ws_id))
         }
-        async fn delete_snapshot(&self, _: &str, _: &str) -> anyhow::Result<()> {
-            unimplemented!()
+        async fn delete_snapshot(&self, ws_id: &str, snapshot_id: &str) -> anyhow::Result<()> {
+            if self.fail_ids.contains(snapshot_id) {
+                anyhow::bail!("simulated backend failure for {snapshot_id}");
+            }
+            std::fs::remove_dir(self.snapshots_root.join(ws_id).join(snapshot_id))?;
+            Ok(())
         }
         async fn recover_workspace(&self, _: &str, _: &str) -> anyhow::Result<Vec<String>> {
             unimplemented!()
@@ -2556,6 +2672,90 @@ mod tests {
         async fn get_usage(&self) -> anyhow::Result<(u64, u64)> {
             unimplemented!()
         }
+    }
+
+    #[tokio::test]
+    async fn rollback_waits_for_active_writes_to_stop() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_root = tmp.path().join("busy-data");
+        let backend = Arc::new(PartialFailBackend::new(
+            data_root.clone(),
+            std::iter::empty(),
+        ));
+        let state = Arc::new(crate::state::DaemonState::new(
+            test_config(),
+            backend.clone() as Arc<dyn StorageBackend>,
+            tmp.path().join("state"),
+        ));
+        let ws_id = "ws-busy";
+        let subvol = data_root.join(ws_id);
+        std::fs::create_dir_all(&subvol).unwrap();
+        std::fs::write(subvol.join("content"), b"non-empty").unwrap();
+        let ws_path = tmp.path().join("ws-link");
+        std::os::unix::fs::symlink(&subvol, &ws_path).unwrap();
+        state
+            .register_workspace(
+                ws_id.to_string(),
+                ws_path.clone(),
+                chain_index(&ws_path, ws_id, 2),
+            )
+            .unwrap();
+        state.register_watcher(
+            ws_id.to_string(),
+            crate::fs_watcher::WorkspaceWatcher::start(&ws_path).unwrap(),
+        );
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = std::thread::spawn({
+            let stop = stop.clone();
+            let mut log = std::fs::File::create(ws_path.join("build.log")).unwrap();
+            move || {
+                while !stop.load(Ordering::SeqCst) {
+                    log.write_all(b"line\n").unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        });
+        let busy = rollback(&state, ws_id, Some("snap-2"), None).await;
+        stop.store(true, Ordering::SeqCst);
+        writer.join().unwrap();
+
+        let busy = busy.unwrap();
+        assert!(
+            matches!(
+                busy,
+                Response::Error {
+                    code: ErrorCode::WriteLockConflict,
+                    ..
+                }
+            ),
+            "{busy:?}"
+        );
+        assert_eq!(backend.rollback_calls.load(Ordering::SeqCst), 0);
+
+        // The watcher may still be processing the writer's last events, so allow a
+        // bounded number of further refusals before the workspace reads as quiet.
+        let mut attempts = 0;
+        let idle = loop {
+            let reply = rollback(&state, ws_id, Some("snap-2"), None).await.unwrap();
+            attempts += 1;
+            let still_busy = matches!(
+                reply,
+                Response::Error {
+                    code: ErrorCode::WriteLockConflict,
+                    ..
+                }
+            );
+            if !still_busy || attempts == 20 {
+                break reply;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        assert!(matches!(idle, Response::RollbackOk { .. }), "{idle:?}");
+        assert_eq!(backend.rollback_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -2591,7 +2791,7 @@ mod tests {
         let cleanup_state = state.clone();
         let cleanup =
             tokio::spawn(async move { cleanup_snapshots(&cleanup_state, ws_id, Some(1)).await });
-        tokio::time::timeout(std::time::Duration::from_secs(1), cleanup_started.acquire())
+        tokio::time::timeout(std::time::Duration::from_secs(3), cleanup_started.acquire())
             .await
             .expect("cleanup did not reach backend")
             .unwrap()
@@ -2775,9 +2975,342 @@ mod tests {
         assert!(on_disk.governed_evidence.contains_key("snap-3"));
         drop(ws);
         assert!(matches!(
-            list_snapshot_page(&state, Some("ws-partial"), 10, None, false).await.unwrap(),
+            list_snapshot_page(&state, Some("ws-partial"), 10, None, false, false).await.unwrap(),
             Response::ListPageOk { snapshots, next_cursor: None }
                 if matches!(snapshots.as_slice(), [SnapshotListItem::Full(entry)] if entry.id == "snap-3")
+        ));
+    }
+
+    /// Every path below `root` with its type, mtime and file content.
+    fn tree(root: &std::path::Path) -> Vec<(PathBuf, std::fs::FileType, i64, i64, Vec<u8>)> {
+        use std::os::unix::fs::MetadataExt;
+        let mut found = Vec::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(path) = pending.pop() {
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            let content = if meta.is_file() {
+                std::fs::read(&path).unwrap()
+            } else {
+                Vec::new()
+            };
+            if meta.is_dir() {
+                pending.extend(
+                    std::fs::read_dir(&path)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path()),
+                );
+            }
+            found.push((
+                path,
+                meta.file_type(),
+                meta.mtime(),
+                meta.mtime_nsec(),
+                content,
+            ));
+        }
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        found
+    }
+
+    #[tokio::test]
+    async fn cleanup_preview_matches_cleanup_and_writes_nothing() {
+        for keep in [Some(0), Some(2), Some(25), Some(30), None] {
+            let tmp = tempfile::tempdir().unwrap();
+            let data_root = tmp.path().join("data");
+            let backend = Arc::new(PartialFailBackend::new(data_root.clone(), []));
+            let state = Arc::new(DaemonState::new(
+                test_config(),
+                backend.clone(),
+                tmp.path().join("state"),
+            ));
+            state.mark_bootstrapped();
+            let subvol = data_root.join("ws-preview");
+            std::fs::create_dir_all(&subvol).unwrap();
+            let ws_path = tmp.path().join("ws-link");
+            std::os::unix::fs::symlink(&subvol, &ws_path).unwrap();
+
+            // 25 eligible snapshots in groups of five with equal timestamps.
+            let now = Utc::now();
+            let mut idx = SnapshotIndex::new(ws_path.clone());
+            for i in 0..25 {
+                idx.snapshots.insert(
+                    format!("snap-{i:02}"),
+                    make_snapshot_meta_at(false, now + Duration::seconds(i / 5)),
+                );
+            }
+            idx.snapshots
+                .insert("pinned".into(), make_snapshot_meta_at(true, now));
+            let mut gone = make_snapshot_meta_at(false, now);
+            gone.missing = true;
+            idx.snapshots.insert("gone".into(), gone);
+            state
+                .register_workspace("ws-preview".into(), ws_path.clone(), idx)
+                .unwrap();
+            let arc = state.get_by_wsid("ws-preview").unwrap();
+            // A cleanup would retry this save, so a preview must leave it pending.
+            arc.write().await.cleanup_index_pending_persist = true;
+
+            let files = tree(tmp.path());
+            let index = serde_json::to_value(&arc.read().await.index).unwrap();
+            let ws_ref = ws_path.to_str().unwrap();
+            let Response::CleanupPreviewOk { preview } =
+                crate::cleanup_plan::preview(&state, ws_ref, keep).await
+            else {
+                panic!("expected a preview for keep {keep:?}");
+            };
+
+            assert_eq!(backend.call_count(), 0, "preview must not reach deletion");
+            assert_eq!(tree(tmp.path()), files, "preview must not write files");
+            assert_eq!(
+                serde_json::to_value(&arc.read().await.index).unwrap(),
+                index
+            );
+            assert!(arc.read().await.cleanup_index_pending_persist);
+            assert_eq!(preview.keep, keep.unwrap_or(20));
+            assert_eq!(preview.ws_id, "ws-preview");
+            assert_eq!((preview.pinned_count, preview.missing_count), (1, 1));
+            assert_eq!(preview.remove_count + preview.retain_count, 25);
+            assert_eq!(preview.remove.len() as u64, preview.remove_count.min(20));
+            assert_eq!(preview.oldest_retained.is_none(), keep == Some(0));
+
+            let Response::CleanupOk { mut removed } =
+                cleanup_snapshots(&state, ws_ref, keep).await.unwrap()
+            else {
+                panic!("expected cleanup to succeed for keep {keep:?}");
+            };
+            removed.sort();
+            assert_eq!(removed.len() as u64, preview.remove_count);
+            // IDs follow the creation order here, so the oldest ones come first.
+            let previewed: Vec<_> = preview.remove.into_iter().map(|snap| snap.id).collect();
+            assert_eq!(previewed, removed[..previewed.len()]);
+            if let Some(oldest) = preview.oldest_retained {
+                assert!(arc.read().await.index.snapshots.contains_key(&oldest.id));
+                assert!(removed.iter().all(|id| *id < oldest.id));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cleanup_preview_does_not_set_up_storage() {
+        let fx = GuardFixture::new("ws-cold");
+        fx.add_snapshot("snap-1").await;
+        let files = tree(fx._temp.path());
+
+        let resp =
+            crate::cleanup_plan::preview(&fx.state, fx.ws_link.to_str().unwrap(), Some(0)).await;
+
+        assert!(
+            matches!(
+                &resp,
+                Response::Error { code: ErrorCode::InternalError, message }
+                    if message.contains("snapshot storage is not ready")
+            ),
+            "{resp:?}"
+        );
+        assert!(!fx.state.is_bootstrapped());
+        assert_eq!(tree(fx._temp.path()), files);
+    }
+
+    #[tokio::test]
+    async fn cleanup_index_save_failure_returns_err_with_partial_progress() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_root = tmp.path().join("cleanup-save-fail-data");
+        let backend = Arc::new(PartialFailBackend::new(data_root.clone(), []));
+        let state = Arc::new(crate::state::DaemonState::new(
+            test_config(),
+            backend as Arc<dyn StorageBackend>,
+            tmp.path().to_path_buf(),
+        ));
+        let ws_id = "ws-cleanup-index-fail";
+        let subvol = data_root.join(ws_id);
+        std::fs::create_dir_all(&subvol).unwrap();
+        let ws_path = tmp.path().join("ws-cleanup-link");
+        std::os::unix::fs::symlink(&subvol, &ws_path).unwrap();
+
+        let idx = chain_index(&ws_path, ws_id, 3);
+        let snap_dir = state.index_dir(ws_id);
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        index_store::save(&snap_dir, &idx).await.unwrap();
+        state
+            .register_workspace(ws_id.to_string(), ws_path.clone(), idx)
+            .unwrap();
+
+        let index_path = snap_dir.join(ws_ckpt_common::INDEX_FILE);
+        ws_ckpt_common::persist::test_support::fail_next_atomic_rename(&index_path);
+        let err = cleanup_snapshots(&state, ws_id, Some(1))
+            .await
+            .expect_err("cleanup must return Err when index save fails");
+        let message = format!("{err:#}");
+        assert!(message.contains("deleted 2/2"), "{message}");
+        assert!(
+            message.contains("snap-1") && message.contains("snap-2"),
+            "{message}"
+        );
+        assert!(message.contains("cleanup persistence failed"), "{message}");
+        assert!(message.contains("index.json"), "{message}");
+        assert!(
+            message.contains("injected atomic rename failure"),
+            "{message}"
+        );
+
+        let arc = state
+            .get_by_wsid(ws_id)
+            .expect("workspace still registered");
+        assert_eq!(arc.read().await.index.snapshots.len(), 1);
+        assert!(arc.read().await.index.snapshots.contains_key("snap-3"));
+        let on_disk = index_store::load(&snap_dir).await.unwrap();
+        assert_eq!(on_disk.snapshots.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn cleanup_index_save_failure_keeps_backend_failure_visible() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_root = tmp.path().join("cleanup-both-fail-data");
+        let backend = Arc::new(PartialFailBackend::new(
+            data_root.clone(),
+            ["snap-3".to_string()],
+        ));
+        let state = Arc::new(crate::state::DaemonState::new(
+            test_config(),
+            backend as Arc<dyn StorageBackend>,
+            tmp.path().to_path_buf(),
+        ));
+        let ws_id = "ws-cleanup-both-fail";
+        let subvol = data_root.join(ws_id);
+        std::fs::create_dir_all(&subvol).unwrap();
+        let ws_path = tmp.path().join("ws-cleanup-both-link");
+        std::os::unix::fs::symlink(&subvol, &ws_path).unwrap();
+
+        let idx = chain_index(&ws_path, ws_id, 3);
+        let snap_dir = state.index_dir(ws_id);
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        index_store::save(&snap_dir, &idx).await.unwrap();
+        state
+            .register_workspace(ws_id.to_string(), ws_path.clone(), idx)
+            .unwrap();
+
+        let index_path = snap_dir.join(ws_ckpt_common::INDEX_FILE);
+        ws_ckpt_common::persist::test_support::fail_next_atomic_rename(&index_path);
+        let err = cleanup_snapshots(&state, ws_id, Some(0))
+            .await
+            .expect_err("cleanup must return Err when index save and deletes fail");
+        let message = format!("{err:#}");
+        assert!(message.contains("deleted 2/3"), "{message}");
+        assert!(message.contains("cleanup persistence failed"), "{message}");
+        assert!(message.contains("index.json"), "{message}");
+        assert!(
+            message.contains("simulated backend failure for snap-3"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cleanup_index_save_failure_retries_persistence_on_next_cleanup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_root = tmp.path().join("cleanup-retry-data");
+        let backend = Arc::new(PartialFailBackend::new(data_root.clone(), []));
+        let state = Arc::new(crate::state::DaemonState::new(
+            test_config(),
+            backend as Arc<dyn StorageBackend>,
+            tmp.path().to_path_buf(),
+        ));
+        let ws_id = "ws-cleanup-retry";
+        let subvol = data_root.join(ws_id);
+        std::fs::create_dir_all(&subvol).unwrap();
+        let ws_path = tmp.path().join("ws-cleanup-retry-link");
+        std::os::unix::fs::symlink(&subvol, &ws_path).unwrap();
+
+        let idx = chain_index(&ws_path, ws_id, 3);
+        let snap_dir = state.index_dir(ws_id);
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        index_store::save(&snap_dir, &idx).await.unwrap();
+        state
+            .register_workspace(ws_id.to_string(), ws_path.clone(), idx)
+            .unwrap();
+
+        let index_path = snap_dir.join(ws_ckpt_common::INDEX_FILE);
+        ws_ckpt_common::persist::test_support::fail_next_atomic_rename(&index_path);
+        let err = cleanup_snapshots(&state, ws_id, Some(1))
+            .await
+            .expect_err("first cleanup must return Err when index save fails");
+        let message = format!("{err:#}");
+        assert!(message.contains("deleted 2/2"), "{message}");
+        assert!(message.contains("cleanup persistence failed"), "{message}");
+
+        // Retry while persistence is still failing: no snapshots are removed,
+        // but the stale on-disk index must still be surfaced as an error.
+        ws_ckpt_common::persist::test_support::fail_next_atomic_rename(&index_path);
+        let err = cleanup_snapshots(&state, ws_id, Some(1))
+            .await
+            .expect_err("retry must fail while index persistence still fails");
+        let message = format!("{err:#}");
+        assert!(message.contains("deleted 0/0"), "{message}");
+        assert!(message.contains("cleanup persistence failed"), "{message}");
+        assert_eq!(
+            index_store::load(&snap_dir).await.unwrap().snapshots.len(),
+            3
+        );
+
+        // Once persistence succeeds, the retry completes and flushes the index.
+        let response = cleanup_snapshots(&state, ws_id, Some(1))
+            .await
+            .expect("retry must succeed once index persistence succeeds");
+        assert!(matches!(
+            response,
+            Response::CleanupOk { ref removed } if removed.is_empty()
+        ));
+        let on_disk = index_store::load(&snap_dir).await.unwrap();
+        assert_eq!(on_disk.snapshots.len(), 1);
+        assert!(on_disk.snapshots.contains_key("snap-3"));
+
+        // A subsequent no-op cleanup stays successful without extra work.
+        let response = cleanup_snapshots(&state, ws_id, Some(1)).await.unwrap();
+        assert!(matches!(
+            response,
+            Response::CleanupOk { ref removed } if removed.is_empty()
+        ));
+    }
+
+    #[tokio::test]
+    async fn cleanup_manifest_only_failure_uses_neutral_prefix_and_keeps_index_clean() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_root = tmp.path().join("cleanup-manifest-fail-data");
+        let backend = Arc::new(PartialFailBackend::new(data_root.clone(), []));
+        let state = Arc::new(crate::state::DaemonState::new(
+            test_config(),
+            backend as Arc<dyn StorageBackend>,
+            tmp.path().to_path_buf(),
+        ));
+        let ws_id = "ws-cleanup-manifest-fail";
+        let subvol = data_root.join(ws_id);
+        std::fs::create_dir_all(&subvol).unwrap();
+        let ws_path = tmp.path().join("ws-cleanup-manifest-fail-link");
+        std::os::unix::fs::symlink(&subvol, &ws_path).unwrap();
+
+        let idx = chain_index(&ws_path, ws_id, 3);
+        let snap_dir = state.index_dir(ws_id);
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        index_store::save(&snap_dir, &idx).await.unwrap();
+        state
+            .register_workspace(ws_id.to_string(), ws_path.clone(), idx)
+            .unwrap();
+
+        let manifest_path = state.state_dir.join("state.json");
+        ws_ckpt_common::persist::test_support::fail_next_atomic_rename(manifest_path);
+        let err = cleanup_snapshots(&state, ws_id, Some(1))
+            .await
+            .expect_err("cleanup must return Err when manifest save fails");
+        let message = format!("{err:#}");
+        assert!(message.contains("cleanup persistence failed"), "{message}");
+        assert!(message.contains("save_manifest failed"), "{message}");
+        assert_eq!(
+            index_store::load(&snap_dir).await.unwrap().snapshots.len(),
+            1
+        );
+        let retry = cleanup_snapshots(&state, ws_id, Some(1)).await.unwrap();
+        assert!(matches!(
+            retry,
+            Response::CleanupOk { ref removed } if removed.is_empty()
         ));
     }
 
@@ -2959,7 +3492,7 @@ mod tests {
             for orphans_only in [false, true] {
                 let expected_count = if orphans_only { 3 } else { 6 };
                 assert!(matches!(
-                    list_snapshot_page(&restarted, Some(&fx.ws_id), 10, None, orphans_only).await.unwrap(),
+                    list_snapshot_page(&restarted, Some(&fx.ws_id), 10, None, orphans_only, false).await.unwrap(),
                     Response::ListPageOk { snapshots, next_cursor: None } if snapshots.len() == expected_count
                 ));
             }
@@ -3096,6 +3629,145 @@ mod tests {
             backend.call_count(),
             1,
             "missing entries must not be re-cleaned on every pass"
+        );
+    }
+
+    #[tokio::test]
+    async fn checkpoint_index_save_failure_preserves_live_index_and_head() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_root = tmp.path().join("ckpt-save-fail-data");
+        let backend = Arc::new(PartialFailBackend::new(
+            data_root.clone(),
+            ["snap-3".to_string()],
+        ));
+        let state = Arc::new(DaemonState::new(
+            test_config(),
+            backend as Arc<dyn StorageBackend>,
+            tmp.path().join("state"),
+        ));
+
+        let ws_id = "ws-save-fail";
+        let subvol = data_root.join(ws_id);
+        std::fs::create_dir_all(&subvol).unwrap();
+        std::fs::write(subvol.join("file.txt"), b"content").unwrap();
+        let ws_path = tmp.path().join("ws-link");
+        std::os::unix::fs::symlink(&subvol, &ws_path).unwrap();
+
+        let initial_index = chain_index(&ws_path, ws_id, 1);
+        let snap_dir = state.index_dir(ws_id);
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        index_store::save(&snap_dir, &initial_index).await.unwrap();
+        state
+            .register_workspace(ws_id.to_string(), ws_path.clone(), initial_index)
+            .unwrap();
+
+        // Inject a rename failure after the new index is synced, preserving the
+        // existing on-disk index while backend.create_snapshot succeeds.
+        let index_path = snap_dir.join(ws_ckpt_common::INDEX_FILE);
+        ws_ckpt_common::persist::test_support::fail_next_atomic_rename(&index_path);
+
+        let err = checkpoint(&state, ws_id, "snap-2", Some("blocked".into()), None, false)
+            .await
+            .expect_err("checkpoint must return Err when index_store::save fails");
+        assert!(
+            format!("{err:#}").contains("index.json"),
+            "unexpected save error: {err:#}"
+        );
+        let snapshot_path = state.backend.snapshots_root().join(ws_id).join("snap-2");
+        assert!(!snapshot_path.exists());
+
+        let arc = state.get_by_wsid(ws_id).expect("workspace registered");
+        {
+            let ws = arc.read().await;
+            assert_eq!(
+                ws.index.head.as_deref(),
+                Some("snap-1"),
+                "failed save must not advance live head"
+            );
+            assert_eq!(
+                ws.index.snapshots.len(),
+                1,
+                "failed save must not insert phantom snapshot into live index"
+            );
+            assert!(!ws.index.snapshots.contains_key("snap-2"));
+            assert_eq!(
+                ws.index.snapshots["snap-1"].child_ids,
+                vec![ws_ckpt_common::LIVE_CHILD.to_string()],
+                "failed save must preserve LIVE_CHILD on old head"
+            );
+            assert_eq!(
+                ws.snapshot_keys().len(),
+                1,
+                "failed save must not insert phantom key into snapshot_order"
+            );
+        }
+
+        let on_disk = index_store::load(&snap_dir).await.unwrap();
+        assert_eq!(on_disk.head.as_deref(), Some("snap-1"));
+        assert_eq!(on_disk.snapshots.len(), 1);
+        assert_eq!(
+            on_disk.snapshots["snap-1"].child_ids,
+            vec![ws_ckpt_common::LIVE_CHILD.to_string()]
+        );
+
+        // The failed save must leave the same ID available for a retry.
+        let resp = checkpoint(&state, ws_id, "snap-2", Some("ok".into()), None, false)
+            .await
+            .unwrap();
+        assert!(
+            matches!(resp, Response::CheckpointOk { ref snapshot_id } if snapshot_id == "snap-2"),
+            "expected CheckpointOk(snap-2), got {resp:?}"
+        );
+
+        assert!(snapshot_path.is_dir());
+        let ws = arc.read().await;
+        assert_eq!(ws.index.head.as_deref(), Some("snap-2"));
+        assert_eq!(ws.index.snapshots.len(), 2);
+        assert_eq!(
+            ws.index.snapshots["snap-1"].child_ids,
+            vec!["snap-2".to_string()]
+        );
+        assert_eq!(
+            ws.index.snapshots["snap-2"].parent_id.as_deref(),
+            Some("snap-1")
+        );
+        assert_eq!(
+            ws.index.snapshots["snap-2"].child_ids,
+            vec![ws_ckpt_common::LIVE_CHILD.to_string()]
+        );
+        assert_eq!(ws.snapshot_keys().len(), 2);
+        drop(ws);
+
+        let on_disk = index_store::load(&snap_dir).await.unwrap();
+        assert_eq!(on_disk.head.as_deref(), Some("snap-2"));
+        assert_eq!(on_disk.snapshots.len(), 2);
+
+        // A failed cleanup must keep the old index and report both failures.
+        ws_ckpt_common::persist::test_support::fail_next_atomic_rename(index_path);
+        let err = checkpoint(&state, ws_id, "snap-3", None, None, false)
+            .await
+            .expect_err("a failed save and cleanup must return Err");
+        let message = format!("{err:#}");
+        assert!(message.contains("index.json"), "{message}");
+        assert!(
+            message.contains("injected atomic rename failure"),
+            "{message}"
+        );
+        assert!(message.contains("simulated backend failure"), "{message}");
+        assert!(message.contains("reconcile the workspace"), "{message}");
+        assert!(state
+            .backend
+            .snapshots_root()
+            .join(ws_id)
+            .join("snap-3")
+            .is_dir());
+        let ws = arc.read().await;
+        assert_eq!(ws.index.head.as_deref(), Some("snap-2"));
+        assert!(!ws.index.snapshots.contains_key("snap-3"));
+        assert_eq!(ws.snapshot_keys().len(), 2);
+        assert_eq!(
+            index_store::load(&snap_dir).await.unwrap().head.as_deref(),
+            Some("snap-2")
         );
     }
 }

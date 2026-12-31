@@ -43,6 +43,7 @@ impl Fixture {
             .bind(
                 "qoder".into(),
                 Capabilities {
+                    post_permission: false,
                     adapter: adapter.into(),
                     version: "fixture".into(),
                     entrypoint: "fixture".into(),
@@ -78,24 +79,27 @@ impl Fixture {
             json!("private result")
         };
         let event = if after { "tool.after" } else { "tool.before" };
-        let native = if self.adapter == "qwenpaw" {
-            let mut native = json!({"event":event,"session_id":"session","tool_call":{"name":"bash","id":call,"input":input.to_string()}});
-            if after {
-                native["tool_response"] = result.clone();
-            }
-            native
+        let mut native = if self.adapter == "qwenpaw" {
+            json!({"event":event,"session_id":"session","tool_call":{"name":"bash","id":call,"input":input.to_string()}})
         } else {
-            let mut native = json!({"hook_event_name":if after {"PostToolUse"} else {"PreToolUse"},"session_id":"session","tool_use_id":call,"tool_name":"Bash","tool_input":input});
-            if after {
-                native["tool_response"] = result.clone();
-            }
-            native
+            json!({"hook_event_name":if after {"PostToolUse"} else {"PreToolUse"},"session_id":"session","tool_use_id":call,"tool_name":"Bash","tool_input":input})
         };
+        if after {
+            native["tool_response"] = result.clone();
+        }
         (
             json!({"name":event,"agent":{"adapter":self.adapter,"binding_id":"qoder","instance_id":self.id},"session_id":"session",
             "tool":{"name":"bash","native_name":if self.adapter=="qwenpaw" {"bash"} else {"Bash"},"call_id":call,"input":input,"result":if after {result} else {Value::Null}},"native":native}),
             serde_json::to_vec(&native).unwrap(),
         )
+    }
+
+    fn assert_audit_unavailable(&self, event: Value, native: Vec<u8>) {
+        let error = self
+            .runtime
+            .observe_hook(&self.id, event, native, deadline())
+            .unwrap_err();
+        assert_eq!(error.to_string(), "AW service: audit_unavailable");
     }
 
     fn records(&self) -> Vec<Value> {
@@ -132,6 +136,28 @@ impl Drop for Fixture {
 }
 fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(5)
+}
+
+#[test]
+fn ordinary_run_start_replay_remains_invalid() {
+    let fixture = Fixture::new("qoder");
+    let pid = std::process::id();
+    fixture
+        .runtime
+        .report_run(&fixture.id, RunOutcome::Started { pid })
+        .unwrap();
+    assert!(matches!(
+        fixture.runtime.report_run(&fixture.id, RunOutcome::Started { pid }),
+        Err(crate::Error::Rejected(code)) if code == "run_transition_invalid"
+    ));
+    assert_eq!(
+        fixture
+            .records()
+            .iter()
+            .filter(|record| record["data"]["name"] == "instance.started")
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -225,6 +251,7 @@ fn provider_result_never_claims_native_adoption() {
                 &fixture.id,
                 &event,
                 &association,
+                None,
             )
             .unwrap()
             .unwrap()
@@ -332,6 +359,53 @@ fn unrecognized_result_preserves_gap_and_no_success_fact() {
 }
 
 #[test]
+fn oversized_observation_preserves_identity_checks_and_later_facts() {
+    let fixture = Fixture::new("qoder-sdk");
+    let (mut event, _) = fixture.callback(false, "large");
+    let input = json!({"command":"x".repeat(600_000)});
+    event["tool"]["input"] = input.clone();
+    event["native"]["tool_input"] = input;
+    let native = serde_json::to_vec(&event["native"]).unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            fixture
+                .runtime
+                .observe_hook(&fixture.id, event.clone(), native.clone(), deadline())
+                .unwrap(),
+            json!({"observed":false,"reason":"observation_input_limit"})
+        );
+    }
+    let audit = fs::read_dir(fixture.root.path().join("audit"))
+        .unwrap()
+        .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect::<String>();
+    assert_eq!(audit.matches("aw.observation_input_limit").count(), 1);
+    assert!(!audit.contains(&"x".repeat(100)));
+    event["tool"]["call_id"] = json!("different");
+    assert!(matches!(
+        fixture.runtime.observe_hook(&fixture.id, event, native, deadline()),
+        Err(crate::Error::Rejected(code)) if code == "native_identity_unverified"
+    ));
+    assert!(fixture.records().is_empty());
+    let (event, native) = fixture.callback(false, "next");
+    assert_eq!(
+        fixture
+            .runtime
+            .observe_hook(&fixture.id, event, native, deadline())
+            .unwrap()["observed"],
+        true
+    );
+    assert_eq!(
+        fixture
+            .records()
+            .iter()
+            .filter(|r| r["kind"] == "ExecutionEvent")
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn unmanaged_callback_limit_records_one_gap_without_growing_claims() {
     let fixture = Fixture::new("qwenpaw");
     for sequence in 0..256 {
@@ -343,8 +417,12 @@ fn unmanaged_callback_limit_records_one_gap_without_growing_claims() {
     }
     for call in ["over-one", "over-two"] {
         let (event, native) = fixture.callback(false, call);
-        assert!(
-            matches!(fixture.runtime.observe_hook(&fixture.id,event,native,deadline()),Err(crate::Error::Rejected(code)) if code=="observation_callback_limit")
+        assert_eq!(
+            fixture
+                .runtime
+                .observe_hook(&fixture.id, event, native, deadline())
+                .unwrap(),
+            json!({"observed":false,"reason":"observation_callback_limit"})
         );
     }
     let text = fs::read_dir(fixture.root.path().join("audit"))
@@ -510,14 +588,7 @@ fn native_claim_failure_rejects_waiting_and_repeated_callbacks() {
         );
     });
     assert!(!fixture.runtime.audit.healthy());
-    assert_eq!(
-        fixture
-            .runtime
-            .observe_hook(&fixture.id, event, native, deadline())
-            .unwrap_err()
-            .to_string(),
-        "AW service: audit_unavailable"
-    );
+    fixture.assert_audit_unavailable(event, native);
     assert!(fixture.records().is_empty());
 }
 
@@ -531,14 +602,7 @@ fn native_close_failure_never_acknowledges_a_duplicate() {
             .audit
             .fact_close_failure
             .store(failure, Ordering::Release);
-        assert_eq!(
-            fixture
-                .runtime
-                .observe_hook(&fixture.id, event.clone(), native.clone(), deadline())
-                .unwrap_err()
-                .to_string(),
-            "AW service: audit_unavailable"
-        );
+        fixture.assert_audit_unavailable(event.clone(), native.clone());
         assert!(!fixture.runtime.audit.healthy());
         let records = fixture.records();
         assert_eq!(
@@ -554,14 +618,7 @@ fn native_close_failure_never_acknowledges_a_duplicate() {
                 .any(|record| record["data"]["kind"] == "event.closed"),
             failure == 2
         );
-        assert_eq!(
-            fixture
-                .runtime
-                .observe_hook(&fixture.id, event, native, deadline())
-                .unwrap_err()
-                .to_string(),
-            "AW service: audit_unavailable"
-        );
+        fixture.assert_audit_unavailable(event, native);
         assert_eq!(fixture.records(), records);
     }
 }
@@ -578,14 +635,7 @@ fn incomplete_native_reservation_is_rejected_while_audit_remains_healthy() {
     fixture.runtime.next.store(next, Ordering::Relaxed);
     assert_eq!(first.unwrap_err().to_string(), "AW service: id_exhausted");
     assert!(fixture.runtime.audit.healthy());
-    assert_eq!(
-        fixture
-            .runtime
-            .observe_hook(&fixture.id, event, native, deadline())
-            .unwrap_err()
-            .to_string(),
-        "AW service: audit_unavailable"
-    );
+    fixture.assert_audit_unavailable(event, native);
     assert!(fixture.runtime.audit.healthy());
     assert!(fixture.records().is_empty());
 }
@@ -605,13 +655,6 @@ fn completed_native_duplicate_requires_healthy_audit() {
         .append(&"a".repeat(64), json!({"phase":"closed"}))
         .is_err());
     assert!(!fixture.runtime.audit.healthy());
-    assert_eq!(
-        fixture
-            .runtime
-            .observe_hook(&fixture.id, event, native, deadline())
-            .unwrap_err()
-            .to_string(),
-        "AW service: audit_unavailable"
-    );
+    fixture.assert_audit_unavailable(event, native);
     assert_eq!(fixture.records(), records);
 }

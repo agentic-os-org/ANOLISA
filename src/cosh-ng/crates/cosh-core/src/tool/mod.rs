@@ -22,10 +22,12 @@ pub mod write_file;
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::provider::ToolDeclaration;
 use crate::skill::{SkillConfig, SkillManager};
@@ -79,12 +81,14 @@ pub enum ToolKind {
     Other,
 }
 
+#[derive(Clone)]
 pub struct ToolContext {
     pub cwd: PathBuf,
     pub session_id: String,
     pub project_root: PathBuf,
     workspace: SessionWorkspace,
     runtime: ToolRuntimeContext,
+    approved_skill: Option<SkillConfig>,
 }
 
 /// Runtime-owned metadata exposed to tools without placing dynamic values in
@@ -98,6 +102,8 @@ pub(crate) struct ToolRuntimeContext {
     pub(crate) compacted_through: Option<usize>,
     pub(crate) tools: Vec<String>,
     pub(crate) active_extensions: Vec<String>,
+    pub(crate) cleanup_failure: Option<Arc<AtomicBool>>,
+    pub(crate) retain_mcp_result: bool,
 }
 
 const WORKSPACE_FILE_TOOLS: &[&str] = &[
@@ -213,6 +219,14 @@ impl SessionWorkspace {
 }
 
 impl ToolContext {
+    pub(crate) fn retain_mcp_result(&self) -> bool {
+        self.runtime.retain_mcp_result
+    }
+
+    pub(crate) fn cleanup_failure(&self) -> Option<Arc<AtomicBool>> {
+        self.runtime.cleanup_failure.clone()
+    }
+
     pub(crate) fn new(cwd: PathBuf, session_id: String, project_root: PathBuf) -> Self {
         let workspace = SessionWorkspace::new(&project_root);
         Self {
@@ -221,6 +235,7 @@ impl ToolContext {
             project_root,
             workspace,
             runtime: ToolRuntimeContext::default(),
+            approved_skill: None,
         }
     }
 
@@ -237,7 +252,20 @@ impl ToolContext {
             project_root,
             workspace,
             runtime,
+            approved_skill: None,
         }
+    }
+
+    pub(crate) fn with_approved_skill(&self, skill: SkillConfig) -> Self {
+        let mut context = self.clone();
+        context.approved_skill = Some(skill);
+        context
+    }
+
+    pub(crate) fn approved_skill(&self, name: &str) -> Option<&SkillConfig> {
+        self.approved_skill
+            .as_ref()
+            .filter(|skill| skill.name == name)
     }
 
     fn workspace(&self) -> Result<Arc<workspace_fs::WorkspaceFs>, String> {
@@ -249,6 +277,8 @@ impl ToolContext {
 pub struct ToolResult {
     pub output: String,
     pub is_error: bool,
+    /// Numeric process status, independent of capture and other tool errors.
+    pub exit_code: Option<i32>,
 }
 
 impl ToolResult {
@@ -256,6 +286,7 @@ impl ToolResult {
         Self {
             output: output.into(),
             is_error: false,
+            exit_code: None,
         }
     }
 
@@ -263,6 +294,7 @@ impl ToolResult {
         Self {
             output: output.into(),
             is_error: true,
+            exit_code: None,
         }
     }
 }
@@ -273,6 +305,9 @@ pub trait Tool: Send + Sync {
     fn description(&self) -> &str;
     fn parameters_schema(&self) -> Value;
     fn kind(&self) -> ToolKind;
+    fn mcp_server_name(&self) -> Option<&str> {
+        None
+    }
     async fn invoke(&self, params: Value, ctx: &ToolContext) -> Result<ToolResult, String>;
 }
 
@@ -299,6 +334,19 @@ impl ToolRegistry {
         self.tools.get(name).map(|t| t.as_ref())
     }
 
+    /// Maps a name sent back by the provider to the registered tool name.
+    pub(crate) fn resolve_declared_name(&self, name: String) -> String {
+        let mut keys = self
+            .tools
+            .keys()
+            .filter(|key| provider_tool_name(key) == name);
+        // Two tools can share a declared name; run neither rather than guess.
+        match (keys.next(), keys.next()) {
+            (Some(key), None) => key.clone(),
+            _ => name,
+        }
+    }
+
     /// Returns whether a tool name has already been registered.
     pub fn contains(&self, name: &str) -> bool {
         self.tools.contains_key(name)
@@ -322,6 +370,7 @@ impl ToolRegistry {
         if selection == "default" {
             return Ok(());
         }
+        let selection = if selection == "empty" { "" } else { selection };
 
         let selected: std::collections::HashSet<_> = selection
             .split(',')
@@ -344,6 +393,23 @@ impl ToolRegistry {
             .retain(|name, _| selected.contains(name.as_str()));
         self.ask_user_question_enabled = selected.contains("ask_user_question");
         Ok(())
+    }
+
+    pub(crate) fn public_headless_files(mode: crate::cli::PublicFileTools) -> Self {
+        let mut registry = Self::new();
+        registry.ask_user_question_enabled = false;
+        if mode == crate::cli::PublicFileTools::None {
+            return registry;
+        }
+        registry.register(Box::new(read_file::ReadFileTool::new()));
+        registry.register(Box::new(grep::GrepTool));
+        registry.register(Box::new(glob::GlobTool));
+        registry.register(Box::new(list_directory::ListDirectoryTool));
+        if mode == crate::cli::PublicFileTools::Write {
+            registry.register(Box::new(write_file::WriteFileTool));
+            registry.register(Box::new(edit::EditTool));
+        }
+        registry
     }
 
     pub fn supports_ask_user_question(&self) -> bool {
@@ -445,7 +511,7 @@ impl ToolRegistry {
             .tools
             .values()
             .map(|t| ToolDeclaration {
-                name: t.name().to_string(),
+                name: provider_tool_name(t.name()),
                 description: t.description().to_string(),
                 parameters: t.parameters_schema(),
             })
@@ -456,6 +522,29 @@ impl ToolRegistry {
         decls.sort_by(|a, b| a.name.cmp(&b.name));
         decls
     }
+}
+
+/// Providers accept only `[a-zA-Z0-9_-]{1,64}` as a function name, while
+/// extension MCP tools are registered as `<extension>/mcp/<server>/<tool>`.
+/// A changed name ends in a hash of the original, so `a.b` and `a_b` differ.
+/// A valid name that already has such an ending is changed too. An unchanged
+/// name therefore never equals a changed one.
+pub(crate) fn provider_tool_name(name: &str) -> String {
+    let safe = mcp::sanitize_identifier(name);
+    if safe == name && safe.len() <= mcp::MAX_TOOL_NAME_LEN && !has_hash_suffix(name) {
+        return safe;
+    }
+    let digest = Sha256::digest(name.as_bytes());
+    let suffix = format!("_{}", hex::encode(&digest[..8]));
+    // Keep the tail: it carries the tool name.
+    let start = (safe.len() + suffix.len()).saturating_sub(mcp::MAX_TOOL_NAME_LEN);
+    format!("{}{suffix}", &safe[start..])
+}
+
+fn has_hash_suffix(name: &str) -> bool {
+    name.rsplit_once('_').is_some_and(|(_, hash)| {
+        hash.len() == 16 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 #[cfg(test)]
@@ -532,6 +621,18 @@ mod tests {
         registry
             .retain_selected_tools("")
             .expect("empty selection is valid");
+
+        assert!(registry.names().is_empty());
+        assert!(registry.declarations().is_empty());
+    }
+
+    #[test]
+    fn empty_keyword_tool_selection_removes_builtin_and_pseudo_tools() {
+        let mut registry = ToolRegistry::with_defaults_for_test();
+
+        registry
+            .retain_selected_tools("empty")
+            .expect("empty keyword is valid");
 
         assert!(registry.names().is_empty());
         assert!(registry.declarations().is_empty());

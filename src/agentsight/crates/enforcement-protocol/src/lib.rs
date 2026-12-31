@@ -7,9 +7,19 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
+mod cgroup;
+mod cgroup_control;
+mod cgroup_objects;
 mod file_protection;
 mod replacement;
 pub mod security;
+pub use cgroup::{
+    CgroupAdditionalAttributes, CgroupHierarchy, CgroupId, CgroupRegistrationRequest, CgroupTarget,
+    CgroupValidationError, KubernetesCgroupIdentity, ObservedCgroupRegistrationRequest,
+    ObservedCgroupTarget,
+};
+pub use cgroup_control::*;
+pub use cgroup_objects::*;
 pub use file_protection::*;
 pub use replacement::*;
 pub use security::*;
@@ -48,6 +58,8 @@ impl Request {
 pub enum Command {
     /// Reports backend readiness.
     Health,
+    /// 独立 cgroup 子协议；旧服务端拒绝该新命令，不回退 PID。
+    Cgroup(CgroupRequest),
     /// Compiles and attaches one policy binding.
     ApplyPolicy(ApplyPolicy),
     /// Applies a policy only while the named required evidence stream is live.
@@ -268,6 +280,10 @@ pub struct EnforcementCapabilities {
     /// Whether reads and mappings of an exact regular file can be denied.
     #[serde(default)]
     pub file_read_protection: bool,
+    /// Whether reads and mappings of regular files below a directory tree can be
+    /// denied, including entries created or moved in after apply.
+    #[serde(default)]
+    pub directory_tree_read_protection: bool,
     /// Whether targets are resolved against mount topology fixed at apply time.
     #[serde(default)]
     pub static_mount_topology: bool,
@@ -296,6 +312,7 @@ impl EnforcementCapabilities {
             directory_tree_delete_protection: false,
             ordinary_write_protection: false,
             file_read_protection: false,
+            directory_tree_read_protection: false,
             static_mount_topology: false,
             dynamic_mount_topology: false,
             complete_content_protection: false,
@@ -318,6 +335,7 @@ impl EnforcementCapabilities {
             directory_tree_delete_protection: false,
             ordinary_write_protection: false,
             file_read_protection: false,
+            directory_tree_read_protection: false,
             static_mount_topology: false,
             dynamic_mount_topology: false,
             complete_content_protection: false,
@@ -340,6 +358,7 @@ impl EnforcementCapabilities {
             directory_tree_delete_protection: false,
             ordinary_write_protection: false,
             file_read_protection: false,
+            directory_tree_read_protection: false,
             static_mount_topology: false,
             dynamic_mount_topology: false,
             complete_content_protection: false,
@@ -427,6 +446,8 @@ pub struct Response {
 pub enum ResponseBody {
     /// Backend readiness information.
     Health(HealthStatus),
+    /// cgroup 专属响应，不伪装成旧 PID Binding。
+    Cgroup(CgroupResponse),
     /// Binding returned after apply.
     Applied(Binding),
     /// Typed result of an atomic policy-ownership handoff.
@@ -836,6 +857,8 @@ mod tests {
         assert!(!capabilities.file_entry_delete_protection);
         assert!(!capabilities.directory_tree_delete_protection);
         assert!(!capabilities.ordinary_write_protection);
+        assert!(!capabilities.file_read_protection);
+        assert!(!capabilities.directory_tree_read_protection);
         assert!(!capabilities.static_mount_topology);
         assert!(!capabilities.dynamic_mount_topology);
         assert!(!capabilities.complete_content_protection);

@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use std::fs;
 use std::mem::MaybeUninit;
 use std::net::{IpAddr, SocketAddr};
-use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -14,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use actplane_ifc_compiler::{Compiled, compile_str};
 use agentsight_enforcement_protocol::{
     ApplyCredentialPolicy, ApplyPolicy, Binding, BindingState, CredentialExfiltrationPolicy,
-    DestinationClass, Effect, EnforcementCapabilities, EventIdentity, FileAction,
+    DestinationClass, Effect, EnforcementCapabilities, EventIdentity, FileAction, FileDecision,
     FileProtectionExclusionKind, FileProtectionTargetKind, HealthStatus, NetworkAction,
     NetworkDirection, PROTOCOL_VERSION, PolicyDecision, PolicyMode, ReplaceFailureCode,
     ReplaceOutcome, ReplacePolicy, ReplaceValidationError, ReplacementPolicy, SecurityEvent,
@@ -43,9 +42,12 @@ mod file_protection_policy;
 mod file_protection_resolver;
 mod file_protection_runtime;
 mod file_protection_topology;
+mod file_protection_tree_scan;
 mod inode_policy;
+mod pid_tree_binding;
 mod preexisting_maps;
-use file_protection_policy::NormalizedFileProtectionPolicy;
+mod process_adoption;
+use file_protection_policy::{NormalizedFileProtectionPolicy, NormalizedFileProtectionTarget};
 use file_protection_runtime::{ActiveFileProtection, PreparedFileProtection};
 use inode_policy::InodePolicy;
 
@@ -66,58 +68,22 @@ fn normalize_actplane_policy_payload(
     Ok(Some(normalized))
 }
 
-/// Maps structured targets onto the identities scanned in `/proc` maps before
-/// attach: exact files by device/inode, trees by path prefix minus exclusions.
-fn structured_protected_entries(
-    policy: &NormalizedFileProtectionPolicy,
-) -> Result<Vec<preexisting_maps::ProtectedEntry>, BackendError> {
-    let mut entries = Vec::new();
-    for target in &policy.targets {
-        // Structured delete-only targets leave writes genuinely unmediated,
-        // so pre-existing write access in the binding tree must not reject
-        // them. Legacy guards need no such filter: their unlink clauses
-        // lower to write-op rules and mediate writes anyway.
-        if !target.ordinary_write {
-            continue;
+/// Matches `/proc` entries lexically under a tree target minus its exclusions.
+fn tree_scope(target: &NormalizedFileProtectionTarget) -> preexisting_maps::ProtectedScope {
+    let mut subtree_prefixes = Vec::new();
+    let mut exact_entries = Vec::new();
+    for exclusion in &target.exclusions {
+        match exclusion.kind {
+            FileProtectionExclusionKind::DirectorySubtree => {
+                subtree_prefixes.push(format!("{}/", exclusion.path))
+            }
+            FileProtectionExclusionKind::ExactEntry => exact_entries.push(exclusion.path.clone()),
         }
-        let scope = match target.kind {
-            FileProtectionTargetKind::ExactFile => {
-                let metadata = fs::metadata(&target.path).map_err(|error| {
-                    BackendError::CompileFailure(format!(
-                        "cannot stat protected path '{}': {error}",
-                        target.path
-                    ))
-                })?;
-                preexisting_maps::ProtectedScope::Exact {
-                    dev: inode_policy::userspace_dev_to_kernel(metadata.dev()),
-                    ino: metadata.ino(),
-                }
-            }
-            FileProtectionTargetKind::DirectoryTree => {
-                let mut subtree_prefixes = Vec::new();
-                let mut exact_entries = Vec::new();
-                for exclusion in &target.exclusions {
-                    match exclusion.kind {
-                        FileProtectionExclusionKind::DirectorySubtree => {
-                            subtree_prefixes.push(format!("{}/", exclusion.path))
-                        }
-                        FileProtectionExclusionKind::ExactEntry => {
-                            exact_entries.push(exclusion.path.clone())
-                        }
-                    }
-                }
-                preexisting_maps::ProtectedScope::Tree {
-                    subtree_prefixes,
-                    exact_entries,
-                }
-            }
-        };
-        entries.push(preexisting_maps::ProtectedEntry {
-            path: target.path.clone(),
-            scope,
-        });
     }
-    Ok(entries)
+    preexisting_maps::ProtectedScope::Tree {
+        subtree_prefixes,
+        exact_entries,
+    }
 }
 
 fn source_label(compiled: Option<&Compiled>) -> Result<u64, BackendError> {
@@ -151,20 +117,23 @@ pub const ACTPLANE_REVISION: &str = "a62e5d9d96f91101cda019519053e950d532380a";
 struct ActiveBinding {
     binding: Binding,
     credential_policy: Option<CredentialExfiltrationPolicy>,
-    /// When the target process runs inside a PID namespace, this holds the
-    /// global kernel PID resolved by [`resolve_to_host_pid`].  `None` when
-    /// the namespace PID equals the kernel PID (root namespace).
-    kernel_pid: Option<i32>,
+    /// Init-namespace TGID resolved independently of the procfs-local request PID.
+    kernel_pid: i32,
+    /// Namespace-init ticks subtracted from descendant kernel start times.
+    procfs_start_time_bias: u64,
     reasons: Vec<String>,
     rule_names: Vec<String>,
     label_names: HashMap<u64, String>,
     // Retain file identities through detach, including failed cleanup retries.
     inode_policy: InodePolicy,
     file_protection: Option<Arc<Mutex<ActiveFileProtection>>>,
+    pid_tree: Option<pid_tree_binding::PidTreeBinding>,
 }
 
 struct PreparedBinding {
     request: ApplyPolicy,
+    kernel_pid: i32,
+    procfs_start_time_bias: u64,
     credential_policy: Option<CredentialExfiltrationPolicy>,
     compiled: Option<Compiled>,
     inode_policy: InodePolicy,
@@ -173,6 +142,7 @@ struct PreparedBinding {
 
 struct RuntimeState {
     bindings: Mutex<HashMap<u32, ActiveBinding>>,
+    pid_trees: Mutex<pid_tree_binding::Trees>,
     events: EventHub,
     security_events: SecurityEventHub,
     runtime_error: Mutex<Option<String>>,
@@ -182,6 +152,7 @@ impl RuntimeState {
     fn new() -> Self {
         Self {
             bindings: Mutex::new(HashMap::new()),
+            pid_trees: Mutex::new(pid_tree_binding::Trees::default()),
             events: EventHub::default(),
             security_events: SecurityEventHub::default(),
             runtime_error: Mutex::new(None),
@@ -212,10 +183,6 @@ pub struct ActPlaneBackend {
     lifecycle: Mutex<()>,
     /// Init-namespace identity captured by BPF for control-plane map operations.
     control_pid: i32,
-    /// True when the enforcer is running in the init PID namespace.
-    /// File-delete-guard requires this for correct cap_task seeding and
-    /// domain propagation.  When false, health reports file_delete_guard=false.
-    in_init_pidns: bool,
 }
 
 impl ActPlaneBackend {
@@ -283,7 +250,6 @@ impl ActPlaneBackend {
             poller: Mutex::new(Some(poller)),
             lifecycle: Mutex::new(()),
             control_pid,
-            in_init_pidns: is_init_pid_namespace(),
         })
     }
 
@@ -294,29 +260,19 @@ impl ActPlaneBackend {
     }
 
     fn structured_delete_ready(&self) -> bool {
-        self.engine.supports_file_delete_guard()
-            && ebpf_ifc_engine::bpf_lsm_active()
-            && self.in_init_pidns
+        self.engine.supports_file_delete_guard() && ebpf_ifc_engine::bpf_lsm_active()
     }
 
     fn structured_ordinary_write_ready(&self) -> bool {
         self.structured_delete_ready() && self.engine.supports_file_permission_guard()
     }
 
-    fn cleanup_binding(
-        &self,
-        request: &ApplyPolicy,
-        id: u32,
-        kernel_pid: Option<i32>,
-    ) -> Vec<String> {
+    fn cleanup_binding(&self, id: u32, kernel_pid: i32) -> Vec<String> {
         let mut errors = Vec::new();
         if let Err(error) = self.engine.unbind_pid_from_domain(self.control_pid, id) {
             errors.push(format!("unbind control pid: {error}"));
         }
-        // Use the resolved kernel PID when the target runs in a PID namespace;
-        // fall back to the namespace PID stored in the request otherwise.
-        let effective_pid = kernel_pid.unwrap_or(request.root_pid);
-        if let Err(error) = self.engine.unbind_pid_from_domain(effective_pid, id) {
+        if let Err(error) = self.engine.unbind_pid_from_domain(kernel_pid, id) {
             errors.push(format!("unbind target pid: {error}"));
         }
         if let Err(error) = self.reload.clear_runtime_state() {
@@ -328,7 +284,7 @@ impl ActPlaneBackend {
 
     fn prepare_binding(
         &self,
-        mut request: ApplyPolicy,
+        request: ApplyPolicy,
         credential_policy: Option<CredentialExfiltrationPolicy>,
     ) -> Result<PreparedBinding, BackendError> {
         let normalized = normalize_actplane_policy_payload(&request)?;
@@ -337,7 +293,7 @@ impl ActPlaneBackend {
             .is_some_and(|policy| policy.targets.iter().any(|target| target.ordinary_write));
         if normalized.is_some() && !self.structured_delete_ready() {
             return Err(BackendError::CompileFailure(
-                "structured file protection requires the agent-file-guard profile, active BPF LSM, and init PID namespace"
+                "structured file protection requires the agent-file-guard profile and active BPF LSM"
                     .into(),
             ));
         }
@@ -347,21 +303,21 @@ impl ActPlaneBackend {
         if requires_read && !self.engine.supports_file_read_guard() {
             return Err(BackendError::CompileFailure("file read protection requires attached file_open, file_permission, mmap_file and file_mprotect hooks".into()));
         }
+        let requires_tree_read = normalized.as_ref().is_some_and(|policy| {
+            policy
+                .targets
+                .iter()
+                .any(|target| target.read && target.kind == FileProtectionTargetKind::DirectoryTree)
+        });
+        if requires_tree_read && !self.engine.supports_tree_read_guard() {
+            return Err(BackendError::CompileFailure(
+                "directory-tree read protection requires the attached path_link hook in addition to the file read hooks".into(),
+            ));
+        }
         if requires_ordinary_write && !self.structured_ordinary_write_ready() {
             return Err(BackendError::CompileFailure(
                 "ordinary write protection requires the attached file_permission hook".into(),
             ));
-        }
-        require_target_pid_visibility(self.in_init_pidns, procfs_exposes_init_namespace_pids())?;
-        // Resolve namespace-local PID to host PID BEFORE start-time validation,
-        // so that the stale-process check reads the correct /proc/<host_pid>/stat.
-        let host_pid = resolve_to_host_pid(request.root_pid, request.process_start_time);
-        if host_pid != request.root_pid {
-            eprintln!(
-                "resolve_to_host_pid: namespace pid {} -> host pid {}",
-                request.root_pid, host_pid
-            );
-            request.root_pid = host_pid;
         }
         let actual_start = read_process_start_time(request.root_pid)?;
         if actual_start != request.process_start_time {
@@ -369,33 +325,75 @@ impl ActPlaneBackend {
                 pid: request.root_pid,
             });
         }
+        let identity =
+            ebpf_ifc_engine::resolve_process_identity(request.root_pid, request.process_start_time)
+                .map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::NotFound {
+                        BackendError::StaleProcess {
+                            pid: request.root_pid,
+                        }
+                    } else {
+                        kernel_error("resolve target process kernel identity", error)
+                    }
+                })?;
+        let kernel_pid = identity.kernel_pid;
+        let procfs_start_time_bias = identity.procfs_start_time_bias;
         if let Some(policy) = normalized {
-            // Writable shared mappings held before attach bypass every LSM
-            // hook, so refuse the binding instead of claiming coverage.
-            preexisting_maps::reject_preexisting_write_access(
-                request.root_pid,
-                &structured_protected_entries(&policy)?,
-            )?;
             let topology = file_protection_topology::prepare(
                 &policy,
                 request.root_pid,
                 request.process_start_time,
             )?;
-            let read_entries: Vec<_> = topology
-                .direct_targets
-                .iter()
-                .filter(|record| policy.targets[record.target_id as usize - 1].read)
-                .map(|record| preexisting_maps::ProtectedEntry {
-                    path: record.path.authored_path.clone(),
-                    scope: preexisting_maps::ProtectedScope::Exact {
-                        dev: record.path.identity.dev,
-                        ino: record.path.identity.ino,
-                    },
-                })
-                .collect();
+            // 预检与策略激活共用已固定的目标身份，不能查询 enforcer 的同名路径。
+            let mut write_entries = Vec::new();
+            for record in &topology.direct_targets {
+                let target = &policy.targets[record.target_id as usize - 1];
+                if target.ordinary_write {
+                    write_entries.extend(preexisting_maps::structured_write_entries(
+                        target,
+                        &record.path,
+                    )?);
+                }
+            }
+            preexisting_maps::reject_preexisting_write_access(request.root_pid, &write_entries)?;
+            let mut read_entries = Vec::new();
+            for record in &topology.direct_targets {
+                let target = &policy.targets[record.target_id as usize - 1];
+                if !target.read {
+                    continue;
+                }
+                let path = record.path.authored_path.clone();
+                match target.kind {
+                    FileProtectionTargetKind::ExactFile => {
+                        read_entries.push(preexisting_maps::ProtectedEntry {
+                            path,
+                            scope: preexisting_maps::ProtectedScope::Exact {
+                                dev: record.path.identity.dev,
+                                ino: record.path.identity.ino,
+                            },
+                        });
+                    }
+                    FileProtectionTargetKind::DirectoryTree => {
+                        // Identities catch mappings made through aliases; the
+                        // prefix still catches mapped files unlinked before the walk.
+                        let files =
+                            file_protection_tree_scan::scan_read_tree(target, &record.path)?;
+                        read_entries.push(preexisting_maps::ProtectedEntry {
+                            path: path.clone(),
+                            scope: preexisting_maps::ProtectedScope::Identities { files },
+                        });
+                        read_entries.push(preexisting_maps::ProtectedEntry {
+                            path,
+                            scope: tree_scope(target),
+                        });
+                    }
+                }
+            }
             preexisting_maps::reject_preexisting_read_mappings(request.root_pid, &read_entries)?;
             return Ok(PreparedBinding {
                 request,
+                kernel_pid,
+                procfs_start_time_bias,
                 credential_policy,
                 compiled: None,
                 inode_policy: InodePolicy::default(),
@@ -426,6 +424,8 @@ impl ActPlaneBackend {
         )?;
         Ok(PreparedBinding {
             request,
+            kernel_pid,
+            procfs_start_time_bias,
             credential_policy,
             compiled: Some(compiled),
             inode_policy,
@@ -441,6 +441,8 @@ impl ActPlaneBackend {
     ) -> Result<Binding, BackendError> {
         let PreparedBinding {
             request,
+            kernel_pid,
+            procfs_start_time_bias,
             credential_policy,
             compiled,
             inode_policy,
@@ -480,9 +482,17 @@ impl ActPlaneBackend {
                     })
             })
             .unwrap_or_default();
-        let structured_target_count = file_protection
+        let structured_targets: Vec<(FileProtectionTargetKind, String)> = file_protection
             .as_ref()
-            .map_or(0, |prepared| prepared.policy.targets.len());
+            .map(|prepared| {
+                prepared
+                    .policy
+                    .targets
+                    .iter()
+                    .map(|target| (target.kind, target.path.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
         let staged_file_protection = match file_protection {
             Some(prepared) => Some(prepared.stage(
                 &self.engine,
@@ -496,15 +506,15 @@ impl ActPlaneBackend {
             self.engine
                 .guard_inode(ino, dev, flags, id, target_id)
                 .map_err(|error| {
-                    let cleanup = self.cleanup_binding(&request, id, None);
+                    let cleanup = self.cleanup_binding(id, kernel_pid);
                     let context = format!("guard exact-file inode (flags {flags:#x})");
                     kernel_error_with_cleanup(&context, error, cleanup)
                 })?;
         }
         self.engine
-            .seed_label_in_domain(request.root_pid, id, label)
+            .seed_label_in_domain(kernel_pid, id, label)
             .map_err(|error| {
-                let cleanup = self.cleanup_binding(&request, id, None);
+                let cleanup = self.cleanup_binding(id, kernel_pid);
                 kernel_error_with_cleanup("seed target process domain", error, cleanup)
             })?;
 
@@ -515,9 +525,9 @@ impl ActPlaneBackend {
         // domain and keep the outcome visible through the binding message.
         let migration = self
             .engine
-            .migrate_session_tree(request.root_pid, id)
+            .migrate_session_tree(kernel_pid, id)
             .map_err(|error| {
-                let cleanup = self.cleanup_binding(&request, id, None);
+                let cleanup = self.cleanup_binding(id, kernel_pid);
                 kernel_error_with_cleanup("migrate prior session tree", error, cleanup)
             })?;
         if !migration.failed_pids.is_empty() {
@@ -545,7 +555,7 @@ impl ActPlaneBackend {
                 ..CapState::default()
             };
             if let Err(error) = self.engine.bind_state(self.control_pid, id, control_state) {
-                let cleanup = self.cleanup_binding(&request, id, None);
+                let cleanup = self.cleanup_binding(id, kernel_pid);
                 return Err(kernel_error_with_cleanup(
                     "bind control process",
                     error,
@@ -556,7 +566,7 @@ impl ActPlaneBackend {
                 self.reload
                     .append_policy_delta(self.control_pid, id, &compiled.bytes)
             {
-                let cleanup = self.cleanup_binding(&request, id, None);
+                let cleanup = self.cleanup_binding(id, kernel_pid);
                 return Err(kernel_error_with_cleanup(
                     "append policy delta",
                     error,
@@ -564,7 +574,7 @@ impl ActPlaneBackend {
                 ));
             }
             if let Err(error) = self.engine.unbind_pid_from_domain(self.control_pid, id) {
-                let cleanup = self.cleanup_binding(&request, id, None);
+                let cleanup = self.cleanup_binding(id, kernel_pid);
                 return Err(kernel_error_with_cleanup(
                     "unbind control process",
                     error,
@@ -573,9 +583,21 @@ impl ActPlaneBackend {
             }
         }
 
-        let binding = Binding {
+        let adoption = process_adoption::adopt(
+            self.engine.as_ref(),
+            request.root_pid,
+            request.process_start_time,
+            kernel_pid,
+            self.control_pid,
+            id,
+        );
+        let mut binding = Binding {
             request,
-            state: BindingState::Enforced,
+            state: if migration.failed_pids.is_empty() {
+                BindingState::Enforced
+            } else {
+                BindingState::Degraded
+            },
             message: if migration.is_empty() {
                 None
             } else {
@@ -583,6 +605,7 @@ impl ActPlaneBackend {
             },
             domain_id: Some(id),
         };
+        adoption.annotate(&mut binding);
         let (reasons, rule_names, label_names) = match compiled {
             Some(compiled) => (
                 compiled.reasons,
@@ -596,8 +619,17 @@ impl ActPlaneBackend {
             None => {
                 let mut reasons = vec![String::new()];
                 let mut rule_names = vec![String::new()];
-                for target_id in 1..=structured_target_count {
-                    reasons.push(format!("structured file protection target {target_id}"));
+                // Tree denials report only the accessed basename, so the
+                // reason names the protected root that matched.
+                for (index, (kind, path)) in structured_targets.iter().enumerate() {
+                    let target_id = index + 1;
+                    let kind = match kind {
+                        FileProtectionTargetKind::ExactFile => "exact_file",
+                        FileProtectionTargetKind::DirectoryTree => "directory_tree",
+                    };
+                    reasons.push(format!(
+                        "structured file protection target {target_id} ({kind} {path})"
+                    ));
                     rule_names.push(format!("file-protection-target-{target_id}"));
                 }
                 (reasons, rule_names, HashMap::new())
@@ -606,15 +638,17 @@ impl ActPlaneBackend {
         let mut active = ActiveBinding {
             binding: binding.clone(),
             credential_policy,
-            kernel_pid: None,
+            kernel_pid,
+            procfs_start_time_bias,
             reasons,
             rule_names,
             label_names,
             inode_policy,
             file_protection: None,
+            pid_tree: None,
         };
         if let Err(error) = active.inode_policy.install(&self.engine, id) {
-            let cleanup = self.cleanup_binding(&active.binding.request, id, None);
+            let cleanup = self.cleanup_binding(id, kernel_pid);
             if !cleanup.is_empty() {
                 // Keep descriptors and the binding available for a detach retry;
                 // never allow inode reuse while a partial registration survives.
@@ -634,7 +668,7 @@ impl ActPlaneBackend {
                     active.file_protection = Some(Arc::new(Mutex::new(file_protection)));
                 }
                 Err(error) => {
-                    let cleanup = self.cleanup_binding(&active.binding.request, id, None);
+                    let cleanup = self.cleanup_binding(id, kernel_pid);
                     return Err(activation_error_with_cleanup(error, cleanup));
                 }
             }
@@ -648,9 +682,14 @@ impl ActPlaneBackend {
         request: ApplyPolicy,
         credential_policy: Option<CredentialExfiltrationPolicy>,
     ) -> Result<Binding, BackendError> {
-        let _ = normalize_actplane_policy_payload(&request)?;
+        let structured = normalize_actplane_policy_payload(&request)?.is_some();
+        let pid_tree = self.engine.supports_pid_tree_policies();
+        if pid_tree && (!structured || credential_policy.is_some()) {
+            return Err(BackendError::UnsupportedEnvironment(
+                "the PID tree validation profile only supports structured file policies".into(),
+            ));
+        }
         let _lifecycle = self.lifecycle();
-        require_init_pid_ns(self.in_init_pidns)?;
         let mut bindings = self.state.bindings();
         if let Some(existing) = bindings
             .values()
@@ -664,7 +703,9 @@ impl ActPlaneBackend {
                 Err(BackendError::BindingConflict(request.binding_id))
             };
         }
-        if !bindings.is_empty() {
+        if !bindings.is_empty()
+            && (!pid_tree || bindings.values().any(|active| active.pid_tree.is_none()))
+        {
             return Err(BackendError::BindingConflict(request.binding_id));
         }
         let binding_id = request.binding_id;
@@ -675,13 +716,18 @@ impl ActPlaneBackend {
                 return Err(error);
             }
         };
-        let result = self.install_prepared_locked(&mut bindings, prepared, None);
+        let result = if pid_tree {
+            self.install_pid_tree_locked(&mut bindings, prepared)
+        } else {
+            self.install_prepared_locked(&mut bindings, prepared, None)
+        };
         match &result {
             Ok(binding) => log::info!(
-                "policy enforced: binding_id={} root_pid={} domain_id={:?}",
+                "policy applied: binding_id={} root_pid={} domain_id={:?} state={:?}",
                 binding.request.binding_id,
                 binding.request.root_pid,
-                binding.domain_id
+                binding.domain_id,
+                binding.state
             ),
             Err(error) => log::error!("policy apply failed: binding_id={binding_id}: {error}"),
         }
@@ -700,6 +746,17 @@ impl ActPlaneBackend {
         else {
             return Err(BackendError::MissingBinding(binding_id));
         };
+        if active.pid_tree.is_some() {
+            if let Err(error) = self.cleanup_pid_tree_binding(id, &active) {
+                if let Some(stored) = bindings.get_mut(&id) {
+                    stored.binding.state = BindingState::Degraded;
+                    stored.binding.message = Some(error.to_string());
+                }
+                return Err(error);
+            }
+            bindings.remove(&id);
+            return Ok(());
+        }
         if let Some(file_protection) = active.file_protection.as_ref() {
             let result = file_protection
                 .lock()
@@ -713,7 +770,7 @@ impl ActPlaneBackend {
                 return Err(error);
             }
         }
-        let cleanup = self.cleanup_binding(&active.binding.request, id, active.kernel_pid);
+        let cleanup = self.cleanup_binding(id, active.kernel_pid);
         if !cleanup.is_empty() {
             if let Some(stored) = bindings.get_mut(&id) {
                 stored.binding.state = BindingState::Degraded;
@@ -753,6 +810,8 @@ impl EnforcementBackend for ActPlaneBackend {
         capabilities.ordinary_write_protection = self.structured_ordinary_write_ready();
         capabilities.file_read_protection =
             file_guard_ready && self.engine.supports_file_read_guard();
+        capabilities.directory_tree_read_protection =
+            file_guard_ready && self.engine.supports_tree_read_guard();
         capabilities.static_mount_topology = file_guard_ready;
         let health = self.state.events.reflect_delivery_loss(HealthStatus {
             ready: runtime_error.is_none(),
@@ -778,7 +837,19 @@ impl EnforcementBackend for ActPlaneBackend {
     fn replace(&self, request: ReplacePolicy) -> Result<ReplaceOutcome, BackendError> {
         let _lifecycle = self.lifecycle();
         let bindings = self.state.bindings();
-        let actual = bindings.values().next().cloned();
+        let target_id = match &request.replacement {
+            ReplacementPolicy::Generic(target) => target.binding_id,
+            ReplacementPolicy::Credential(target) => target.binding_id,
+        };
+        let actual = bindings
+            .values()
+            .find(|active| active.binding.request.binding_id == request.expected.request.binding_id)
+            .or_else(|| {
+                bindings
+                    .values()
+                    .find(|active| active.binding.request.binding_id == target_id)
+            })
+            .cloned();
 
         if let Err(error) = request.validate() {
             let exact_source = actual
@@ -964,10 +1035,23 @@ fn spawn_poller(
 /// evidence ids stored in `risk_evidence_links`, so the raw violation and its
 /// normalized sink evidence must carry the same `event_id`.
 fn publish_raw_violation(raw: Violation, active: &ActiveBinding, state: &RuntimeState) {
-    let event_id = Uuid::new_v4();
+    // A file-deletion violation and the audit evidence it stands for must share
+    // one id; otherwise the violation row cannot resolve to the case built from
+    // that evidence and the UI has nothing to link to.
+    let file_evidence = file_deletion_events(&raw, active, state);
+    let event_id = file_evidence
+        .as_ref()
+        .map_or_else(Uuid::new_v4, |events| events[0].event_id);
     state
         .events
         .publish(convert_violation(raw.clone(), active, event_id));
+    if let Some(events) = file_evidence {
+        // Correlation fails closed while referenced evidence is missing, so the
+        // decision keeps its place behind the file event on the hub.
+        for event in events {
+            state.security_events.publish(event);
+        }
+    }
     if raw.op == 3
         && raw.provenance.is_some()
         && let Some(policy) = active.credential_policy.as_ref()
@@ -1028,14 +1112,8 @@ fn parse_process_start_time(stat: &str) -> Result<u64, ProcessStatError> {
 
 /// Reads a `/proc` text file, decoding non-UTF-8 bytes lossily.
 ///
-/// `/proc/<pid>/stat` and `/proc/<pid>/status` embed the process name, and the
-/// kernel allows almost any non-NUL bytes in a name (`prctl(PR_SET_NAME)` sets
-/// them directly, and an executable whose name is not valid UTF-8 passes them
-/// on). `read_to_string` rejects such a file outright, which failed binding
-/// preparation (`KernelFailure`) and PID-namespace resolution for a process
-/// purely because of its name, while every field these parsers read (start
-/// time, NSpid) is plain ASCII positioned after the name. Mirrors the
-/// sibling fix in `src/enforcement/target.rs`.
+/// `/proc/<pid>/stat` embeds a process name that may contain non-UTF-8 bytes.
+/// Lossy decoding preserves the ASCII start-time field behind that name.
 fn read_proc_text_lossy(path: &str) -> std::io::Result<String> {
     fs::read(path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
 }
@@ -1295,8 +1373,9 @@ fn convert_security_events_at(
     let sink_time = monotonic_to_epoch_ns(raw.timestamp_ns, monotonic_now_ns, observed_at_ns);
     let source_time =
         monotonic_to_epoch_ns(provenance.timestamp_ns, monotonic_now_ns, observed_at_ns);
-    let source_start = process_start_time(active, provenance.pid);
-    let target_start = process_start_time(active, raw.pid);
+    let source_start =
+        process_start_time(active, provenance.pid, provenance.process_start_boottime);
+    let target_start = process_start_time(active, raw.pid, raw.process_start_boottime);
     let source_identity = event_identity(active, provenance.pid, None, source_start);
     let sink_identity = event_identity(active, raw.pid, Some(raw.ppid), target_start);
     let source_event_id = Uuid::new_v4();
@@ -1384,11 +1463,15 @@ fn convert_security_events_at(
     ])
 }
 
-fn process_start_time(active: &ActiveBinding, pid: i32) -> u64 {
-    if pid == active.binding.request.root_pid {
+fn process_start_time(active: &ActiveBinding, pid: i32, start_boottime: u64) -> u64 {
+    if pid == active.kernel_pid {
         active.binding.request.process_start_time
     } else {
-        read_process_start_time(pid).unwrap_or(0)
+        ebpf_ifc_engine::procfs_start_time_from_boottime(
+            start_boottime,
+            active.procfs_start_time_bias,
+        )
+        .unwrap_or(0)
     }
 }
 
@@ -1471,6 +1554,88 @@ fn trusted_endpoint_covers(trusted: &str, destination: &str) -> bool {
     destination_port.is_none_or(|port| trusted_port.is_none_or(|trusted| trusted == port))
 }
 
+/// Operations whose denial the file-deletion policy reports.
+const FILE_DELETION_OPS: [u32; 3] = [5, 6, 7];
+
+/// Builds the file event and the decision event for a file-deletion match.
+///
+/// Returns `None` for other operations and when the binding cannot yield a
+/// numeric policy revision: a violation without a case is still honest, while a
+/// case carrying an invented revision would be evidence that cannot be audited.
+fn file_deletion_events(
+    raw: &Violation,
+    active: &ActiveBinding,
+    state: &RuntimeState,
+) -> Option<[SecurityEvent; 2]> {
+    if !FILE_DELETION_OPS.contains(&raw.op) {
+        return None;
+    }
+    let policy_revision = match active.binding.request.policy_revision.parse::<u64>() {
+        Ok(revision) => revision,
+        Err(_) if active.binding.request.file_protection_policy.is_some() => {
+            // Structured revisions are protocol tags; the raw violation remains available.
+            return None;
+        }
+        Err(_) => {
+            let message = format!(
+                "policy revision '{}' is not numeric",
+                active.binding.request.policy_revision
+            );
+            log::error!("{message}");
+            *state.runtime_error() = Some(message);
+            return None;
+        }
+    };
+    let rule_index = raw.rule_id as usize;
+    let operation = operation_name(raw.op);
+    let observed_at_ns = now_ns();
+    let occurred_at_ns = monotonic_now_ns()
+        .map(|monotonic_now_ns| {
+            monotonic_to_epoch_ns(raw.timestamp_ns, monotonic_now_ns, observed_at_ns)
+        })
+        .unwrap_or(observed_at_ns);
+    let identity = event_identity(
+        active,
+        raw.pid,
+        Some(raw.ppid),
+        process_start_time(active, raw.pid, raw.process_start_boottime),
+    );
+    Some(SecurityEvent::file_operation_decision(
+        identity,
+        occurred_at_ns,
+        observed_at_ns,
+        FileDecision {
+            policy_id: active.binding.request.policy_id.clone(),
+            policy_revision,
+            operation: operation.into(),
+            path: redact_home_path(&raw.target),
+            resource_class: "protected_path".into(),
+            rule_id: active
+                .rule_names
+                .get(rule_index)
+                .cloned()
+                .or_else(|| Some(raw.rule_id.to_string())),
+            // An unset product mode still records the case; only an explicit
+            // Observe skips case creation.
+            mode: active
+                .binding
+                .request
+                .policy_mode
+                .unwrap_or(PolicyMode::Audit),
+            requested_effect: effect(raw.effect),
+            blocked: raw.blocked,
+            killed: raw.killed,
+            errno: raw.blocked.then_some(libc::EPERM),
+            risk_score: if raw.blocked { 90 } else { 60 },
+            reason: active
+                .reasons
+                .get(rule_index)
+                .cloned()
+                .unwrap_or_else(|| format!("file deletion policy matched {operation}")),
+        },
+    ))
+}
+
 fn convert_violation(raw: Violation, active: &ActiveBinding, event_id: Uuid) -> ViolationEvent {
     let monotonic_now_ns = monotonic_now_ns();
     let observed_at_ns = now_ns();
@@ -1499,7 +1664,7 @@ fn convert_violation_at(
         policy_revision: active.binding.request.policy_revision.clone(),
         pid: raw.pid,
         ppid: Some(raw.ppid),
-        process_start_time: read_process_start_time(raw.pid).unwrap_or(0),
+        process_start_time: process_start_time(active, raw.pid, raw.process_start_boottime),
         operation: operation_name(raw.op).into(),
         target: raw.target,
         effect: effect(raw.effect),
@@ -1529,6 +1694,7 @@ fn operation_name(operation: u32) -> &'static str {
         7 => "rmdir",
         8 => "ordinary_write",
         9 => "read",
+        10 => "link",
         _ => "unknown",
     }
 }
@@ -1611,161 +1777,6 @@ fn kernel_error_with_cleanup(
     BackendError::KernelFailure(message)
 }
 
-/// Resolve a potentially namespace-local PID to the global (init namespace)
-/// kernel PID that BPF `handle_fork` / `cap_fork` will use.
-///
-/// The procfs view must be rooted in the init PID namespace so that
-/// `/proc/<pid>/status` exposes the full `NSpid` chain. A nested enforcer
-/// therefore needs a host procfs mount; its container-local `/proc` is unsafe.
-///
-/// **Algorithm**:
-/// 1. Fast path: `/proc/<input_pid>/stat` exists and `start_time` matches →
-///    the PID is valid in the host namespace.  Return `NSpid[0]` (always the
-///    host PID when reading from init ns).
-/// 2. Slow path: the PID does not exist in host `/proc` or `start_time` does
-///    not match (namespace-local PID collides with a different host process).
-///    Scan `/proc/*/status` for a process whose innermost `NSpid` value equals
-///    `input_pid` and whose `start_time` matches.  Return its host PID.
-/// 3. Fallback: no match found — return `input_pid` unchanged and let the
-///    caller handle the stale-process / not-found case.
-fn resolve_to_host_pid(input_pid: i32, input_start_time: u64) -> i32 {
-    // Fast path: pid exists in host /proc and start_time matches.
-    if let Ok(start_time) = proc_start_time(input_pid)
-        && start_time == input_start_time
-    {
-        return first_nspid(input_pid).unwrap_or(input_pid);
-    }
-
-    // Slow path: scan /proc for a process whose innermost NSpid == input_pid
-    // and whose start_time matches.
-    let proc_dir = match fs::read_dir("/proc") {
-        Ok(d) => d,
-        Err(_) => return input_pid,
-    };
-    for entry in proc_dir.flatten() {
-        let name = entry.file_name();
-        let Ok(host_pid) = name.to_string_lossy().parse::<i32>() else {
-            continue;
-        };
-        if host_pid <= 0 {
-            continue;
-        }
-        let nspid = read_nspid_chain(host_pid);
-        if nspid.len() < 2 {
-            continue; // not in a nested namespace
-        }
-        if *nspid.last().unwrap() != input_pid {
-            continue; // innermost ns PID doesn't match
-        }
-        if let Ok(pst) = proc_start_time(host_pid)
-            && pst == input_start_time
-        {
-            return nspid[0]; // host PID
-        }
-    }
-
-    input_pid // fallback
-}
-
-/// Read the `NSpid:` chain from `/proc/<pid>/status`.  Returns a Vec where
-/// index 0 is the outermost (host) PID and the last element is the innermost
-/// (namespace-local) PID.
-fn read_nspid_chain(pid: i32) -> Vec<i32> {
-    let Ok(status) = read_proc_text_lossy(&format!("/proc/{pid}/status")) else {
-        return vec![];
-    };
-    parse_nspid_from_status(&status)
-}
-
-/// Parse the `NSpid:` chain from a decoded `/proc/<pid>/status` payload;
-/// empty when the line is absent or carries no valid PID.
-fn parse_nspid_from_status(status: &str) -> Vec<i32> {
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("NSpid:") {
-            return rest
-                .split_whitespace()
-                .filter_map(|s| s.parse::<i32>().ok())
-                .collect();
-        }
-    }
-    vec![]
-}
-
-/// Return the first (host-namespace) value from the `NSpid:` line of
-/// `/proc/<pid>/status`, or `None` if unavailable.
-fn first_nspid(pid: i32) -> Option<i32> {
-    read_nspid_chain(pid).first().copied()
-}
-
-/// Read `start_time` (field 22) from `/proc/<pid>/stat`.
-fn proc_start_time(pid: i32) -> Result<u64, ()> {
-    let stat = read_proc_text_lossy(&format!("/proc/{pid}/stat")).map_err(|_| ())?;
-    let after_comm = &stat[stat.rfind(')').ok_or(())? + 2..];
-    after_comm
-        .split_ascii_whitespace()
-        .nth(19) // field 22 = index 19 after ')'
-        .and_then(|s| s.parse::<u64>().ok())
-        .ok_or(())
-}
-
-/// Kernel-assigned inode of the initial PID namespace (`PROC_PID_INIT_INO`).
-const PROC_PID_INIT_INO: u64 = 0xEFFF_FFFC;
-
-/// Returns whether procfs PID 1 belongs to the initial PID namespace.
-fn procfs_exposes_init_namespace_pids() -> bool {
-    fs::metadata("/proc/1/ns/pid")
-        .map(|metadata| metadata.ino() == PROC_PID_INIT_INO)
-        .unwrap_or(false)
-}
-
-/// Returns whether the current process runs in the initial PID namespace.
-fn is_init_pid_namespace() -> bool {
-    let Ok(self_ns) = fs::metadata("/proc/self/ns/pid") else {
-        return false; // can't read → assume not init, fail-closed
-    };
-    // PID 1 may be container-local; the kernel assigns a fixed inode to the init namespace.
-    let result = self_ns.ino() == PROC_PID_INIT_INO;
-    if !result {
-        eprintln!(
-            "agentsight-enforcer: not in init PID namespace \
-             (pidns_ino={}); policy application will be refused",
-            self_ns.ino(),
-        );
-    }
-    result
-}
-
-/// Rejects target binding when procfs cannot establish init-namespace process identity.
-fn require_target_pid_visibility(
-    in_init_pidns: bool,
-    procfs_init: bool,
-) -> Result<(), BackendError> {
-    if in_init_pidns || procfs_init {
-        return Ok(());
-    }
-    Err(BackendError::UnsupportedEnvironment(
-        "target PID resolution requires an init-namespace procfs view; \
-         container-local /proc cannot safely bind ActPlane policies. \
-         Run the enforcer on the host or with host PID visibility \
-         (hostPID: true / --pid=host)."
-            .into(),
-    ))
-}
-
-/// Rejects PID namespaces that cannot satisfy ActPlane's kernel PID admission checks.
-fn require_init_pid_ns(in_init_pidns: bool) -> Result<(), BackendError> {
-    if in_init_pidns {
-        return Ok(());
-    }
-    Err(BackendError::UnsupportedEnvironment(
-        "ActPlane enforcement requires the init PID namespace: policy admission \
-         compares init-namespace pids that a PID-namespaced enforcer cannot \
-         supply. Run the enforcer on the host or with host PID visibility \
-         (hostPID: true / --pid=host)."
-            .into(),
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
@@ -1782,18 +1793,6 @@ mod tests {
     use super::*;
 
     const _: fn(&PinnedEngine) -> std::io::Result<usize> = PinnedEngine::drain_pending_events;
-
-    #[test]
-    fn pid_namespace_detection_uses_nsfs_inode() {
-        let expected = fs::metadata("/proc/self/ns/pid")
-            .map(|metadata| metadata.ino() == PROC_PID_INIT_INO)
-            .unwrap_or(false);
-        assert_eq!(is_init_pid_namespace(), expected);
-        let procfs_expected = fs::metadata("/proc/1/ns/pid")
-            .map(|metadata| metadata.ino() == PROC_PID_INIT_INO)
-            .unwrap_or(false);
-        assert_eq!(procfs_exposes_init_namespace_pids(), procfs_expected);
-    }
 
     #[test]
     fn source_label_rejects_unrelated_dsl_labels_but_accepts_structured_policies() {
@@ -1961,12 +1960,14 @@ mod tests {
                 domain_id: Some(7),
             },
             credential_policy: Some(credential_policy()),
-            kernel_pid: None,
+            kernel_pid: 42,
+            procfs_start_time_bias: 0,
             reasons: vec!["credential reached an external sink".into()],
             rule_names: vec!["block-exfiltration".into()],
             label_names: HashMap::from([(1, "CREDENTIAL".into())]),
             inode_policy: InodePolicy::default(),
             file_protection: None,
+            pid_tree: None,
         }
     }
 
@@ -1988,6 +1989,7 @@ mod tests {
             matched_labels: 1,
             provenance: None,
             timestamp_ns,
+            process_start_boottime: 9_876_500_000,
         }
     }
 
@@ -2037,7 +2039,8 @@ mod tests {
             (4, "recv"),
             (8, "ordinary_write"),
             (9, "read"),
-            (10, "unknown"),
+            (10, "link"),
+            (11, "unknown"),
         ] {
             assert_eq!(operation_name(op), name);
         }
@@ -2156,6 +2159,7 @@ mod tests {
         raw.provenance = Some(Provenance {
             label: 1,
             timestamp_ns: 269_000_000_000,
+            process_start_boottime: 9_876_500_000,
             pid: 43,
             op: 1,
             target: "/root/.ssh/id_rsa".into(),
@@ -2207,6 +2211,7 @@ mod tests {
         raw.provenance = Some(Provenance {
             label: 1,
             timestamp_ns: 269_000_000_000,
+            process_start_boottime: 9_876_500_000,
             pid: 43,
             op: 1,
             target: "/root/.aws/credentials".into(),
@@ -2261,6 +2266,7 @@ mod tests {
         raw.provenance = Some(Provenance {
             label: 1,
             timestamp_ns: 269_000_000_000,
+            process_start_boottime: 9_876_500_000,
             pid: 43,
             op: 1,
             target: "/root/.aws/credentials".into(),
@@ -2300,6 +2306,7 @@ mod tests {
         raw.provenance = Some(Provenance {
             label: 1,
             timestamp_ns: 200_000_000_000,
+            process_start_boottime: 9_876_500_000,
             pid: 43,
             op: 1,
             target: "/root/.aws/credentials".into(),
@@ -2355,6 +2362,7 @@ mod tests {
             raw.provenance = Some(Provenance {
                 label: 1,
                 timestamp_ns: 269_000_000_000,
+                process_start_boottime: 9_876_500_000,
                 pid: 43,
                 op: 1,
                 target: "/root/.aws/credentials".into(),
@@ -2395,6 +2403,7 @@ mod tests {
         raw.provenance = Some(Provenance {
             label: 1,
             timestamp_ns: now - 1_000_000_000,
+            process_start_boottime: 9_876_500_000,
             pid: 43,
             op: 1,
             target: "/root/.ssh/id_rsa".into(),
@@ -2424,6 +2433,128 @@ mod tests {
     }
 
     #[test]
+    fn a_file_deletion_violation_publishes_its_decision_under_one_identity() {
+        // Every operation the file-deletion policy reports must reach the audit
+        // stream, not just unlink: a rename or rmdir denial is the same product
+        // promise and used to stop at the violation hub.
+        for (op, operation) in [(5u32, "unlink"), (6, "rename"), (7, "rmdir")] {
+            let now = monotonic_now_ns().expect("monotonic clock should be readable");
+            let mut raw = raw_violation(now);
+            raw.op = op;
+            raw.target = "/root/.ssh/id_rsa".into();
+            raw.blocked = true;
+            let mut active = active_binding();
+            active.binding.request.policy_revision = "3".into();
+            let state = RuntimeState::new();
+            let violations = state
+                .events
+                .subscribe(Uuid::new_v4(), SubscriberClass::BestEffort);
+            let evidence = state.security_events.subscribe();
+
+            publish_raw_violation(raw, &active, &state);
+
+            let violation = violations
+                .try_recv()
+                .expect("the raw violation must be published");
+            let pair: Vec<_> = evidence.try_iter().collect();
+            assert_eq!(
+                pair.len(),
+                2,
+                "{operation}: a file-deletion match publishes the file event and its decision"
+            );
+            // Correlation fails closed while referenced evidence is missing, so
+            // the file event has to precede the decision that names it.
+            let SecurityEventKind::FileAction(action) = &pair[0].kind else {
+                panic!("{operation}: the first published event must be the file action");
+            };
+            assert_eq!(action.operation, operation);
+            assert!(
+                !action.succeeded,
+                "{operation}: the denial must be recorded"
+            );
+            let SecurityEventKind::PolicyDecision(decision) = &pair[1].kind else {
+                panic!("{operation}: the second published event must be the decision");
+            };
+            assert_eq!(
+                pair[0].event_id, violation.event_id,
+                "{operation}: the violation row resolves its case through the file \
+                 evidence id, so a separate id here leaves the UI with nothing to link to"
+            );
+            // A denied file operation has no separate taint origin, so the
+            // decision names that one file event as both source and sink.
+            assert_eq!(
+                decision.source_event_id, pair[0].event_id,
+                "{operation}: the decision must reference the file event as its source"
+            );
+            assert_eq!(
+                decision.sink_event_id, pair[0].event_id,
+                "{operation}: the decision must reference the file event as its sink"
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_deletion_violation_without_a_numeric_revision_publishes_no_case() {
+        // `active_binding` keeps the non-numeric revision from the request. A
+        // case carrying an invented revision would be evidence that cannot be
+        // audited, so the decision is dropped and the error is made visible.
+        let now = monotonic_now_ns().expect("monotonic clock should be readable");
+        let mut raw = raw_violation(now);
+        raw.op = 6;
+        let state = RuntimeState::new();
+        let violations = state
+            .events
+            .subscribe(Uuid::new_v4(), SubscriberClass::BestEffort);
+        let evidence = state.security_events.subscribe();
+
+        publish_raw_violation(raw, &active_binding(), &state);
+
+        assert!(
+            violations.try_recv().is_ok(),
+            "the raw violation is still published"
+        );
+        assert!(
+            evidence.try_iter().next().is_none(),
+            "no case evidence is published without a numeric revision"
+        );
+        assert!(
+            state.runtime_error().is_some(),
+            "the dropped case must leave a visible error"
+        );
+    }
+
+    #[test]
+    fn structured_file_protection_without_numeric_revision_preserves_runtime_health() {
+        let now = monotonic_now_ns().expect("monotonic clock should be readable");
+        let mut raw = raw_violation(now);
+        raw.op = 6;
+        raw.blocked = true;
+        let mut active = active_binding();
+        active.binding.request = structured_policy_request("/tmp/protected-tree");
+        active.binding.request.policy_revision = "agentsight-tree-deny-read-v1".into();
+        let state = RuntimeState::new();
+        let violations = state
+            .events
+            .subscribe(Uuid::new_v4(), SubscriberClass::BestEffort);
+        let evidence = state.security_events.subscribe();
+
+        publish_raw_violation(raw, &active, &state);
+
+        let violation = violations
+            .try_recv()
+            .expect("the raw violation must remain available");
+        assert_eq!(violation.policy_revision, "agentsight-tree-deny-read-v1");
+        assert!(
+            evidence.try_iter().next().is_none(),
+            "a structured revision tag cannot produce a numeric audit case"
+        );
+        assert!(
+            state.runtime_error().is_none(),
+            "an auxiliary case conversion must not disable the enforcement control plane"
+        );
+    }
+
+    #[test]
     fn trusted_endpoints_are_compared_as_addresses_with_optional_ports() {
         assert!(trusted_endpoint_covers("8.8.8.8", "8.8.8.8"));
         assert!(trusted_endpoint_covers("8.8.8.8", "8.8.8.8:443"));
@@ -2444,6 +2575,7 @@ mod tests {
         raw.provenance = Some(Provenance {
             label: 1,
             timestamp_ns: 269_000_000_000,
+            process_start_boottime: 9_876_500_000,
             pid: 43,
             op: 1,
             target: "/root/.aws/credentials".into(),
@@ -2484,6 +2616,7 @@ mod tests {
         raw.provenance = Some(Provenance {
             label: 1,
             timestamp_ns: 269_000_000_000,
+            process_start_boottime: 9_876_500_000,
             pid: 43,
             op: 1,
             target: "/root/.aws/credentials".into(),
@@ -2624,6 +2757,13 @@ mod tests {
     }
 
     #[test]
+    fn root_event_start_time_uses_kernel_identity() {
+        let mut active = active_binding();
+        active.kernel_pid = 4100;
+        assert_eq!(process_start_time(&active, 4100, 0), 98765);
+    }
+
+    #[test]
     fn proc_start_time_handles_parenthesized_comm() {
         let stat = "42 (a tricky) name) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 98765";
         assert_eq!(parse_process_start_time(stat), Ok(98765));
@@ -2652,16 +2792,6 @@ mod tests {
         assert!(read_proc_text_lossy("/proc/2000000000/stat").is_err());
 
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn parse_nspid_from_status_survives_a_lossy_name_line() {
-        // /proc/<pid>/status leads with `Name:`, so a non-UTF-8 comm decodes
-        // lossily in front of the NSpid line the resolver needs.
-        let status = "Name:\tqoder\u{fffd}\nPid:\t39560\nNSpid:\t39560\t1\nTgid:\t39560\n";
-        assert_eq!(parse_nspid_from_status(status), vec![39560, 1]);
-        // Missing line stays empty.
-        assert!(parse_nspid_from_status("Pid:\t39560\n").is_empty());
     }
 
     #[test]
@@ -2755,35 +2885,5 @@ mod tests {
         );
 
         assert_eq!(event.occurred_at_ns, observed_at_ns);
-    }
-
-    #[test]
-    fn target_pid_visibility_is_required_outside_init_pidns() {
-        assert!(require_target_pid_visibility(true, false).is_ok());
-        assert!(require_target_pid_visibility(false, true).is_ok());
-        let error = require_target_pid_visibility(false, false)
-            .expect_err("container-local procfs must be refused");
-        assert!(
-            matches!(error, BackendError::UnsupportedEnvironment(_)),
-            "expected UnsupportedEnvironment, got: {error}"
-        );
-        assert!(
-            error.to_string().contains("init-namespace procfs"),
-            "message should name the requirement: {error}"
-        );
-    }
-
-    #[test]
-    fn apply_outside_init_pidns_is_refused_loudly() {
-        let error = require_init_pid_ns(false).expect_err("pid-ns enforcer must be refused");
-        assert!(
-            matches!(error, BackendError::UnsupportedEnvironment(_)),
-            "expected UnsupportedEnvironment, got: {error}"
-        );
-        assert!(
-            error.to_string().contains("init PID namespace"),
-            "message should name the requirement: {error}"
-        );
-        assert!(require_init_pid_ns(true).is_ok());
     }
 }

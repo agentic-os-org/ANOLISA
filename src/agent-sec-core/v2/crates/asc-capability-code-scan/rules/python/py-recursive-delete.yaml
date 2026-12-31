@@ -6,6 +6,6 @@ desc_en: >-
 desc_zh: >-
   代码使用 shutil.rmtree() 或 os.removedirs() 执行递归目录删除，可能破坏重要数据。
 regex: |-
-  \bshutil\.rmtree\s*\(
-  |\bos\.removedirs\s*\(
+  \b(?:shutil\.)?rmtree\s*\(
+  |\b(?:os\.)?removedirs\s*\(
 severity: warn

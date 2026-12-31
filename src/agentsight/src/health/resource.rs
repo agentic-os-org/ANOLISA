@@ -1,14 +1,27 @@
-//! Periodic CPU and resident-memory sampling for discovered Agent processes.
+//! Periodic CPU, resident-memory and write monitoring for discovered Agent processes.
 
-use std::collections::{HashMap, HashSet};
+mod anomaly;
+mod batch;
+#[cfg(all(test, feature = "server"))]
+mod batch_tests;
+mod diagnostics;
+mod rollup;
+use anomaly::{Monitor, Writes};
+use batch::{ResourceBatch, apply_requests};
+use diagnostics::{Diagnose, Diagnostics};
+use rollup::{Observation, ResourceRollup};
+
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
+#[cfg(test)]
+use std::time::Duration;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use procfs::process::Process;
 
-use crate::storage::sqlite::{GenAISqliteStore, ResourceSample};
+use crate::storage::sqlite::{GenAISqliteStore, ResourceDetails, ResourceSample};
 
 const SAMPLE_INTERVAL_SECS: u64 = 1;
 
@@ -30,21 +43,25 @@ fn open_process(root: &Path, pid: u32) -> Result<Process, procfs::ProcError> {
 }
 
 struct ResourceSampler {
+    auto_file_diagnosis: bool,
     baselines: HashMap<u32, CpuBaseline>,
+    monitors: HashMap<u32, Monitor>,
     ticks_per_second: u64,
 }
 
 impl ResourceSampler {
-    fn new() -> Self {
+    fn new(auto_file_diagnosis: bool) -> Self {
         Self {
+            auto_file_diagnosis,
             baselines: HashMap::new(),
+            monitors: HashMap::new(),
             ticks_per_second: procfs::ticks_per_second(),
         }
     }
 
-    fn sample_once(&mut self, targets: &HashMap<u32, String>) -> Vec<ResourceSample> {
-        let active_pids: HashSet<u32> = targets.keys().copied().collect();
-        self.baselines.retain(|pid, _| active_pids.contains(pid));
+    fn sample_once(&mut self, targets: &HashMap<u32, String>) -> Vec<Observation> {
+        self.baselines.retain(|pid, _| targets.contains_key(pid));
+        self.monitors.retain(|pid, _| targets.contains_key(pid));
 
         let mut samples = Vec::with_capacity(targets.len());
         for (&pid, agent_name) in targets {
@@ -52,6 +69,8 @@ impl ResourceSampler {
                 Ok(Some(sample)) => samples.push(sample),
                 Ok(None) => {}
                 Err(error) => {
+                    self.monitors.remove(&pid);
+                    self.baselines.remove(&pid);
                     log::debug!("Resource sample skipped for pid={pid}: {error}");
                 }
             }
@@ -63,7 +82,7 @@ impl ResourceSampler {
         &mut self,
         pid: u32,
         agent_name: &str,
-    ) -> Result<Option<ResourceSample>, procfs::ProcError> {
+    ) -> Result<Option<Observation>, procfs::ProcError> {
         let process = open_process(crate::utils::procfs::proc_root(), pid)?;
         let stat = process.stat()?;
         let now = Instant::now();
@@ -72,6 +91,31 @@ impl ResourceSampler {
             cpu_ticks: stat.utime.saturating_add(stat.stime),
             sampled_at: now,
         };
+        let writes = match process.io() {
+            Ok(io) => Some(Writes {
+                write_bytes: io.write_bytes,
+                cancelled_write_bytes: io.cancelled_write_bytes,
+                wchar: io.wchar,
+                syscw: io.syscw,
+            }),
+            Err(error) => {
+                log::debug!("Write counters unavailable for pid={pid}: {error}");
+                None
+            }
+        };
+        let monitor = self.monitors.entry(pid).or_default();
+        let write_bps = monitor.write_rate(now, stat.starttime, writes);
+        let finding = monitor.observe(
+            now,
+            stat.starttime,
+            current.cpu_ticks,
+            self.ticks_per_second,
+            writes,
+            self.auto_file_diagnosis,
+        );
+        if let Some(ref finding) = finding {
+            log::info!("Resource anomaly pid={pid} agent={agent_name}: {finding}");
+        }
         let previous = self.baselines.insert(pid, current);
         let Some(previous) = previous else {
             return Ok(None);
@@ -82,6 +126,12 @@ impl ResourceSampler {
             return Ok(None);
         }
 
+        let detail = ResourceDetails {
+            rollup: None,
+            process_start_ticks: stat.starttime,
+            write_bps,
+            finding,
+        };
         let cpu_percent = compute_cpu_percent(
             previous.cpu_ticks,
             current.cpu_ticks,
@@ -102,13 +152,14 @@ impl ResourceSampler {
             .map(|duration| duration.as_nanos().min(i64::MAX as u128) as i64)
             .unwrap_or(0);
 
-        Ok(Some(ResourceSample {
+        let sample = ResourceSample {
             timestamp_ns,
             pid: pid as i32,
             agent_name: Some(agent_name.to_string()),
             cpu_percent,
             memory_bytes: memory_bytes.min(i64::MAX as u64) as i64,
-        }))
+        };
+        Ok(Some((sample, detail)))
     }
 }
 
@@ -129,13 +180,20 @@ pub(crate) fn start_resource_sampler(
     store: Arc<GenAISqliteStore>,
     targets: Arc<RwLock<HashMap<u32, String>>>,
     stop: Arc<AtomicBool>,
+    auto_file_diagnosis: bool,
+    diagnose: Diagnose,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("agent-resource-sampler".to_string())
         .spawn(move || {
-            let mut sampler = ResourceSampler::new();
-            // Establish CPU baselines immediately so the first persisted point
-            // arrives after one complete sampling interval.
+            let mut sampler = ResourceSampler::new(auto_file_diagnosis);
+            let mut diagnostics = Diagnostics::default();
+            let mut batch = ResourceBatch::new();
+            let mut rollup = ResourceRollup::default();
+            let mut schedule = |sample: &ResourceSample, finding: &serde_json::Value| {
+                diagnostics.schedule(sample, finding, &store, &stop, diagnose);
+            };
+            // Establish baselines before the first one-second interval.
             let initial = targets
                 .read()
                 .map(|guard| guard.clone())
@@ -146,14 +204,21 @@ pub(crate) fn start_resource_sampler(
                     .read()
                     .map(|guard| guard.clone())
                     .unwrap_or_default();
-                let samples = sampler.sample_once(&current);
-                if samples.is_empty() {
-                    continue;
+                let mut samples = sampler.sample_once(&current);
+                let now = crate::utils::epoch_nanos(SystemTime::now()) as i64;
+                match store.take_file_requests(now) {
+                    Ok(requests) => apply_requests(&mut samples, requests),
+                    Err(error) => log::warn!("Could not read file diagnosis requests: {error}"),
                 }
-                if let Err(error) = store.insert_resource_samples(&samples) {
-                    log::warn!("Failed to persist Agent resource samples: {error}");
+                rollup.tick(samples, &mut batch.rows);
+                // A short-lived target may already have exited when its last samples are due.
+                if batch.due(Instant::now()) {
+                    batch.flush(&store, &mut schedule);
                 }
             }
+            rollup.tick(Vec::new(), &mut batch.rows);
+            batch.flush(&store, schedule);
+            diagnostics.join();
         })
 }
 
@@ -235,7 +300,7 @@ mod tests {
     #[test]
     fn sampler_establishes_and_uses_a_process_baseline() {
         let pid = std::process::id();
-        let mut sampler = ResourceSampler::new();
+        let mut sampler = ResourceSampler::new(false);
         let mut targets = HashMap::new();
         targets.insert(pid, "test-agent".to_string());
 
@@ -244,15 +309,16 @@ mod tests {
         let samples = sampler.sample_once(&targets);
 
         assert_eq!(samples.len(), 1);
-        assert_eq!(samples[0].pid, pid as i32);
-        assert_eq!(samples[0].agent_name.as_deref(), Some("test-agent"));
-        assert!(samples[0].memory_bytes > 0);
-        assert!(samples[0].cpu_percent >= 0.0);
+        let (sample, _) = &samples[0];
+        assert_eq!(sample.pid, pid as i32);
+        assert_eq!(sample.agent_name.as_deref(), Some("test-agent"));
+        assert!(sample.memory_bytes > 0);
+        assert!(sample.cpu_percent >= 0.0);
     }
 
     #[test]
     fn sampler_skips_dead_processes_and_discards_stale_baselines() {
-        let mut sampler = ResourceSampler::new();
+        let mut sampler = ResourceSampler::new(false);
         let dead_pid = u32::MAX;
         assert!(sampler.sample_process(dead_pid, "dead").is_err());
 
@@ -274,7 +340,7 @@ mod tests {
         let pid = std::process::id();
         let process = procfs::process::Process::new(pid as i32).expect("current process");
         let stat = process.stat().expect("current process stat");
-        let mut sampler = ResourceSampler::new();
+        let mut sampler = ResourceSampler::new(false);
         sampler.baselines.insert(
             pid,
             CpuBaseline {
@@ -304,7 +370,8 @@ mod tests {
         );
         let targets = Arc::new(RwLock::new(HashMap::new()));
         let stop = Arc::new(AtomicBool::new(false));
-        let handle = start_resource_sampler(store, targets, stop).expect("sampler thread");
+        let handle = start_resource_sampler(store, targets, stop, false, |_, _, _| unreachable!())
+            .expect("sampler thread");
         handle.join().expect("sampler thread join");
 
         let _ = std::fs::remove_file(&path);

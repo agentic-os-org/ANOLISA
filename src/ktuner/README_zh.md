@@ -9,6 +9,9 @@
 ## 用法
 
 ```bash
+# 测量指定指标，不修改调优设置
+ktuner bench syscall memory-bandwidth
+
 # 诊断 — 输出评分和建议，附带主机信息
 ktuner check
 ktuner check --category net
@@ -17,8 +20,14 @@ ktuner check --conservative    # 仅高置信度
 ktuner check --only vm.swappiness   # 只报告点名的参数
 ktuner check --exclude vm.dirty_ratio   # 报告其余全部、去掉这一项
 
+# 离线比较两份已保存的 check 报告，无需 root
+ktuner diff before.json after.json
+
+# 预览改动但不应用（无需 root）
+ktuner tune --dry-run
+ktuner fix vm.swappiness --dry-run
+
 # 应用建议（需要 root 权限）
-sudo ktuner tune --dry-run     # 预览，不做实际变更
 sudo ktuner tune               # 全部应用
 sudo ktuner tune --conservative
 sudo ktuner tune --category net --category mem   # 只应用这些分类
@@ -27,7 +36,9 @@ sudo ktuner tune --only vm.swappiness   # 只应用点名的参数
 
 # 修正单个参数（需要 root 权限）
 sudo ktuner fix <param>        # 例如 sudo ktuner fix vm.swappiness
-sudo ktuner fix <param> --dry-run   # 预览单个参数，不做实际变更
+
+# 只列出磁盘及队列读数，跳过系统诊断
+ktuner disks
 
 # 解释一个或多个参数为何需要修改（一次运行共用一份诊断）
 ktuner why <param> [<param>…]  # 例如 ktuner why net.core.somaxconn vm.swappiness
@@ -57,11 +68,49 @@ sudo ktuner rollback --list --category net   # 预览同一集合
 | 1      | check：存在调优建议（非错误，表示系统可改善）；tune：存在建议但当前环境均不可应用（status "blocked"，如容器内只读 /proc/sys）；rollback：恢复未完成 |
 | 2      | 错误（详情见 stderr JSON） |
 
+`diff` 在建议相同时返回 `0`，有差异时返回 `1`，输入错误时返回 `2`。
+
 `rollback` 在所有记录值恢复完成时返回 `0`（空记录为成功的无操作），
 任一值恢复失败、路径缺失或清理未能完成（持久化配置文件或回滚记录本身未能删除）时返回 `1`，
 记录读取失败等命令错误返回 `2`。
 未完成的恢复仍在 stdout 输出 JSON 计数，并保留回滚记录以便重试；未能删除的持久化文件同样计入失败，
 因为它会在下次启动时重新写入调优值；回滚记录本身未能删除时，`rollback --list` 会继续列出这些已恢复的条目。
+
+### bench 输出
+
+普通用户可运行 `ktuner bench <指标>...`。程序先检查所有指标名，再按首次出现的顺序逐项测量。
+每项只测一次，单项结果也放在 `benchmarks` 数组中。
+例如运行 `ktuner bench syscall memory-bandwidth syscall` 可能得到以下报告，数值随机器和负载变化。
+
+```json
+{
+  "benchmarks": [
+    { "metric": "syscall", "unit": "ns/call", "value": 110.829128 },
+    { "metric": "memory-bandwidth", "unit": "GB/s", "value": 42.69567672075365 }
+  ]
+}
+```
+
+| 指标 | 单位 | 工作负载 |
+| --- | --- | --- |
+| `syscall` | ns/call | 调用 `getpid` |
+| `context-switch` | μs/RTT | 通过一对 Unix 套接字往返传输字节 |
+| `memory-bandwidth` | GB/s | 扫描 64 MiB 缓冲区 |
+| `memory-latency` | ns/access | 按随机排列的链逐次访问内存 |
+| `io-latency` | μs/write | 以 4 KiB 为单位同步写入临时文件 |
+| `io-throughput` | MiB/s | 顺序写入 128 MiB 临时文件并同步到磁盘 |
+| `network-latency` | μs/RTT | 在本机 `127.0.0.1` 打开 TCP 监听端口，测量往返延迟 |
+
+磁盘测试优先使用当前目录，其次尝试 `/var/tmp` 或 `/tmp`。
+未指定指标、出现未知指标或测量失败时，退出码为 2，错误以 JSON 写入 stderr，stdout 为空。
+此命令不应用调优设置，也不决定是否回滚。
+
+准备部署服务时，可用 `--workload` 指定预计负载。报告中的 `workload` 用于本次评估，
+`detected_workload` 保留自动识别的结果。此选项仅适用于只读的 `check`。
+
+```bash
+ktuner check --workload io-latency --only vm.dirty_ratio
+```
 
 ### check 输出
 
@@ -195,6 +244,51 @@ sudo ktuner rollback --list --category net   # 预览同一集合
 ```json
 {"counts": {"cpu": 0, "high_confidence": 0, "io": 0, "memory": 0, "network": 0, "performance": 0, "security": 0, "writable": 0}, "environment": "物理机/虚拟机", "predicted_score": 30, "recommendations": [], "score": 30, "services": [], "system": {"cpu_cores": 12, "cpu_cores_host": 12, "cpu_model": "AMD Ryzen 9 7945HX with Radeon Graphics", "disks": [{"available_schedulers": ["none", "mq-deadline", "kyber"], "hidden": false, "holders": [], "name": "sdd", "nr_requests": 950, "read_ahead_kb": 128, "rq_affinity": 1, "scheduler": "none", "type": "HDD"}, {"available_schedulers": ["none", "mq-deadline", "kyber"], "hidden": false, "holders": [], "name": "sdb", "nr_requests": 950, "read_ahead_kb": 128, "rq_affinity": 1, "scheduler": "none", "type": "HDD"}], "kernel": "6.6.87.2-microsoft-standard-WSL2", "memory_gb": 11, "memory_gb_host": 11, "network": [{"name": "eth0", "speed_mbps": 10000}], "numa_nodes": 1, "os_distro": "Ubuntu 24.04.3 LTS"}, "total_checked": 208, "unmatched_only": ["no_such_ktuner_param"], "workload": "mixed"}
 ```
+
+### diff 输出
+
+`ktuner diff before.json after.json` 按参数原名比较两份 `check` 报告中的建议。
+`added` 和 `removed` 分别保留新增和消失的建议内容，`changed` 为每个变化的参数
+提供 `before` 和 `after`。三个对象均为空时返回 `0`，有差异时返回 `1`，
+读文件或解析失败时返回 `2`。请使用相同的筛选条件。
+[查看报告采集步骤与比较字段](../../docs/user-guide/zh/ktuner/index.md)。
+
+### disks 输出
+
+普通用户可运行 `ktuner disks` 单独采集磁盘清单。命令跳过进程扫描、规则评估和回滚记录，
+输出一个仅含 `disks` 数组的 JSON 对象。数组按设备名排序，每项沿用 `check` 报告中
+`system.disks` 的字段名。
+
+对 `nr_requests`、`read_ahead_kb` 和 `rq_affinity`，实测为零时输出 `0`。
+字段缺失、无法读取或格式错误时输出 `null`。原有的 `check` 报告在这些情况下仍输出 `0`。
+
+能读取块设备目录但没有符合条件的设备时，命令输出 `{"disks":[]}` 并以退出码 0 结束。
+无法完整列出目录时，命令将 JSON 错误写入 stderr 并以退出码 2 结束。
+
+### pressure 输出
+
+无需 root 即可测量 CPU、内存和 I/O 的等待时间。命令只读，不调整内核参数。
+
+```bash
+ktuner pressure
+ktuner pressure --interval-ms 500
+```
+
+命令读取两次 Linux [压力停顿信息](https://docs.kernel.org/accounting/psi.html)（PSI），
+中间统一等待一次。`interval_ms` 单位为毫秒，默认 1000，最小值为 1。
+统计范围为 `/proc/pressure` 可见的整个系统，容器中可能看到宿主机的压力。
+采样不影响 `check` 评分。
+
+例如，I/O 读数为 `{"elapsed_us":500120,"some_us":8200,"full_us":1300}` 时，
+在实测的 500,120 微秒中，有 8,200 微秒至少一个任务等待 I/O。
+其中有 1,300 微秒所有活跃任务都在等待，这段时间已包含在前一个数值中。
+
+JSON 含 `scope`（`system`）、`interval_ms` 和 `cpu`、`memory`、`io` 三项读数。
+每项按单调时钟分别计算实际间隔，并报告累计等待微秒数的增量。
+`some` 计数缺失或回退时，整项为 `null`。`full` 计数缺失或回退时，
+仅 `full_us` 为 `null`。系统级 CPU 未定义全体等待时间，其 `full_us` 始终为 `null`。
+零表示计数没有增加。至少一项有效时退出码为 0。没有有效读数时，
+命令在标准错误流输出 JSON 错误，退出码为 2。
 
 ### why 输出
 
@@ -468,6 +562,12 @@ THP 参数、但 `systemctl enable ktuner-nonsysctl.service` 未成功，该键�
 错误（`2`，stderr JSON），绝不静默成功。`status` 描述本次尝试（`Full` / `Partial` /
 `Nothing`），不表示账本已清空。普通 `ktuner rollback` 与 `ktuner rollback --list` 行为不变。
 
+切换 `block/<disk>/scheduler` 时，内核可能会重设同一队列的 `nr_requests`。
+KTuner 会把可读取的原队列深度随调度器一起保存。回滚时先确认原调度器已生效，
+再恢复并核对原深度。恢复失败时会保留记录，方便重试。原深度不会写入启动脚本。
+如果还单独调整过 `nr_requests`，回滚时会一起选择或排除这两条记录，成功后两条
+都计入恢复数。没有保存深度的旧记录只能恢复其已有内容。
+
 两个及以上参数把多参数调优一次撤掉：整批在同一把账本锁内完成，持久化文件按剩余账本只重新
 生成一次，而不是每个参数各生成一次。输出保留聚合计数键，把 `param`（字符串）换成 `params`
 （数组）——每个位置参数解析出的账本 key，按输入顺序去重（`vm/swappiness` 与
@@ -611,7 +711,7 @@ THP 参数、但 `systemctl enable ktuner-nonsysctl.service` 未成功，该键�
 - **运行时危险参数**：在运行主机上改动不安全的参数（`vm.nr_hugepages`）在同一写入咽喉点被所有调用方拒绝——tune 不将其纳入计划（在 `would_skip` 中标记 `runtime_dangerous`），fix 拒绝并建议持久化，库导入同样无法实时应用。同一参数的 slash/dot 拼写均会被拦截。
 - **并发操作**：tune、fix、库导入和 rollback 从原值读取、写入、记账到持久化共用一把锁。原值在持锁后读取；无法读取账本时阻止新写入。此保护协调 KTuner 操作，不覆盖外部 sysctl 写入者或崩溃恢复。
 - **回滚安全**：部分失败时保留回滚账本；原始值不会丢失。
-- **无自主 root 执行**：ktuner 检查 `euid == 0`，若非 root 则报错退出。cosh 的 sandbox-guard 加上权限提示确保人类在任何 `sudo ktuner tune` 执行前批准操作。
+- **无自主 root 执行**：应用或回滚变更需要 root。cosh 的 sandbox-guard 加上权限提示确保人类在任何 `sudo ktuner tune` 执行前批准操作。
 
 ## 安装
 

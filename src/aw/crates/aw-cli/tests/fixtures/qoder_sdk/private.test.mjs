@@ -132,6 +132,9 @@ test("cancellation retains credentials through the original tool finally", { tim
   finish.resolve();
   await Promise.all([operation, closing]);
   assert.equal(released, true);
+  const next = new api.ExecutionOwner(async () => lease(api, "next-secret"));
+  assert.equal(await next.run(invocation("next"), async () => "ready"), "ready");
+  await next.close();
 });
 
 test("cleanup timeout retains raw work and fences newly created owners", { timeout: 2000 }, async () => {

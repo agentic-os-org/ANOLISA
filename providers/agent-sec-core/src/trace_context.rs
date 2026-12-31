@@ -23,8 +23,12 @@ pub(super) fn from_event(event: &Value) -> Value {
     ];
     let mut context = json!({"agent_name": adapter});
     if event["name"] == "input.submit" {
-        context["session_id"] = event["session_id"].clone();
-        context["run_id"] = event["turn_id"].clone();
+        if let Some(session_id) = correlation_value(&event["session_id"]) {
+            context["session_id"] = json!(session_id);
+        }
+        if let Some(run_id) = correlation_value(&event["turn_id"]) {
+            context["run_id"] = json!(run_id);
+        }
         return context;
     }
     for (key, aliases) in fields {
@@ -60,5 +64,39 @@ fn correlation_value(value: &Value) -> Option<String> {
         Some(value.to_owned())
     } else {
         Some(value.chars().take(256 - SUFFIX.len()).collect::<String>() + SUFFIX)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The request schema rejects these events before they can reach the CLI.
+    #[test]
+    fn submit_bounds_oversized_ids() {
+        let padded = format!("\u{1c} \t{}\n \u{1f}", "x".repeat(140_000));
+        let context = from_event(&json!({
+            "name":"input.submit", "agent":{"adapter":"qoder-sdk"},
+            "session_id":padded, "turn_id":padded
+        }));
+        let expected = "x".repeat(242) + "...[truncated]";
+        assert!(context.to_string().len() < 8192);
+        assert_eq!(
+            context,
+            json!({"agent_name":"qoder-sdk", "session_id":expected, "run_id":expected})
+        );
+    }
+
+    #[test]
+    fn submit_omits_missing_or_malformed_ids() {
+        for mut event in [
+            json!({}),
+            json!({"session_id":null, "turn_id":null}),
+            json!({"session_id":42, "turn_id":false}),
+        ] {
+            event["name"] = json!("input.submit");
+            event["agent"] = json!({"adapter":"qoder-sdk"});
+            assert_eq!(from_event(&event), json!({"agent_name":"qoder-sdk"}));
+        }
     }
 }

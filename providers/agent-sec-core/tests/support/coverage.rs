@@ -6,76 +6,63 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     fs,
-    os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    os::unix::fs::symlink,
+    path::Path,
+    sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
 
-static NEXT: AtomicUsize = AtomicUsize::new(0);
+#[path = "session_dir.rs"]
+mod session_dir;
+use session_dir::SessionDir;
 const BUDGET: Duration = Duration::from_secs(10);
 
 pub struct Consumer {
-    pub root: PathBuf,
+    pub root: SessionDir,
 }
 
 impl Consumer {
     pub fn new() -> Self {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target/coverage")
-            .join(format!(
-                "{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-        fs::create_dir_all(&root).unwrap();
-        let provider = root.join("provider");
-        fs::copy(env!("CARGO_BIN_EXE_aw-provider-sec-core"), &provider).unwrap();
-        let cli = root.join("scanner");
-        fs::write(
-            &cli,
-            r#"#!/usr/bin/python3
-import json, os, pathlib, sys, time
-root = pathlib.Path(__file__).parent
-stat = pathlib.Path(f'/proc/{os.getpid()}/stat').read_text().rsplit(')', 1)[1].split()
-(root / 'scanner.pid').write_text(f'{os.getpid()} {stat[19]}')
-with (root / 'scans.jsonl').open('a') as output:
-    output.write(json.dumps(sys.argv[1:]) + '\n')
-mode = (root / 'mode').read_text()
-if mode == 'timeout': time.sleep(30)
-if mode == 'backend':
-    print(json.dumps({'ok': False, 'verdict': 'error'}))
-    sys.exit(1)
-print(json.dumps({'ok': True, 'verdict': 'deny' if mode == 'deny' else 'pass'}))
-"#,
+        let root = SessionDir::new();
+        // Forked test children can retain writers to newly copied executables.
+        symlink(
+            env!("CARGO_BIN_EXE_aw-provider-sec-core"),
+            root.path().join("provider"),
         )
         .unwrap();
-        fs::set_permissions(cli, fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/coverage-scanner.py"),
+            root.path().join("scanner"),
+        )
+        .unwrap();
         let consumer = Self { root };
         consumer.scanner_mode("pass");
         consumer
     }
 
     pub fn scanner_mode(&self, mode: &str) {
-        fs::write(self.root.join("mode"), mode).unwrap();
+        fs::write(self.root.path().join("mode"), mode).unwrap();
     }
 
     pub fn document(&self, adapter: &str) -> Value {
         let mut document = if matches!(adapter, "qoder" | "openclaw") {
             aw_package::document(&aw_package::Settings {
-                prefix: &self.root,
-                config: &self.root.join("aw.yaml"),
-                state: &self.root.join("state"),
+                prefix: self.root.path(),
+                config: &self.root.path().join("aw.yaml"),
+                state: &self.root.path().join("state"),
                 policy: aw_package::Policy::Template {
                     definition: serde_json::from_str(include_str!(
                         "../../../../distribution/packaging/aw/templates/sec-core.json"
                     ))
                     .unwrap(),
                     variables: BTreeMap::from([
-                        ("PROVIDERS_DIR".into(), self.root.display().to_string()),
+                        (
+                            "PROVIDERS_DIR".into(),
+                            self.root.path().display().to_string(),
+                        ),
                         (
                             "SEC_CORE_CLI".into(),
-                            self.root.join("scanner").display().to_string(),
+                            self.root.path().join("scanner").display().to_string(),
                         ),
                         ("SOCKET".into(), "/unused.sock".into()),
                     ]),
@@ -110,9 +97,9 @@ print(json.dumps({'ok': True, 'verdict': 'deny' if mode == 'deny' else 'pass'}))
         };
         let provider = &mut document["spec"]["providers"]["security"];
         provider["transport"]["argv"] = json!([
-            self.root.join("provider"),
+            self.root.path().join("provider"),
             "--cli",
-            self.root.join("scanner"),
+            self.root.path().join("scanner"),
             "--socket",
             "/unused.sock"
         ]);
@@ -132,10 +119,11 @@ print(json.dumps({'ok': True, 'verdict': 'deny' if mode == 'deny' else 'pass'}))
                     ("tool.before".into(), vec!["observe".into(), "block".into()]),
                     ("tool.after".into(), vec!["observe".into()]),
                 ]),
+                post_permission: false,
                 failure_actions: Default::default(),
             },
             ProcessContext {
-                cwd: self.root.clone(),
+                cwd: self.root.path().to_owned(),
                 environment: BTreeMap::new(),
                 stderr_bytes: 4096,
             },
@@ -156,7 +144,7 @@ print(json.dumps({'ok': True, 'verdict': 'deny' if mode == 'deny' else 'pass'}))
 
     pub fn event(&self, adapter: &str, name: &str, input: Value) -> Value {
         let native = match adapter {
-            "qoder" | "qoder-sdk" => json!({"hook_event_name":"PreToolUse", "cwd":self.root,
+            "qoder" | "qoder-sdk" => json!({"hook_event_name":"PreToolUse", "cwd":self.root.path(),
                 "session_id":"session", "tool_use_id":"call", "tool_name":name,"tool_input":input}),
             "openclaw" => {
                 json!({"hook":"before_tool_call", "event":{"toolName":name,"params":input,
@@ -174,7 +162,7 @@ print(json.dumps({'ok': True, 'verdict': 'deny' if mode == 'deny' else 'pass'}))
                 &NativeContext {
                     target: adapter.into(),
                     instance_id: "instance".into(),
-                    cwd: self.root.clone(),
+                    cwd: self.root.path().to_owned(),
                 },
                 "tool.before",
                 &native,
@@ -207,36 +195,42 @@ print(json.dumps({'ok': True, 'verdict': 'deny' if mode == 'deny' else 'pass'}))
             };
         if permitted {
             let count = self.handler_calls() + 1;
-            fs::write(self.root.join("handler-count"), count.to_string()).unwrap();
-            fs::write(self.root.join("native-effect"), "executed").unwrap();
+            fs::write(self.root.path().join("handler-count"), count.to_string()).unwrap();
+            fs::write(self.root.path().join("native-effect"), "executed").unwrap();
         }
         permitted
     }
 
     pub fn scan_calls(&self) -> usize {
-        fs::read_to_string(self.root.join("scans.jsonl"))
+        fs::read_to_string(self.root.path().join("scans.jsonl"))
             .map(|s| s.lines().count())
             .unwrap_or(0)
     }
 
     pub fn handler_calls(&self) -> usize {
-        fs::read_to_string(self.root.join("handler-count"))
+        fs::read_to_string(self.root.path().join("handler-count"))
             .map(|s| s.parse().unwrap())
             .unwrap_or(0)
     }
 
     pub fn effect_exists(&self) -> bool {
-        self.root.join("native-effect").exists()
+        self.root.path().join("native-effect").exists()
     }
 
     pub fn crash_provider(&self) {
-        fs::write(self.root.join("provider"), "#!/bin/sh\nkill -KILL $$\n").unwrap();
+        let provider = self.root.path().join("provider");
+        fs::remove_file(&provider).unwrap();
+        symlink(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/crash-provider.sh"),
+            provider,
+        )
+        .unwrap();
     }
 }
 
 impl Drop for Consumer {
     fn drop(&mut self) {
-        if let Ok(identity) = fs::read_to_string(self.root.join("scanner.pid")) {
+        if let Ok(identity) = fs::read_to_string(self.root.path().join("scanner.pid")) {
             let (pid, started) = identity.split_once(' ').unwrap();
             if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
                 let fields: Vec<_> = stat
@@ -251,6 +245,5 @@ impl Drop for Consumer {
                 );
             }
         }
-        fs::remove_dir_all(&self.root).unwrap();
     }
 }

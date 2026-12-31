@@ -21,6 +21,7 @@ use parking_lot::RwLock;
 use skillfs_core::{ParseConfig, SharedSkillStore, store::SkillStore};
 use skillfs_fuse::security::{
     ActiveSkillResolver, ActiveTarget, LedgerResolveResult, TrustedWriterConfig,
+    bootstrap_activation,
 };
 use skillfs_fuse::{
     MountConfig, MountHandle, MountOptions, SkillLayout, mount_background_configured,
@@ -62,6 +63,30 @@ fn self_comm() -> String {
     }
     assert!(!s.is_empty(), "self comm must not be empty");
     s
+}
+
+#[cfg(target_os = "linux")]
+fn assert_hidden_from_stat(path: &Path) {
+    assert_stat_enoent(path, std::process::Stdio::null());
+}
+
+// A separate process probes the same mount repeatedly within the old cache window.
+#[cfg(target_os = "linux")]
+fn assert_stat_enoent(path: &Path, stdin: std::process::Stdio) {
+    let output = std::process::Command::new("stat")
+        .stdin(stdin)
+        .env("LC_ALL", "C")
+        .args(["-L", "--"])
+        .args(std::iter::repeat_n(path, 20))
+        .output()
+        .expect("run stat");
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "stat exposed {path:?}");
+    assert_eq!(
+        errors.matches("No such file or directory").count(),
+        20,
+        "{path:?}: {errors}"
+    );
 }
 
 fn sorted_dir(dir: &Path) -> Vec<String> {
@@ -210,6 +235,96 @@ impl Drop for MetaViewFixture {
             .args(["-u", &mp.to_string_lossy()])
             .output();
     }
+}
+
+#[cfg(target_os = "linux")]
+fn activation_fixture(activation: &str) -> MetaViewFixture {
+    MetaViewFixture::new(
+        |src| {
+            seed_skill_with_meta(src, "demo");
+            write_snapshot(
+                src,
+                "demo",
+                "v000001.snapshot",
+                "---\nname: demo\ndescription: snapshot\n---\n",
+                &[],
+            );
+            std::fs::write(src.join("demo/.skill-meta/activation.json"), activation).unwrap();
+        },
+        Some(TrustedWriterConfig::with_process_name(self_comm())),
+        |src| {
+            let resolver = ActiveSkillResolver::new(src);
+            bootstrap_activation(src, &["demo".to_string()], &resolver);
+            Some(Arc::new(resolver))
+        },
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn hidden_skill_stat_is_caller_specific() {
+    skip_if_no_fuse!();
+    let activation = r#"{"schemaVersion":1,"target":null}"#;
+    let fx = activation_fixture(activation);
+    let skill = fx.skill_dir("demo");
+    let meta = fx.skill_meta("demo");
+    let file = meta.join("activation.json");
+    assert_hidden_from_stat(&meta);
+    assert_hidden_from_stat(&skill);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), activation);
+    assert_hidden_from_stat(&meta);
+    assert_hidden_from_stat(&file);
+    assert_hidden_from_stat(&skill);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn snapshot_meta_stat_is_caller_specific() {
+    skip_if_no_fuse!();
+    let activation = r#"{"schemaVersion":1,"target":".skill-meta/versions/v000001.snapshot"}"#;
+    let fx = activation_fixture(activation);
+    let meta = fx.skill_meta("demo");
+    let file = meta.join("activation.json");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), activation);
+    assert_hidden_from_stat(&meta);
+    assert_hidden_from_stat(&file);
+    assert!(
+        std::process::Command::new("stat")
+            .arg(fx.skill_dir("demo"))
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn mutated_meta_stat_is_caller_specific() {
+    use std::os::unix::fs::PermissionsExt;
+
+    skip_if_no_fuse!();
+    let fx = MetaViewFixture::new(
+        |src| seed_skill_with_meta(src, "demo"),
+        Some(TrustedWriterConfig::with_process_name(self_comm())),
+        |_| None,
+    );
+    // Pass an open directory as stdin so a denied ancestor cannot mask a
+    // cached entry. After chmod, probe the inode directly through the file fd.
+    let meta = fx.skill_meta("demo");
+    let parent = std::fs::File::open(&meta).unwrap();
+    let dir = meta.join("new");
+    std::fs::create_dir(&dir).unwrap();
+    assert_stat_enoent(Path::new("/proc/self/fd/0/new"), parent.into());
+    assert_hidden_from_stat(&dir);
+    let parent = std::fs::File::open(&dir).unwrap();
+    let file = dir.join("data");
+    let created = std::fs::File::create(&file).unwrap();
+    assert_stat_enoent(Path::new("/proc/self/fd/0/data"), parent.into());
+    assert_hidden_from_stat(&file);
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_stat_enoent(Path::new("/proc/self/fd/0"), created.into());
+    assert_hidden_from_stat(&file);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -627,6 +742,8 @@ fn trusted_inbox_skill_meta_read_succeeds() {
         content.contains("\"live\":true"),
         "inbox .skill-meta must come from source, got: {content}"
     );
+    assert_hidden_from_stat(inbox_manifest.parent().unwrap());
+    assert_hidden_from_stat(&inbox_manifest);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -783,6 +900,27 @@ fn hermes_untrusted_exact_skill_meta_denied() {
     assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn hermes_root_skill_meta_lookup_is_caller_specific() {
+    skip_if_no_fuse!();
+
+    let fx = HermesMetaViewFixture::new(
+        |src| std::fs::create_dir(src.join(".skill-meta")).unwrap(),
+        Some(TrustedWriterConfig::with_process_name(self_comm())),
+        |_| None,
+    );
+    let meta = fx.mountpoint.path().join(".skill-meta");
+    assert!(meta.is_dir());
+    // A second process must not inherit the trusted caller's lookup result.
+    let status = std::process::Command::new("test")
+        .arg("-d")
+        .arg(meta)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(1));
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // H3. Trusted read-only open/stat of category/skill/.skill-meta/... succeeds
 //     and reads live source even when the skill is fallback
@@ -836,6 +974,9 @@ fn hermes_trusted_reads_live_skill_meta() {
         manifest.contains("\"live\":true"),
         ".skill-meta must come from live source, got: {manifest}"
     );
+    let meta = fx.nested_skill_meta("apple", "apple-notes");
+    assert_hidden_from_stat(&meta);
+    assert_hidden_from_stat(&meta.join("manifest.json"));
     let script = std::fs::read_to_string(
         fx.nested_skill_dir("apple", "apple-notes")
             .join("scripts/run.sh"),
@@ -887,6 +1028,20 @@ fn hermes_trusted_hidden_meta_no_ordinary_files() {
     )
     .expect("trusted .skill-meta must be readable on hidden nested skill");
     assert!(manifest.contains("\"live\":true"));
+    let skill = fx.nested_skill_dir("apple", "apple-notes");
+    assert!(skill.is_dir());
+    let path = std::ffi::CString::new(skill.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: The NUL-terminated path stays valid for the call.
+    let rc = unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::R_OK, 0) };
+    assert_eq!(
+        rc,
+        0,
+        "trusted faccessat: {}",
+        std::io::Error::last_os_error()
+    );
+    assert_hidden_from_stat(&skill);
+    assert_hidden_from_stat(&skill.join(".skill-meta"));
+    assert_hidden_from_stat(&skill.join(".skill-meta/manifest.json"));
     let err = std::fs::read_to_string(
         fx.nested_skill_dir("apple", "apple-notes")
             .join("private.txt"),

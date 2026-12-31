@@ -6,7 +6,7 @@ use walkdir::WalkDir;
 
 use crate::audit::AuditEntry;
 use crate::error::{MemoryError, Result};
-use crate::ns::paths::{relative_to_mount, resolve_path};
+use crate::ns::paths::{is_reserved_mount_path, relative_to_mount, resolve_path};
 use crate::service::MemoryService;
 
 const TOOL: &str = "mem_list";
@@ -79,7 +79,6 @@ pub fn list(svc: &MemoryService, dir: &str, opts: ListOptions) -> Result<Vec<Lis
         DEFAULT_MAX_DEPTH
     };
     let mut out = Vec::new();
-    let meta_dir = svc.mount.root.join(svc.mount.meta_dir_name());
 
     for entry in WalkDir::new(&resolved)
         .min_depth(1)
@@ -91,8 +90,8 @@ pub fn list(svc: &MemoryService, dir: &str, opts: ListOptions) -> Result<Vec<Lis
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
-            // Always hide the .anolisa meta dir
-            !e.path().starts_with(&meta_dir)
+            // Always hide reserved top-level segments (.anolisa, .git, .gitignore, ...)
+            !is_reserved_mount_path(&svc.mount, e.path())
         })
     {
         let entry = match entry {
@@ -106,6 +105,19 @@ pub fn list(svc: &MemoryService, dir: &str, opts: ListOptions) -> Result<Vec<Lis
             if !m.is_match(Path::new(&rel_path)) {
                 continue;
             }
+        }
+
+        if out.len() == MAX_ENTRIES {
+            // This additional matching entry proves the listing is truncated.
+            // Render the mount root as '.', matching the `dir` contract.
+            let shown = if rel.is_empty() { "." } else { rel.as_str() };
+            tracing::warn!(
+                "mem_list hit the {}-entry cap under '{}' — listing truncated, \
+                 narrow with a glob or a subdirectory",
+                MAX_ENTRIES,
+                shown
+            );
+            break;
         }
 
         let ft = entry.file_type();
@@ -123,22 +135,6 @@ pub fn list(svc: &MemoryService, dir: &str, opts: ListOptions) -> Result<Vec<Lis
             kind,
             size,
         });
-        if out.len() >= MAX_ENTRIES {
-            // The caller cannot distinguish "exactly MAX_ENTRIES entries"
-            // from "more exist but were cut" — a recursive listing of a
-            // large store silently looks complete. Surface the cut. The
-            // mount root renders as '.', matching the `dir` contract
-            // (empty and "." both mean root) instead of an ambiguous
-            // empty path.
-            let shown = if rel.is_empty() { "." } else { rel.as_str() };
-            tracing::warn!(
-                "mem_list hit the {}-entry cap under '{}' — listing truncated, \
-                 narrow with a glob or a subdirectory",
-                MAX_ENTRIES,
-                shown
-            );
-            break;
-        }
     }
 
     svc.audit_log(AuditEntry::new(TOOL).path(rel).bytes(out.len() as u64));

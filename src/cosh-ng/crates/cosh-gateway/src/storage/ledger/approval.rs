@@ -211,9 +211,12 @@ impl SqliteTaskStore {
         if changed != 1 {
             return Err(conflict("approval resolution lost its pending revision"));
         }
+        // An elapsed deadline expires the record regardless of the requested
+        // decision; no actor resolved it, so the Task must not resume.
         if record.permission.is_none()
             && record.target_identity_digest.is_some()
             && record.runtime_fence.is_some()
+            && record.state != ApprovalState::Expired
         {
             if let ApprovalResolution::Decide(decision) = resolution {
                 append_internal_task_event(

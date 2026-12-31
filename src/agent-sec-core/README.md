@@ -6,7 +6,7 @@
 workloads: prompt injection detection, code scanning, PII detection, skill
 integrity tracking, sandbox isolation, and a local security event store.
 Security scanning runs locally with no Token cost; optional Intent proposals
-use a cloud model and may incur charges. Applicable to
+and Skill Score assessments use cloud models and may incur charges. Applicable to
 Agent OS platforms such as [ANOLISA](../../README.md) and to the six Agent hosts
 listed below.
 
@@ -18,12 +18,23 @@ AgentSecCore contributes controls to the [ANOLISA OWASP Agentic Top 10 mapping](
 
 Rust V2 supports `agent-sec-cli sandbox run --permissions permissions.json -- command`
 for local execution with explicit filesystem and network permissions, without a
-daemon. See the [sandbox guide](../../docs/user-guide/en/agent-sec-core/sandbox.md)
+daemon. `--permissions` accepts the existing OS permission JSON or Cedar source;
+Cedar is projected to coarse process-tree permissions. The same input can generate
+each PDP permission request through `PermissionInput` or the Cosh sandbox Hook.
+See the [sandbox guide](../../docs/user-guide/en/agent-sec-core/sandbox.md)
 for the permission format, runtime requirements and isolation boundaries.
 Applications can add policy authorization through `asc-pep-runtime::PepRuntime`,
-using PAP-managed Cedar policies selected by daemon `--authorization-config`.
+using PAP-managed Cedar policies. The daemon enables authorization by default;
+an empty applicable policy set denies requests.
 Successful Policy updates apply to subsequent authorization requests.
-Cosh can opt into this flow with `AGENT_SEC_COSH_SANDBOX_PERMISSIONS`, using its native approval UI.
+Cosh opts into this flow with `AGENT_SEC_COSH_SANDBOX_ALL_SHELL=1`, using its native
+approval UI and the installed default permission template. Every hooked `shell` /
+`run_shell_command` call is authorized, including ordinary Python scripts and original
+`sudo` commands. The switch defaults off; see the sandbox guide for configuration,
+permission boundaries and failure handling.
+Set `AGENT_SEC_COSH_SANDBOX_PERMISSION_SOURCE=command` to generate permission requests
+from each original command and cwd. Candidates never update PAP; clarification,
+generation and conversion failures block execution.
 
 ## Background
 
@@ -53,6 +64,16 @@ The V2 source build installs `agent-sec-daemon` as the host-level
 `agent-sec-core.service` systemd unit. The V2 migration retains the hook-facing
 CLI command and integration capability surface through Rust implementations.
 
+## Optional Skill safety assessment
+
+`agent-sec-cli skillsec score plan/run` provides native Rust planning and scoring. The base `sec-core` install stays lightweight; explicitly install the matching `sec-core-skill-score` component for Harbor execution. The optional source bundle contains no prebuilt images: explicit installation builds both images, records their identities, and obtains locked third-party dependencies. Single-machine Linux and SkillEval FC use the same CLI, worker and ASC network sidecar. Configure the shared model service with a secret reference; existing local scanner defaults remain unchanged. See the [installation, contract and validation guide](../../docs/user-guide/en/agent-sec-core/skill-score.md).
+
+The shared model configuration also accepts an explicitly selected `anthropic-compatible` proxy. ASC uses the proxy address and opaque credential for both scoring and Agent execution; identity attribution and metering remain with the calling platform and proxy. The existing Bailian configuration remains available.
+
+The runtime installer requires host Python 3.10 or newer. Activation and scoring require access to the local system Docker socket. To include business dependencies in the work image, set `ANOLISA_SKILL_SCORE_BASE_IMAGE` to the immutable base image reference and optionally set `ANOLISA_SKILL_SCORE_BASE_RECIPE` to its JSON recipe path. The build receipt records the selected base.
+
+Image builders without Docker can stage worker files with `ANOLISA_SKILL_SCORE_STAGE_ONLY=1` and embed an exported, release-bound image archive. After Docker starts, `agent-sec-cli skillsec score install-runtime` activates the preloaded runtime offline. See the guide for the raw/RPM preload directories and build-stage commands; default installation stays lightweight.
+
 ## V2 SkillSec and Policy CLI
 
 Use `agent-sec-cli skillsec status` or `agent-sec-cli skillsec --help`. The previous
@@ -62,11 +83,12 @@ capability IDs, environment variables and stored data are unchanged.
 The Rust V2 core exposes **SkillSec** through `agent-sec-cli skillsec`: local scanners,
 system-key signing, version history, decisions, rollback and SkillFS activation share one root
 daemon. All local users may manage all Skills within the enabled defaults, administrator-configured
-directories or authenticated SkillFS mounts. Default system directories and standard Skill directories
-for all local account homes are authorized and scanned in the background after daemon startup.
-No directory configuration is needed for these locations. Set `enableDefaultSkillDirs: false` to disable
-this scope; `managedSkillDirs` remains available for additional absolute paths, direct children (`/*`)
-and recursive trees (`/**`). Homes come from `/etc/passwd`, not caller environment variables.
+directories or authenticated SkillFS mounts. Fresh V2 RPM and core source installs disable
+automatic discovery of system and user Skill directories. Before relying on Hooks, set
+`managedSkillDirs` or enable `enableDefaultSkillDirs` in the
+[system configuration](../../docs/user-guide/en/agent-sec-core/skillsec-v2.md#system-configuration-and-trust).
+Upgrades retain existing settings. Raw deployments without a configuration retain discovery.
+When enabled, discovery uses home directories from `/etc/passwd`.
 Account/configuration changes require a daemon restart. Read-only packaged system Skills remain
 visibly skipped, not certified.
 Successful scan/certify operations remember canonical Skill paths in that same configuration;
@@ -88,49 +110,27 @@ Cosh-NG reserves 10 seconds for SkillSec initialization and querying in one Hook
 
 Rust V2 clients verify the connected daemon's kernel peer UID is 0 before sending requests.
 
-The source-built Rust `agent-sec-cli` provides 12 Policy, Scope and Binding administration
+The source-built Rust `agent-sec-cli` provides nine Policy, Scope and Binding administration
 commands through `asc-daemon`. See the [command reference](../../docs/user-guide/en/agent-sec-core/policy-cli.md)
 and [V2 workspace](v2/README.md). PAP state persists in SQLite; Binding acceptance does not imply enforcement.
-The default Policy database can fall back to `/var/lib/agent-sec/policy` when its
-`/var/log/agent-sec` ancestors are unsafe; owned leaf permissions are repaired to 0700.
-Conflicting or bypassed existing databases
-refuse startup; explicit `AGENT_SEC_DATA_DIR` remains a fixed path. See
+New Policy databases use `/var/lib/agent-sec/policy`. The daemon keeps a safe
+existing database under `/var/log/agent-sec`. An unsafe legacy database or
+databases in both locations prevent startup. A nonempty `AGENT_SEC_DATA_DIR`
+selects a fixed directory. See
 [Policy storage](../../docs/user-guide/en/agent-sec-core/policy-cli.md#policy-database-location).
 PolicyTemplates are reusable policies with general rules; the PEP Translator
-supports native JSON file-deletion block rules. Policy create/update also accepts Cedar
-source envelopes with an exact schema reference. Cedar admission and source persistence are
-available; Cedar `forbid` deletion/ordinary-write restrictions can be translated and deployed. Native JSON requests and saved
-snapshots retain their format. Scopes save immutable Policy snapshots and own automatic
-Binding creation, reconciliation and cleanup. To authorize non-root Policy CLI callers, configure
-the daemon with `--policy-admin-uid <UID>`; default authorization remains root-only.
+supports native JSON file-deletion block rules. Policy create/update reads raw Cedar files by
+default and saves them with an exact schema reference; `--language json` keeps native JSON
+templates and Cedar source envelopes. Cedar admission and source persistence are
+available; Cedar `forbid` deletion/ordinary-write restrictions can be translated and deployed.
+Native JSON file-policy requests and saved snapshots retain their format.
+Scopes save immutable Policy snapshots and
+own automatic Binding creation, reconciliation and cleanup. To authorize non-root Policy CLI
+callers, configure the daemon with `--policy-admin-uid <UID>`; default authorization remains root-only.
 
-**Breaking change:** `scope create --cgroup-id` has been removed because cgroup
-assignments were not supported. Update scripts to select the intended processes
-with `--pid`, `--process-name`, or `--executable`.
-
-The V2 **Secret Gateway preview** keeps real GitHub credentials out of Agent processes.
-The V2 `agent-sec-core` RPM starts the base daemon automatically but leaves the gateway off; root installs
-mitmproxy explicitly. Raw packages include the same gateway assets but start neither service; the daemon
-alone controls the gateway lifecycle, and uninstall refuses to proceed if routing withdrawal fails.
-`gateway key add github --secret-file /root/github.token` imports without granting access: the same
-secret is idempotent, and a different value is rejected without overwrite.
-Replacement requires remove then add, a new Scope and updated Agent configuration; old fakes are
-permanently retired, with no automatic rotation. Existing native Policy JSON authorizes `network/use_credential` HTTPS
-requests, and a Scope pins that Policy revision with a non-root owner and process selector.
-Prepare the Scope, enable the gateway, query `gateway credentials --scope <scopeId>` as its owner,
-and configure the Agent's fake and CA before starting it. Discovery automatically attaches matching
-instances; it does not guarantee first-packet protection. Instance restarts retain the Scope fake;
-Scope deletion revokes only its fakes, while `gateway key remove github` retires the credential globally.
-Read-only status and credential queries are UID-scoped: status returns `{enabled, ready, scopes}`
-with `{scopeId, bindings}` entries, and credentials returns `{scopeId, environment}`. `ready` requires
-an enabled gateway, a passing read-only cgroup v2 check, active proxy unit, matching loaded generation
-and available CA. Enable checks cgroup v2 before changing enabled state; publication (including enabled
-recovery), enabled status queries and credential queries recheck it. Default-off recovery skips this
-preflight. No cgroup v1 fallback or mount changes occur; nftables `socket cgroupv2` is checked only by
-actual rule application, not an independent preflight. Wait separately for instance Binding `READY`.
-Key list returns active IDs only (`{"credentials":["github"]}`); add/remove return `{"credential":"github"}` and
-successful enable/disable return `{}`. See the
-[Secret Gateway design (Chinese)](docs/design/V2_SECRET_GATEWAY_DESIGN_zh.md).
+Publish a Cedar Policy with an exact Agent type to deploy process protection.
+Scope and Binding commands are read-only. Before upgrading a V2 installation
+with manual assignments, follow the [retirement procedure](../../docs/user-guide/en/agent-sec-core/policy-cli.md#manage-scopes).
 
 V2 uses native OTel for local log correlation only; it exposes no OTLP exporter.
 Pass Agent attribution through the existing `--trace-context` JSON option, or an
@@ -150,6 +150,30 @@ permissions; unsupported constraints are rejected.
 Upgrade CLI and daemon together for request v1/candidate v1; other versions are
 incompatible. Candidates do not approve, install or enforce policies. See the
 [Intent reference](../../docs/user-guide/en/agent-sec-core/policy-cli.md#intent-propose-a-candidate-from-a-task).
+
+For hook integration, the source-tree V2 API `intent.propose_command` accepts
+`command` and `cwd`, returning a Cedar candidate or clarification reasons; the
+`agent-sec-cli intent propose-command` subcommand exposes it to hook callers. Neither
+updates base policies, maps OS permissions or executes commands. The opt-in Cosh
+Hook combines candidates with a read-only launch baseline and any optional preset before the
+PDP/sandbox lifecycle. See the [Command Cedar API](v2/README.md#command-cedar-api).
+
+`agent-sec-cli intent init` generates validated Cedar locally from explicit
+rules, with no daemon, model or network:
+
+```bash
+agent-sec-cli intent init --deny-network
+agent-sec-cli intent init --allow-read '/data/**' --allow-write '/data/out/**' --deny-network
+```
+
+The output is an unapproved preview: forbid overrides permit, and anything no
+permit names stays denied by default. See the
+[Intent init reference](../../docs/user-guide/en/agent-sec-core/policy-cli.md#intent-init-generate-cedar-locally-from-explicit-rules).
+
+In unreleased V2, `intent init --interactive` asks for permissions locally.
+`intent propose --interactive` prefills the review with one model call.
+See [guided verification](../../docs/user-guide/en/agent-sec-core/policy-cli.md#guided-intent-and-verification-unreleased-v2)
+to check a candidate offline or together with a PAP snapshot.
 
 ## Security Architecture
 
@@ -448,14 +472,16 @@ set `AGENT_SEC_DAEMON_SOCKET` or pass top-level `--socket`; the CLI never starts
 
 ```bash
 agent-sec-cli scan-pii --text "contact alice@example.com" --source manual
-echo "my key is AKID1234567890" | agent-sec-cli scan-pii --stdin --format json
+echo "ALIBABA_CLOUD_ACCESS_KEY_ID=LTAI4G4W1RA4JXz2QhogRtPs" | agent-sec-cli scan-pii --stdin --format json
 agent-sec-cli scan-pii --text "card 4111111111111111" --redact-output
 agent-sec-cli scan-pii --input ./sample.log --include-low-confidence
 ```
 
 V2 loads custom business rules from `/etc/agent-sec/pii-checker/rules.yaml` at daemon startup;
 `agent-sec-daemon --pii-rules /absolute/path/rules.yaml` selects an alternative. Restart to update.
-V1 retains `~/.config/agent-sec/pii-checker/rules.yaml`. V2 reports coverage, rule identity and `summary.scanner_version: "2.1.1"`;
+Scanner 2.2.4 classifies standalone AWS access key IDs starting with `ASIA` as `api_key`.
+Scanner 2.2.5 also classifies Slack `xoxe-` tokens as `api_key` findings.
+V1 retains `~/.config/agent-sec/pii-checker/rules.yaml`. V2 reports coverage, rule identity and `summary.scanner_version: "2.2.5"`;
 a `pass` result with partial coverage does not establish complete detection. This phase preserves
 Hook contracts without switching live hosts or adding PDP enforcement.
 The shared CLI `--trace-context` adapter propagates attribution through the top-level OTel
@@ -592,7 +618,7 @@ agent-sec-cli capabilities --agent hermes --capability pii-check --output json
 
 Supported capability names are fixed: `code-scan`, `prompt-scan`, `pii-check`, `skill-ledger`, and `observability`. Plugin-specific IDs such as `scan-code` or `pii-scan-user-input` are not accepted as CLI filters.
 
-For `observability`, the view applies `OBSERVABILITY_TIMEOUT` consistently across all six integrations: it defaults to `5` seconds, falls back to `5` for invalid or non-positive values, and caps larger values at `5`. A lower Hermes timeout from plugin configuration remains outside this environment-only view.
+For `observability`, the view applies `OBSERVABILITY_TIMEOUT` consistently across all six integrations: it defaults to `5` seconds, falls back to `5` for invalid or non-positive values, and caps larger values at `5`. A lower Hermes timeout from plugin configuration remains outside this environment-only view. For Codex, the view also applies the hook-side bounds for `PROMPT_SCANNER_TIMEOUT` and `SKILL_LEDGER_TIMEOUT`: invalid or non-positive values fall back to `10` and `5` seconds, and values above `300` are capped at `300`; other integrations retain their existing timeout semantics.
 
 Table output is limited to `CAPABILITY`, `ENABLED`, `MODE`, `SCAN_MODE`, `TIMEOUT(s)`, and `DIAGNOSTICS`. JSON output keeps the same user-facing fields and sanitized `env` entries containing only `effective` and `default` values. Neither output format exposes hook matcher lists, source labels, Agent config contents, config paths, or raw environment variable values. Diagnostics identify the invalid setting and fallback behavior without echoing the original value.
 
@@ -618,8 +644,15 @@ Details: [Observability User Guide](../../docs/user-guide/en/agent-sec-core/inde
 
 ## Security Events
 
-Security events are written both as JSONL and into a SQLite store. Query the store
-with `agent-sec-cli events`:
+Security events are written both as JSONL and into a SQLite store.
+The V2 daemon uses the SQLite default page cache budget for the security event writer.
+Operators can override it with [`AGENT_SEC_AUDIT_CACHE_KIB`](../../docs/user-guide/en/agent-sec-core/index.md#security-events).
+
+If a JSONL file ends without a newline after an interrupted append, the writer
+preserves those bytes and separates the next record with a newline. It does not
+repair malformed records; the independent SQLite store is unchanged.
+
+Query the store with `agent-sec-cli events`.
 
 V2 queries use the UDS peer UID: ordinary users read their own events and root reads
 all UIDs. Filter with the original session ID; root receives matching events from all UIDs.
@@ -641,6 +674,14 @@ source for environment variables and host-specific mode semantics:
 [Agent Hook Environment Variables](../../docs/user-guide/en/agent-sec-core/index.md#agent-hook-environment-variables).
 
 ## Development
+
+`make build-cli-v2` uses the `daemon-release` Cargo profile for the daemon
+and its dependencies (`opt-level = "z"`, Fat LTO and one codegen unit).
+This prioritizes a smaller resident footprint and can increase authorization
+latency. The CLI and helpers keep the standard release profile.
+Install from `target/v2/bin`. The portable raw archive keeps its glibc 2.28
+baseline. Native ALinux 4 x86_64 RPM builds probe the linker and loader
+before enabling RELR. The build needs `readelf` to check the resulting ELF.
 
 ```bash
 # Build everything (sandbox, V2 Rust CLI/daemon, all adapters, skills, component manifest)

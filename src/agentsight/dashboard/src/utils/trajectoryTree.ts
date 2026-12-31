@@ -24,6 +24,8 @@ export interface TrajNode {
   promptTokens: number;
   /** Set when the subagent is referenced by session id but not embedded. */
   externalSessionId?: string;
+  /** Non-embedded trajectory ids that resolved to this external session node. */
+  externalTrajectoryIds?: string[];
   children: TrajNode[];
 }
 
@@ -61,6 +63,29 @@ function subagentKey(doc: AtifDocument, index: number): string {
   return doc.trajectory_id || doc.session_id || `#${index}`;
 }
 
+/**
+ * Reserve a unique path segment among siblings under the same parent.
+ *
+ * Embedded subagents from the same run can share a `session_id` (or collide
+ * with `#<index>` fallbacks), and external refs can fall back to the same
+ * `trajectory_id`. Duplicate segments produce identical `node.key` values,
+ * which collapse `layoutTree`'s centre map and make later siblings unreachable
+ * via `findNodeByPath`.
+ */
+function allocateSegment(preferred: string, usedSegments: Set<string>): string {
+  if (!usedSegments.has(preferred)) {
+    usedSegments.add(preferred);
+    return preferred;
+  }
+  let suffix = 2;
+  while (usedSegments.has(`${preferred}#${suffix}`)) {
+    suffix += 1;
+  }
+  const unique = `${preferred}#${suffix}`;
+  usedSegments.add(unique);
+  return unique;
+}
+
 function sumPromptTokens(doc: AtifDocument): number {
   const total = doc.final_metrics?.total_prompt_tokens;
   if (total != null) return total;
@@ -80,28 +105,38 @@ function collectRefs(doc: AtifDocument): SubagentTrajectoryRef[] {
 
 function buildNode(doc: AtifDocument, path: string[], depth: number): TrajNode {
   const embedded = subagentsOf(doc);
+  const usedSegments = new Set<string>();
   const children: TrajNode[] = embedded.map((sub, i) => {
-    const key = subagentKey(sub, i);
+    const key = allocateSegment(subagentKey(sub, i), usedSegments);
     return buildNode(sub, [...path, key], depth + 1);
   });
 
   // Refs that name a session but have no embedded document become external
   // nodes: reachable, but explicitly marked as living outside this page.
-  const embeddedIds = new Set<string>();
-  embedded.forEach((sub, i) => {
-    embeddedIds.add(subagentKey(sub, i));
-    if (sub.trajectory_id) embeddedIds.add(sub.trajectory_id);
-    if (sub.session_id) embeddedIds.add(sub.session_id);
-  });
-  const seenExternal = new Set<string>();
+  const trajectoryIds = new Set(embedded.map(sub => sub.trajectory_id));
+  const sessionIds = new Set(embedded.map(sub => sub.session_id));
+  const externalBySession = new Map<string, TrajNode>();
   for (const ref of collectRefs(doc)) {
-    const refId = ref.trajectory_id ?? ref.session_id;
-    if (!refId || embeddedIds.has(refId)) continue;
-    if (!ref.session_id || seenExternal.has(ref.session_id)) continue;
-    seenExternal.add(ref.session_id);
-    children.push({
-      path: [...path, ref.session_id],
-      key: encodeNodePath([...path, ref.session_id]),
+    // Match `subagentKey` and `findNodeByRef`: an empty trajectory_id counts as absent.
+    if (!ref.session_id) continue;
+    const refId = ref.trajectory_id || ref.session_id;
+    if (ref.trajectory_id ? trajectoryIds.has(ref.trajectory_id) : sessionIds.has(ref.session_id)) continue;
+    const existing = externalBySession.get(ref.session_id);
+    if (existing) {
+      if (ref.trajectory_id) {
+        existing.externalTrajectoryIds ??= [];
+        if (!existing.externalTrajectoryIds.includes(ref.trajectory_id)) {
+          existing.externalTrajectoryIds.push(ref.trajectory_id);
+        }
+      }
+      continue;
+    }
+    const preferred = usedSegments.has(ref.session_id) ? refId : ref.session_id;
+    const segment = allocateSegment(preferred, usedSegments);
+    const nodePath = [...path, segment];
+    const extNode: TrajNode = {
+      path: nodePath,
+      key: encodeNodePath(nodePath),
       label: shortLabel(ref.session_id),
       // Data only — the display layer localizes external-node tooltips
       // via `externalSessionId`.
@@ -111,8 +146,11 @@ function buildNode(doc: AtifDocument, path: string[], depth: number): TrajNode {
       stepCount: 0,
       promptTokens: 0,
       externalSessionId: ref.session_id,
+      ...(ref.trajectory_id ? { externalTrajectoryIds: [ref.trajectory_id] } : {}),
       children: [],
-    });
+    };
+    externalBySession.set(ref.session_id, extNode);
+    children.push(extNode);
   }
 
   return {
@@ -183,9 +221,10 @@ export function findNodeByRef(root: TrajNode, ref: SubagentTrajectoryRef): TrajN
   while (stack.length > 0) {
     const node = stack.pop()!;
     const last = node.path[node.path.length - 1];
-    // Session ids are run-scoped; an explicit trajectory id identifies the document.
+    // Session ids are run-scoped; an explicit trajectory id identifies the document
+    // (or the external node created for that referenced trajectory).
     const ids = ref.trajectory_id
-      ? [node.doc?.trajectory_id]
+      ? [node.doc?.trajectory_id, ...(node.externalTrajectoryIds ?? [])]
       : [last, node.doc?.session_id, node.externalSessionId];
     if (ids.includes(wanted)) return node;
     stack.push(...node.children);

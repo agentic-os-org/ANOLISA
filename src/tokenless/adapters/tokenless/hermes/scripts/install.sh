@@ -29,10 +29,38 @@ if [ ! -f "$PLUGIN_SRC/plugin.yaml" ] || [ ! -f "$PLUGIN_SRC/__init__.py" ]; the
     exit 1
 fi
 
+if [ -L "$PLUGIN_DST" ] || { [ -e "$PLUGIN_DST" ] && [ ! -d "$PLUGIN_DST" ]; }; then
+    echo "[${COMPONENT}] ERROR: expected a plugin directory at $PLUGIN_DST; inspect and move the conflicting entry before retrying." >&2
+    exit 1
+fi
+
+# Check both entries before linking either one. A regular file or a link to
+# another plugin may contain the user's only copy of a local customization.
+missing=()
+for name in __init__.py plugin.yaml; do
+    entry="$PLUGIN_DST/$name"
+    if [ -L "$entry" ] && [ "$entry" -ef "$PLUGIN_SRC/$name" ]; then
+        continue
+    fi
+    if [ -e "$entry" ] || [ -L "$entry" ]; then
+        if [ -L "$entry" ] && [ ! -e "$entry" ]; then
+            reason="broken link"
+        elif [ -L "$entry" ]; then
+            reason="link to a different resource"
+        else
+            reason="existing local entry"
+        fi
+        echo "[${COMPONENT}] ERROR: $entry ($reason); inspect and move it aside before retrying." >&2
+        exit 1
+    fi
+    missing+=("$name")
+done
+
 if [ "$DRY_RUN" = "1" ]; then
     echo "DRY-RUN: mkdir -p $PLUGIN_DST"
-    echo "DRY-RUN: ln -sfn $PLUGIN_SRC/__init__.py $PLUGIN_DST/__init__.py"
-    echo "DRY-RUN: ln -sfn $PLUGIN_SRC/plugin.yaml $PLUGIN_DST/plugin.yaml"
+    for name in "${missing[@]+"${missing[@]}"}"; do
+        echo "DRY-RUN: ln -s $PLUGIN_SRC/$name $PLUGIN_DST/"
+    done
     if [ -n "$HERMES_BIN" ] && [ -x "$HERMES_BIN" ]; then
         echo "DRY-RUN: HERMES_HOME=${HERMES_HOME%/} $HERMES_BIN plugins enable tokenless"
     else
@@ -43,9 +71,19 @@ fi
 
 mkdir -p "$PLUGIN_DST"
 
-# Use symlinks so plugin stays synced with system install
-ln -sfn "$PLUGIN_SRC/__init__.py" "$PLUGIN_DST/__init__.py"
-ln -sfn "$PLUGIN_SRC/plugin.yaml" "$PLUGIN_DST/plugin.yaml"
+# Link to the packaged files so upgrades are visible without reinstalling.
+# Target the parent directory so ln uses the source basename. Without -f a
+# new entry appearing after the checks above cannot be overwritten.
+for name in "${missing[@]+"${missing[@]}"}"; do
+    ln -s "$PLUGIN_SRC/$name" "$PLUGIN_DST/"
+done
+
+for name in __init__.py plugin.yaml; do
+    if [ ! -L "$PLUGIN_DST/$name" ] || [ ! "$PLUGIN_DST/$name" -ef "$PLUGIN_SRC/$name" ]; then
+        echo "[${COMPONENT}] ERROR: could not verify plugin link: $PLUGIN_DST/$name" >&2
+        exit 1
+    fi
+done
 
 echo "[${COMPONENT}] ${AGENT} plugin linked to $PLUGIN_DST (from $PLUGIN_SRC)."
 

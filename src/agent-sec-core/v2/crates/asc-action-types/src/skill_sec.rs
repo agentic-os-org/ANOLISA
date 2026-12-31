@@ -19,8 +19,10 @@ pub enum SkillSecInputError {
 pub struct SkillSecRequest {
     /// Closed business operation; contains no physical directory mapping.
     pub command: SkillSecCommand,
-    /// Authenticated caller UID used for privileged key and export operations.
+    /// Authenticated caller UID used for privileged key and ownership decisions.
     pub caller_uid: u32,
+    /// Authenticated caller primary GID, never decoded from request JSON.
+    pub caller_gid: u32,
 }
 
 /// Persisted user decision, distinct from a Hook's one-operation confirmation.

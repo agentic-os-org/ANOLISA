@@ -115,6 +115,21 @@ impl PapRepository for FakeRepository {
         self.inner.get_policy(id, revision)
     }
 
+    fn policy_generation(&self) -> Result<u64, PapError> {
+        self.inner.policy_generation()
+    }
+
+    fn policy_snapshot(
+        &self,
+        kind: asc_pap::PolicySnapshotKind,
+    ) -> Result<asc_pap::PolicySnapshot, PapError> {
+        self.inner.policy_snapshot(kind)
+    }
+
+    fn automatic_source_revisions(&self) -> Result<Vec<(ResourceId, Revision)>, PapError> {
+        self.inner.automatic_source_revisions()
+    }
+
     fn current_policies(&self, ids: &[ResourceId]) -> Result<Vec<PreparedPolicy>, PapError> {
         self.inner.current_policies(ids)
     }
@@ -246,7 +261,7 @@ impl PapRepository for FakeRepository {
         self.inner.fail_pending_binding(expected, reason)
     }
 
-    fn get_binding(&self, id: &ResourceId) -> Result<BindingView, PapError> {
+    fn get_binding_snapshot(&self, id: &ResourceId) -> Result<BindingStateSnapshot, PapError> {
         if self
             .failure_write_mode
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -254,7 +269,7 @@ impl PapRepository for FakeRepository {
         {
             return Err(PapError::Persistence);
         }
-        self.inner.get_binding(id)
+        self.inner.get_binding_snapshot(id)
     }
 
     fn list_bindings(&self, limit: u32, offset: u32) -> Result<Page<BindingView>, PapError> {
@@ -266,11 +281,70 @@ type Service = PapService<FakeRepository>;
 
 fn service() -> (Service, Arc<FakeRepository>) {
     let repository = Arc::new(FakeRepository::default());
-    (PapService::new(Arc::clone(&repository)), repository)
+    (
+        PapService::new(Arc::clone(&repository))
+            .with_credential_registration(Arc::new(ScopeLifecycle::default())),
+        repository,
+    )
 }
 
 fn policy_template(path: &str) -> PolicySource {
     file_policy(vec![path.to_owned()])
+}
+
+#[test]
+fn policy_details_expose_only_this_revisions_automatic_planning_outcomes() {
+    use asc_policy_types::cedar::CedarPolicySource;
+
+    let repository = Arc::new(SqlitePolicyRepository::temporary().unwrap());
+    let pap = PapService::new(repository).with_automatic_scopes(
+        Ok(std::collections::BTreeMap::new()),
+        &[asc_policy_translator_agentsight::selection::SELECTOR],
+        || {},
+    );
+    let policy_for = |agent: &str| {
+        PolicySource::Cedar(CedarPolicySource {
+            schema: asc_policy_cedar::schema::embedded_reference(),
+            text: format!(
+                r#"forbid(principal, action == SecCore::Action::"file.read", resource is SecCore::File)
+               when {{ principal has agentType && principal.agentType == "{agent}" }}
+               when {{ resource.path == "/work/private" }};"#
+            ),
+        })
+    };
+    let qoder = pap.create_policy("qoder", &policy_for("qoder")).unwrap();
+    pap.create_policy("cosh", &policy_for("cosh")).unwrap();
+    pap.recover_scopes().unwrap();
+
+    let details = pap
+        .policy_details(&qoder.policy_id, qoder.revision)
+        .unwrap();
+    assert_eq!(details.policy, qoder);
+    assert_eq!(details.automatic_diagnostics.len(), 1);
+    let diagnostic = &details.automatic_diagnostics[0];
+    assert_eq!(diagnostic.policy_id, qoder.policy_id);
+    assert_eq!(diagnostic.revision, qoder.revision);
+    assert_eq!(diagnostic.state, "unassigned");
+    assert!(diagnostic.reason.as_ref().unwrap().contains("qoder"));
+    let wire = serde_json::to_value(details).unwrap();
+    assert_eq!(wire["policyId"], qoder.policy_id.as_str());
+    assert_eq!(wire["automaticDiagnostics"][0]["state"], "unassigned");
+    assert!(
+        serde_json::to_value(&qoder)
+            .unwrap()
+            .get("automaticDiagnostics")
+            .is_none()
+    );
+
+    let newer = pap
+        .update_policy(&qoder.policy_id, "renamed", &policy_for("qoder"))
+        .unwrap();
+    assert!(
+        pap.policy_details(&newer.policy_id, newer.revision)
+            .unwrap()
+            .automatic_diagnostics
+            .is_empty()
+    );
 }
 
 #[test]
@@ -408,7 +482,10 @@ fn scheduling_failure_write_error_does_not_claim_terminal_state() {
         let process = serde_json::from_str::<PreparedBinding>(COMPLETE_BINDING)
             .unwrap()
             .scope
-            .process;
+            .instance
+            .process()
+            .unwrap()
+            .clone();
         let error = asc_pap::ScopeBindingSink::sync_instances(&pap, &scope.scope_id, &[process])
             .unwrap_err();
         let PapError::SchedulingRejected { id, .. } = error else {
@@ -421,17 +498,16 @@ fn scheduling_failure_write_error_does_not_claim_terminal_state() {
 }
 
 fn credential_template() -> PolicySource {
-    PolicySource::SecCore(
-        serde_json::from_value(serde_json::json!({
-            "specVersion":"0.1", "rules":[{
-                "effect":"allow", "category":"network", "action":"use_credential",
-                "target":{"type":"http_request", "credentialId":"github", "scheme":"https",
-                    "host":"api.github.com", "path":"/repos/**", "methods":["GET"],
-                    "responseRewrite":"buffered"}
-            }]
-        }))
-        .unwrap(),
-    )
+    let root = std::env::temp_dir().join("asc-pap-credential-fixture");
+    PolicySource::Cedar(asc_policy_types::cedar::CedarPolicySource {
+        schema: asc_policy_types::cedar::CedarSchemaReference {
+            schema_id: ResourceId::new(asc_policy_cedar::schema::SCHEMA_ID).unwrap(),
+            revision: Revision::new(asc_policy_cedar::schema::SCHEMA_REVISION).unwrap(),
+        },
+        text: include_str!("../../asc-gateway-plan/policies/github.cedar")
+            .replace("/secure/github-real", root.join("real").to_str().unwrap())
+            .replace("/secure/github-fake", root.join("fake").to_str().unwrap()),
+    })
 }
 
 #[derive(Default)]
@@ -443,6 +519,30 @@ struct ScopeLifecycle {
     repository: Mutex<Option<Arc<FakeRepository>>>,
     revoke_gate: Mutex<Option<BoundaryGate>>,
     revoking: AtomicBool,
+    registrations: Mutex<usize>,
+    registration_override: Mutex<Option<Vec<asc_policy_types::policy::CredentialBinding>>>,
+}
+impl asc_pap::CredentialRegistration for ScopeLifecycle {
+    fn register(
+        &self,
+        source: &asc_policy_types::cedar::CedarPolicySource,
+    ) -> Result<Vec<asc_policy_types::policy::CredentialBinding>, PapError> {
+        *self.registrations.lock().unwrap() += 1;
+        if *self.fail.lock().unwrap() == Some("register") {
+            return Err(PapError::Unavailable);
+        }
+        if let Some(bindings) = self.registration_override.lock().unwrap().clone() {
+            return Ok(bindings);
+        }
+        Ok(asc_policy_cedar::http::registrations(source)
+            .unwrap()
+            .into_iter()
+            .map(|rule| asc_policy_types::policy::CredentialBinding {
+                rule_id: rule.rule_id,
+                pair_id: "pair-fixture".into(),
+            })
+            .collect())
+    }
 }
 impl ScopeLifecycle {
     fn call_for_scope(&self, name: &'static str, id: &ResourceId) -> Result<(), PapError> {
@@ -460,7 +560,10 @@ impl ScopeLifecycle {
     }
 
     fn call(&self, name: &'static str) -> Result<(), PapError> {
-        if matches!(name, "validate" | "prepare" | "revoke" | "release") {
+        if matches!(
+            name,
+            "validate" | "prepare" | "restore" | "revoke" | "release"
+        ) {
             assert!(
                 !self.revoking.load(Ordering::SeqCst),
                 "credential lifecycle overlapped a blocked revocation: {name}"
@@ -483,6 +586,9 @@ impl asc_pap::ScopeExecution for ScopeLifecycle {
             assert_eq!(repository.get_scope(&scope.scope_id).unwrap(), *scope);
         }
         self.call_for_scope("prepare", &scope.scope_id)
+    }
+    fn restore(&self, scope: &PreparedScope) -> Result<(), PapError> {
+        self.call_for_scope("restore", &scope.scope_id)
     }
     fn revoke(&self, _: &PreparedScope) -> Result<(), PapError> {
         self.call("revoke")?;
@@ -589,12 +695,189 @@ fn credential_scope_service() -> (
     let lifecycle = Arc::new(ScopeLifecycle::default());
     *lifecycle.repository.lock().unwrap() = Some(repo.clone());
     let pap = pap
+        .with_credential_registration(lifecycle.clone())
         .with_scope_execution(lifecycle.clone())
         .with_scope_discovery(lifecycle.clone());
     let policy = pap
         .create_policy("credential", &credential_template())
         .unwrap();
     (pap, repo, lifecycle, policy)
+}
+
+#[test]
+fn repeated_snapshot_reads_still_check_source_schema_and_associations() {
+    use asc_policy_types::{cedar::CedarPolicySource, policy::CredentialBinding};
+
+    let (pap, _) = service();
+    let source = CedarPolicySource {
+        schema: asc_policy_cedar::schema::embedded_reference(),
+        text: r#"forbid(principal, action == SecCore::Action::"file.read", resource is SecCore::File);"#.into(),
+    };
+    let mut policy = pap
+        .create_policy("file", &PolicySource::Cedar(source.clone()))
+        .unwrap();
+    asc_pap::validate_policy_snapshot(&policy).unwrap();
+    asc_pap::validate_policy_snapshot(&policy).unwrap();
+    policy.credential_bindings.push(CredentialBinding {
+        rule_id: "forged".into(),
+        pair_id: "pair".into(),
+    });
+    assert!(matches!(
+        asc_pap::validate_policy_snapshot(&policy),
+        Err(PapError::InvalidCedar(_))
+    ));
+    policy.credential_bindings.clear();
+    let mut stale = source.clone();
+    stale.schema.revision = Revision::new(1).unwrap();
+    let mut malformed = source;
+    malformed.text.push_str("invalid");
+    for changed in [
+        PolicySource::Cedar(stale),
+        PolicySource::Cedar(malformed),
+        credential_template(),
+    ] {
+        policy.template = changed;
+        assert!(matches!(
+            asc_pap::validate_policy_snapshot(&policy),
+            Err(PapError::InvalidCedar(_))
+        ));
+    }
+}
+
+#[test]
+fn invalid_credential_metadata_still_precedes_registration_and_persistence() {
+    let (pap, repo, lifecycle, first) = credential_scope_service();
+    let PolicySource::Cedar(source) = &first.template else {
+        unreachable!()
+    };
+    for text in [
+        source.text.replace("Authorization", "Host"),
+        source.text.replace("inject_credential", "unsupported"),
+        source
+            .text
+            .replace("@real_token_file(\"", "@real_token_file(\"/../"),
+    ] {
+        let mut invalid = source.clone();
+        invalid.text = text;
+        asc_policy_cedar::validate(&invalid).unwrap();
+        let invalid = PolicySource::Cedar(invalid);
+        for result in [
+            pap.create_policy("invalid", &invalid),
+            pap.update_policy(&first.policy_id, "invalid", &invalid),
+        ] {
+            assert!(matches!(result, Err(PapError::InvalidCedar(_))));
+        }
+        assert_eq!(
+            repo.list_policies(100, 0).unwrap().items,
+            vec![first.clone()]
+        );
+        assert_eq!(*lifecycle.registrations.lock().unwrap(), 1);
+    }
+}
+
+#[test]
+fn credential_registration_is_validated_before_policy_commit_and_reused_for_unchanged_source() {
+    let (pap, repo, lifecycle, first) = credential_scope_service();
+    assert!(!first.credential_bindings.is_empty());
+    asc_pap::validate_policy_snapshot(&first).unwrap();
+    assert_eq!(
+        pap.update_policy(&first.policy_id, "credential", &first.template)
+            .unwrap(),
+        first
+    );
+    let renamed = pap
+        .update_policy(&first.policy_id, "renamed", &first.template)
+        .unwrap();
+    assert_eq!(renamed.credential_bindings, first.credential_bindings);
+    assert_eq!(*lifecycle.registrations.lock().unwrap(), 1);
+
+    let mut changed = first.template.clone();
+    let PolicySource::Cedar(source) = &mut changed else {
+        unreachable!()
+    };
+    source
+        .text
+        .push_str("\n// Changed source still requires registration.");
+    *lifecycle.fail.lock().unwrap() = Some("register");
+    for result in [
+        pap.create_policy("new", &changed),
+        pap.update_policy(&first.policy_id, "changed", &changed),
+    ] {
+        assert_eq!(result, Err(PapError::Unavailable));
+    }
+    *lifecycle.fail.lock().unwrap() = None;
+    let mut missing = first.credential_bindings.clone();
+    missing.pop();
+    let mut extra = first.credential_bindings.clone();
+    extra.push(asc_policy_types::policy::CredentialBinding {
+        rule_id: "unrelated".into(),
+        pair_id: "pair-fixture".into(),
+    });
+    let mut duplicate = first.credential_bindings.clone();
+    duplicate[1] = duplicate[0].clone();
+    let mut substituted = first.credential_bindings.clone();
+    substituted[0].rule_id = "unrelated".into();
+    for bindings in [missing, extra, duplicate, substituted] {
+        *lifecycle.registration_override.lock().unwrap() = Some(bindings);
+        for result in [
+            pap.create_policy("invalid", &changed),
+            pap.update_policy(&first.policy_id, "invalid", &changed),
+        ] {
+            assert!(
+                result.is_err(),
+                "incomplete registration must not commit a Policy"
+            );
+        }
+        assert_eq!(
+            repo.list_policies(100, 0).unwrap().items,
+            vec![renamed.clone()]
+        );
+        assert_eq!(
+            repo.get_policy_revision_state(&first.policy_id)
+                .unwrap()
+                .unwrap()
+                .last_allocated_revision,
+            renamed.revision
+        );
+    }
+}
+
+#[test]
+fn a_manual_assignment_of_a_mixed_policy_pins_only_its_bare_file_rule() {
+    let (pap, _, _, _) = credential_scope_service();
+    let mut source = asc_policy_types::cedar::CedarPolicySource {
+        schema: asc_policy_cedar::schema::embedded_reference(),
+        text: include_str!("../../../fixtures/policy/qoder-v3.cedar").into(),
+    };
+    source.text.push_str(
+        r#"forbid(principal, action == SecCore::Action::"file.read", resource)
+        when { resource.path == "/ops/secret.txt" };"#,
+    );
+    let mixed = pap
+        .create_policy("mixed", &PolicySource::Cedar(source.clone()))
+        .unwrap();
+    let scope = assignment(&pap, &mixed);
+    let [manual] = &scope.policy_snapshots[..] else {
+        panic!("expected one pinned policy")
+    };
+    assert_eq!(manual.revision, mixed.revision);
+    assert!(!scope.uses_credentials());
+    let PolicySource::Cedar(pinned) = &manual.template else {
+        panic!("expected Cedar")
+    };
+    let statements = asc_policy_cedar::deployment::statements(pinned).unwrap();
+    assert_eq!(statements.len(), 1);
+    assert!(statements[0].cedar().contains("/ops/secret.txt"));
+    assert_eq!(
+        pap.get_policy(&mixed.policy_id, mixed.revision)
+            .unwrap()
+            .template,
+        PolicySource::Cedar(source.clone())
+    );
+    source.text = source.text.replace("/ops/secret.txt", "/ops/public.txt");
+    pap.update_policy(&mixed.policy_id, "edited", &PolicySource::Cedar(source))
+        .unwrap();
+    assert_eq!(pap.get_scope(&scope.scope_id).unwrap(), scope);
 }
 
 #[test]
@@ -801,7 +1084,9 @@ fn credential_admission_validates_before_persistence_and_file_scopes_ignore_exec
         pap.create_scope_assignment(&process_selector(), &refs, Some(1000)),
         Err(PapError::Unavailable)
     );
-    let pap = pap.with_scope_execution(lifecycle.clone());
+    let pap = pap
+        .with_credential_registration(lifecycle.clone())
+        .with_scope_execution(lifecycle.clone());
     *lifecycle.fail.lock().unwrap() = Some("validate");
     assert_eq!(
         pap.create_scope_assignment(&process_selector(), &refs, Some(1000)),
@@ -822,6 +1107,23 @@ fn credential_admission_validates_before_persistence_and_file_scopes_ignore_exec
         ["validate", "prepare", "start"]
     );
     assert!(pap.delete_scope(&scope.scope_id).unwrap().completed);
+    let mut mixed = policy.template.clone();
+    let PolicySource::Cedar(source) = &mut mixed else {
+        unreachable!()
+    };
+    source.text.push_str(
+        "\nforbid(principal, action == SecCore::Action::\"file.read\", resource) when { resource.path == \"/secret\" };",
+    );
+    let mixed = pap.create_policy("mixed", &mixed).unwrap();
+    assert_eq!(
+        unavailable_file.create_scope_assignment(
+            &process_selector(),
+            &references(&mixed),
+            Some(1000)
+        ),
+        Err(PapError::Unavailable),
+        "a mixed Policy must require file enforcement readiness as well as Gateway",
+    );
     let file = pap
         .create_policy("file", &policy_template("/file"))
         .unwrap();
@@ -851,6 +1153,7 @@ fn credential_failures_compensate_in_order_and_retry_retains_zero_instance_respo
         let (pap, repo) = service();
         let lifecycle = Arc::new(ScopeLifecycle::default());
         let pap = pap
+            .with_credential_registration(lifecycle.clone())
             .with_scope_execution(lifecycle.clone())
             .with_scope_discovery(lifecycle.clone());
         let policy = pap
@@ -920,6 +1223,7 @@ fn failed_start_and_revocation_keep_zero_binding_scope_for_durable_sweep() {
     let lifecycle = Arc::new(ScopeLifecycle::default());
     *lifecycle.fail.lock().unwrap() = Some("revoke");
     let pap = pap
+        .with_credential_registration(lifecycle.clone())
         .with_scope_execution(lifecycle.clone())
         .with_scope_discovery(Arc::new(FailingStart(lifecycle.clone())));
     let policy = pap
@@ -954,6 +1258,7 @@ fn recovery_prepares_pinned_active_scope_and_resumes_failed_deletion() {
     let (pap, repo) = service();
     let lifecycle = Arc::new(ScopeLifecycle::default());
     let pap = pap
+        .with_credential_registration(lifecycle.clone())
         .with_scope_execution(lifecycle.clone())
         .with_scope_discovery(lifecycle.clone());
     let policy = pap
@@ -965,13 +1270,16 @@ fn recovery_prepares_pinned_active_scope_and_resumes_failed_deletion() {
     pap.delete_policy_revision(&policy.policy_id, policy.revision)
         .unwrap();
     let recovered = PapService::new(repo.clone())
+        .with_credential_registration(lifecycle.clone())
         .with_scope_execution(lifecycle.clone())
         .with_scope_discovery(lifecycle.clone());
     lifecycle.calls.lock().unwrap().clear();
+    *lifecycle.fail.lock().unwrap() = Some("register");
     recovered.recover_scopes().unwrap();
+    assert_eq!(*lifecycle.registrations.lock().unwrap(), 1);
     assert_eq!(
         *lifecycle.calls.lock().unwrap(),
-        ["validate", "prepare", "start"]
+        ["validate", "restore", "start"]
     );
     assert_eq!(recovered.get_scope(&scope.scope_id).unwrap(), scope);
     *lifecycle.fail.lock().unwrap() = Some("revoke");
@@ -982,6 +1290,7 @@ fn recovery_prepares_pinned_active_scope_and_resumes_failed_deletion() {
     *lifecycle.fail.lock().unwrap() = None;
     lifecycle.calls.lock().unwrap().clear();
     let recovered = PapService::new(repo)
+        .with_credential_registration(lifecycle.clone())
         .with_scope_execution(lifecycle.clone())
         .with_scope_discovery(lifecycle.clone());
     recovered.recover_scopes().unwrap();
@@ -998,11 +1307,12 @@ fn recovery_prepares_pinned_active_scope_and_resumes_failed_deletion() {
 #[test]
 fn active_recovery_failure_preserves_authority_and_explicit_retry_restores_before_bindings() {
     use asc_pap::ScopeBindingSink;
-    for failing in ["validate", "prepare", "start"] {
+    for failing in ["validate", "restore", "start"] {
         let (pap, repo) = service();
         let lifecycle = Arc::new(ScopeLifecycle::default());
         *lifecycle.repository.lock().unwrap() = Some(repo.clone());
         let pap = pap
+            .with_credential_registration(lifecycle.clone())
             .with_scope_execution(lifecycle.clone())
             .with_scope_discovery(lifecycle.clone());
         let policy = pap
@@ -1018,7 +1328,10 @@ fn active_recovery_failure_preserves_authority_and_explicit_retry_restores_befor
         let instance = serde_json::from_str::<PreparedBinding>(COMPLETE_BINDING)
             .unwrap()
             .scope
-            .process;
+            .instance
+            .process()
+            .unwrap()
+            .clone();
         pap.sync_instances(&scope.scope_id, &[instance]).unwrap();
         let binding = pap.list_bindings(10, 0).unwrap().items.remove(0);
         repo.transition(&binding.spec.binding_id, BindingStatus::Applying);
@@ -1028,6 +1341,7 @@ fn active_recovery_failure_preserves_authority_and_explicit_retry_restores_befor
         pap.delete_policy_revision(&policy.policy_id, policy.revision)
             .unwrap();
         let recovered = PapService::new(repo.clone())
+            .with_credential_registration(lifecycle.clone())
             .with_scope_execution(lifecycle.clone())
             .with_scope_discovery(lifecycle.clone());
         *lifecycle.fail.lock().unwrap() = Some(failing);
@@ -1039,24 +1353,26 @@ fn active_recovery_failure_preserves_authority_and_explicit_retry_restores_befor
         assert_eq!(repo.binding_state(&binding.spec.binding_id), failed_binding);
         let failed_calls = match failing {
             "validate" => vec!["validate"],
-            "prepare" => vec!["validate", "prepare"],
-            "start" => vec!["validate", "prepare", "start"],
+            "restore" => vec!["validate", "restore"],
+            "start" => vec!["validate", "restore", "start"],
             _ => unreachable!(),
         };
         let mut expected = failed_calls.clone();
-        expected.extend(["validate", "prepare", "start"]);
+        expected.extend(["validate", "restore", "start"]);
         assert_eq!(*lifecycle.calls.lock().unwrap(), expected);
         assert_eq!(
             lifecycle.seeds.lock().unwrap().last(),
             Some(&repo.scope_discovery_seed(&healthy.scope_id).unwrap())
         );
 
+        // Explicit retry remains strict admission, so it uses prepare.
+        *lifecycle.fail.lock().unwrap() = Some("prepare");
         lifecycle.calls.lock().unwrap().clear();
         assert_eq!(
             recovered.retry_scope(&scope.scope_id),
             Err(PapError::Unavailable)
         );
-        assert_eq!(*lifecycle.calls.lock().unwrap(), failed_calls);
+        assert_eq!(*lifecycle.calls.lock().unwrap(), ["validate", "prepare"]);
         assert_eq!(repo.binding_state(&binding.spec.binding_id), failed_binding);
         assert_eq!(recovered.get_scope(&scope.scope_id).unwrap(), *scope);
 
@@ -1088,7 +1404,10 @@ fn file_recovery_reports_discovery_failure_without_changing_file_retry_behavior(
     let instance = serde_json::from_str::<PreparedBinding>(COMPLETE_BINDING)
         .unwrap()
         .scope
-        .process;
+        .instance
+        .process()
+        .unwrap()
+        .clone();
     pap.sync_instances(&scope.scope_id, &[instance]).unwrap();
     let binding = pap.list_bindings(10, 0).unwrap().items.remove(0);
     repo.transition(&binding.spec.binding_id, BindingStatus::Applying);
@@ -1113,6 +1432,7 @@ fn deleting_credential_scope_survives_last_binding_cleanup_until_durable_executi
     let (pap, repo) = service();
     let lifecycle = Arc::new(ScopeLifecycle::default());
     let pap = pap
+        .with_credential_registration(lifecycle.clone())
         .with_scope_execution(lifecycle.clone())
         .with_scope_discovery(lifecycle.clone());
     let policy = pap
@@ -1124,7 +1444,10 @@ fn deleting_credential_scope_survives_last_binding_cleanup_until_durable_executi
     let instance = serde_json::from_str::<PreparedBinding>(COMPLETE_BINDING)
         .unwrap()
         .scope
-        .process;
+        .instance
+        .process()
+        .unwrap()
+        .clone();
     pap.sync_instances(&scope.scope_id, &[instance]).unwrap();
     let binding = pap.list_bindings(10, 0).unwrap().items.remove(0);
     assert!(!pap.delete_scope(&scope.scope_id).unwrap().completed);
@@ -1203,7 +1526,10 @@ fn assignment_snapshots_survive_policy_update_delete_and_later_discovery() {
     let instance = serde_json::from_str::<PreparedBinding>(COMPLETE_BINDING)
         .unwrap()
         .scope
-        .process;
+        .instance
+        .process()
+        .unwrap()
+        .clone();
     pap.sync_instances(&scope.scope_id, std::slice::from_ref(&instance))
         .unwrap();
     pap.sync_instances(&scope.scope_id, std::slice::from_ref(&instance))
@@ -1211,13 +1537,57 @@ fn assignment_snapshots_survive_policy_update_delete_and_later_discovery() {
     let bindings = pap.list_bindings(10, 0).unwrap();
     assert_eq!(bindings.total, 1);
     assert_eq!(bindings.items[0].spec.policy, original);
-    assert_eq!(bindings.items[0].spec.scope.process, instance);
+    assert_eq!(
+        bindings.items[0].spec.scope.instance.process().unwrap(),
+        &instance
+    );
     let wire = serde_json::to_value(&scope).unwrap();
     assert!(wire.get("revision").is_none());
     assert!(wire.get("ownerUid").is_none());
     assert!(wire.get("policyTemplates").is_none());
     assert_eq!(wire["policySnapshots"], serde_json::json!([original]));
     assert_eq!(repo.list_policies(10, 0).unwrap().total, 0);
+}
+
+#[test]
+fn request_policy_resolution_does_not_rewrite_existing_scope_or_binding() {
+    use asc_pap::ScopeBindingSink;
+    let (pap, _) = service();
+    let pap = pap.with_scope_discovery(Arc::new(Discovery));
+    let original = pap
+        .create_policy("deployment", &policy_template("/a"))
+        .unwrap();
+    let scope = assignment(&pap, &original);
+    let instance = serde_json::from_str::<PreparedBinding>(COMPLETE_BINDING)
+        .unwrap()
+        .scope
+        .instance
+        .process()
+        .unwrap()
+        .clone();
+    pap.sync_instances(&scope.scope_id, std::slice::from_ref(&instance))
+        .unwrap();
+    let before = pap.list_bindings(10, 0).unwrap();
+    let explicit = serde_json::from_value(serde_json::json!({
+        "language":"cedar", "content":{
+            "schema":{"schemaId":"seccore.system","revision":3},
+            "text":"permit(principal is SecCore::Subject, action == SecCore::Action::\"process.spawn\", resource);"
+        }
+    })).unwrap();
+    let current = pap
+        .update_policy(&original.policy_id, "request policy", &explicit)
+        .unwrap();
+    assert_eq!(
+        pap.authorization_policies().unwrap().policies[0].revision,
+        current.revision
+    );
+    assert_eq!(pap.get_scope(&scope.scope_id).unwrap(), scope);
+    assert_eq!(pap.list_bindings(10, 0).unwrap(), before);
+    pap.delete_policy_revision(&current.policy_id, current.revision)
+        .unwrap();
+    assert!(pap.authorization_policies().unwrap().policies.is_empty());
+    assert_eq!(pap.get_scope(&scope.scope_id).unwrap(), scope);
+    assert_eq!(pap.list_bindings(10, 0).unwrap(), before);
 }
 
 #[test]
@@ -1315,7 +1685,10 @@ fn deleting_scope_fences_discovery_and_retains_failures_until_explicit_retry() {
     let instance = serde_json::from_str::<PreparedBinding>(COMPLETE_BINDING)
         .unwrap()
         .scope
-        .process;
+        .instance
+        .process()
+        .unwrap()
+        .clone();
     for scope in [&scope, &other] {
         pap.sync_instances(&scope.scope_id, std::slice::from_ref(&instance))
             .unwrap();
@@ -1382,7 +1755,10 @@ fn instance_reuse_retires_old_binding_and_creates_distinct_identity() {
     let mut instance = serde_json::from_str::<PreparedBinding>(COMPLETE_BINDING)
         .unwrap()
         .scope
-        .process;
+        .instance
+        .process()
+        .unwrap()
+        .clone();
     pap.sync_instances(&scope.scope_id, std::slice::from_ref(&instance))
         .unwrap();
     let first = pap.list_bindings(10, 0).unwrap().items.remove(0);
@@ -1400,7 +1776,7 @@ fn instance_reuse_retires_old_binding_and_creates_distinct_identity() {
         .iter()
         .find(|b| b.spec.binding_id != first.spec.binding_id)
         .unwrap();
-    assert_eq!(second.spec.scope.process, instance);
+    assert_eq!(second.spec.scope.instance.process().unwrap(), &instance);
     assert_eq!(second.status, BindingStatus::PendingApply);
 }
 
@@ -1456,5 +1832,92 @@ fn discovery_start_error_survives_compensation_failures() {
             let pap = pap.with_scope_discovery(Arc::new(Discovery));
             assert!(pap.delete_scope(&scope.scope_id).unwrap().completed);
         }
+    }
+}
+
+#[test]
+fn v3_write_registers_credentials_before_persisting_and_reads_full_source() {
+    let (pap, _) = service();
+    let lifecycle = Arc::new(ScopeLifecycle::default());
+    let pap = pap.with_credential_registration(lifecycle.clone());
+    let fixture = include_str!("../../../fixtures/policy/qoder-v3.cedar");
+    let mut source = asc_policy_types::cedar::CedarPolicySource {
+        schema: asc_policy_cedar::schema::embedded_reference(),
+        text: fixture.into(),
+    };
+    let first = pap
+        .create_policy("qoder", &PolicySource::Cedar(source.clone()))
+        .unwrap();
+    assert_eq!(first.credential_bindings.len(), 1);
+    assert_eq!(first.credential_bindings[0].rule_id, "qoder-github");
+    source.text.push_str(r#"forbid(principal, action, resource is SecCore::HttpEndpoint) when { resource.host == "api.github.com" };"#);
+    let mixed = PolicySource::Cedar(source.clone());
+    assert_eq!(
+        pap.update_file_policy(&first.policy_id, "qoder", &mixed),
+        Err(PapError::CredentialAuthorityRequired)
+    );
+    *lifecycle.fail.lock().unwrap() = Some("register");
+    assert_eq!(
+        pap.update_policy(&first.policy_id, "qoder", &mixed),
+        Err(PapError::Unavailable)
+    );
+    assert_eq!(
+        pap.get_policy(&first.policy_id, first.revision).unwrap(),
+        first
+    );
+    *lifecycle.fail.lock().unwrap() = None;
+    let updated = pap
+        .update_policy(&first.policy_id, "qoder", &mixed)
+        .unwrap();
+    assert_eq!(updated.revision.get(), 2);
+    assert_eq!(updated.credential_bindings, first.credential_bindings);
+    let members = pap.authorization_policies().unwrap().policies;
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].policy_id, first.policy_id);
+    assert_eq!(members[0].revision, updated.revision);
+    assert_eq!(members[0].source, source);
+}
+
+#[test]
+fn manual_scope_and_v3_upgrade_respect_commit_order() {
+    let old = PolicySource::Cedar(asc_policy_types::cedar::CedarPolicySource {
+        schema: asc_policy_types::cedar::CedarSchemaReference {
+            schema_id: ResourceId::new("seccore.system").unwrap(),
+            revision: Revision::new(3).unwrap(),
+        },
+        text: r#"forbid(principal, action == SecCore::Action::"file.read", resource is SecCore::File) when { resource.path == "/secret.txt" };"#.into(),
+    });
+    let new = PolicySource::Cedar(asc_policy_types::cedar::CedarPolicySource {
+        schema: asc_policy_cedar::schema::embedded_reference(),
+        text: r#"forbid(principal is SecCore::Subject, action == SecCore::Action::"file.read", resource is SecCore::File) when { principal has agentType && principal.agentType == "qoder" && resource.path == "/secret.txt" };"#.into(),
+    });
+    for scope_first in [true, false] {
+        let (pap, _) = service();
+        let pap = pap.with_scope_discovery(Arc::new(Discovery));
+        let original = pap.create_policy("file", &old).unwrap();
+        let control = pap.create_policy("manual control", &old).unwrap();
+        let pinned = scope_first.then(|| assignment(&pap, &original));
+        let upgraded = pap
+            .update_policy(&original.policy_id, "file", &new)
+            .unwrap();
+        let mut mixed = references(&control);
+        mixed.extend(references(&upgraded));
+        let result = pap.create_scope_assignment(&process_selector(), &mixed, None);
+        assert!(matches!(result, Err(PapError::InvalidScope(error))
+            if error.message.contains("no bare file or HTTP statement") && error.message.contains(original.policy_id.as_str())));
+        match pinned {
+            Some(scope) => assert_eq!(
+                pap.get_scope(&scope.scope_id).unwrap().policy_snapshots,
+                vec![original]
+            ),
+            None => assert_eq!(
+                pap.create_scope_assignment(&process_selector(), &references(&original), None),
+                Err(PapError::ReferencedPolicyRevisionNotFound)
+            ),
+        }
+        assert_eq!(
+            pap.list_scopes(10, 0).unwrap().total,
+            u64::from(scope_first)
+        );
     }
 }

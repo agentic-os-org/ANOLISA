@@ -434,24 +434,29 @@ def _redact_sensitive_value(
     cache: dict[str, Any],
     context: dict[str, str],
 ) -> Any:
-    """Redact one sensitive value, returning ``_DROP`` on scan failure."""
+    """Redact one sensitive value, returning ``_DROP`` on scan failure.
+
+    ``None`` is returned as ``None`` and blank strings are returned unchanged
+    without invoking ``agent-sec-cli scan-pii``.
+    """
+    text = _value_to_text(value)
+    if not text.strip():
+        return value
+
     cache_key = f"{type(value).__name__}:{_json_dumps(value)}"
     if cache_key in cache:
         return cache[cache_key]
 
+    redacted = _redact_text(text, context)
     if isinstance(value, str):
-        safe_value: Any = _redact_text(value, context)
-        if safe_value is None:
-            safe_value = _DROP
+        safe_value: Any = _DROP if redacted is None else redacted
+    elif redacted is None:
+        safe_value = _DROP
     else:
-        redacted = _redact_text(_json_dumps(value), context)
-        if redacted is None:
-            safe_value = _DROP
-        else:
-            try:
-                safe_value = json.loads(redacted)
-            except (json.JSONDecodeError, TypeError, ValueError):
-                safe_value = redacted
+        try:
+            safe_value = json.loads(redacted)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            safe_value = redacted
     if safe_value is _DROP:
         _diagnostic("PII redaction failed; sensitive metric dropped")
     cache[cache_key] = safe_value

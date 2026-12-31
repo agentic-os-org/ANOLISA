@@ -1,12 +1,18 @@
 /** Acknowledged task handles remain private to one managed session. */
 import { readFileSync, realpathSync } from "node:fs";
-import { run } from "./transport.mjs";
+import { NativeInputLimit, run } from "./transport.mjs";
 import { randomUUID } from "node:crypto";
+
+function requireUnused(scope, message) {
+  if (scope.reservation || scope.handle || scope.closed || scope.pid !== process.pid)
+    throw new Error(message);
+}
 
 export class Scope {
   constructor(config, adapter = "pi") {
     this.config = config ?? JSON.parse(readFileSync(process.env.AW_NATIVE_CONFIG, "utf8"));
     this.adapter = adapter;
+    this.sessionScoped = false;
     this.pid = process.pid;
     this.handle = null;
     this.reservation = null;
@@ -55,15 +61,13 @@ export class Scope {
   }
 
   async ready() {
-    if (this.reservation || this.handle || this.closed || this.pid !== process.pid)
-      throw new Error("AW worker readiness requires an unused scope");
+    requireUnused(this, "AW worker readiness requires an unused scope");
     const reply = await this.command("ready", { pid: this.pid }, 6000);
     if (reply.code !== 0) throw new Error("AW worker readiness failed");
   }
 
   async reserve() {
-    if (this.reservation || this.handle || this.closed || this.pid !== process.pid)
-      throw new Error("AW task cannot reserve admission");
+    requireUnused(this, "AW task cannot reserve admission");
     // Retain the identity before transport: a lost response may already be busy.
     this.reservation = { pid: this.pid, key: randomUUID() };
     const reply = await this.command("reserve", this.reservation, 6000);
@@ -103,15 +107,19 @@ export class Scope {
   async acknowledge() {
     this.check();
     try {
-      const reply = await this.command("acknowledge", this.handle, 6000);
+      const reply = await this.command("activate", this.handle, 6000);
       if (reply.code !== 0) throw new Error("AW task handoff acknowledgement failed");
       this.check();
-      const enabled = await this.command("enable", this.handle, 6000);
-      if (enabled.code !== 0) throw new Error("AW invocation protocol admission failed");
-      this.invocationLimit = JSON.parse(enabled.stdout).invocations_per_binding;
-      await this.watch();
+      const activation = JSON.parse(reply.stdout);
+      this.invocationLimit = activation.invocations.invocations_per_binding;
+      await this.watch(activation.watch);
     } catch (error) {
-      await this.close();
+      try {
+        await this.close();
+      } catch (closeError) {
+        if (!this.sessionScoped) throw closeError;
+        throw new AggregateError([error, closeError], "AW task handoff and cleanup failed");
+      }
       throw error;
     }
   }
@@ -122,11 +130,8 @@ export class Scope {
     this.onFailure?.(error);
   }
 
-  async watch() {
+  async watch(watch) {
     this.check();
-    const reply = await this.command("watch", this.handle, 6000);
-    if (reply.code !== 0) throw new Error("AW scope watch admission failed");
-    const watch = JSON.parse(reply.stdout);
     if (typeof watch.policy_revision !== "string" || !/^[a-f0-9]{64}$/.test(watch.policy_revision) ||
         watch.interval_ms !== 2000)
       throw new Error("AW scope watch response is invalid");
@@ -187,9 +192,17 @@ export class Scope {
       if (this.invocations.size >= this.invocationLimit || this.sequence >= Number.MAX_SAFE_INTEGER)
         throw new Error("AW invocation admission capacity exceeded");
       const sequence = ++this.sequence;
-      const reply = await this.command("register", {
-        scope: this.handle, sequence, call_id: callId, tool_name: name, input,
-      }, 6000);
+      let reply;
+      try {
+        reply = await this.command("register", {
+          scope: this.handle, sequence, call_id: callId, tool_name: name, input,
+        }, 6000);
+      } catch (error) {
+        // Registration is serialized. Only a locally rejected envelope can
+        // safely return its sequence number to the next caller.
+        if (error instanceof NativeInputLimit) this.sequence--;
+        throw error;
+      }
       if (reply.code !== 0) throw new Error("AW invocation registration rejected");
       this.invocations.set(callId, sequence);
     });
@@ -236,7 +249,9 @@ export class Scope {
     if (this.handle) {
       try {
         const reply = await this.command("close", this.handle, 6000);
-        if (reply.code !== 0) throw new Error("AW task release failed; worker restart required");
+        if (reply.code !== 0) throw new Error(this.sessionScoped
+          ? "AW task release failed; session retired and worker remains usable for new sessions"
+          : "AW task release failed; worker restart required");
       } catch (error) { this.releaseError = error; throw error; }
       finally { this.environment = undefined; }
     }

@@ -33,6 +33,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+
+use skillfs_core::SharedSkillStore;
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -83,6 +85,24 @@ impl ActiveTarget {
         }
     }
 
+    /// Find the owning skill directory relative to the given root.
+    pub(crate) fn relative_skill_dir<'a>(&'a self, root: &Path) -> Option<&'a Path> {
+        match self {
+            Self::Current { source_dir } => source_dir.strip_prefix(root).ok(),
+            Self::Snapshot { snapshot_dir, .. } => {
+                let relative = snapshot_dir.strip_prefix(root).ok()?;
+                // Decision-command can select a nested path within versions.
+                let versions = relative
+                    .ancestors()
+                    .skip(1)
+                    .filter(|path| path.ends_with(LEDGER_SNAPSHOT_PREFIX))
+                    .last()?;
+                versions.parent()?.parent()
+            }
+            Self::Hidden { .. } => None,
+        }
+    }
+
     /// `true` when the target should be visible to `readdir`.
     pub fn is_visible(&self) -> bool {
         !matches!(self, ActiveTarget::Hidden { .. })
@@ -91,13 +111,7 @@ impl ActiveTarget {
 
 /// Errors building an [`ActiveTarget`] from a [`LedgerResolveResult`].
 ///
-/// All variants reflect an invariant that the strict ledger validator
-/// upstream **should** have caught. They are kept as explicit errors
-/// (rather than panics or `unwrap`s) because the conversion is the only
-/// place where the ledger contract meets a real on-disk `source_root` —
-/// e.g. the ledger could send a perfectly-shaped `target` whose parent
-/// `source_root` is empty. Centralized here so the consumer can render
-/// a single class of "ledger said X but we cannot honor it" errors.
+/// A valid ledger response can still fail to map to the current source.
 #[derive(Debug)]
 pub enum ActiveMappingError {
     /// Ledger returned `decision=fallback` but did not include a target.
@@ -106,6 +120,12 @@ pub enum ActiveMappingError {
     MissingFallbackTarget { skill_name: String },
     /// `source_root` was empty so we cannot build an absolute source dir.
     EmptySourceRoot,
+    /// The store changed owners while the provider was resolving the skill.
+    StaleSkillDir {
+        skill_name: String,
+        expected: PathBuf,
+        actual: PathBuf,
+    },
 }
 
 impl std::fmt::Display for ActiveMappingError {
@@ -120,6 +140,16 @@ impl std::fmt::Display for ActiveMappingError {
             ActiveMappingError::EmptySourceRoot => {
                 write!(f, "cannot build active target with empty source root")
             }
+            ActiveMappingError::StaleSkillDir {
+                skill_name,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "stale directory for skill '{skill_name}': expected {}, got {}",
+                expected.display(),
+                actual.display()
+            ),
         }
     }
 }
@@ -205,6 +235,13 @@ impl From<ActiveMappingError> for ActiveResolverError {
     }
 }
 
+#[derive(Default)]
+struct ResolverState {
+    entries: HashMap<String, (ActiveTarget, u64)>,
+    // Recreating a forgotten entry must not reuse its previous revision.
+    next_revision: u64,
+}
+
 /// Pure in-memory `skill name -> ActiveTarget` mapping.
 ///
 /// Concurrent reads are cheap (`RwLock` read-locked snapshot via
@@ -213,7 +250,9 @@ impl From<ActiveMappingError> for ActiveResolverError {
 /// boring on purpose.
 pub struct ActiveSkillResolver {
     source_root: PathBuf,
-    entries: RwLock<HashMap<String, ActiveTarget>>,
+    target_root: PathBuf,
+    store: Option<SharedSkillStore>,
+    state: RwLock<ResolverState>,
     /// Test-only counter of [`Self::get`] calls, used to assert the
     /// pinned-resolution boundary consults the resolver exactly once. Compiled
     /// out of production builds so `get` stays a plain read on the hot path.
@@ -263,9 +302,12 @@ impl ActiveSkillResolver {
     /// [`ActiveSkillResolver::set_from_resolve`] call joins the ledger's
     /// relative target onto `<source_root>/<skill_name>`.
     pub fn new(source_root: impl Into<PathBuf>) -> Self {
+        let source_root = source_root.into();
         Self {
-            source_root: source_root.into(),
-            entries: RwLock::new(HashMap::new()),
+            target_root: source_root.clone(),
+            source_root,
+            store: None,
+            state: RwLock::new(ResolverState::default()),
             #[cfg(test)]
             get_calls: AtomicU64::new(0),
             #[cfg(test)]
@@ -279,11 +321,105 @@ impl ActiveSkillResolver {
         &self.source_root
     }
 
+    /// Set the root used for activation targets loaded through a backing mount.
+    pub fn with_target_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.target_root = root.into();
+        self
+    }
+
+    /// Root used by activation targets, which defaults to the source root.
+    pub fn target_root(&self) -> &Path {
+        &self.target_root
+    }
+
+    /// Use the flat view's store to locate skills that live under a category.
+    /// Read the store when resolving paths so new and moved skills are visible
+    /// to activation reload and decision refresh.
+    pub fn with_store(mut self, store: SharedSkillStore) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    /// Whether the current directory owner is tracked in a skill store.
+    pub(crate) fn has_store(&self) -> bool {
+        self.store.is_some()
+    }
+
+    /// Return the activation directory for this skill id under the target root.
+    pub fn skill_dir(&self, skill_id: &str) -> PathBuf {
+        self.skill_dir_under(&self.target_root, skill_id)
+    }
+
+    pub(super) fn skill_dir_under(&self, root: &Path, skill_id: &str) -> PathBuf {
+        let store = self.store.as_ref().map(|store| store.read());
+        self.skill_dir_from_store(store.as_deref(), root, skill_id)
+    }
+
+    fn skill_dir_from_store(
+        &self,
+        store: Option<&skillfs_core::store::SkillStore>,
+        root: &Path,
+        skill_id: &str,
+    ) -> PathBuf {
+        let relative = store
+            .and_then(|store| store.get(skill_id))
+            .and_then(|entry| entry.source_path.parent())
+            .and_then(|dir| dir.strip_prefix(&self.source_root).ok())
+            .unwrap_or_else(|| Path::new(skill_id));
+        root.join(relative)
+    }
+
+    /// Keep ownership stable through publication of a directory-scoped decision.
+    pub(super) fn set_for_skill_dir(
+        &self,
+        skill_id: &str,
+        skill_dir: &Path,
+        target: ActiveTarget,
+    ) -> Result<(), ActiveMappingError> {
+        if let Some(store) = &self.store {
+            let store = store.read();
+            let expected = self.skill_dir_from_store(Some(&store), &self.target_root, skill_id);
+            if skill_dir != expected {
+                return Err(ActiveMappingError::StaleSkillDir {
+                    skill_name: skill_id.to_owned(),
+                    expected,
+                    actual: skill_dir.to_owned(),
+                });
+            }
+            self.set(skill_id, target);
+        } else {
+            self.set(skill_id, target);
+        }
+        Ok(())
+    }
+
     /// Insert or replace the target for `skill_name`. Pure setter — no
     /// ledger interpretation. Provided for tests, seeding, and the
     /// future hook handler that already has a typed `ActiveTarget`.
     pub fn set(&self, skill_name: impl Into<String>, target: ActiveTarget) {
-        self.entries.write().insert(skill_name.into(), target);
+        self.set_with_revision(skill_name, target);
+    }
+
+    /// Return the revision of this publication even if another writer follows immediately.
+    pub(super) fn set_with_revision(
+        &self,
+        skill_name: impl Into<String>,
+        target: ActiveTarget,
+    ) -> u64 {
+        let mut state = self.state.write();
+        state.next_revision += 1;
+        let revision = state.next_revision;
+        state.entries.insert(skill_name.into(), (target, revision));
+        revision
+    }
+
+    /// Zero denotes a skill with no active mapping.
+    pub(super) fn revision(&self, skill_name: &str) -> u64 {
+        self.state
+            .read()
+            .entries
+            .get(skill_name)
+            .map_or(0, |(_, revision)| *revision)
     }
 
     /// **Low-level / unchecked**: translate a [`LedgerResolveResult`]
@@ -292,9 +428,8 @@ impl ActiveSkillResolver {
     /// `result.skill_name` equals the canonical SkillFS identity for
     /// the request that produced the response.
     ///
-    /// Production runtime callers (the CLI bootstrap, the refresh
-    /// controller, the inbox install pipeline) MUST go through
-    /// [`Self::set_from_resolve_for_expected`] so a buggy or hostile
+    /// Production runtime callers MUST use one of the checked setters
+    /// so a buggy or hostile
     /// provider cannot key the active mapping off a different name.
     /// This method is kept public only for seeding, tests, and
     /// future hook handlers that already have a typed `ActiveTarget` /
@@ -307,9 +442,7 @@ impl ActiveSkillResolver {
         result: &LedgerResolveResult,
     ) -> Result<ActiveTarget, ActiveMappingError> {
         let target = self.target_from_resolve(result)?;
-        self.entries
-            .write()
-            .insert(result.skill_name.clone(), target.clone());
+        self.set(&result.skill_name, target.clone());
         Ok(target)
     }
 
@@ -321,8 +454,7 @@ impl ActiveSkillResolver {
     /// success the target is installed under the canonical key just
     /// like [`Self::set_from_resolve`].
     ///
-    /// This is the only entry point production runtime code paths
-    /// should use to consume a resolve result. It guarantees that:
+    /// The checked setters guarantee that:
     ///
     /// * `/skills/<expected>` is the only path key the response can
     ///   ever produce — a mismatched `skillName` cannot create
@@ -334,13 +466,49 @@ impl ActiveSkillResolver {
         expected: &str,
         result: &LedgerResolveResult,
     ) -> Result<ActiveTarget, ActiveResolverError> {
+        self.install_resolve(expected, self.skill_dir(expected), result)
+    }
+
+    /// Install a response for the physical directory passed to the provider.
+    /// Check the requested skill id, directory basename, and current store owner.
+    pub fn set_from_resolve_for_skill_dir(
+        &self,
+        skill_id: &str,
+        skill_dir: PathBuf,
+        result: &LedgerResolveResult,
+    ) -> Result<ActiveTarget, ActiveResolverError> {
+        let basename = skill_dir.file_name().and_then(|name| name.to_str());
+        if basename != Some(result.skill_name.as_str()) {
+            return Err(ActiveResolverError::SkillNameMismatch {
+                expected: basename.unwrap_or_default().to_owned(),
+                actual: result.skill_name.clone(),
+            });
+        }
+        if result.skill_name != skill_id {
+            return Err(ActiveResolverError::SkillNameMismatch {
+                expected: skill_id.to_owned(),
+                actual: result.skill_name.clone(),
+            });
+        }
+        let target = self.target_from_resolve_in_dir(skill_dir.clone(), result)?;
+        self.set_for_skill_dir(skill_id, &skill_dir, target.clone())?;
+        Ok(target)
+    }
+
+    fn install_resolve(
+        &self,
+        expected: &str,
+        skill_dir: PathBuf,
+        result: &LedgerResolveResult,
+    ) -> Result<ActiveTarget, ActiveResolverError> {
         if result.skill_name != expected {
             return Err(ActiveResolverError::SkillNameMismatch {
                 expected: expected.to_string(),
                 actual: result.skill_name.clone(),
             });
         }
-        let target = self.set_from_resolve(result)?;
+        let target = self.target_from_resolve_in_dir(skill_dir, result)?;
+        self.set(expected, target.clone());
         Ok(target)
     }
 
@@ -350,10 +518,17 @@ impl ActiveSkillResolver {
         &self,
         result: &LedgerResolveResult,
     ) -> Result<ActiveTarget, ActiveMappingError> {
+        self.target_from_resolve_in_dir(self.skill_dir(&result.skill_name), result)
+    }
+
+    fn target_from_resolve_in_dir(
+        &self,
+        skill_dir: PathBuf,
+        result: &LedgerResolveResult,
+    ) -> Result<ActiveTarget, ActiveMappingError> {
         if self.source_root.as_os_str().is_empty() {
             return Err(ActiveMappingError::EmptySourceRoot);
         }
-        let skill_dir = self.source_root.join(&result.skill_name);
         match result.decision {
             LedgerDecision::Current => Ok(ActiveTarget::Current {
                 source_dir: skill_dir,
@@ -385,12 +560,21 @@ impl ActiveSkillResolver {
     /// Remove the entry for `skill_name`. Pure helper; D1.0 does not call
     /// this from the FUSE side.
     pub fn forget(&self, skill_name: &str) -> Option<ActiveTarget> {
-        self.entries.write().remove(skill_name)
+        self.state
+            .write()
+            .entries
+            .remove(skill_name)
+            .map(|(target, _)| target)
     }
 
     /// Snapshot copy of the current mapping. Cheap clone; not a live view.
     pub fn snapshot(&self) -> HashMap<String, ActiveTarget> {
-        self.entries.read().clone()
+        self.state
+            .read()
+            .entries
+            .iter()
+            .map(|(name, (target, _))| (name.clone(), target.clone()))
+            .collect()
     }
 
     /// Look up the active target for `skill_name`, cloned out of the map.
@@ -402,7 +586,11 @@ impl ActiveSkillResolver {
                 self.open_decision_reads.fetch_add(1, Ordering::Relaxed);
             }
         }
-        self.entries.read().get(skill_name).cloned()
+        self.state
+            .read()
+            .entries
+            .get(skill_name)
+            .map(|(target, _)| target.clone())
     }
 
     /// Test-only count of [`Self::get`] calls since construction. Used by the
@@ -422,7 +610,7 @@ impl ActiveSkillResolver {
 
     /// Number of entries currently mapped.
     pub fn len(&self) -> usize {
-        self.entries.read().len()
+        self.state.read().entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -616,6 +804,21 @@ mod tests {
     }
 
     #[test]
+    fn revisions_track_each_skill_across_forget_and_republication() {
+        let resolver = ActiveSkillResolver::new("/srv/skills");
+        let target = resolver.set_from_resolve(&make_current()).unwrap();
+        let first = resolver.revision("demo-weather");
+        assert_ne!(first, 0);
+        resolver.set("other", target);
+        assert_eq!(resolver.revision("demo-weather"), first);
+
+        resolver.forget("demo-weather");
+        assert_eq!(resolver.revision("demo-weather"), 0);
+        resolver.set_from_resolve(&make_current()).unwrap();
+        assert!(resolver.revision("demo-weather") > first);
+    }
+
+    #[test]
     fn forget_removes_entry() {
         let r = ActiveSkillResolver::new("/srv/skills");
         r.set_from_resolve(&make_current()).unwrap();
@@ -667,6 +870,49 @@ mod tests {
             }
         );
         assert_eq!(r.get("demo-weather").unwrap(), target);
+    }
+
+    #[test]
+    fn resolve_for_previous_store_owner_is_rejected() {
+        use skillfs_core::{parser::parse_skill_file, store::SkillStore};
+
+        let source = tempfile::tempdir().unwrap();
+        let name = "demo-weather";
+        let old_dir = source.path().join("cat_a").join(name);
+        let new_dir = source.path().join("cat_b").join(name);
+        let store = std::sync::Arc::new(RwLock::new(SkillStore::new()));
+        let load = |dir: &Path| {
+            std::fs::create_dir_all(dir).unwrap();
+            let manifest = dir.join("SKILL.md");
+            std::fs::write(
+                &manifest,
+                "---\nname: demo-weather\ndescription: Test skill\n---\n",
+            )
+            .unwrap();
+            store.write().upsert(parse_skill_file(&manifest).unwrap());
+        };
+        let resolver = ActiveSkillResolver::new(source.path()).with_store(store.clone());
+        load(&old_dir);
+        let current = make_current();
+        let approved = resolver
+            .set_from_resolve_for_skill_dir(name, old_dir.clone(), &current)
+            .unwrap();
+
+        load(&new_dir);
+        for decision in [current, make_fallback()] {
+            let err = resolver
+                .set_from_resolve_for_skill_dir(name, old_dir.clone(), &decision)
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                ActiveResolverError::Mapping(ActiveMappingError::StaleSkillDir {
+                    skill_name,
+                    expected,
+                    actual,
+                }) if skill_name == name && expected == new_dir && actual == old_dir
+            ));
+            assert_eq!(resolver.get(name).as_ref(), Some(&approved));
+        }
     }
 
     #[test]

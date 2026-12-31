@@ -40,8 +40,12 @@ cd src/agentsight && make build-all
 ```
 
 For RPM installations, `agentsight` selects `agentsight-core`, which includes the tracer,
-Dashboard, enforcer and services. Add `agentsight-plugins` only for DSH integration; it requires
-Node.js 22 or later and registration with the target user's DSH profile.
+Dashboard, enforcer and services. It also recommends the matching `agentsight-plugins`, so a
+default `yum install agentsight` or `anolisa install agentsight` installs the DSH integration
+too; it requires Node.js 22 or later and registration with the target user's DSH profile. For
+the runtime only, install `agentsight-core` directly or pass `--setopt=install_weak_deps=False`.
+The plugin package is skipped silently when weak dependencies are disabled or the repository has
+no build of the same version; install it explicitly with `sudo yum install agentsight-plugins`.
 
 ### 3. Start the service
 
@@ -203,14 +207,14 @@ Use **Details** on any row to open the step-by-step trajectory of that session o
 
 | Requirement | Value |
 |---|---|
-| OS | Linux (x86_64); macOS runs a reduced trajectory-only mode |
+| OS | Linux (x86_64) or macOS with local trajectories and file checks |
 | Kernel | >= 5.8 with BTF enabled |
 | Privileges | root (or `CAP_BPF` + `CAP_PERFMON`) for `agentsight trace` |
 | Install mode | system mode — eBPF needs root |
 | Disk | A few hundred MB under `/var/log/sysak/.agentsight` (size-capped, see [Data and storage](data-and-storage.md)) |
 
-> **macOS**: only `agentsight trace` (scans local Agent JSONL session files, no eBPF) and
-> `agentsight serve` (Dashboard) are available. Every other command needs the Linux eBPF pipeline.
+> **macOS** supports `agentsight trace` (local trajectories without eBPF), `agentsight serve`
+> (Dashboard) and `agentsight check-writes` (file metadata). Enable resource sampling to monitor matched processes on macOS.
 
 ## How it works
 

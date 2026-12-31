@@ -4,7 +4,7 @@
 
 **面向 AI Agent 的 OS 级安全内核。** 为 Agent 负载提供纵深防御：提示词注入检测、
 代码扫描、PII 检测、Skill 完整性追踪、沙箱隔离，以及本地安全事件
-存储。安全扫描本地运行，无 Token 消耗；可选的 Intent 提案使用云模型，可能产生费用。
+存储。安全扫描本地运行，无 Token 消耗；可选的 Intent 提案和 Skill Score 评测使用云模型，可能产生费用。
 适用于 [ANOLISA](../../README_zh.md) 等 AI Agent
 运行平台，以及下文列出的六个 Agent 宿主。
 
@@ -15,11 +15,18 @@
 AgentSecCore 的相关安全控制已纳入 [ANOLISA OWASP Agentic Top 10 控制映射](../../docs/user-guide/zh/agent-sec-core/owasp-agentic-top10.md)。
 
 Rust V2 支持 `agent-sec-cli sandbox run --permissions permissions.json -- command`，
-按明确的文件和网络权限在本地执行，无需 daemon。权限格式、运行要求与隔离边界见
+按明确的文件和网络权限在本地执行，无需 daemon。`--permissions` 接受原有 OS permission JSON
+或 Cedar 源码；Cedar 会转换为进程树共用的粗粒度权限。`PermissionInput` 和 Cosh sandbox Hook
+使用相同输入生成每次 PDP 权限申请。权限格式、运行要求与隔离边界见
 [Sandbox 指南](../../docs/user-guide/zh/agent-sec-core/sandbox.md)。应用可通过
-`asc-pep-runtime::PepRuntime` 接入策略授权，由 daemon `--authorization-config`
-选择 PAP 管理的 Cedar 策略。Policy 更新成功后，后续授权请求使用新版本。
-Cosh 可通过 `AGENT_SEC_COSH_SANDBOX_PERMISSIONS` 接入这条流程，并复用原生审批界面。
+`asc-pep-runtime::PepRuntime` 接入策略授权，daemon 默认启用授权并读取 PAP 管理的
+Cedar 策略；适用策略集为空时拒绝请求。Policy 更新成功后，后续授权请求使用新版本。
+Cosh 通过 `AGENT_SEC_COSH_SANDBOX_ALL_SHELL=1` 接入这条流程，使用原生审批界面和
+已安装的默认权限模板。所有已接入的 `shell` / `run_shell_command` 调用，包括普通
+Python 脚本和含 `sudo` 的原始命令，均经过授权。开关默认关闭；配置、权限边界和失败
+处理见 Sandbox 指南。
+设置 `AGENT_SEC_COSH_SANDBOX_PERMISSION_SOURCE=command`，可按每次原始命令和 cwd 生成权限
+申请。候选不更新 PAP；澄清、生成失败和转换失败均阻断执行。
 
 ## 背景
 
@@ -49,6 +56,16 @@ V2 源码构建会将 `agent-sec-daemon` 作为 host-level
 `agent-sec-core.service` systemd unit 安装。V2 迁移会通过 Rust 实现保留 hook 使用的
 CLI 命令与集成 capability surface。
 
+## 可选 Skill 安全评测
+
+`agent-sec-cli skillsec score plan/run` 提供 Rust 原生规划和评分。基础 `sec-core` 安装保持轻量，需要 Harbor 动态执行时显式安装匹配的 `sec-core-skill-score` 组件；小型可选构建包不含预构建镜像；显式安装时构建两个镜像、记录其身份，并获取锁定的第三方依赖。单机 Linux 与 SkillEval FC 复用同一 CLI、worker 和 ASC 网络侧车。共享模型服务通过密钥引用配置，已有本地扫描器默认行为保持不变。详见[安装、接口与验证指南](../../docs/user-guide/zh/agent-sec-core/skill-score.md)。
+
+共享模型配置也支持显式选择 `anthropic-compatible` 代理。ASC 在评分和 Agent 执行时使用代理地址及不透明凭据；身份归属和计量由调用平台与代理负责，已有百炼配置仍可使用。
+
+运行时安装器要求宿主机提供 Python 3.10 或更高版本。激活和评分需要访问本机系统 Docker 套接字。要将业务依赖装入工作镜像，可将 `ANOLISA_SKILL_SCORE_BASE_IMAGE` 设为固定的基础镜像引用，并按需通过 `ANOLISA_SKILL_SCORE_BASE_RECIPE` 指定其 JSON 配方路径。构建记录会保存所选基础镜像的身份。
+
+镜像构建器没有 Docker 时，可通过 `ANOLISA_SKILL_SCORE_STAGE_ONLY=1` 预置 worker 文件，并放入导出的、与版本绑定的镜像归档。Docker 启动后，仍由 `agent-sec-cli skillsec score install-runtime` 离线激活。raw/RPM 预置目录和构建命令见上述指南；默认安装继续保持轻量。
+
 ## V2 SkillSec 与 Policy CLI
 
 使用 `agent-sec-cli skillsec status` 查看状态，或运行 `agent-sec-cli skillsec --help`。
@@ -56,10 +73,11 @@ CLI 命令与集成 capability surface。
 
 Rust V2 核心通过 `agent-sec-cli skillsec` 命令提供 **SkillSec**：本地扫描、系统密钥签名、版本历史、
 人工决策、回滚及 SkillFS 激活由一个 root daemon 统一处理。所有本地用户均可管理已启用的默认目录、
-管理员配置范围或已认证 SkillFS 挂载内的 Skill。daemon 启动后自动授权并在后台扫描系统默认目录
-及所有本地账户 HOME 下的标准 Skill 目录，这些位置无需用户配置。`enableDefaultSkillDirs: false`
-可关闭默认范围；`managedSkillDirs` 继续支持额外绝对路径、直接子目录（`/*`）和递归子树（`/**`）。
-HOME 来自 `/etc/passwd`，不采信调用者环境变量。账户或配置修改后需重启 daemon；只读的已打包
+管理员配置范围或已认证 SkillFS 挂载内的 Skill。首次安装 V2 RPM 或通过源码安装核心组件时，
+默认关闭系统和用户 Skill 目录的自动发现。使用 Hook 前，请在
+[系统配置](../../docs/user-guide/zh/agent-sec-core/skillsec-v2.md#系统配置与信任) 中设置
+`managedSkillDirs` 或开启 `enableDefaultSkillDirs`。升级保留已有设置，未配置的 raw 部署
+仍开启默认发现。开启时从 `/etc/passwd` 读取 HOME。账户或配置修改后需重启 daemon。只读的已打包
 系统 Skill 保持明确跳过，不视为已经认证。
 扫描或认证成功后将 canonical Skill 路径记入同一配置，已被 `managedSkillDirs` 覆盖的普通目录
 不重复添加；SkillFS 路径添加精确项。移除挂载或关闭默认目录发现后，已保存项仍具有普通目录授权，
@@ -78,39 +96,21 @@ Cosh-NG 为同一次 SkillSec Hook 调用中的初始化和查询共预留 10 �
 
 Rust V2 客户端在发送请求前校验连接对端的内核 peer UID 为 0。
 
-源码构建的 Rust `agent-sec-cli` 经 `asc-daemon` 提供12 条 Policy、Scope、Binding 管理命令。参阅[命令参考](../../docs/user-guide/zh/agent-sec-core/policy-cli.md)
+源码构建的 Rust `agent-sec-cli` 经 `asc-daemon` 提供 9 条 Policy、Scope、Binding 管理命令。参阅[命令参考](../../docs/user-guide/zh/agent-sec-core/policy-cli.md)
 和 [V2 workspace](v2/README.md)。PAP 状态保存在 SQLite 中，Binding 受理不代表策略已生效。
-默认 Policy 数据目录 `/var/log/agent-sec` 的祖先不安全时，可回退到 `/var/lib/agent-sec/policy`；
-daemon 自己拥有的叶目录权限会先修复为 `0700`。
-两处都有数据库，或选址会绕过已有数据库时拒绝启动；显式 `AGENT_SEC_DATA_DIR` 仍为固定路径。
+新建 Policy 数据库默认使用 `/var/lib/agent-sec/policy`。daemon 继续使用
+`/var/log/agent-sec` 下安全的旧库。旧库路径不安全或两处都有库时，daemon 拒绝启动。
+显式设置的非空 `AGENT_SEC_DATA_DIR` 仍指定固定目录。
 详见 [Policy 存储](../../docs/user-guide/zh/agent-sec-core/policy-cli.md#policy-数据库位置)。
 PolicyTemplate 是包含通用规则的可复用策略；PEP Translator 对原生 JSON 支持文件删除 block 规则。
-现有 Policy create/update 命令也接受携带精确 schema 引用的 Cedar 源码封装，完成准入校验和源码保存；
-Cedar `forbid` 删除/普通写入限制已接入翻译与部署。原生 JSON 请求及保存快照保持原有格式。
+Policy create/update 命令缺省直接读取 Cedar 原文，并携带精确 schema 引用完成准入校验和源码保存；
+`--language json` 保留原生 JSON 模板和 Cedar 源码封装；
+Cedar `forbid` 删除/普通写入限制已接入翻译与部署。原生 JSON 文件策略请求及保存快照保持
+原有格式。
 Scope 保存不可变策略快照，拥有自动 Binding 创建、下发和清理生命周期。
 可通过 daemon 的 `--policy-admin-uid <UID>` 授权非 root Policy CLI 调用者；默认仍只授权 root。
 
-**兼容性变更（Breaking change）**：移除 `scope create --cgroup-id`，此前不支持 cgroup
-assignment。请更新脚本，使用 `--pid`、`--process-name` 或 `--executable` 选择目标进程。
-
-V2 **Secret Gateway 预览能力**让真实 GitHub 凭据不进入 Agent 进程。
-V2 `agent-sec-core` RPM 自动启动基础 daemon，但网关默认关闭；root 显式安装 mitmproxy。
-raw 包包含相同网关资产，但不启动两个服务；网关启停仅由 daemon 管理，卸载时撤流失败则拒绝删除。
-`gateway key add github --secret-file /root/github.token` 只导入，不授权；相同 secret 幂等成功，
-不同值报错且不覆盖。更换必须先 remove 再 add、创建新 Scope 并更新 Agent 配置，旧 fake
-永久退役，不自动轮换。既有原生 Policy JSON 通过 `network/use_credential` 授权 HTTPS 请求；Scope 固定 Policy revision
-快照，并指定非 root owner 和进程 selector。先准备 Scope、启用网关，再以 owner 查询
-`gateway credentials --scope <scopeId>`，将 fake 与 CA 配入 Agent 后启动。
-discovery 自动接管匹配实例，不保证 first packet 保护。实例重启保持 Scope fake；删除 Scope
-只撤销其 fake，`gateway key remove github` 则全局退役凭据。只读 status 与凭据查询按 UID
-隔离：status 返回 `{enabled, ready, scopes}`，Scope 项为 `{scopeId, bindings}`，credentials
-返回 `{scopeId, environment}`。`ready` 要求已启用、cgroup v2 只读检查通过、代理 unit active、
-已加载 generation 匹配且 CA 可用。enable 在改变 enabled 前检查 cgroup v2；发布（含已启用
-状态恢复）、已启用时的 status 查询与凭据查询重新检查。默认关闭恢复跳过此预检；不降级为
-cgroup v1、不改挂载。nftables `socket cgroupv2` 仅在实际规则应用时检验，不做独立预检；
-实例 Binding `READY` 仍需另行等待。key list 只列 active IDs（`{"credentials":["github"]}`），add/remove 返回
-`{"credential":"github"}`，enable/disable 成功返回 `{}`。
-参阅 [Secret Gateway 设计](docs/design/V2_SECRET_GATEWAY_DESIGN_zh.md)。
+发布含精确 Agent 类别的 Cedar Policy 后，daemon 自动下发进程保护。Scope 和 Binding 命令仅供查询。升级仍有手工分配的 V2 环境前，请先按[升级步骤](../../docs/user-guide/zh/agent-sec-core/policy-cli.md#管理-scope)退役旧记录。
 
 V2 原生 OTel 目前仅用于本地日志关联，不提供公开 OTLP exporter。
 现有 `--trace-context` JSON 传入 Agent 归属；`--otel-context`（version 1）传入上游
@@ -126,6 +126,27 @@ Rust 解析并校验，不改写其语义。纯禁止不补允许，无法表达
 CLI 与 daemon 须同步升级为 request v1/candidate v1，其它版本不兼容。
 候选不会批准、安装或执行策略。详见
 [Intent 命令参考](../../docs/user-guide/zh/agent-sec-core/policy-cli.md#intent从任务生成待审候选)。
+
+源码中的 V2 API `intent.propose_command` 面向 hook 集成，接收 `command` 和 `cwd`，
+返回 Cedar 候选或澄清原因；CLI 通过 `agent-sec-cli intent propose-command` 暴露该接口。
+两者都不更新 base policy、不映射 OS 权限，也不执行命令；
+可选的 Cosh 动态 Hook 合并候选、只读启动基线与可选运行预设，沿用已有 PDP/sandbox 生命周期。详见
+[单次命令 Cedar API](docs/design/DAEMON_PROTOCOL_V1_zh.md#191-target-v2已实现-单次命令-cedar-api)。
+
+`agent-sec-cli intent init` 从显式规则在本地生成经过校验的 Cedar，
+无需 daemon、模型或网络：
+
+```bash
+agent-sec-cli intent init --deny-network
+agent-sec-cli intent init --allow-read '/data/**' --allow-write '/data/out/**' --deny-network
+```
+
+输出是未批准的预览：forbid 优先于 permit，未被 permit 列出的一切默认拒绝。详见
+[Intent init 命令参考](../../docs/user-guide/zh/agent-sec-core/policy-cli.md#intent-init从显式规则本地生成-cedar)。
+
+未发布的 V2 支持 `intent init --interactive` 在本地问答生成策略，
+`intent propose --interactive` 可用一次模型调用预填需求。
+离线验证和叠加 PAP 快照检查见[交互式需求确认与策略验证](../../docs/user-guide/zh/agent-sec-core/policy-cli.md#交互式需求确认与策略验证未发布-v2)。
 
 ## 安全防护架构
 
@@ -407,14 +428,16 @@ CLI 不会自动启动 daemon。
 
 ```bash
 agent-sec-cli scan-pii --text "contact alice@example.com" --source manual
-echo "my key is AKID1234567890" | agent-sec-cli scan-pii --stdin --format json
+echo "ALIBABA_CLOUD_ACCESS_KEY_ID=LTAI4G4W1RA4JXz2QhogRtPs" | agent-sec-cli scan-pii --stdin --format json
 agent-sec-cli scan-pii --text "card 4111111111111111" --redact-output
 agent-sec-cli scan-pii --input ./sample.log --include-low-confidence
 ```
 
 V2 在 daemon 启动时加载 `/etc/agent-sec/pii-checker/rules.yaml`，也可通过
 `agent-sec-daemon --pii-rules /absolute/path/rules.yaml` 指定其他文件；重启后更新。
-V1 保留 `~/.config/agent-sec/pii-checker/rules.yaml`。V2 报告 coverage、规则标识及 `summary.scanner_version: "2.1.1"`；
+检测器 2.2.4 将独立出现的 `ASIA` 前缀 AWS 访问密钥 ID 归为 `api_key`。
+检测器 2.2.5 还将 Slack `xoxe-` 令牌分类为 `api_key` 发现。
+V1 保留 `~/.config/agent-sec/pii-checker/rules.yaml`。V2 报告 coverage、规则标识及 `summary.scanner_version: "2.2.5"`；
 覆盖不完整时的 `pass` 不代表检测完整。本阶段保持 Hook 契约，不切换真实宿主，也不新增 PDP 执行控制。
 公共 CLI `--trace-context` 适配通过顶层 OTel 信封传播关联信息，不支持 `params.traceContext`。
 
@@ -543,7 +566,7 @@ agent-sec-cli capabilities --agent hermes --capability pii-check --output json
 
 支持的 capability 名称固定为：`code-scan`、`prompt-scan`、`pii-check`、`skill-ledger` 和 `observability`。CLI 过滤参数不接受 `scan-code` 或 `pii-scan-user-input` 等插件内部 ID。
 
-对于 `observability`，该视图会对六种集成都应用 `OBSERVABILITY_TIMEOUT` 语义：默认值为 5 秒，非法值或非正数回退到 5，大于 5 的值封顶为 5。Hermes 插件配置仍可在未设置环境变量时指定更低的运行时 timeout；该配置不在此纯环境变量视图的解析范围内。
+对于 `observability`，该视图会对六种集成都应用 `OBSERVABILITY_TIMEOUT` 语义：默认值为 5 秒，非法值或非正数回退到 5，大于 5 的值封顶为 5。Hermes 插件配置仍可在未设置环境变量时指定更低的运行时 timeout；该配置不在此纯环境变量视图的解析范围内。对于 Codex，该视图还会应用 `PROMPT_SCANNER_TIMEOUT` 和 `SKILL_LEDGER_TIMEOUT` 的 hook 侧边界：非法值或非正数分别回退到 10 秒和 5 秒，大于 300 的值封顶为 300；其他集成保持原有超时语义。
 
 表格输出仅包含稳定的用户可见列：`CAPABILITY`、`ENABLED`、`MODE`、`SCAN_MODE`、`TIMEOUT(s)` 和 `DIAGNOSTICS`。JSON 输出保留同样的用户字段，并额外包含经过脱敏投影的 `env` 条目，其中只含 `effective` 和 `default`。两种格式都不会暴露 hook matcher 列表、source 标签、Agent config 内容、config 路径或原始环境变量值。诊断信息只说明哪个设置无效及 fallback 行为，不回显原始值。
 
@@ -569,7 +592,13 @@ agent-sec-cli observability schema
 
 ## Security Events
 
-安全事件会同时写入 JSONL 与 SQLite 存储。使用 `agent-sec-cli events` 查询该存储：
+安全事件会同时写入 JSONL 与 SQLite 存储。
+V2 daemon 的安全事件写连接沿用 SQLite 默认页缓存预算，管理员可通过
+[`AGENT_SEC_AUDIT_CACHE_KIB`](../../docs/user-guide/zh/agent-sec-core/index.md#security-events安全事件) 调整。
+
+如果追加中断后 JSONL 文件末尾缺少换行，写入器会保留原有字节，并用换行将下一条记录隔开。它不会修复损坏记录，也不会更改独立的 SQLite 存储。
+
+使用 `agent-sec-cli events` 查询该存储。
 
 V2 查询使用 UDS peer UID：普通用户读取自身事件，root 读取全部 UID。
 使用原始 session ID 筛选；root 返回所有 UID 下匹配该 ID 的事件。
@@ -590,6 +619,12 @@ agent-sec-cli events --summary
 [Agent Hook 环境变量](../../docs/user-guide/zh/agent-sec-core/index.md#agent-hook-环境变量)。
 
 ## 开发
+
+`make build-cli-v2` 使用 Cargo 的 `daemon-release` 配置构建 daemon 及其依赖，
+启用 `opt-level = "z"`、Fat LTO 和单代码生成单元，优先降低常驻内存，可能增加授权延迟。
+CLI 和辅助程序沿用标准 release 配置。安装时使用 `target/v2/bin` 下的产物。
+通用 raw 包保留 glibc 2.28 兼容性。ALinux 4 x86_64 原生 RPM 构建先探测链接器和
+加载器，兼容时启用 RELR。构建环境需要 `readelf` 来校验最终 ELF。
 
 ```bash
 # 构建全部组件（沙箱、V2 Rust CLI/daemon、所有 adapter、skills、组件清单）

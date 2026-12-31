@@ -80,6 +80,51 @@ fn empty_source() -> tempfile::TempDir {
 }
 
 #[test]
+fn positional_mount_rejects_a_source_hidden_by_the_mountpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let mount = dir.path().join("outer");
+    let source = mount.join("inner");
+    std::fs::create_dir_all(&source).unwrap();
+    std::os::unix::fs::symlink(&source, dir.path().join("alias")).unwrap();
+    let runtime = dir.path().join("runtime");
+    for (path, mode) in [("outer/inner", "--foreground"), ("alias", "--managed")] {
+        let out = Command::new(bin_path())
+            .current_dir(dir.path())
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .args(["mount", path, "outer", mode])
+            // Keep a regression from mounting over the fixture.
+            .args(["--audit-log", "outer/inner/audit.jsonl"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success());
+        assert!(stderr.contains("must not overlap"), "{stderr}");
+        assert!(!runtime.exists());
+        assert!(!is_mounted(&mount));
+    }
+}
+
+#[test]
+fn oversized_audit_queue_fails_before_startup() {
+    let source = empty_source();
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(bin_path())
+        .current_dir(dir.path())
+        .arg("mount")
+        .arg(source.path())
+        .args(["mnt", "--foreground", "--audit-log", "audit.jsonl"])
+        .args(["--log-file", "process.log", "--audit-queue-capacity"])
+        .arg(usize::MAX.to_string())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("--audit-queue-capacity"), "{stderr}");
+    assert!(stderr.contains("65536"), "{stderr}");
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
 fn relative_skill_discover_root_fails_before_mount() {
     let source = empty_source();
     let mount = tempfile::tempdir().expect("mount tempdir");
@@ -243,6 +288,32 @@ fn security_without_decision_command_fails_startup() {
 }
 
 #[test]
+fn decision_command_requires_security_after_config_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("security.toml");
+    std::fs::write(&config, "[decision]\ncommand = \"/bin/true\"\n").unwrap();
+    for args in [
+        ["--decision-command", "/bin/true"],
+        ["--config", config.to_str().unwrap()],
+    ] {
+        // A missing source bounds the test if option validation regresses.
+        let out = Command::new(bin_path())
+            .current_dir(dir.path())
+            .args(["mount", "missing", "mount"])
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success());
+        assert!(
+            stderr.contains("--decision-command requires --security"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("refresh controller enabled"), "{stderr}");
+    }
+}
+
+#[test]
 fn empty_decision_command_fails_startup() {
     let source = empty_source();
     let mount = tempfile::tempdir().expect("mount tempdir");
@@ -297,6 +368,128 @@ fn activation_mode_file_without_security_fails_startup() {
         combined.contains("--activation-mode file requires --security"),
         "expected activation-requires-security error, got: {combined}"
     );
+}
+
+fn write_decision_test_skill(skill_dir: &Path) {
+    std::fs::create_dir_all(skill_dir).expect("create skill directory");
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: demo\ndescription: fixture\n---\n\nDecision fixture.\n",
+    )
+    .expect("write manifest");
+}
+
+fn spawn_decision_mount(source: &Path, mountpoint: &Path, provider: &str) -> Child {
+    Command::new(bin_path())
+        .arg("mount")
+        .arg(source)
+        .arg(mountpoint)
+        .args(["--security", "--decision-command", provider])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn skillfs")
+}
+
+#[test]
+fn categorized_in_place_decision_command_is_rejected_before_mount() {
+    let source = empty_source();
+    write_decision_test_skill(&source.path().join("category/demo"));
+    let mut child = spawn_decision_mount(source.path(), source.path(), "false");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let rejected_before_mount = loop {
+        if is_mounted(source.path()) || std::time::Instant::now() >= deadline {
+            stop_mount_child(&mut child, source.path());
+            break false;
+        }
+        if child.try_wait().expect("check mount process").is_some() {
+            break true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let output = child.wait_with_output().expect("collect mount output");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        rejected_before_mount && !output.status.success(),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "--in-place with --decision-command is unsupported on categorized skill sources"
+        ),
+        "{stderr}"
+    );
+    assert!(!is_mounted(source.path()));
+}
+
+#[test]
+fn decision_command_mounts_separate_categorized_and_in_place_flat_sources() {
+    if !fuse_available() {
+        eprintln!("SKIP: FUSE unavailable; cannot mount decision-command fixtures");
+        return;
+    }
+    // DecisionCommand splits on whitespace. Keep the script path within
+    // a temporary directory whose name can be passed as a single token.
+    let provider_dir = tempfile::tempdir_in("/tmp").expect("provider directory");
+    let provider_script = provider_dir.path().join("provider.sh");
+    std::fs::write(
+        &provider_script,
+        r#"test -f "$2/SKILL.md" || exit 1
+case "$1" in
+    scan) exit 0 ;;
+    resolve) printf '%s\n' '{"schemaVersion":1,"skillName":"demo","status":"pass","decision":"current"}' ;;
+    *) exit 1 ;;
+esac
+"#,
+    )
+    .expect("write decision provider script");
+    let provider = format!("/bin/sh {}", provider_script.display());
+    for (relative_skill_dir, in_place) in [
+        (Some("category/demo"), false),
+        (Some("demo"), true),
+        (None, true),
+    ] {
+        let source = empty_source();
+        let separate_mount = tempfile::tempdir().expect("mount directory");
+        if let Some(relative) = relative_skill_dir {
+            write_decision_test_skill(&source.path().join(relative));
+        }
+        let mountpoint = if in_place {
+            source.path()
+        } else {
+            separate_mount.path()
+        };
+        let mut child = spawn_decision_mount(source.path(), mountpoint, &provider);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !is_mounted(mountpoint)
+            && child.try_wait().expect("check mount process").is_none()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mounted = is_mounted(mountpoint);
+        let manifest = match (relative_skill_dir, in_place) {
+            (None, _) => "skill-discover/SKILL.md",
+            (Some(_), true) => "demo/SKILL.md",
+            (Some(_), false) => "skills/demo/SKILL.md",
+        };
+        let content = mounted.then(|| std::fs::read_to_string(mountpoint.join(manifest)));
+        stop_mount_child(&mut child, mountpoint);
+        let output = child.wait_with_output().expect("collect mount output");
+        let logs = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(!is_mounted(mountpoint), "test mount leaked");
+        assert!(mounted, "mount {relative_skill_dir:?} failed: {logs}");
+        let content = content.expect("mount was ready").unwrap_or_else(|error| {
+            panic!("read mounted {relative_skill_dir:?} manifest: {error}\n{logs}")
+        });
+        if relative_skill_dir.is_some() {
+            assert!(content.contains("Decision fixture."), "{content}");
+        }
+    }
 }
 
 #[test]
@@ -1964,6 +2157,240 @@ fn control_socket_ancestor_symlink_missing_parent_to_tmp_fails() {
 }
 
 #[test]
+#[cfg(unix)]
+fn dangling_symlink_to_tmp_fails_privtmp_gate() {
+    let source = non_tmp_dir();
+    let mount = tempfile::tempdir().expect("mount tempdir");
+    let parent = non_tmp_dir();
+    let missing_tmp = format!("/tmp/skillfs-dangling-privtmp-{}", std::process::id());
+    assert!(!Path::new(&missing_tmp).exists());
+
+    // Dangling leaf symlink on --ledger-backing-root.
+    let backing_link = parent.path().join("backing-dangling");
+    std::os::unix::fs::symlink(&missing_tmp, &backing_link).expect("create dangling backing link");
+    let out = Command::new(bin_path())
+        .args([
+            "mount",
+            source.path().to_str().unwrap(),
+            mount.path().to_str().unwrap(),
+            "--security",
+            "--activation-mode",
+            "file",
+            "--notify-socket",
+            "/run/skillfs-privtmp-test.sock",
+            "--ledger-backing-root",
+            backing_link.to_str().unwrap(),
+            "--trusted-peer-exe",
+            &test_exe(),
+        ])
+        .output()
+        .expect("invoke skillfs");
+    assert!(!out.status.success(), "expected non-zero exit");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(
+        combined.contains("--ledger-backing-root")
+            && combined.contains("/tmp or /var/tmp")
+            && combined.contains("PrivateTmp=true"),
+        "expected PrivateTmp rejection for dangling backing root symlink, got: {combined}"
+    );
+
+    // Dangling ancestor symlink with missing trailing components on --control-socket.
+    let cp_link = parent.path().join("cp-dangling");
+    std::os::unix::fs::symlink(&missing_tmp, &cp_link).expect("create dangling control link");
+    let socket = cp_link.join("missing-parent").join("control.sock");
+    let out = Command::new(bin_path())
+        .args([
+            "mount",
+            source.path().to_str().unwrap(),
+            mount.path().to_str().unwrap(),
+            "--security",
+            "--activation-mode",
+            "file",
+            "--control-socket",
+            socket.to_str().unwrap(),
+            "--trusted-peer-exe",
+            &test_exe(),
+        ])
+        .output()
+        .expect("invoke skillfs");
+    assert!(!out.status.success(), "expected non-zero exit");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(
+        combined.contains("--control-socket")
+            && combined.contains("/tmp or /var/tmp")
+            && combined.contains("PrivateTmp=true"),
+        "expected PrivateTmp rejection for dangling control socket symlink, got: {combined}"
+    );
+
+    // Relative dangling symlink into /tmp on --activation-events-log.
+    let depth = parent.path().components().count().saturating_sub(1);
+    let mut rel_target = std::path::PathBuf::new();
+    for _ in 0..depth {
+        rel_target.push("..");
+    }
+    rel_target.push(missing_tmp.trim_start_matches('/'));
+    let events_link = parent.path().join("events-dangling");
+    std::os::unix::fs::symlink(&rel_target, &events_link).expect("create relative dangling link");
+    let out = Command::new(bin_path())
+        .args([
+            "mount",
+            source.path().to_str().unwrap(),
+            mount.path().to_str().unwrap(),
+            "--security",
+            "--activation-mode",
+            "file",
+            "--activation-events-log",
+            events_link.to_str().unwrap(),
+            "--trusted-peer-exe",
+            &test_exe(),
+        ])
+        .output()
+        .expect("invoke skillfs");
+    assert!(!out.status.success(), "expected non-zero exit");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(
+        combined.contains("--activation-events-log")
+            && combined.contains("/tmp or /var/tmp")
+            && combined.contains("PrivateTmp=true"),
+        "expected PrivateTmp rejection for relative dangling events log symlink, got: {combined}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn daemon_facing_symlink_loop_fails_privtmp_gate() {
+    let source = non_tmp_dir();
+    let mount = tempfile::tempdir().expect("mount tempdir");
+    let parent = non_tmp_dir();
+    let link_a = parent.path().join("loop-a");
+    let link_b = parent.path().join("loop-b");
+    std::os::unix::fs::symlink(&link_b, &link_a).expect("create loop-a");
+    std::os::unix::fs::symlink(&link_a, &link_b).expect("create loop-b");
+
+    let out = Command::new(bin_path())
+        .args([
+            "mount",
+            source.path().to_str().unwrap(),
+            mount.path().to_str().unwrap(),
+            "--security",
+            "--activation-mode",
+            "file",
+            "--control-socket",
+            link_a.join("control.sock").to_str().unwrap(),
+            "--trusted-peer-exe",
+            &test_exe(),
+        ])
+        .output()
+        .expect("invoke skillfs");
+    assert!(!out.status.success(), "expected non-zero exit");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(
+        combined.contains("--control-socket")
+            && combined.contains("cannot be reliably resolved")
+            && combined.contains("PrivateTmp")
+            && !combined.contains("/tmp or /var/tmp")
+            && !combined.contains("/run/user/$UID"),
+        "expected unresolvable PrivateTmp rejection without /tmp attribution for symlink loop, got: {combined}"
+    );
+
+    // A non-directory parent under a non-tmp root must also report an
+    // unresolvable path instead of claiming it resolves under /tmp.
+    let regular_file = parent.path().join("not-a-dir");
+    std::fs::write(&regular_file, "x").expect("create regular file");
+    let out = Command::new(bin_path())
+        .args([
+            "mount",
+            source.path().to_str().unwrap(),
+            mount.path().to_str().unwrap(),
+            "--security",
+            "--activation-mode",
+            "file",
+            "--notify-socket",
+            "/run/skillfs-privtmp-test.sock",
+            "--ledger-backing-root",
+            regular_file.join("child").to_str().unwrap(),
+            "--trusted-peer-exe",
+            &test_exe(),
+        ])
+        .output()
+        .expect("invoke skillfs");
+    assert!(!out.status.success(), "expected non-zero exit");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(
+        combined.contains("--ledger-backing-root")
+            && combined.contains("cannot be reliably resolved")
+            && combined.contains("PrivateTmp")
+            && !combined.contains("/tmp or /var/tmp")
+            && !combined.contains("/run/user/$UID"),
+        "expected unresolvable PrivateTmp rejection without /tmp attribution for non-directory parent, got: {combined}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn dangling_symlink_to_non_tmp_passes_privtmp_gate() {
+    let source = non_tmp_dir();
+    let mount = tempfile::tempdir().expect("mount tempdir");
+    let parent = non_tmp_dir();
+    let missing_non_tmp = parent.path().join("non-tmp-missing-target");
+    assert!(!missing_non_tmp.exists());
+    let link = parent.path().join("non-tmp-dangling");
+    std::os::unix::fs::symlink(&missing_non_tmp, &link).expect("create non-tmp dangling symlink");
+
+    // Supply --trusted-peer-exe so startup actually evaluates the PrivateTmp
+    // gate and proceeds past it to control-socket enablement.
+    let out = Command::new(bin_path())
+        .args([
+            "mount",
+            source.path().to_str().unwrap(),
+            mount.path().to_str().unwrap(),
+            "--security",
+            "--activation-mode",
+            "file",
+            "--control-socket",
+            link.join("control.sock").to_str().unwrap(),
+            "--trusted-peer-exe",
+            &test_exe(),
+        ])
+        .output()
+        .expect("invoke skillfs");
+    assert!(!out.status.success(), "expected non-zero exit");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(
+        !combined.contains("PrivateTmp=true") && !combined.contains("/tmp or /var/tmp"),
+        "non-tmp dangling symlink must pass PrivateTmp gate, got: {combined}"
+    );
+    assert!(
+        combined.contains("control socket enabled"),
+        "expected startup to pass PrivateTmp gate and enable control socket, got: {combined}"
+    );
+}
+
+#[test]
 fn control_plane_cli_socket_with_config_trusted_peer_passes_gate() {
     // Mixed configuration: --control-socket on the CLI, trusted peer from
     // the config file. Both are daemon-visible (non-tmp), so the control
@@ -2996,6 +3423,67 @@ fn stop_terminates_a_legacy_underscore_instance() {
 }
 
 #[test]
+fn managed_positional_mount_reuses_the_frozen_security_policy() {
+    if !fuse_available() {
+        return;
+    }
+    let source = empty_source();
+    let tmp = tempfile::tempdir().unwrap();
+    let mount = tmp.path().join("mount");
+    let policy = tmp.path().join("security.toml");
+    let runtime = tmp.path().join("runtime");
+    let request = |extra: &[&str]| {
+        Command::new(bin_path())
+            .arg("mount")
+            .arg(source.path())
+            .arg(&mount)
+            .args(["--managed", "--config"])
+            .arg(&policy)
+            .args(extra)
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .output()
+            .unwrap()
+    };
+    let settings = format!(
+        "[transforms.directive]\nenabled = false\n[audit]\nlog_path = {:?}\nqueue_capacity = 8\n",
+        tmp.path().join("audit.jsonl")
+    );
+    std::fs::write(&policy, &settings).unwrap();
+    let first = request(&[]);
+    std::fs::write(&policy, format!("# same policy\n{settings}")).unwrap();
+    let same = request(&[
+        "--skill-layout",
+        "auto",
+        "--activation-mode",
+        "off",
+        "--activation-reload-mode",
+        "off",
+        "--audit-queue-capacity",
+        "008",
+    ]);
+    let different_mode = request(&["--read-only"]);
+    std::fs::write(&policy, "[transforms.directive]\nenabled = true\n").unwrap();
+    let changed = request(&[]);
+    let snapshot = runtime
+        .join("skillfs")
+        .join(format!("{}.mount.toml", legacy_instance_id(&mount)));
+    let frozen = std::fs::read_to_string(&snapshot);
+    let stop = Command::new(bin_path())
+        .arg("stop")
+        .arg(&mount)
+        .env("XDG_RUNTIME_DIR", runtime)
+        .output()
+        .unwrap();
+    for o in [first, same, stop] {
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+    assert!(!different_mode.status.success());
+    assert!(!changed.status.success());
+    assert_eq!(frozen.unwrap(), settings);
+    assert!(!snapshot.exists());
+}
+
+#[test]
 fn managed_mount_reuses_a_legacy_underscore_instance() {
     if !fuse_available() {
         eprintln!("SKIP: FUSE unavailable; cannot bring up a managed mount");
@@ -3123,6 +3611,171 @@ fn managed_mount_reuses_a_legacy_underscore_instance() {
 }
 
 #[test]
+fn managed_stop_and_orphan_cleanup_spare_same_named_processes() {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    fn bounded(command: &mut Command) -> (std::process::ExitStatus, String) {
+        let log = tempfile::NamedTempFile::new().expect("command log");
+        let mut child = command
+            .stdout(log.reopen().expect("stdout log"))
+            .stderr(log.reopen().expect("stderr log"))
+            .spawn()
+            .expect("spawn lifecycle command");
+        let deadline = Instant::now() + Duration::from_secs(40);
+        loop {
+            if let Some(status) = child.try_wait().expect("command status") {
+                return (
+                    status,
+                    std::fs::read_to_string(log.path()).expect("read log"),
+                );
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("managed lifecycle command timed out");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    struct Cleanup {
+        mount: PathBuf,
+        runtime: PathBuf,
+        victim: Child,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = bounded(
+                Command::new(bin_path())
+                    .arg("stop")
+                    .arg(&self.mount)
+                    .env("XDG_RUNTIME_DIR", &self.runtime),
+            );
+            force_unmount(&self.mount);
+            let _ = self.victim.kill();
+            let _ = self.victim.wait();
+        }
+    }
+
+    for legacy in [false, true] {
+        for operation in ["stop-worker", "stop-supervisor", "orphan"] {
+            if operation == "orphan" && !fuse_available() {
+                eprintln!("SKIP: FUSE unavailable; cannot test orphan replacement");
+                continue;
+            }
+            let temp = tempfile::tempdir().expect("same-name process fixture");
+            let mount = temp.path().join("mount");
+            let source = temp.path().join("source");
+            let runtime = temp.path().join("runtime");
+            let state_dir = runtime.join("skillfs");
+            std::fs::create_dir(&mount).expect("mountpoint");
+            std::fs::create_dir(&source).expect("source");
+            std::fs::create_dir_all(&state_dir).expect("runtime");
+            let executable = temp.path().join("skillfs");
+            std::fs::copy("/usr/bin/sleep", &executable).expect("copy same-named executable");
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let victim = loop {
+                match Command::new(&executable).arg("300").spawn() {
+                    Ok(child) => break child,
+                    // Parallel forks can briefly inherit the copy's writable fd.
+                    Err(error)
+                        if error.raw_os_error() == Some(libc::ETXTBSY)
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("spawn victim: {error}"),
+                }
+            };
+            let mut cleanup = Cleanup {
+                mount,
+                runtime,
+                victim,
+            };
+            let pid = cleanup.victim.id();
+            let recorded = std::fs::metadata(bin_path()).expect("recorded executable metadata");
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let exe = std::fs::read_link(format!("/proc/{pid}/exe")).expect("victim exe");
+                if exe == executable {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "victim must finish exec before testing"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let actual = std::fs::metadata(format!("/proc/{pid}/exe")).expect("victim identity");
+            assert_ne!(
+                (recorded.dev(), recorded.ino()),
+                (actual.dev(), actual.ino())
+            );
+            let normalized = cleanup.mount.canonicalize().expect("normalized mount");
+            let id = legacy_instance_id(&normalized);
+            let mut state = serde_json::json!({
+                "schema_version": 1,
+                "instance_id": id,
+                "mountpoint": normalized,
+                "source": source,
+                "worker_program": bin_path(),
+                "worker_args": [],
+                "desired_state": "mounted"
+            });
+            if !legacy {
+                state["worker_identity"] = serde_json::json!({
+                    "device": recorded.dev(), "inode": recorded.ino()
+                });
+            }
+            let state_path = state_dir.join(format!("{id}.state.json"));
+            std::fs::write(&state_path, state.to_string()).expect("seed retained state");
+            let role = if operation == "stop-supervisor" {
+                "supervisor"
+            } else {
+                "worker"
+            };
+            std::fs::write(state_dir.join(format!("{id}.{role}.pid")), pid.to_string())
+                .expect("seed recycled pid");
+            assert!(
+                state_path.exists(),
+                "identity checking requires retained state"
+            );
+
+            let mut command = Command::new(bin_path());
+            command.env("XDG_RUNTIME_DIR", &cleanup.runtime);
+            if operation == "orphan" {
+                command
+                    .args(["mount", "--managed"])
+                    .arg(&source)
+                    .arg(&cleanup.mount);
+            } else {
+                command.arg("stop").arg(&cleanup.mount);
+            }
+            let (status, output) = bounded(&mut command);
+            assert!(status.success(), "legacy={legacy} {operation}: {output}");
+            assert!(
+                cleanup.victim.try_wait().expect("victim status").is_none(),
+                "legacy={legacy} {operation} must preserve a same-named unrelated process"
+            );
+            if operation == "orphan" {
+                assert!(output.contains("managed mount ready"), "{output}");
+                assert!(is_mounted(&cleanup.mount));
+                let replacement: serde_json::Value = serde_json::from_str(
+                    &std::fs::read_to_string(&state_path).expect("replacement state"),
+                )
+                .expect("parse replacement state");
+                assert_eq!(replacement["worker_identity"]["device"], recorded.dev());
+                assert_eq!(replacement["worker_identity"]["inode"], recorded.ino());
+            } else {
+                assert!(!state_path.exists(), "stop must clean stale state");
+            }
+        }
+    }
+}
+
+#[test]
 fn managed_mount_parses_and_rejects_missing_source() {
     // `--managed` must parse, and the managed client must fail fast with a
     // clear source error before detaching a supervisor — proving the flag is
@@ -3217,6 +3870,104 @@ fn supervise_missing_instance_fails() {
         combined.contains("failed to load managed state"),
         "expected managed-state load error, got: {combined}"
     );
+}
+
+// Intercept only teardown in the child. Delegate mount setup to the system
+// helper and simulate a host where only the final lazy detach is permitted.
+fn unmount_shims(command: &mut Command, dir: &Path, deny_all: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    for name in ["fusermount3", "umount"] {
+        let helper = dir.join(name);
+        std::fs::write(
+            &helper,
+            r#"#!/bin/sh
+export PATH="$REAL_PATH"
+case "$1" in
+    -u|-l) echo "${0##*/} $*" >> "$CALLS" ;;
+    *) exec fusermount3 "$@" ;;
+esac
+if [ "$1" = -l ] && [ "$DENY_ALL" = false ]; then
+    exec fusermount3 -u -z "$2"
+fi
+exit 1
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = std::env::var_os("PATH").unwrap();
+    let mut prefixed = dir.as_os_str().to_owned();
+    prefixed.push(":");
+    prefixed.push(&path);
+    command
+        .env("PATH", prefixed)
+        .env("REAL_PATH", path)
+        .env("CALLS", dir.join("calls"))
+        .env("DENY_ALL", deny_all.to_string());
+}
+
+#[test]
+fn foreground_unmount_failure_cleans_runtime_files_and_allows_remount() {
+    if !fuse_available() {
+        eprintln!("SKIP: FUSE unavailable");
+        return;
+    }
+    let source = non_tmp_dir();
+    let mount = tempfile::tempdir().unwrap();
+    let root = non_tmp_socket_dir();
+    let socket = root.path().join("control.sock");
+    let lock = root.path().join("control.sock.lock");
+    let pid = root.path().join("worker.pid");
+    let path = mount.path().to_str().unwrap();
+    let expected = format!("fusermount3 -u {path}\nfusermount3 -u -z {path}\numount -l {path}\n");
+    let mut cmd = Command::new(bin_path());
+    cmd.args(["mount", "--foreground"])
+        .arg(source.path())
+        .arg(mount.path())
+        .args([
+            "--security",
+            "--activation-mode",
+            "file",
+            "--control-socket",
+        ])
+        .arg(&socket)
+        .arg("--trusted-peer-exe")
+        .arg(test_exe())
+        .arg("--pid-file")
+        .arg(&pid)
+        .arg("--audit-log")
+        .arg(root.path().join("audit.jsonl"))
+        .stdout(std::process::Stdio::null());
+    let shims = tempfile::tempdir().unwrap();
+    unmount_shims(&mut cmd, shims.path(), true);
+    let mut first = RunningMount(cmd.spawn().unwrap(), mount.path().to_owned());
+    assert!(first.wait_until_mounted());
+    assert!(socket.exists() && lock.exists() && pid.exists());
+    assert_eq!(first.terminate().code(), Some(1));
+    assert_eq!(
+        std::fs::read_to_string(shims.path().join("calls")).unwrap(),
+        expected
+    );
+    assert!(!socket.exists() && !lock.exists() && !pid.exists());
+    assert!(is_mounted(mount.path()), "expected a disconnected mount");
+
+    // The old entry already appears in /proc/mounts. Wait for the new
+    // worker to serve the mount before checking its signal path.
+    let retry = tempfile::tempdir().unwrap();
+    unmount_shims(&mut cmd, retry.path(), false);
+    let mut second = RunningMount(cmd.spawn().unwrap(), mount.path().to_owned());
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !socket.exists() || std::fs::read_dir(mount.path().join("skills")).is_err() {
+        assert!(second.0.try_wait().unwrap().is_none(), "remount failed");
+        assert!(std::time::Instant::now() < deadline, "remount timed out");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let calls = retry.path().join("calls");
+    assert_eq!(std::fs::read_to_string(&calls).unwrap(), expected);
+    assert!(second.terminate().success());
+    assert_eq!(std::fs::read_to_string(calls).unwrap(), expected.repeat(2));
+    assert!(!is_mounted(mount.path()));
+    assert!(!socket.exists() && !lock.exists() && !pid.exists());
 }
 
 #[test]
@@ -4474,6 +5225,7 @@ fn managed_mount_file_recovers_from_frozen_config_and_stays_stopped() {
     fn content(mount: &Path, winner: &str, active: &str, hidden: &str) -> bool {
         let script = r#"
 set -eu
+test "$(cat "$1/plugins/custom/report.txt")" = "package"
 test "$(cat "$1/skills/demo/resource.txt")" = "$2"
 grep -Fx -- "$2" "$1/skills/demo/SKILL.md"
 test ! -e "$1/skills/demo/low-only.txt"
@@ -4535,11 +5287,16 @@ grep -F -- "$1/skills/$4" "$1/skills/skill-discover/SKILL.md"
         runtime: root.join("runtime"),
         processes: Vec::new(),
     };
+    let package = root.join("reports");
+    std::fs::create_dir(&package).unwrap();
+    std::fs::write(package.join("plugin.json"), PLUGIN).unwrap();
+    std::fs::write(package.join("report.txt"), "package").unwrap();
     let original = root.join("original.toml");
     std::fs::write(
         &original,
         format!(
-            "mountpoint = {:?}\nsources = [{:?}, {:?}]\n",
+            "mountpoint = {:?}\nsources = [{:?}, {:?}]\n\
+             [[packages]]\nroot = {package:?}\nid = 'custom'\n",
             instance.mount, high, low
         ),
     )
@@ -4557,6 +5314,31 @@ grep -F -- "$1/skills/$4" "$1/skills/skill-discover/SKILL.md"
     instance.remember_processes();
     assert!(is_mounted(&instance.mount));
     assert!(content(&instance.mount, "winner", "other", "reserve"));
+
+    // Both roots make the worker read-only. An explicit flag is equivalent,
+    // while a new log destination would require changing the running worker.
+    for (extra, should_match) in [
+        (vec!["--read-only".into()], true),
+        (
+            vec![
+                "--log-file".into(),
+                root.join("changed.log").into_os_string(),
+            ],
+            false,
+        ),
+    ] {
+        let (status, output) = bounded(
+            Command::new(bin_path())
+                .args(["mount", "--managed", "--config"])
+                .arg(&original)
+                .args(extra)
+                .current_dir(&root)
+                .env("XDG_RUNTIME_DIR", &instance.runtime),
+            Duration::from_secs(45),
+        )
+        .expect("bounded reapply");
+        assert_eq!(status.success(), should_match, "{output}");
+    }
 
     let runtime = instance.runtime.join("skillfs");
     let state_paths: Vec<_> = std::fs::read_dir(&runtime)
@@ -4578,7 +5360,10 @@ grep -F -- "$1/skills/$4" "$1/skills/skill-discover/SKILL.md"
     assert_eq!(state["desired_state"], "mounted");
     assert_eq!(
         state["mount_config"],
-        serde_json::json!({"sources": [high, low], "allow_other": false, "read_only": true})
+        serde_json::json!({
+            "sources": [high, low], "allow_other": false, "read_only": true,
+            "packages": [{"root": package, "id": "custom"}]
+        })
     );
     assert_eq!(
         state["worker_args"],
@@ -4636,6 +5421,22 @@ grep -F -- "$1/skills/$4" "$1/skills/skill-discover/SKILL.md"
             recorded_process(&supervisor_file).as_ref(),
             Some(&supervisor)
         );
+        let output = Command::new("timeout")
+            .args(["5s", bin_path(), "explain", "--mountpoint"])
+            .arg(&instance.mount)
+            .args(["--skill", hidden, "--format", "json"])
+            .env("XDG_RUNTIME_DIR", &instance.runtime)
+            .output()
+            .expect("bounded runtime query after automatic recovery");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let live: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(live["worker"]["pid"], worker.0);
+        assert_eq!(live["selected"]["source"], serde_json::json!(low));
+        assert_eq!(live["effective_default"], false);
         assert_eq!(std::fs::read(state_path).unwrap(), state_bytes);
         assert_eq!(std::fs::read(&frozen).unwrap(), frozen_bytes);
         assert!(!is_mounted(&instance.redirect));
@@ -4732,13 +5533,6 @@ fn mount_file_aggregates_whole_skills_read_only() {
         ),
     )
     .unwrap();
-    struct RunningMount(Child, std::path::PathBuf);
-    impl Drop for RunningMount {
-        fn drop(&mut self) {
-            stop_mount_child(&mut self.0, &self.1);
-            let _ = self.0.wait();
-        }
-    }
     let log = std::fs::File::create(temp.path().join("mount.log")).unwrap();
     let mut child = RunningMount(
         Command::new(bin_path())
@@ -4751,19 +5545,8 @@ fn mount_file_aggregates_whole_skills_read_only() {
             .unwrap(),
         mount.clone(),
     );
-    // 30 s readiness budget (50 ms x 600), the same cap the in-process
-    // polling fixtures use: the spawned CLI runs the environment-profile
-    // probe loop before its FUSE session comes up, which alone can take
-    // seconds on a loaded host - the previous 5 s budget raced it and the
-    // assertion reported the startup log instead of the aggregated view.
-    for _ in 0..600 {
-        if is_mounted(&mount) || child.0.try_wait().unwrap().is_some() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
     assert!(
-        is_mounted(&mount),
+        child.wait_until_mounted(),
         "{}",
         std::fs::read_to_string(temp.path().join("mount.log")).unwrap()
     );
@@ -4815,9 +5598,446 @@ fn mount_file_aggregates_whole_skills_read_only() {
 }
 
 #[test]
+fn package_mount_refuses_overlaps_and_hard_links() {
+    use std::fs;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let config = root.join("mount.toml");
+    let package = root.join("reports");
+    let mount = root.join("mount");
+    let legacy = root.join("legacy");
+    fs::create_dir_all(package.join("nested")).unwrap();
+    fs::create_dir(&legacy).unwrap();
+    fs::write(package.join("plugin.json"), PLUGIN).unwrap();
+    std::os::unix::fs::symlink(&package, root.join("alias")).unwrap();
+    let rejected = |text: String, expected: &str| {
+        fs::write(&config, text).unwrap();
+        let out = Command::new(bin_path())
+            .args(["explain", "--config"])
+            .arg(&config)
+            .output()
+            .unwrap();
+        let message = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !out.status.success() && message.contains(expected),
+            "{message}"
+        );
+    };
+    let spec = format!("mountpoint = {mount:?}\n[[packages]]\nroot = {package:?}\n");
+    for alias in [root.join("alias"), package.join("nested")] {
+        rejected(format!("{spec}[[packages]]\nroot = {alias:?}"), "overlap");
+        rejected(format!("sources = [{alias:?}]\n{spec}"), "overlap");
+    }
+    rejected(
+        format!(
+            "mountpoint = {:?}\n[[packages]]\nroot = {package:?}",
+            root.join("alias/view")
+        ),
+        "overlap",
+    );
+    fs::hard_link(package.join("plugin.json"), legacy.join("alias")).unwrap();
+    rejected(spec, "hard-linked");
+    assert!(!mount.exists());
+}
+
+const PLUGIN: &str =
+    r#"{"$schema":"https://agent-plugins.org/schemas/1.0.0/plugin.schema.json","name":"reports"}"#;
+
+#[test]
+fn packages_keep_fixed_documents_and_isolate_writable_sources() {
+    use std::fs;
+    use std::io::Read;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    if !fuse_available() {
+        eprintln!("SKIP: FUSE unavailable");
+        return;
+    }
+    for mixed in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let config = root.join("mount.toml");
+        let mount = root.join("mount");
+        let package = root.join("reports");
+        let legacy = root.join("legacy");
+        let payload = package.join(".payload");
+        let skill = payload.join("skills/demo");
+        fs::create_dir_all(skill.join(".skill-meta")).unwrap();
+        fs::write(skill.join(".skill-meta/state"), "private").unwrap();
+        fs::create_dir_all(package.join("skill-discover")).unwrap();
+        fs::write(package.join("skill-discover/extra.md"), "private").unwrap();
+        fs::create_dir_all(package.join("bin")).unwrap();
+        fs::create_dir_all(package.join("runtime.v1")).unwrap();
+        fs::create_dir_all(package.join(".payload/skills/invalid")).unwrap();
+        fs::write(package.join(".payload/skills/invalid/SKILL.md"), "invalid").unwrap();
+        fs::write(payload.join("manifest"), PLUGIN).unwrap();
+        symlink(".payload/manifest", package.join("plugin.json")).unwrap();
+        symlink(".payload/skills", package.join("skills")).unwrap();
+        let text = "---\nname: demo\ndescription: Package\n---\noriginal\n";
+        fs::write(payload.join("document"), text).unwrap();
+        symlink("../../document", skill.join("SKILL.md")).unwrap();
+        symlink("../../bin/server", skill.join("server")).unwrap();
+        symlink("../../.payload/document", skill.join("hidden")).unwrap();
+        fs::write(package.join("bin/server"), "#!/bin/sh\necho mounted\n").unwrap();
+        fs::set_permissions(
+            package.join("bin/server"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let private = package.join("bin/private");
+        fs::write(&private, "secret").unwrap();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o000)).unwrap();
+        let mcp = r#"{"$schema":"https://agent-plugins.org/schemas/1.0.0/mcp.schema.json","mcpServers":{"ok":{"type":"stdio","command":"./bin/server"},"bad":{"type":"stdio","command":"./runtime.v1/hidden"}}}"#;
+        fs::write(package.join("mcp.json"), mcp).unwrap();
+        let mut spec = format!("mountpoint = {mount:?}\n");
+        if mixed {
+            fs::create_dir_all(legacy.join("demo")).unwrap();
+            fs::write(
+                legacy.join("demo/SKILL.md"),
+                text.replace("original", "legacy"),
+            )
+            .unwrap();
+            spec.push_str(&format!("sources = [{legacy:?}]\n"));
+        }
+        spec.push_str(&format!(
+            "[[packages]]\nroot = {package:?}\nid = 'custom'\n"
+        ));
+        fs::write(&config, spec).unwrap();
+        let mut child = RunningMount(
+            Command::new(bin_path())
+                .args(["mount", "--foreground", "--config"])
+                .arg(&config)
+                .spawn()
+                .unwrap(),
+            mount.clone(),
+        );
+        assert!(child.wait_until_mounted());
+        let view = mount.join("plugins/custom");
+        let doc = view.join("skills/demo/SKILL.md");
+        assert!(!view.join(".payload").exists());
+        assert!(!view.join("runtime.v1").exists());
+        assert!(!view.join("skills/invalid").exists());
+        assert!(!view.join("skills/demo/hidden").exists());
+        let meta = view.join("skills/demo/.skill-meta");
+        assert!(!meta.join("state").exists());
+        assert!(
+            fs::read_dir(view.join("skills/demo"))
+                .unwrap()
+                .all(|entry| entry.unwrap().file_name() != ".skill-meta")
+        );
+        let errno = if mixed { libc::EACCES } else { libc::EROFS };
+        assert_eq!(
+            fs::create_dir(&meta).unwrap_err().raw_os_error(),
+            Some(errno)
+        );
+        if !mixed {
+            assert!(!mount.join("skills/skill-discover/extra.md").exists());
+        }
+        assert!(fs::read_dir(&view).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with('.')
+        }));
+        assert_eq!(
+            Command::new(view.join("skills/demo/server"))
+                .output()
+                .unwrap()
+                .stdout,
+            b"mounted\n"
+        );
+        let private = view.join("bin/private");
+        assert_eq!(fs::metadata(&private).unwrap().len(), 6);
+        assert!(
+            fs::read_dir(view.join("bin"))
+                .unwrap()
+                .any(|entry| entry.unwrap().file_name() == "private")
+        );
+        if fs::File::open(package.join("bin/private")).is_err() {
+            assert_eq!(
+                fs::read(&private).unwrap_err().raw_os_error(),
+                Some(libc::EACCES)
+            );
+        }
+        let mut open = fs::File::open(&doc).unwrap();
+        fs::write(payload.join("document"), "changed").unwrap();
+        assert_eq!(fs::read_to_string(&doc).unwrap(), "changed");
+        let mut pinned = String::new();
+        open.read_to_string(&mut pinned).unwrap();
+        assert_eq!(pinned, text);
+        drop(open);
+        fs::remove_file(package.join("plugin.json")).unwrap();
+        fs::write(package.join("mcp.json"), "{}").unwrap();
+        assert_eq!(
+            fs::read_to_string(view.join("plugin.json")).unwrap(),
+            PLUGIN
+        );
+        assert_eq!(fs::read_to_string(view.join("mcp.json")).unwrap(), mcp);
+        assert_eq!(
+            fs::metadata(view.join("mcp.json")).unwrap().len(),
+            mcp.len() as u64
+        );
+        for result in [
+            fs::write(&doc, "denied"),
+            fs::create_dir(view.join("new")),
+            fs::remove_file(view.join("bin/server")),
+        ] {
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EROFS));
+        }
+        assert_eq!(mount.join(".skillfs-inbox").exists(), mixed);
+        if mixed {
+            assert!(
+                fs::read_to_string(mount.join("skills/demo/SKILL.md"))
+                    .unwrap()
+                    .contains("legacy")
+            );
+            fs::write(mount.join("skills/demo/new"), "legacy").unwrap();
+            assert_eq!(
+                fs::read_to_string(legacy.join("demo/new")).unwrap(),
+                "legacy"
+            );
+            assert!(!skill.join("new").exists());
+        }
+        fs::hard_link(package.join("bin/server"), root.join("extra")).unwrap();
+        assert_eq!(
+            fs::read(view.join("bin/server"))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EPERM)
+        );
+        fs::write(payload.join("document"), [0xff]).unwrap();
+        assert_eq!(
+            fs::read(&doc).unwrap_err().raw_os_error(),
+            Some(libc::EILSEQ)
+        );
+        assert!(
+            fs::read_dir(view.join("skills/demo"))
+                .unwrap()
+                .any(|entry| entry.unwrap().file_name() == "SKILL.md")
+        );
+        fs::write(
+            payload.join("document"),
+            vec![b'x'; skillfs_core::DEFAULT_MAX_SKILL_SIZE + 1],
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(&doc).unwrap_err().raw_os_error(),
+            Some(libc::EFBIG)
+        );
+        fs::remove_file(skill.join("SKILL.md")).unwrap();
+        symlink(root.join("mount.toml"), skill.join("SKILL.md")).unwrap();
+        assert!(fs::read(&doc).is_err());
+        drop(child);
+        assert!(!is_mounted(&mount));
+    }
+}
+
+struct RunningMount(Child, std::path::PathBuf);
+impl RunningMount {
+    fn terminate(&mut self) -> std::process::ExitStatus {
+        assert!(
+            Command::new("kill")
+                .args(["-TERM", &self.0.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                return status;
+            }
+            assert!(std::time::Instant::now() < deadline, "SIGTERM did not exit");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn wait_until_mounted(&mut self) -> bool {
+        // Allow 30 seconds for the CLI's environment probe on loaded hosts.
+        for _ in 0..600 {
+            if is_mounted(&self.1) || self.0.try_wait().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        is_mounted(&self.1)
+    }
+}
+
+impl Drop for RunningMount {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(Some(_))) {
+            force_unmount(&self.1);
+        } else {
+            stop_mount_child(&mut self.0, &self.1);
+            let _ = self.0.wait();
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires CAP_SYS_ADMIN and FUSE; run in a disposable Linux container"]
+fn ledger_backed_file_activation_serves_snapshots() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    for (layout, id) in [("flat", "notes"), ("hermes", "apple/notes")] {
+        let root = non_tmp_socket_dir();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let source = root.path().join("source");
+        let backing = root.path().join("backing");
+        let skill = source.join(id);
+        let target = ".skill-meta/versions/v000001.snapshot";
+        let snapshot = "---\nname: notes\ndescription: frozen\n---\nsnapshot body\n";
+        fs::create_dir_all(skill.join(target)).unwrap();
+        fs::write(skill.join(target).join("SKILL.md"), snapshot).unwrap();
+        fs::write(skill.join("SKILL.md"), "---\nname: notes\n---\nlive\n").unwrap();
+        fs::write(
+            skill.join(".skill-meta/activation.json"),
+            format!(r#"{{"schemaVersion":1,"target":"{target}"}}"#),
+        )
+        .unwrap();
+
+        let mut child = RunningMount(
+            Command::new(bin_path())
+                .arg("mount")
+                .arg(&source)
+                .arg(&source)
+                .args([
+                    "--foreground",
+                    "--security",
+                    "--activation-mode",
+                    "file",
+                    "--skill-layout",
+                    layout,
+                    "--ledger-backing-root",
+                ])
+                .arg(&backing)
+                .arg("--activation-events-log")
+                .arg(root.path().join("events.jsonl"))
+                .spawn()
+                .unwrap(),
+            source.clone(),
+        );
+        assert!(child.wait_until_mounted());
+        assert!(
+            fs::read_dir(skill.parent().unwrap())
+                .unwrap()
+                .any(|entry| entry.unwrap().file_name() == "notes")
+        );
+        assert!(fs::metadata(&skill).unwrap().is_dir());
+        assert!(
+            fs::read_to_string(skill.join("SKILL.md"))
+                .unwrap()
+                .contains("snapshot body")
+        );
+        let updated = "---\nname: notes\ndescription: updated\n---\nnew body\n";
+        fs::write(skill.join("SKILL.md"), updated).unwrap();
+        let live = backing.join(id);
+        assert_eq!(fs::read_to_string(live.join("SKILL.md")).unwrap(), updated);
+        assert_eq!(
+            fs::read_to_string(live.join(target).join("SKILL.md")).unwrap(),
+            snapshot
+        );
+        drop(child);
+        assert!(!is_mounted(&source) && !is_mounted(&backing));
+    }
+}
+
+#[test]
+#[ignore = "requires CAP_SYS_ADMIN and FUSE; run in a disposable Linux container"]
+fn rejected_worker_releases_backing_under_foreign_fuse() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = non_tmp_socket_dir();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let source = root.path().join("source");
+    let mount = root.path().join("mount");
+    let backing = root.path().join("backing");
+    std::fs::create_dir(&source).unwrap();
+    let runtime = root.path().join("worker");
+    std::fs::create_dir_all(runtime.join("skillfs")).unwrap();
+    let owner = |command: &str| {
+        let mut cmd = Command::new(bin_path());
+        cmd.arg(command).env("XDG_RUNTIME_DIR", root.path());
+        if command == "mount" {
+            cmd.arg("--managed").arg(&source);
+        }
+        cmd.arg(&mount).output().unwrap()
+    };
+    let started = owner("mount");
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+
+    // Invoke the foreground worker directly to exercise occupancy after the
+    // supervisor's preflight and before this worker publishes its FUSE mount.
+    let rejected = Command::new("timeout")
+        .args(["-k", "1", "15", bin_path(), "mount", "--foreground"])
+        .arg(&source)
+        .arg(&mount)
+        .args([
+            "--security",
+            "--activation-mode",
+            "file",
+            "--ledger-backing-root",
+        ])
+        .arg(&backing)
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("SKILLFS_MANAGED_FSNAME", "skillfs-rejected")
+        .output()
+        .unwrap();
+    let still_serving = mount.join("skills").is_dir();
+    let released = !is_mounted(&backing) && !backing.exists();
+    if !released {
+        force_unmount(&backing);
+    }
+    let stopped = owner("stop");
+    assert!(
+        stopped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stopped.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&rejected.stderr);
+    assert_eq!(rejected.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("is occupied"), "{stderr}");
+    assert!(still_serving, "the original FUSE mount must keep serving");
+    assert!(
+        released,
+        "worker must release its bind and directory before exit"
+    );
+}
+
+#[test]
 #[ignore = "requires CAP_SYS_ADMIN and FUSE; run in a disposable Linux container"]
 fn managed_stop_preserves_backing_root_when_fuse_is_busy() {
     assert!(fuse_available(), "this regression requires FUSE");
+
+    fn kill_fixture_process(pid: &str) {
+        let pid = pid.trim();
+        assert!(
+            Command::new("kill")
+                .args(["-KILL", pid])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let proc_dir = std::path::PathBuf::from(format!("/proc/{pid}"));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while proc_dir.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "PID {pid} was not reaped"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 
     struct ManagedMount {
         root: tempfile::TempDir,
@@ -4860,13 +6080,19 @@ fn managed_stop_preserves_backing_root_when_fuse_is_busy() {
         (true, Some(Duration::from_secs(4))),
         (true, None),
     ] {
-        for operation in ["stop", "orphan", "supervisor"] {
-            let root = non_tmp_dir();
+        for operation in ["stop", "orphan", "supervisor", "backing", "lost-worker"] {
+            let hold_backing = matches!(operation, "backing" | "lost-worker");
+            if hold_backing && !(busy && release_after_failure.is_none()) {
+                continue;
+            }
+            let root = non_tmp_socket_dir();
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
             let source = root.path().join("source");
             let mount = root.path().join("mount");
             let backing = root.path().join("backing");
+            let socket = root.path().join("control.sock");
+            let worker_file = root.path().join("worker.pid");
             std::fs::create_dir_all(source.join("demo")).unwrap();
             std::fs::create_dir(root.path().join("runtime")).unwrap();
             let skill = "---\nname: demo\ndescription: stop probe\n---\nbody\n";
@@ -4893,6 +6119,11 @@ fn managed_stop_preserves_backing_root_when_fuse_is_busy() {
                 ])
                 .arg("--ledger-backing-root")
                 .arg(&instance.backing)
+                .arg("--control-socket")
+                .arg(&socket)
+                .args(["--trusted-peer-exe", &test_exe()])
+                .arg("--pid-file")
+                .arg(&worker_file)
                 .arg("--managed")
                 .env("XDG_RUNTIME_DIR", instance.root.path().join("runtime"))
                 .output()
@@ -4904,6 +6135,7 @@ fn managed_stop_preserves_backing_root_when_fuse_is_busy() {
             );
             assert!(is_mounted(&instance.mount));
             assert!(is_mounted(&instance.backing));
+            let worker = std::fs::read_to_string(worker_file).unwrap();
 
             if busy {
                 // Command::spawn returns only after the child's chdir succeeds,
@@ -4911,7 +6143,11 @@ fn managed_stop_preserves_backing_root_when_fuse_is_busy() {
                 instance.holder = Some(
                     Command::new("sleep")
                         .arg("60")
-                        .current_dir(instance.mount.join("skills"))
+                        .current_dir(if hold_backing {
+                            instance.backing.clone()
+                        } else {
+                            instance.mount.join("skills")
+                        })
                         .spawn()
                         .unwrap(),
                 );
@@ -4925,23 +6161,7 @@ fn managed_stop_preserves_backing_root_when_fuse_is_busy() {
                 .path();
             let supervisor = std::fs::read_to_string(&supervisor_file).unwrap();
             if operation == "orphan" {
-                assert!(
-                    Command::new("kill")
-                        .args(["-KILL", supervisor.trim()])
-                        .status()
-                        .unwrap()
-                        .success()
-                );
-                // pid_alive also sees zombies; wait for the container init to
-                // reap this supervisor before requesting orphan replacement.
-                let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                while std::path::Path::new(&format!("/proc/{}", supervisor.trim())).exists() {
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "supervisor did not die"
-                    );
-                    std::thread::sleep(Duration::from_millis(20));
-                }
+                kill_fixture_process(&supervisor);
             }
             let mut command = Command::new(bin_path());
             if operation == "orphan" {
@@ -5009,7 +6229,7 @@ fn managed_stop_preserves_backing_root_when_fuse_is_busy() {
                 holder.wait().unwrap();
             }
             let output = instance.stopper.take().unwrap().wait_with_output().unwrap();
-            if operation == "supervisor" {
+            if operation == "supervisor" && !(busy && release_after_failure.is_none()) {
                 let deadline = std::time::Instant::now() + Duration::from_secs(15);
                 while supervisor_file.exists() {
                     assert!(
@@ -5022,9 +6242,26 @@ fn managed_stop_preserves_backing_root_when_fuse_is_busy() {
             if busy && release_after_failure.is_none() {
                 if operation != "supervisor" {
                     assert_eq!(output.status.code(), Some(1));
-                    assert!(String::from_utf8_lossy(&output.stderr).contains("failed to unmount"));
+                    let expected = if hold_backing {
+                        "shutdown"
+                    } else {
+                        "failed to unmount"
+                    };
+                    assert!(
+                        String::from_utf8_lossy(&output.stderr).contains(expected),
+                        "{}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
                 }
-                assert!(is_mounted(&instance.mount), "busy FUSE mount must remain");
+                assert_eq!(is_mounted(&instance.mount), !hold_backing);
+                if operation == "stop" {
+                    assert!(
+                        probe_control_socket(&socket)
+                            .as_deref()
+                            .is_some_and(response_is_authenticated_pong),
+                        "the live FUSE session must still serve control requests"
+                    );
+                }
                 assert!(
                     is_mounted(&instance.backing),
                     "live backing alias must remain"
@@ -5032,6 +6269,37 @@ fn managed_stop_preserves_backing_root_when_fuse_is_busy() {
                 assert_eq!(
                     std::fs::read_to_string(instance.backing.join("demo/SKILL.md")).unwrap(),
                     skill
+                );
+                let retry_stop = || {
+                    Command::new(bin_path())
+                        .arg("stop")
+                        .arg(&instance.mount)
+                        .env("XDG_RUNTIME_DIR", instance.root.path().join("runtime"))
+                        .output()
+                        .unwrap()
+                };
+                if operation == "lost-worker" {
+                    kill_fixture_process(&worker);
+                    assert!(
+                        !retry_stop().status.success(),
+                        "a held backing mount is pending cleanup"
+                    );
+                    assert!(is_mounted(&instance.backing));
+                }
+                let mut holder = instance.holder.take().unwrap();
+                holder.kill().unwrap();
+                holder.wait().unwrap();
+                let retry = retry_stop();
+                assert!(
+                    retry.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&retry.stderr)
+                );
+                assert!(!is_mounted(&instance.mount));
+                assert!(!is_mounted(&instance.backing));
+                assert!(
+                    !instance.backing.exists(),
+                    "stop retry must release the created backing"
                 );
             } else {
                 assert!(

@@ -177,6 +177,65 @@ fn unsafe_managed_entry_is_not_ignored_or_modified() {
 }
 
 #[test]
+fn interrupted_close_alias_preserves_history_and_allows_new_records() {
+    use std::os::unix::fs::MetadataExt;
+    let root = private_root();
+    let path = root.path().canonicalize().unwrap();
+    let mut previous = writer(&path, 4096, AuditComponentName::CoshCli);
+    previous
+        .append(&mut event(), AuditDurability::SecurityBoundary)
+        .unwrap();
+    let active = path
+        .join("v1/segments")
+        .join(Utc::now().format("%Y-%m-%d").to_string())
+        .join(previous.active_basename().unwrap());
+    previous.close().unwrap();
+    let closed = active.with_extension("");
+    let bytes = fs::read(&closed).unwrap();
+    fs::hard_link(&closed, &active).unwrap();
+    let mut current = writer(&path, 4096, AuditComponentName::CoshCli);
+    current
+        .append(&mut event(), AuditDurability::SecurityBoundary)
+        .unwrap();
+    assert!(!active.exists());
+    assert_eq!(fs::read(&closed).unwrap(), bytes);
+    assert_eq!(fs::metadata(&closed).unwrap().nlink(), 1);
+}
+
+#[test]
+fn live_or_unpaired_hardlinks_are_not_recovered() {
+    use std::os::unix::fs::MetadataExt;
+    for live in [true, false] {
+        let root = private_root();
+        let path = root.path().canonicalize().unwrap();
+        let mut previous = writer(&path, 4096, AuditComponentName::CoshCli);
+        previous
+            .append(&mut event(), AuditDurability::SecurityBoundary)
+            .unwrap();
+        let active = path
+            .join("v1/segments")
+            .join(Utc::now().format("%Y-%m-%d").to_string())
+            .join(previous.active_basename().unwrap());
+        let closed = active.with_extension("");
+        let alias = if live {
+            closed.clone()
+        } else {
+            previous.close().unwrap();
+            path.join("unrelated-link")
+        };
+        fs::hard_link(if live { &active } else { &closed }, &alias).unwrap();
+        let before = fs::read(&alias).unwrap();
+        let mut current = writer(&path, 4096, AuditComponentName::CoshCli);
+        assert!(current
+            .append(&mut event(), AuditDurability::SecurityBoundary)
+            .is_err());
+        assert_eq!(fs::read(&alias).unwrap(), before);
+        assert_eq!(fs::metadata(&alias).unwrap().nlink(), 2);
+        fs::remove_file(alias).unwrap();
+    }
+}
+
+#[test]
 fn bounded_discovery_fails_closed() {
     let root = private_root();
     let path = root.path().canonicalize().unwrap();

@@ -4,271 +4,231 @@
 
 [Design index](../../../../../src/aw/docs/design/en/README.md) · [Architecture](../../../../../src/aw/docs/design/en/architecture.md)
 
-`aw-provider` defines the experimental `aw-provider/v1alpha1` interface for
-external policy programs and checks their messages and requested capabilities
-offline. It connects the unified configuration to a Provider contract without
-starting a process, installing an Agent Hook or establishing a runtime binding.
-Native integration belongs to `aw-adapter`, orchestrated by `aw-cli`; see the
-[capability matrix](../../../../user-guide/en/aw/capabilities.md#hook-support-matrix) for supported capabilities.
-
+`aw-provider` defines the `aw-provider/v1alpha2` stdio JSON protocol for external policy programs and validates requests, responses, and capabilities offline.
+The Host (`aw-host`) executes Providers via `aw-exec`, and `aw-adapter` adopts returned effects in native frameworks; see the [capability matrix](../../../../user-guide/en/aw/capabilities.md#hook-support-matrix).
 
 ## Transport contract
 
-The execution contract is one process per method: the caller launches the
-configured argv, writes one UTF-8 JSON object to stdin and closes stdin. The
-Provider returns exactly one JSON object on stdout; diagnostic text belongs on
-stderr. There is no implicit shell expansion. `aw-provider` specifies and validates
-the messages; the [local Provider Host](../../../../../src/aw/docs/design/en/runtime/provider-host.md) executes them through `aw-exec`.
+- **One process per method**: The Host launches `transport.argv` (no shell expansion), writes one UTF-8 JSON object to stdin, and closes stdin.
+- **Stdout vs. stderr**: Write one UTF-8 JSON object to stdout; write diagnostics to stderr.
+- **Exit status**: Exit `0` for both allow and policy `block`. Any nonzero exit, invalid JSON, oversized payload, identity mismatch, or invalid effect is an execution failure governed by `on_error` (never converted into a policy `block`).
+- **Limits & schemas**: Messages are capped at `1 MiB` and `32` nesting levels (a Host may set a lower limit), with no duplicate keys, trailing documents, or unknown envelope fields.
+  - [Request schema](../../../../../src/aw/crates/aw-provider/schemas/request-v1alpha2.schema.json)
+  - [Response schema](../../../../../src/aw/crates/aw-provider/schemas/response-v1alpha2.schema.json)
+- **Version matching**: Discovery rejects protocol version mismatches; upgrade Provider binaries and configuration together.
 
-A policy block is a successful result and requires exit status zero. A nonzero
-exit means execution failed, regardless of stdout. Invalid JSON, oversized
-messages, mismatched identities and invalid output effects are failures, not
-policy decisions. The Host must distinguish those failures when applying the
-configured failure policy; this offline library does not apply native effects.
+In Rust, `Protocol::new` compiles both schemas offline, `Protocol::parse_request` validates requests, and `Protocol::check_response` returns `Reply::Description`, `Reply::Configuration`, or `Reply::Invocation`.
 
-The request and response schemas are bundled with the crate:
+<a id="three-methods"></a>
 
-- [Request schema](../../../../../src/aw/crates/aw-provider/schemas/request-v1alpha1.schema.json)
-- [Response schema](../../../../../src/aw/crates/aw-provider/schemas/response-v1alpha1.schema.json)
+## Provider methods
 
-`Protocol::new` compiles those schemas without network access.
-`Protocol::parse_request` validates a request; `Request::as_value` exposes the
-checked value. `Protocol::check_response` checks a response against that request
-and returns `Reply::Description`, `Reply::Configuration` or `Reply::Invocation`.
-Messages are limited to 1 MiB and 32 nesting levels; a Host may impose a smaller
-output limit. Parsing rejects duplicate keys and additional JSON documents. Public envelopes
-reject unknown fields; Provider-owned configuration and native payloads remain
-JSON data rather than executable or interpreted settings.
+Every request includes `api_version`, `method`, and `request_id`; the Provider must echo `api_version` and `request_id`.
 
-## Three methods
-
-Every request carries `api_version`, `method` and a request ID. The Provider must
-return the same version and request ID. The caller supplies the ID and remains
-responsible for its lifecycle and correlation with the chosen Provider instance.
+| Method | Called when | Key request fields | Key success response fields |
+| --- | --- | --- | --- |
+| `describe` | Discovery / admission | `api_version`, `method`, `request_id` | `operations[]` (`name`, `events`, `effects`, optional `event_adapters`), optional `approval_release` |
+| `validate_config` | Config admission | `config` (private JSON object) | `status: "ok"` (or `status: "error"`, `error_code`) |
+| `invoke` | Runtime Hook evaluation | `operation`, `config`, `config_revision`, `budget_ms`, `allowed_effects`, `input_digest`, `identity`, `event` | `input_digest` (echoed), `effects[]` |
+| [`approval_release`](#optional-approval-release) | An opted-in Provider's `tool.before` approval ends without permission | `invoke_request_id`, `approval_id`, `event_id`, `step_id`, `outcome`, `config` | `status: "ok"` |
 
 ### `describe`
 
 ```json
-{"api_version":"aw-provider/v1alpha1","method":"describe","request_id":"describe-1"}
+{"api_version":"aw-provider/v1alpha2","method":"describe","request_id":"describe-1"}
 ```
 
 ```json
-{"api_version":"aw-provider/v1alpha1","request_id":"describe-1","status":"ok","operations":[{"name":"check","events":["tool.before"],"effects":["observe","block"]},{"name":"record","events":["tool.after"],"effects":["observe"]}]}
+{"api_version":"aw-provider/v1alpha2","request_id":"describe-1","status":"ok","operations":[{"name":"check","events":["tool.before"],"effects":["observe","block"]},{"name":"record","events":["tool.after"],"effects":["observe"]}]}
 ```
 
-The description declares up to 64 operations and their supported events and
-effects. Operation names must be nonempty and unique. A declaration is supplied by the Provider; it
-cannot expand the Adapter's trusted capabilities or establish runtime identity.
-The vocabulary recognizes all 16 configuration events, while this admission
-profile permits `input.submit`, `tool.before` and `tool.after`.
-Submission support requires a supported resident entrypoint such as Qoder SDK, QwenPaw or Pi.
-
-An operation may restrict an event to specific Adapter IDs with optional
-`event_adapters`, for example `"event_adapters":{"input.submit":["pi"]}`.
-Each key must occur in that operation's `events`; each list has 1–64 unique IDs
-of up to 128 lowercase ASCII letters, digits or hyphens, starting with a letter.
-An omitted event has no Provider-declared Adapter restriction. Admission compares
-the selected target's trusted Adapter ID with the list before native hooks become
-ready. A mismatch rejects preparation regardless of `on_error`; it never silently
-skips the step. This declaration constrains capability, not configuration selection.
-Deploy a Host that understands this field together with such a Provider; older
-Hosts reject the unknown field during discovery.
+- Declares up to `64` uniquely named operations across the 16 AW events, grouped into lifecycle events (`session.start`, `session.end`, `compact.after`), decision gates (`input.submit`, `permission.request`, `turn.stop`, `model.before_request`, `compact.before`, `security.violation`), and mutation gates (`tool.before`, `tool.after`).
+- Optional `event_adapters` (e.g. `{"input.submit":["pi"]}`) restricts an event to 1–64 Adapter IDs (`[a-z][a-z0-9-]{0,127}`). Admission rejects mismatched Adapters regardless of `on_error` (requires a Host supporting `event_adapters`).
 
 ### `validate_config`
 
 ```json
-{"api_version":"aw-provider/v1alpha1","method":"validate_config","request_id":"validate-1","config":{"rule_sets":["command-safety"]}}
+{"api_version":"aw-provider/v1alpha2","method":"validate_config","request_id":"validate-1","config":{"rule_sets":["command-safety"]}}
 ```
 
 ```json
-{"api_version":"aw-provider/v1alpha1","request_id":"validate-1","status":"ok"}
+{"api_version":"aw-provider/v1alpha2","request_id":"validate-1","status":"ok"}
 ```
 
-`config` is a required JSON object. The Provider owns its schema and must reject unsupported or invalid
-settings. AW checks the response and retains its association with the exact
-validated configuration. A successful response does not validate Agent settings,
-prove that rules were installed or authenticate the Provider executable.
+The Provider owns the `config` JSON schema and must reject invalid settings. AW binds the check result to that exact config object.
 
 ### `invoke`
 
-An invocation supplies the configured operation, private configuration,
-configuration revision, remaining budget, admitted effects, normalized event and
-an opaque input digest. A checked successful response returns that same digest
-and a list of candidate effects. An empty list imposes no additional restriction;
-`observe` requests observation and `block` requests prevention of the pending
-submission or tool call. Both are candidate effects; the library itself writes no audit record.
-None of these responses grants native permission.
-`Outcome::requests_block()` reports only whether that candidate effect is present.
+```json
+{"api_version":"aw-provider/v1alpha2","method":"invoke","request_id":"invoke-1","operation":"check","config":{"blocked_tools":["Bash"]},"config_revision":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","budget_ms":5000,"allowed_effects":["observe","block"],"event":{"name":"tool.before","agent":{"adapter":"qoder","binding_id":"qoder","instance_id":"inst-1"},"session_id":"sess-1","tool":{"name":"bash","native_name":"Bash","call_id":"call-1","input":{"command":"ls"},"result":null},"native":{}},"identity":{"configuration":{"config_revision":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","deployment_id":null,"provenance":"platform_confirmed"},"instance":{"target":"qoder","instance_id":"inst-1","startup_generation":"f046ddf1d886f3288ab54ede06cc962b9adc8486e37313b6e3a85fb62c6dbccb","managed_target":null,"provenance":"platform_confirmed"},"session":{"instance_id":"inst-1","native_session_id":"sess-1","binding_generation":"8c7285878b143f2ae6854f6fff028852bfb1279335f100b9447e34874c7b27f1","provenance":"application_reported"},"invocation":{"task_id":null,"call_id":"call-1","tool_name":"bash","input_sha256":"4cf29611a66934862f29acfcc817e30b905c1ab73d5e65831413eb6b454d49db","provenance":"application_reported"}},"input_digest":"sha256:8755b1d11db881b393b36d752d17c984dd238793b3686649ac98c5e78ccf6b3d"}
+```
 
-| Invocation field | Meaning |
+```json
+{"api_version":"aw-provider/v1alpha2","request_id":"invoke-1","status":"ok","input_digest":"sha256:8755b1d11db881b393b36d752d17c984dd238793b3686649ac98c5e78ccf6b3d","effects":[{"type":"block","reason_code":"tool_policy"}]}
+```
+
+| Field | Meaning |
 | --- | --- |
-| `operation`, `config` | Selected Provider operation and its validated private settings |
-| `config_revision` | SHA-256 of the caller's exact configuration document, encoded as 64 lowercase hex characters |
-| `budget_ms` | Positive remaining execution budget supplied and enforced by the Host |
+| `operation`, `config` | Selected operation and validated private settings |
+| `config_revision` | 64-char lowercase hex SHA-256 of the caller's exact configuration |
+| `budget_ms` | Positive remaining execution budget enforced by the Host |
 | `allowed_effects` | Effects admitted for this operation and event |
-| `event.agent` | Adapter, configured `binding_id` and nullable runtime `instance_id` |
-| `event.session_id`, `event.tool.call_id` | Native identifiers, or null when unavailable |
-| `event.tool` | `name`, `native_name`, `call_id`, `input` and `result`; before-tool `result` must be null |
-| `event.turn_id`, `event.input.text` | Submission-only turn identity and complete user text; `session_id` is nonempty and `tool` is absent |
-| `event.native` | Adapter callback snapshot; submission snapshots include an Adapter-issued `aw_turn_id` |
-| `input_digest` | Opaque binding generated for the complete invocation |
+| `event.cwd` | Optional absolute Host-bound working directory (`<= 4096` chars, no control chars) |
+| `event.agent` | Adapter ID, `binding_id`, and nullable `instance_id` |
+| `event.session_id`, `event.tool.call_id` | Nonempty string on session/turn/submit/model/compaction events; nullable on tool events |
+| `event.tool` | `name`, `native_name`, `call_id`, `input`, `result` (`result: null` on `tool.before` / `permission.request`) |
+| `event.turn_id` | Required on `input.submit` and `turn.stop`; optional on model/compaction; omitted on tool/session lifecycle |
+| `event.input.text` | Complete user submission text (`tool` absent) |
+| `event.native` | `{}` on model/compaction; native callback snapshot otherwise (`aw_turn_id` on submissions) |
+| `input_digest` | `sha256:<hex>` binding computed over compact JSON by `Protocol::bind_invocation`; echoed verbatim by Provider |
 
-The event preserves the configured Adapter and binding, native session and call
-identifiers when available, the arbitrary tool name, JSON arguments, tool result
-and original native payload. Missing identifiers remain null. JSON object keys
-may contain Unicode. Negative integer literals must fit `i64`, and nonnegative
-integer literals must fit `u64`; out-of-range integer literals are rejected.
-Decimal and exponent forms use finite IEEE-754 `f64` values. Arbitrary-precision
-numbers and lossless round trips of the original numeric spelling are not
-supported; large identifiers represented as strings remain strings.
+Response rules:
+- Return up to `64` candidate effects (`[]` imposes no restriction; lifecycle events accept `observe` only).
+- On error, return `status: "error"` and `error_code` without success fields (`reason_code` and `error_code`: 1–128 chars `[A-Za-z0-9._-]`).
+- Integer literals must fit `i64` (negative) or `u64` (nonnegative); decimals/exponents use finite IEEE-754 `f64`.
 
-Private values and tool results retain their JSON types and Unicode data within
-these numeric limits. A string result is not silently parsed as another object,
-and a null result does not certify success. This protocol does not infer that an
-unknown tool is a shell command or certify the provenance of its arguments.
+### Identity
 
-`Protocol::bind_invocation` accepts a local invocation without `input_digest`,
-hashes its compact JSON serialization and adds the `sha256:`-prefixed binding.
-`parse_request` verifies that binding; the Provider echoes it in its response.
-Providers need not reproduce the serialization. This digest domain is separate
-from the stricter canonical wire encoding in `aw-contracts`. Matching digests do
-not authenticate the sender or prove adoption. `config_revision` identifies the
-configuration supplied by the caller; the library checks its shape, not the
-existence or contents of a configuration file.
+Every `invoke` carries four `identity` layers, each with `provenance` (`platform_confirmed`, `peer_verified`, `application_reported`, or `unknown`):
 
-An error response uses `status: "error"` and `error_code`, without success fields.
-A malformed response or a Provider error produces a protocol error. It cannot be
-converted into a successful `block` result by the Provider protocol checker.
-At most 64 effects may be returned. `reason_code` and `error_code` contain 1–128
-ASCII letters, digits, underscores, hyphens or periods. The library's error
-display omits untrusted codes and payloads; callers control any diagnostic use.
+| Layer | Fields |
+| --- | --- |
+| `configuration` | `config_revision`, reserved `deployment_id` (`null` in local Service) |
+| `instance` | `target`, root `instance_id`, `startup_generation`, optional process reference in `managed_target` |
+| `session` | Root `instance_id`, `native_session_id`, `binding_generation` |
+| `invocation` | Scoped `task_id`, `call_id`, normalized `tool_name`, `input_sha256` |
+
+Use `identity.instance.instance_id` and `identity.session.binding_generation` to correlate across session start, tool callbacks, and session end (`event.agent.instance_id` identifies the active task scope; reserved task generation appears in `binding.task_version`). AW checks the grant separately for each `invoke` and `execute_obligation` recipient.
+
+#### Root process identity
+
+Set `include_process_identity: true` on the trusted `aw-provider/v1alpha2` definition, alongside `config`. Private configuration and Hook data cannot grant access. Enable this option only after the recipient supports the object form of `identity.instance.managed_target`.
+
+**Migration from string references.** Earlier `aw-provider/v1alpha2` schemas allowed a string `reference` for `kind: linux_process`. This kind now requires an object with `pid`, `start_ticks`, `pid_namespace` and `boot_id`. To keep an opaque string, configure the sender and receiver to use a different `kind` that both support. Integrations that use the default `managed_target: null` need no changes.
+
+The Service checks the root process before each authorized request. Child tasks use the same root. The reference identifies the managed Agent (`platform_confirmed`) or the verified owner of an application instance (`peer_verified`). A shared host can run several sessions. A tool worker can run in a separate process.
+
+```json
+{
+  "kind": "linux_process",
+  "provenance": "peer_verified",
+  "reference": {
+    "pid": 42,
+    "start_ticks": 456,
+    "pid_namespace": "pid:[123]",
+    "boot_id": "12345678-1234-1234-1234-123456789abc"
+  }
+}
+```
+
+Treat `null` as unavailable. This is the default and also applies if the Service cannot verify the reference. Before you apply a process policy, verify the sender's authority and use the same Linux procfs PID view as the Service. Match all four fields against the live target. Read `start_ticks` from field 22 of `/proc/<pid>/stat`, `pid_namespace` from the `/proc/<pid>/ns/pid` link and `boot_id` from `/proc/sys/kernel/random/boot_id`. If the view or identity differs, stop the binding. A PID can be reused. The request digest covers this reference but grants no authority.
+
+### Model sends and context compaction
+
+Each event below requires a concrete instance and session (see [Model send checks](../deployment/native-sdk.md#check-each-model-send), [Framework-free SDK](../deployment/native-sdk.md#framework-free-integration), and [Wire samples](../../../../../src/aw/crates/aw-provider/tests/fixtures/model-compaction.json)):
+
+| Event | Metadata | Effects and adoption boundary |
+| --- | --- | --- |
+| `model.before_request` | `model_request`: session-unique `request_id`, 1-based `attempt`, `model`, `api` (`responses` \| `chat-completions` \| `anthropic-messages`), `body_sha256` (pre-compression) | `observe`, `block` (stops exact send before transport; retries/fallbacks/body changes each require a fresh decision) |
+| `compact.before` | `compaction.id`, `trigger` (`manual` \| `automatic` \| `unknown`), optional `context_revision` | `observe`, optional `block` (when native denial preserves active history); fires once per logical attempt after content selection |
+| `compact.after` | Same `compaction.id` and `trigger`, plus committed `context_revision` | `observe` only after native commit (cancelled, failed, or no-op summaries emit no event) |
+
+- **Compaction context opt-in**: By default, `compact.before` sends metadata only (`event.native: {}`). To share `event.compaction_context` (`{"scope":"selected"|"history","messages":[...]}`, 1–4096 objects, `<= 256 KiB`) with one structured Provider, the deployer must set `include_compaction_context: true` on that Provider's top-level definition (not inside private `config`). See [compress2file](../../../../../providers/compress2file/README.md).
+- **API family mapping**: `responses` (OpenAI Responses, Codex `wire_api="responses"`, Pi `openai-responses`), `chat-completions` (Pi `openai-completions`), `anthropic-messages` (Pi `anthropic-messages`).
+
+## Optional approval release
+
+If your Provider reserves resources for a `tool.before` request, add `"approval_release": true` to the top level of its `describe` response.
+Upgrade the Host first. Older Hosts reject unknown fields. Omit the field or set it to `false` to disable notifications.
+
+After a pending `ask` ends without approval, AW sends at most one `approval_release` request to the originating Provider.
+The outcome is `denied` for rejection, `expired` for approval timeout, or `cancelled` for cancellation, disconnection, closure or a changed snapshot.
+Successful approvals and native `permission.request` prompts do not send this notification.
+
+```json
+{"api_version":"aw-provider/v1alpha2","method":"approval_release","request_id":"release-1","invoke_request_id":"invoke-1","approval_id":"approval-1","event_id":"event-1","step_id":"confirm","outcome":"denied","config":{}}
+```
+
+```json
+{"api_version":"aw-provider/v1alpha2","request_id":"release-1","status":"ok"}
+```
+
+Match the full `invoke_request_id` to the original `invoke` request ID. Release only that reservation.
+If the target requires an opted-in Provider for a mandatory step or route, AW generates a random prefix at discovery.
+This prefix keeps invocation IDs distinct across restarts and PID namespaces.
+Providers that only perform `best_effort` observations on this target cannot request approval. Their invocation IDs keep the standard format.
+The message also identifies the approval, Service event and step. It carries the original Provider configuration and omits tool and session data.
+Echo the notification's own `request_id` and return only the acknowledgement above, or a standard error.
+AW rejects effects and decisions on this channel.
+
+AW returns the denial before cleanup. When you release an instance, AW waits for its cleanup to finish before it confirms the release.
+If the wait times out, keep the instance files and retry the release. A notification timeout permits release once AW verifies process group cleanup.
+
+If AW cannot verify cleanup, the instance stops accepting work. Release of the instance or its parent returns `instance_cleanup_unconfirmed`.
+The affected bindings stay in `draining` for this Service generation. AW never resends the notification.
+Keep the files. Verify that the Provider and its descendants have stopped before you remove the files.
+Do not send a signal to a PID from the error. To reclaim the binding slots, drain other work, restart the Service and register again.
+
+The exchange has an independent deadline of at most 250 ms, capped by the Provider timeout and the cleanup caller's deadline.
+On timeout, AW sends SIGTERM to the process group. The wrapper has up to 250 ms to stop nested commands before forced cleanup. Group verification has a separate one-second limit.
+AW reserves separate cleanup slots, up to the smaller of 8 and `spec.daemon.limits.calls`. AW skips delivery and records `release_limit` when all cleanup slots are busy. Make release idempotent and retain an expiry fallback for lost notifications.
+
+If notification fails, AW keeps the tool blocked and records the failure in the private approval audit.
+If AW cannot create or append to that audit, it increments `result.approval_release_audit_gaps` in `aw service status`.
+The primary audit health stays unchanged.
 
 ## Offline admission
 
-`admission::preflight(config, target, capabilities)` checks enabled configuration
-requirements against the supported profile and trusted Adapter capabilities
-without discovery or process execution. The Host runs it before starting any
-Provider. Its returned steps remain candidates; preflight does not establish
-Provider support.
-
-`admission::admit` accepts a statically checked `aw_config::Configuration`, a
-target ID, caller-trusted `AdapterCapabilities` and Provider evidence keyed by
-the configured Provider IDs. Each Provider entry includes a checked description
-and checked private-configuration validation. Adapter evidence identifies the
-Adapter, version, entrypoint and supported event/effect pairs; the caller must
-obtain those facts from a trusted source appropriate to the actual runtime.
-
-Admission verifies that every enabled selected step has a supported operation,
-event and effect, and that its validation evidence matches the Provider's exact
-private configuration. Successful admission returns checked steps. It does not
-return a Core `PreparedPlan`, install a binding, start an Agent or report `Ready`.
-The current transport profile requires `stdio` at location `agent`. Disabled
-events and steps need no discovery evidence. Step order within an event is
-preserved; admission does not schedule distinct events or choose parallelism.
+`admission::preflight(config, target, capabilities)` checks static requirements without starting processes; `admission::admit` validates every enabled selected step against checked Provider `describe` / `validate_config` evidence and trusted `AdapterCapabilities`.
 
 | Request | Admission result |
 | --- | --- |
-| `input.submit`: `observe`, `block` | Accepted with Provider and Adapter support; tool selectors and raw native-hook steps are rejected |
-| `tool.before`: `observe`, `block` | Accepted when the selected operation and Adapter both support every requested effect |
-| `tool.after`: `observe` | Accepted when both sides support it |
-| `tool.after`: `replace_result` | One structured step with trusted text-replacement capability |
-| `ask`, input replacement or a block after execution | Rejected |
-| An enabled event outside submission and the two tool events | Rejected, including when `required: false` |
-| A guard such as `security.violation` | Rejected; final-check ordering is not implemented by this profile |
-| Event and step `match.tools` | Accepted; the Host invokes only tools matching both selectors |
-| A guarantee beyond `native_hook` | Rejected |
-| A missing Provider, operation, capability or matching configuration validation | Rejected with an explicit reason |
+| `session.start`, `session.end`: `observe` | Accepted with Provider + Adapter support (blocking, mutations, tool selectors, native steps rejected) |
+| `input.submit`, `turn.stop`: `observe`, `block` | Accepted with Provider + Adapter support (tool selectors and native steps rejected) |
+| `tool.before`: `observe`, `block`, `ask`, `replace_input` | Accepted when both Provider and Adapter support every requested effect |
+| `tool.after`: `observe` / `replace_result` | `observe` when supported; one or more trailing structured `replace_result` steps (no non-replacement step after them) |
+| `security.violation`: `observe`, `block` | Accepted on verified final-result boundaries (e.g. DeepSeek Harness) |
+| Unsupported enabled event (even with `required: false`) | Rejected |
+| `events.tool.before.guard` or guarantee beyond `native_hook` | Rejected |
 
-Submission and before-tool `on_error` may be `report`, or `block` when the Adapter supports
-blocking. After-tool failures support `report`, or `withhold_result` when the
-prepared Adapter explicitly declares that event-scoped failure action. Currently
-ordinary Qoder SDK and QwenPaw resident entrypoints declare it. Other actions are rejected.
-
-`required: false` does not authorize silently dropping an enabled unsupported
-step. Every enabled structured Provider still supplies discovery and exact
-configuration-validation evidence before runtime tool selection.
-
-Event and step selectors intersect; omission or `["*"]` covers all tools at
-that level. Standard selectors `bash`, `file_read` and `file_write` match
-normalized `event.tool.name`. Exact `native:<adapter>:<name>` selectors match
-`event.agent.adapter` and retained `event.tool.native_name`; names are
-case-sensitive and no glob or regex patterns apply. See the
-[configuration reference](../configuration.md#events-effects-and-tool-selection).
-After normalization, binding checks and the once-only claim, an unmatched step
-returns a Host-owned skipped result with no Provider invocation or effects.
-Event validation, shared deadlines, cancellation, ordering and completion audit
-still apply. The Provider receives only selected invocations and owns its
-private tool extraction and backend policy.
-
-Native denial and pending permission requests retain precedence over neutral
-or skipped steps. Unsupported argument rewrites remain rejected; a Provider
-result grants no native permission. `permission.request` remains vocabulary
-without an AW interactive approval implementation.
-
-`aw-host` enforces timeout, event budget and output-limit fields during local
-execution. Offline admission itself cannot enforce elapsed time, process cleanup,
-native scheduling or failure handling. Passing admission is therefore only one
-prerequisite for a runnable native binding.
-
+- **Error actions**: Lifecycle events (`session.start`, `session.end`, `compact.after`) allow `report` only; decision/pre-tool gates allow `report` or `block` (if Adapter supports blocking); `tool.after` allows `report` or `withhold_result` (where declared by Adapter).
+- **`permission.request`**: Carries logical tool with `result: null` and admits `observe`, `block`, `ask`. An `ask` effect may include `reason_code`, `text`, and `requested_permissions` (`<= 16` categories, `<= 32` strings of `<= 512` chars each). A decision operation returning `decision: "ask"` without admitted `ask` blocks with `provider_decision_approval_required`.
+- **Tool selectors**: Event and step `match.tools` intersect (`*`, `bash`, `file_read`, `file_write`, `native:<adapter>:<name>`); unmatched calls return Host `skipped` without launching the Provider. See [Events, effects, and tool selection](../configuration.md#events-effects-and-tool-selection).
 
 ## Standalone stdio example
 
-[policy.rs](../../../../../src/aw/crates/aw-provider/examples/policy.rs) implements all three
-methods as a standalone program. From the repository root, run:
+Run [policy.rs](../../../../../src/aw/crates/aw-provider/examples/policy.rs) from the repository root to test `describe` and `validate_config`:
 
 ```bash
 cd src/aw
-printf '%s\n' '{"api_version":"aw-provider/v1alpha1","method":"describe","request_id":"demo-describe"}' | \
+printf '%s\n' '{"api_version":"aw-provider/v1alpha2","method":"describe","request_id":"demo-describe"}' | \
   cargo run --locked -q -p aw-provider --example policy
-printf '%s\n' '{"api_version":"aw-provider/v1alpha1","method":"validate_config","request_id":"demo-config","config":{"blocked_tools":["example_tool"]}}' | \
+printf '%s\n' '{"api_version":"aw-provider/v1alpha2","method":"validate_config","request_id":"demo-config","config":{"blocked_tools":["example_tool"]}}' | \
   cargo run --locked -q -p aw-provider --example policy
 ```
 
-Each command starts a separate Provider process. `printf` adds a newline and
-closes the pipe; the example reads stdin through EOF before parsing its single
-JSON request. The newline is JSON whitespace, not a second message. The first
-command prints a JSON description of `check`; the second prints this JSON
-acknowledgement on stdout, with field order immaterial:
+Confirm that the second command prints:
 
 ```json
-{"api_version":"aw-provider/v1alpha1","request_id":"demo-config","status":"ok"}
+{"api_version":"aw-provider/v1alpha2","request_id":"demo-config","status":"ok"}
 ```
-
-The example accepts exactly one private setting, `blocked_tools`, an array of
-tool names. Its `invoke` method compares `event.tool.native_name` before execution
-and requests `block` for a matching name when that effect was admitted. Other
-calls, including after-tool events, return an empty effect list. This is a sample
-policy, not a sec-core implementation or a built-in security rule set. Running
-the example does not start an Agent or cause the AW library to execute commands.
-
 
 ## PostTool text replacement
 
-A structured `tool.after` operation may request `replace_result` when its trusted
-Adapter evidence supports it. It must be the event's last enabled step; earlier
-observers, boolean Hooks and native Hooks are retained. A second replacement or
-any enabled step after replacement is rejected. Boolean Hooks cannot request
-replacement. Provider and Adapter evidence remain separately checked.
-Tool selectors preserve this admission order. An unmatched replacement step
-returns skipped and leaves the original result intact.
-Only the admitted replacement step receives the optional projection; existing
-observers keep their original event shape. The Adapter supplies `event.tool.result_projection` containing `text`,
-`status`, `content_origin` and an optional shell `command`. The original `result`
-and native payload remain available and participate in the request binding.
-
-A `replace_result` effect requires a string `text`. A `block` effect may include
-a nonempty bounded `text` reason; all other effect types reject that field. Responses allow at most one replacement and require an input
-projection. A missing projection permits only a no-replacement result. The
-Adapter replaces its authorized text slot and preserves the native envelope and
-failure status. This is a
-candidate, not proof that a model consumed it; AW's journal excludes the text.
-The schema additions retain the experimental v1alpha1 protocol. Deploy matching
-CLI, service and Providers from the same validated build; older implementations
-reject unsupported projections/effects rather than ignoring them.
+- Put all structured `replace_result` steps together at the end of the enforcing `tool.after` steps. AW rejects a later enforcing step without `replace_result`. Earlier observers and native Hooks inspect the original result.
+- AW runs matching replacements in declaration order. After each replacement, AW updates `event.tool.result` and `event.tool.result_projection`. It sets `event.native` to `{}` so later Providers cannot read an original copy there.
+- AW updates only the text slot that the Adapter will replace. Independent fields keep their values even if they contain the same text. When the Adapter declares paired `text_paths`, AW updates both paths.
+- Only replacement steps receive the projection. It contains `text`, `status`, and `content_origin`. Optional fields are `command` and `text_paths` (two distinct JSON Pointers into `tool.result`).
+- Each `invoke` response can contain one `replace_result` effect at most. This effect requires an input projection and a string `text`. A `block` effect can include bounded `text`.
+- A skipped step, an empty effect list, or a recoverable `best_effort` Provider failure preserves the last checked replacement. This also applies to the final step. For the generic SDK, a recoverable `on_error: report` failure also preserves the replacement when you omit `assurance`.
+- A failure with `on_error: withhold_result` withholds the output and skips the remaining replacements. Some Adapters also withhold output for other failures. See the [Codex rules](../agents/codex.md).
+- Replacement preserves the native envelope and failure status. For foreground Bash failures in Qoder SDK, the Worker keeps the exit code in the message and removes the structured `exitCode`.
+- Deploy matching CLI, Service, and Providers together: Host includes `event.cwd` on every `invoke`, which older closed-schema Providers reject.
 
 ### Tokenless composition
 
-PreTool returns complete retry suggestions through `block`; each new call passes security and native permissions again. PostTool replaces only authorized text slots.
-See the [Tokenless reference](tokenless.md) for RTK ownership, result classification and telemetry.
-Current recovery capability is `none`; Schema/BeforeModel and Retrieve seams are not available.
-See [Core execution](../../../../../src/aw/docs/design/en/core-execution.md) for the separate plan API contract.
+- At most one enforcing `replace_input` step is allowed on `tool.before`, and every enforcing step on that event must use `on_error: block`.
+- **First-step logical rewrite** (`[replace_input]` + optional `observe`): Later checks see rewritten arguments (supported on Qoder, Claude SDK, QwenPaw, Hermes, Pi, AgentScope).
+- **Last-step execution handoff** (after preceding checks or with `block`): Supported on Pi managed/SDK workers for built-in executors only (rejected on Hermes at admission because terminal checks run inside the tool).
+- Read `event.cwd` for the bound workspace directory (`event.tool.input.cwd` / `workdir` may name a different directory).
+- Legacy `block` retry suggestions remain supported; SDK-managed MCP handlers reject input replacement; recovery capability is currently `none`. See [Tokenless reference](tokenless.md) and [Core execution](../../../../../src/aw/docs/design/en/core-execution.md).

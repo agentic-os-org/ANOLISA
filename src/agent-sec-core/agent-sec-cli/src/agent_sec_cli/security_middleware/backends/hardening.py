@@ -134,12 +134,18 @@ class HardeningBackend(BaseBackend):
             )
 
         try:
+            # loongshield echoes file paths and config values verbatim, and
+            # those are bytes, not necessarily UTF-8. Decode leniently so one
+            # undecodable byte cannot abort the run with a raw traceback and
+            # discard every parsed rule result.
             proc = subprocess.run(
                 cmd,
                 check=False,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
             )
         except OSError as exc:
             exit_code = getattr(exc, "errno", 1) or 1

@@ -466,6 +466,77 @@ def test_redaction_failure_drops_raw_value_and_reports_once(
     assert "alice@example.com" not in captured.err
 
 
+def test_redaction_skips_null_and_blank_sensitive_metrics_without_cli(
+    monkeypatch, capsys
+) -> None:
+    def fail_redact(_text, _context):
+        raise AssertionError(
+            "_redact_text should not be called for null or blank values"
+        )
+
+    monkeypatch.setattr(observability_hook, "_redact_text", fail_redact)
+
+    stop_record = _record(_base("Stop", last_assistant_message=""))
+    safe_stop = observability_hook._redact_observability_record(
+        stop_record, dict(_CONTEXT)
+    )
+    assert safe_stop["metrics"]["response"] == ""
+
+    blank_stop = _record(_base("Stop", last_assistant_message="   \n"))
+    safe_blank_stop = observability_hook._redact_observability_record(
+        blank_stop, dict(_CONTEXT)
+    )
+    assert safe_blank_stop["metrics"]["response"] == "   \n"
+
+    tool_context = {**_CONTEXT, "tool_call_id": "tool-123"}
+    null_pre = observability_hook._build_record(
+        _base("PreToolUse", tool_name="Bash", tool_input=None, tool_use_id="tool-123"),
+        tool_context,
+    )
+    assert null_pre is not None
+    safe_null_pre = observability_hook._redact_observability_record(
+        null_pre, tool_context
+    )
+    assert "parameters" in safe_null_pre["metrics"]
+    assert safe_null_pre["metrics"]["parameters"] is None
+
+    null_post = observability_hook._build_record(
+        _base(
+            "PostToolUse",
+            tool_name="Bash",
+            tool_response=None,
+            tool_use_id="tool-123",
+        ),
+        tool_context,
+    )
+    assert null_post is not None
+    safe_null_post = observability_hook._redact_observability_record(
+        null_post, tool_context
+    )
+    assert "result" in safe_null_post["metrics"]
+    assert safe_null_post["metrics"]["result"] is None
+
+    null_failure = observability_hook._build_record(
+        _base(
+            "PostToolUseFailure",
+            tool_name="Bash",
+            error=None,
+            tool_use_id="tool-123",
+        ),
+        tool_context,
+    )
+    assert null_failure is not None
+    safe_null_failure = observability_hook._redact_observability_record(
+        null_failure, tool_context
+    )
+    assert "error" in safe_null_failure["metrics"]
+    assert safe_null_failure["metrics"]["error"] is None
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ""
+
+
 @pytest.mark.parametrize("payload", ("not-json", "[]"))
 def test_invalid_input_is_fail_open_without_cli(
     payload: str, monkeypatch, capsys

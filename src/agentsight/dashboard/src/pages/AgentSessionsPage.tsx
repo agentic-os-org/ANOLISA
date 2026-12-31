@@ -6,10 +6,7 @@ import {
   fetchOptimizeConfig,
   semanticSearchSessions,
 } from '../utils/apiClient';
-import type {
-  TrajectorySummary,
-  SemanticSearchResult,
-} from '../utils/apiClient';
+import type { SemanticSearchResult } from '../utils/apiClient';
 import { applySemanticRanking } from '../utils/semanticSearchFilter';
 import { mergeSessions } from '../utils/sessionModel';
 import type { MergedSession, SessionSource } from '../utils/sessionModel';
@@ -90,6 +87,10 @@ export const AgentSessionsPage: React.FC = () => {
   const [semanticError, setSemanticError] = useState(false);
   const [page, setPage] = useState(1);
   const [autoRefresh, setAutoRefresh] = useState(false);
+  // The ranking request sends search.trim(), so its identity is the trimmed
+  // query: adding/removing surrounding whitespace must not re-run the effect
+  // and discard a settled result or supersede a request still in flight.
+  const semanticQuery = search.trim();
   // Filter changes re-issue `loadData` immediately and the 10 s auto-refresh
   // poll re-issues it on a timer, so responses can interleave; only the newest
   // request may write state, or a slow older response lands last and the table
@@ -104,14 +105,17 @@ export const AgentSessionsPage: React.FC = () => {
     try {
       const endNs = Date.now() * 1_000_000;
       const startNs = endNs - rangeMs * 1_000_000;
-      // /api/trajectories degrades to [] when collection never ran.
-      const [ebpf, logs] = await Promise.all([
+      // Collected logs remain usable when the independent GenAI store fails.
+      const [ebpf, logs] = await Promise.allSettled([
         fetchSessions(startNs, endNs),
-        fetchTrajectories().catch(() => [] as TrajectorySummary[]),
+        fetchTrajectories(1000, startNs, endNs),
       ]);
       if (requestId !== loadRequestIdRef.current) return;
-      setMerged(mergeSessions(ebpf, logs));
-      setError(null);
+      setMerged(mergeSessions(
+        ebpf.status === 'fulfilled' ? ebpf.value : [],
+        logs.status === 'fulfilled' ? logs.value : [],
+      ));
+      setError(ebpf.status === 'rejected' ? ebpf.reason?.message || t('as.fetchError') : null);
     } catch (e: any) {
       if (requestId === loadRequestIdRef.current) {
         setError(e.message || t('as.fetchError'));
@@ -144,9 +148,9 @@ export const AgentSessionsPage: React.FC = () => {
 
   // Candidate pool shared by the debounce effect and the `filtered` memo:
   // sessions within the selected time range, source, and agent filters.
-  // /api/trajectories has no time-range support, so log-collected sessions
-  // must be pruned client-side to honour the selected range; otherwise the
-  // list appears unchanged when switching presets.
+  // The API filters log collection by effective activity before its row cap.
+  // Keep the client-side check as the final guard for merged live rows and a
+  // clock moving between request construction and filtering.
   const base = useMemo(() => {
     const rangeStartMs = Date.now() - rangeMs;
     return merged.filter((s) => {
@@ -183,8 +187,7 @@ export const AgentSessionsPage: React.FC = () => {
   );
 
   useEffect(() => {
-    const query = search.trim();
-    if (!query || !semanticEnabled) {
+    if (!semanticQuery || !semanticEnabled) {
       setSemanticMatches({});
       setSemanticError(false);
       setSemanticLoading(false);
@@ -216,7 +219,7 @@ export const AgentSessionsPage: React.FC = () => {
 
       setSemanticError(false);
       setSemanticLoading(true);
-      semanticSearchSessions({ query, candidates })
+      semanticSearchSessions({ query: semanticQuery, candidates })
         .then((res) => {
           if (cancelled) return;
           const next: Record<string, SemanticSearchResult> = {};
@@ -244,12 +247,12 @@ export const AgentSessionsPage: React.FC = () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [search, semanticEnabled, semanticCandidateKey]);
+  }, [semanticQuery, semanticEnabled, semanticCandidateKey]);
 
   // Reset to page 1 when filters change
   useEffect(() => {
     setPage(1);
-  }, [sourceFilter, agentFilter, search, rangeMs]);
+  }, [sourceFilter, agentFilter, semanticQuery, rangeMs]);
 
   // Agent filter options, deduplicated case-insensitively: the eBPF side
   // reports "Qoder" while the log collector writes "qoder" — they are the
@@ -265,8 +268,10 @@ export const AgentSessionsPage: React.FC = () => {
   }, [merged]);
 
   const filtered = useMemo(() => {
-    return applySemanticRanking(base, search, semanticMatches, semanticLoading);
-  }, [base, search, semanticMatches, semanticLoading]);
+    return applySemanticRanking(
+      base, search, semanticMatches, semanticLoading, semanticEnabled && !semanticError,
+    );
+  }, [base, search, semanticMatches, semanticLoading, semanticEnabled, semanticError]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
@@ -359,6 +364,12 @@ export const AgentSessionsPage: React.FC = () => {
       {error && (
         <div className="bg-red-50 border border-red-200 text-red-700 px-4 py-2 rounded text-sm">
           {error}
+        </div>
+      )}
+
+      {search.trim() && filtered.length > 0 && (semanticError || !semanticEnabled) && (
+        <div role="status" className="text-sm text-gray-500">
+          {semanticError ? t('as.semanticSearchFailed') : t('as.semanticSearchUnavailable')}
         </div>
       )}
 

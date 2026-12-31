@@ -1,7 +1,7 @@
 //! Sanitized, versioned diagnostic bundle export for production troubleshooting.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -29,6 +29,7 @@ const BUNDLE_FORMAT: &str = "cosh-diagnostic-bundle";
 const BUNDLE_VERSION: u32 = 1;
 const DEFAULT_SINCE_HOURS: u64 = 24;
 const MAX_SOURCE_BYTES: u64 = 1024 * 1024;
+const TRUNCATION_LINE_LOOKBACK_BYTES: u64 = 64 * 1024;
 const MAX_FILES_PER_SOURCE: usize = 20;
 
 #[derive(Debug, Serialize)]
@@ -418,30 +419,10 @@ where
 }
 
 #[cfg(unix)]
-struct OpenedSource {
-    name: String,
-    file: File,
-    metadata: fs::Metadata,
-}
+mod truncation;
 
 #[cfg(unix)]
-fn read_opened_source(mut source: OpenedSource) -> io::Result<CollectedFile> {
-    let truncated = source.metadata.len() > MAX_SOURCE_BYTES;
-    if truncated {
-        source
-            .file
-            .seek(SeekFrom::End(-(MAX_SOURCE_BYTES as i64)))?;
-    }
-    let mut bytes = Vec::with_capacity(source.metadata.len().min(MAX_SOURCE_BYTES) as usize);
-    source.file.take(MAX_SOURCE_BYTES).read_to_end(&mut bytes)?;
-    let content = String::from_utf8_lossy(&bytes).into_owned();
-    Ok(CollectedFile {
-        path: source.name,
-        modified_at_ms: source.metadata.modified().ok().map(system_time_ms),
-        content: redact(&content),
-        truncated,
-    })
-}
+use truncation::{read_opened_source, OpenedSource};
 
 fn contains_any(value: &str, needles: &[&str]) -> bool {
     let value = value.to_ascii_lowercase();

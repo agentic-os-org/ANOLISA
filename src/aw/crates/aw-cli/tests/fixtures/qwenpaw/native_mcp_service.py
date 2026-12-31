@@ -18,15 +18,10 @@ class NativeMcpServiceTests(unittest.IsolatedAsyncioTestCase):
     stop = native_resident_service.NativeResidentServiceTests.stop
     fixture = native_mcp.NativeMcpTests.fixture
     request = NativeFixture.request
-
-    def setup_agent(self, *args, **kwargs):
-        middleware, agent, coordinator = NativeFixture.setup_agent(self, *args, **kwargs)
-        middleware.scope = self.middleware.scope
-        middleware.config = self.middleware.config
-        return middleware, agent, coordinator
+    setup_agent = NativeFixture.setup_agent
 
     async def run_mcp(self, deny):
-        async with self.fixture(hooks=self.middleware.config["hooks"]) as f:
+        async with self.fixture(middleware=self.middleware) as f:
             f.call.input = json.dumps({"value": 3, "deny": deny})
             results = await self.request(f.mw, f.agent, [f.call])
             terminal = next(item for item in results if isinstance(item, ToolResponse))

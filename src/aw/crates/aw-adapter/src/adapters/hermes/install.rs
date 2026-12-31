@@ -1,6 +1,7 @@
 //! Explicit profile installation never contacts Hermes gateways or rewrites credentials.
 
 use super::super::super::{read_file, Result};
+use crate::publication::{self, check_cancelled};
 use serde_yaml_ng::Value;
 use std::{
     collections::BTreeSet,
@@ -9,15 +10,18 @@ use std::{
     os::unix::{
         ffi::OsStrExt,
         fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
-        io::AsRawFd,
     },
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::AtomicBool,
 };
 
 pub(super) const PLUGIN: &str = "aw-native-hooks";
 const MANIFEST: &[u8] = include_bytes!("../../../native/hermes/plugin.yaml");
 const CODE: &[u8] = include_bytes!("../../../native/hermes/__init__.py");
+const GATEWAY: &[u8] = include_bytes!("../../../native/hermes/aw_gateway.py");
+const GATEWAY_ATTACH: &[u8] = include_bytes!("../../../native/hermes/aw_gateway_attach.py");
+const GATEWAY_LIFECYCLE: &[u8] = include_bytes!("../../../native/hermes/aw_gateway_lifecycle.py");
+const SKILL: &[u8] = include_bytes!("../../../native/hermes/aw_skill.py");
 const MARKER: &[u8] = b"aw-hermes-plugin/v1alpha1\n";
 
 pub(super) fn profile(path: &str) -> Result<PathBuf> {
@@ -149,7 +153,7 @@ fn check_plugin(plugin: &Path) -> Result<()> {
     directory(plugin)?;
     let mismatch = |reason: String| {
         format!(
-            "refusing to use or overwrite an unusable Hermes aw-native-hooks plugin at {}: {reason}; stop Hermes sessions, move this directory to a backup outside the profile's plugins directory, then rerun aw install",
+            "refusing to use or overwrite an unusable Hermes aw-native-hooks plugin at {}: {reason}; stop Hermes sessions, move this directory to a backup outside the profile's plugins directory, then rerun aw connect",
             plugin.display()
         )
     };
@@ -179,10 +183,30 @@ pub(super) fn installed(profile: &Path) -> Result<Value> {
     Ok(config)
 }
 
-fn files() -> [(&'static str, &'static [u8]); 3] {
+fn files() -> [(&'static str, &'static [u8]); 11] {
     [
         ("plugin.yaml", MANIFEST),
         ("__init__.py", CODE),
+        (
+            "aw_sdk_attach.py",
+            include_bytes!("../../../native/hermes/aw_sdk_attach.py"),
+        ),
+        (
+            "aw_result.py",
+            include_bytes!("../../../native/hermes/aw_result.py"),
+        ),
+        (
+            "aw_identity.py",
+            include_bytes!("../../../native/hermes/aw_identity.py"),
+        ),
+        (
+            "aw_approval.py",
+            include_bytes!("../../../native/hermes/aw_approval.py"),
+        ),
+        ("aw_gateway.py", GATEWAY),
+        ("aw_gateway_attach.py", GATEWAY_ATTACH),
+        ("aw_gateway_lifecycle.py", GATEWAY_LIFECYCLE),
+        ("aw_skill.py", SKILL),
         (".aw-owned", MARKER),
     ]
 }
@@ -292,16 +316,6 @@ impl Drop for Staging {
     }
 }
 
-struct InstallationLock(File);
-
-impl Drop for InstallationLock {
-    fn drop(&mut self) {
-        // Close alone leaves flock held by an unrelated concurrent fork until exec.
-        // SAFETY: the owned file keeps this locked descriptor valid through Drop.
-        let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
-    }
-}
-
 pub(super) fn install(
     profile: &Path,
     cancelled: &AtomicBool,
@@ -309,25 +323,7 @@ pub(super) fn install(
     mut write_native: impl FnMut(&Path, &str, &[String]) -> Result<()>,
 ) -> Result<Option<PathBuf>> {
     check_cancelled(cancelled)?;
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(profile.join(".aw-install.lock"))?;
-    let metadata = lock.metadata()?;
-    // SAFETY: geteuid reads identity; flock only applies to the owned descriptor.
-    if !metadata.is_file()
-        || metadata.uid() != unsafe { libc::geteuid() }
-        || metadata.mode() & 0o777 != 0o600
-        || metadata.nlink() != 1
-        || unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0
-    {
-        return Err("Hermes AW installation lock is unsafe or already held".into());
-    }
-    let _lock = InstallationLock(lock);
+    let _lock = publication::installation_lock(profile, "Hermes")?;
     let config_path = profile.join("config.yaml");
     let original = read_owned(&config_path)?;
     let updates = selections(&original, &mut expand)?;
@@ -393,19 +389,7 @@ pub(super) fn install(
         let destination = std::ffi::CString::new(destination.as_os_str().as_bytes())?;
         check_cancelled(cancelled)?;
         // Native installers do not honor our lock; never replace their directory.
-        // SAFETY: both terminated paths are live for the duration of renameat2.
-        if unsafe {
-            libc::renameat2(
-                libc::AT_FDCWD,
-                source.as_ptr(),
-                libc::AT_FDCWD,
-                destination.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
-        } != 0
-        {
-            return Err(std::io::Error::last_os_error().into());
-        }
+        publication::rename(&source, &destination, libc::RENAME_NOREPLACE)?;
         File::open(&plugins)?.sync_all()?;
     }
     let Some((staging, backup)) = transaction else {
@@ -440,13 +424,6 @@ pub(super) fn displaced(backup: &Path) -> PathBuf {
     path.into()
 }
 
-fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {
-    if cancelled.load(Ordering::Acquire) {
-        return Err(aw_exec::Error::Cancelled.into());
-    }
-    Ok(())
-}
-
 pub(super) fn publish(
     candidate: &Path,
     live: &Path,
@@ -465,18 +442,7 @@ pub(super) fn publish(
     }
     // Native writers do not honor our lock. Exchange retains the actual old
     // inode, including writes through already-open descriptors, for recovery.
-    // SAFETY: both terminated paths are live for the duration of renameat2.
-    if unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            source.as_ptr(),
-            libc::AT_FDCWD,
-            destination.as_ptr(),
-            libc::RENAME_EXCHANGE,
-        )
-    } != 0
-    {
-        let error = std::io::Error::last_os_error();
+    if let Err(error) = publication::rename(&source, &destination, libc::RENAME_EXCHANGE) {
         fs::remove_file(&displaced)?;
         return Err(error.into());
     }

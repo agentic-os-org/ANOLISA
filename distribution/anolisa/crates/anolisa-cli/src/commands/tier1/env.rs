@@ -29,6 +29,10 @@ pub fn handle(args: EnvArgs, ctx: &CliContext) -> Result<(), CliError> {
         return render_json("env", data);
     }
 
+    if ctx.quiet {
+        return Ok(());
+    }
+
     // Human path — `verbose` is accepted but not yet differentiated from
     // the default summary. Reserved for future use; kept on the flag set
     // so the CLI surface contract stays stable.

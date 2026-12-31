@@ -31,7 +31,7 @@ spec:
 
   providers:
     security:
-      protocol: aw-provider/v1alpha1
+      protocol: aw-provider/v1alpha2
       transport:
         type: stdio
         argv: [aw, provider, sec-core]
@@ -42,7 +42,7 @@ spec:
         rule_sets: [command-safety, sensitive-output]
 
     business:
-      protocol: aw-provider/v1alpha1
+      protocol: aw-provider/v1alpha2
       transport:
         type: stdio
         argv: [/opt/company/bin/aw-business-hook]

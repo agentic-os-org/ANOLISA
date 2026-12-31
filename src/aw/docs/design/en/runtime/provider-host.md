@@ -4,7 +4,7 @@
 
 [Design index](../README.md) · [Architecture](../architecture.md)
 
-`aw-host` connects validated configuration and the `aw-provider/v1alpha1`
+`aw-host` connects validated configuration and the `aw-provider/v1alpha2`
 protocol to Linux command execution. It executes real Provider processes and
 returns checked candidate effects and correlated call reports. Agent startup,
 native Hook installation, effect adoption and persistent audit remain with the
@@ -48,6 +48,9 @@ Preparation separates pure Core admission from Provider process discovery:
 Standalone callers can also call
 `Host::prepare(bytes, target, capabilities, context, deadline, cancelled)`,
 which delegates to the same four steps.
+`Protocol::new` shares the compiled immutable bundled schemas within a process.
+Each Host retains its own policy, Provider discovery evidence, package leases
+and execution context; every request and reply is validated and correlated.
 `bytes` is the complete configuration document; its exact bytes determine the
 SHA-256 revision retained in every call. `target` selects a configured Agent.
 The caller supplies `AdapterCapabilities` for the actual version and entrypoint;
@@ -84,14 +87,15 @@ Successful preparation establishes local protocol agreement. It does not verify
 native Hook installation, produce a `Ready` binding or prove that an Agent
 adopted a policy. The admitted surface remains:
 
-| Event | Candidate effects | Failure action |
-| --- | --- | --- |
-| `input.submit` | `observe`, `block` | `report`, or `block` with Adapter support |
-| `tool.before` | `observe`, `block` | `report`, or `block` with Adapter support |
-| `tool.after` | `observe`, `replace_result` | `report`, or `withhold_result` with explicit Adapter failure-action evidence |
+| Event | Gate class | Candidate effects | Failure action |
+| --- | --- | --- | --- |
+| `session.start`, `session.end` | Lifecycle | `observe` | `report` |
+| `input.submit`, `turn.stop`, `security.violation` | Decision | `observe`, `block` | `report`, or `block` with Adapter support |
+| `tool.before` | Mutation (`replace_input`) | `observe`, `block`, `replace_input` | `report`, or `block` with Adapter support |
+| `tool.after` | Mutation (`replace_result`) | `observe`, `replace_result` | `report`, or `withhold_result` with explicit Adapter failure-action evidence |
 
-Enabled unsupported events, guards, `ask`, input-replacement
-effects and guarantees beyond `native_hook` are rejected. The
+Enabled unsupported events, guards, `ask`
+and guarantees beyond `native_hook` are rejected. The
 [protocol design](../../../../../../docs/developer-guide/en/aw/providers/protocol.md) defines the complete admission contract.
 
 ## Adapter execution semantics
@@ -127,15 +131,16 @@ Fixture success alone does not establish real-model adoption.
 
 ## Default invoke-only hooks
 
-A boolean hook uses only `invoke`, optionally omitted from its step. The Host
-binds and validates an invocation internally, sends only its normalized event
-to the command, and requires exit 0, complete stdin delivery and one JSON boolean.
+A command Hook uses only `invoke`, optionally omitted from its step. The Host
+binds and validates an invocation internally and requires complete delivery of the normalized event.
+By default, the Host requires exit 0 and one JSON boolean. Only `reply: decision` enables
+[empty success, decision objects and exit 2](../../../../../../docs/developer-guide/en/aw/configuration.md#command-hook-replies).
 Hook size/depth limits apply to the bare event; the internal envelope does not
 consume its quota. Structured Provider requests keep their full-message limits.
 True projects all admitted step effects with its optional configured reason code;
 false projects none. AW constructs and checks the correlated outcome itself.
 No protocol fields or effect response objects are needed in the script. The
-Host caps boolean stdout at 32 bytes as well as the configured ceiling and uses
+Host applies the 32-byte cap to the default format, respects lower configured limits and uses
 the ordinary executor's immediate group cleanup. Shared deadlines, cancellation,
 once-only claims and failure actions remain the existing Host rules. Explicit
 structured Providers retain their handshake and response validation; no failed
