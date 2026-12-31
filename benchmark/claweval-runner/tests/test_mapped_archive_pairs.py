@@ -305,7 +305,7 @@ def test_mapped_pair_does_not_hide_unrelated_evidence(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "damage", ["absent", "broken", "ambiguous", "external", "missing", "task", "trial"]
+    "damage", ["absent", "broken", "nonfinite", "ambiguous", "external", "missing", "task", "trial"]
 )
 def test_unverified_mapping_keeps_missing_diagnostics(tmp_path, damage):
     run = _mapped(tmp_path)
@@ -317,7 +317,9 @@ def test_unverified_mapping_keeps_missing_diagnostics(tmp_path, damage):
     elif damage == "broken":
         mapping.write_text("{")
     else:
-        if damage == "ambiguous":
+        if damage == "nonfinite":
+            item["elapsed"] = float("nan")
+        elif damage == "ambiguous":
             other = "sessions/T001_t2_other.session.jsonl"
             _session(run / other)
             payload["entries"].append(dict(item, session_file=other))

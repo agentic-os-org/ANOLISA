@@ -1906,6 +1906,11 @@ shows the recorded count beside the observed count in the console. The
 token totals also disagree.
 A late or repeated session header also yields `insufficient_evidence`.
 The CSV keeps the active branch counts for inspection.
+Unquoted `NaN`, `Infinity` and `-Infinity` make a session or trace line
+invalid even outside token fields. The audit reports `insufficient_evidence`
+and keeps counts from other readable lines. If the same constants appear
+in `session_map.json`, the audit leaves worker copies unpaired. Same-stem
+pairs and quoted text such as `"NaN"` still work.
 If a session or trace object exceeds Python's JSON nesting or integer digit
 limit, the audit reports the file and line and marks the trial
 `insufficient_evidence`. Counts from readable records remain in the CSV.

@@ -474,8 +474,12 @@ def test_bom_and_invalid_bytes(
 
 
 @pytest.mark.parametrize("reader", ["session_totals", "trace_totals"])
+@pytest.mark.parametrize(
+    "damaged",
+    ['{"message":', '{"meta":[NaN]}', '{"cost":Infinity}', '{"latency":-Infinity}'],
+)
 def test_malformed_json_marks_token_evidence_incomplete(
-    tmp_path: Path, reader: str, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, reader: str, damaged: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
     path = tmp_path / "audit.jsonl"
     valid = json.dumps(_record(reader))
@@ -487,7 +491,7 @@ def test_malformed_json_marks_token_evidence_incomplete(
 
     # A damaged line between readable records must not look like a smaller,
     # complete transcript. Retain the neighboring counts for diagnostics.
-    path.write_text(valid + '\n{"message":\n' + valid, encoding="utf-8")
+    path.write_text(f"{valid}\n{damaged}\n{valid}", encoding="utf-8")
     result = read(path)
     assert (result["assistants"], result["input"], result["output"]) == (2, 6, 4)
     assert not result["has_usage_evidence"]
@@ -988,3 +992,18 @@ def test_audit_does_not_match_a_damaged_message_to_an_older_trace(
         assert row["session_output"] == row["trace_output"] == "2"
         if per_turn:
             assert row["mismatched_turns"] == ""
+
+
+@pytest.mark.parametrize("flags", [(), ("--per-turn",)])
+def test_nonstandard_metadata_invalidates_matching_pair(tmp_path: Path, flags: tuple[str, ...]) -> None:
+    session = _turn((3, 2))
+    trace = _turn((3, 2), trace=True)
+    metadata = {"type": "custom", "stats": {"latency": "Infinity"}}
+    _, row = _turn_report(tmp_path, [session, metadata], [trace], *flags)
+    assert row["status"] == "ok"
+
+    metadata["stats"]["latency"] = float("inf")
+    _, row = _turn_report(tmp_path, [session, metadata], [trace], *flags)
+    assert row["status"] == "insufficient_evidence"
+    assert row["session_input"] == row["trace_input"] == "3"
+    assert row["session_output"] == row["trace_output"] == "2"
