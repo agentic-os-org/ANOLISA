@@ -594,32 +594,40 @@ def prompt_guidance(runs, hosts_map):
             "note": "populated from prompt_disclosure_audit.json when synced back",
         }
     else:
-        # `in_shard` legitimately differs by host; every other per-prompt fact
-        # describes the shared corpus and must agree. Compare canonical rows
-        # across every available host rather than accepting the first file found.
-        canonical = {}
-        for host, doc in audits.items():
-            rows = []
-            for row in doc.get("instances", []):
-                rows.append({k: v for k, v in row.items() if k != "in_shard"})
-            canonical[host] = json.dumps(
-                sorted(rows, key=lambda r: r.get("instance_id", "")), sort_keys=True
-            )
-        # Cross-host consistency is undefined with a single audit: a one-element
-        # set is vacuously "equal", so only claim agreement once at least two
-        # hosts have synced an audit back (null, not True, in between).
-        consistent = None if len(audits) < 2 else (len(set(canonical.values())) == 1)
+        def agree_on(definition, fields):
+            # Shard membership and row order vary by host. Compare each metric
+            # only with its own definition and per-prompt inputs.
+            if len(audits) < 2:
+                return None
+            canonical = set()
+            for doc in audits.values():
+                label = doc.get("summary", {}).get(definition)
+                if not label:
+                    return False
+                rows = [
+                    {key: row[key] for key in ("instance_id", *fields) if key in row}
+                    for row in doc.get("instances", [])
+                ]
+                rows.sort(key=lambda r: r.get("instance_id", ""))
+                canonical.add((label, json.dumps(rows)))
+            return len(canonical) == 1
+
+        consistent = agree_on(
+            "method",
+            ("gold_added_lines", "gold_added_lines_in_prompt", "added_line_hit_ratio"),
+        )
+        named_consistent = agree_on(
+            "named_definition",
+            (
+                "gold_files",
+                "gold_files_named",
+                "gold_files_named_by_basename_only",
+                "names_any_gold_file",
+            ),
+        )
         complete = set(audits) == set(hosts_map)
         methods = {doc.get("summary", {}).get("method") for doc in audits.values()}
         methods.discard(None)
-        if len(methods) > 1:
-            consistent = False
-        named_definitions = {
-            doc.get("summary", {}).get("named_definition")
-            for doc in audits.values()
-        }
-        named_definitions.discard(None)
-        named_consistent = False if len(named_definitions) > 1 else consistent
 
         counts = {host: len(doc.get("instances", [])) for host, doc in audits.items()}
         comparable_hosts = {
@@ -637,6 +645,12 @@ def prompt_guidance(runs, hosts_map):
         }
         size_mismatch = bool(mismatches) if comparable_hosts else None
         first = next(iter(audits.values()))
+        all_corpus = first.get("summary", {}).get("all_corpus") if consistent else None
+        if all_corpus is not None and not named_consistent:
+            # This field counts paths even though it lives next to the line totals.
+            all_corpus = {
+                k: v for k, v in all_corpus.items() if k != "names_any_gold_file"
+            }
         disclosure = {
             "audited": True,
             "campaign_hosts_complete": complete,
@@ -650,9 +664,7 @@ def prompt_guidance(runs, hosts_map):
                 host: doc.get("summary", {}).get("shard_coverage")
                 for host, doc in audits.items()
             },
-            "all_corpus": first.get("summary", {}).get("all_corpus")
-            if consistent
-            else None,
+            "all_corpus": all_corpus,
             "audited_prompts_by_host": counts,
             "corpus_files_by_host": corpus_files,
             "corpus_size_mismatch": size_mismatch,

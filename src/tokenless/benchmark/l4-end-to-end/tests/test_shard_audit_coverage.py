@@ -380,6 +380,14 @@ def test_path_mentions_enforce_boundaries_and_prefix_semantics(tmp_path: Path) -
         ("SRC/PARSER.PY", 0, 0),
         ("文件src/parser.py已修改", 1, 0),
         ("请检查src/parser.py的实现", 1, 0),
+        ("* --- a/src/parser.py", 1, 0),
+        ("1. +++ b/src/parser.py", 1, 0),
+        ("Header: `--- a/src/parser.py`", 1, 0),
+        ("&gt; diff --git a/src/parser.py b/src/parser.py", 1, 0),
+        ("\u3000+++ b/src/parser.py", 1, 0),
+        ("patch:\r--- a/src/parser.py\r", 1, 0),
+        ("+diff --git a/src/parser.py b/src/parser.py", 0, 1),
+        ("notdiff --git a/src/parser.py b/src/parser.py", 0, 1),
     ]
     # Markdown indentation and quote markers apply to every pasted line.
     for prefix in ("  ", "    ", "\t", "> ", "  > > "):
@@ -459,7 +467,29 @@ def test_root_level_and_spaced_gold_paths_respect_boundaries(tmp_path: Path) -> 
         ), f"{cid} ({prompt!r}): got {row}"
 
 
-def test_prompt_guidance_rejects_mismatched_named_definitions(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("definition", "method", "named", "hits", "line_agreement", "path_agreement"),
+    [
+        ("legacy", "same", 1, 1, True, False),  # Same counts, incompatible matchers.
+        ("legacy", "same", 0, 1, True, False),  # Same lines, different counts.
+        ("strict", "same", 0, 1, True, False),  # Same matcher, different counts.
+        (None, "same", 1, 1, True, False),  # One archive lacks a definition.
+        ("strict", None, 1, 1, False, True),  # Missing line method.
+        ("strict", "other", 1, 1, False, True),
+        ("strict", "same", 1, 0, False, True),  # Only the line totals disagree.
+        ("strict", "same", 1, 1, True, True),
+    ],
+)
+def test_prompt_guidance_compares_lines_and_paths_separately(
+    tmp_path: Path,
+    audit: ModuleType,
+    definition: str | None,
+    method: str | None,
+    named: int,
+    hits: int,
+    line_agreement: bool,
+    path_agreement: bool,
+) -> None:
     spec = importlib.util.spec_from_file_location(
         "campaign_named_def", SCRIPT.with_name("analyze_runs.py")
     )
@@ -467,46 +497,59 @@ def test_prompt_guidance_rejects_mismatched_named_definitions(tmp_path: Path) ->
     analysis = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(analysis)
 
-    row = {
-        "instance_id": "inst-1",
-        "in_shard": True,
-        "gold_files": 1,
-        "gold_files_named": 1,
-        "gold_files_named_by_basename_only": 0,
-        "names_any_gold_file": True,
-        "gold_added_lines": 1,
-        "gold_added_lines_in_prompt": 0,
-        "added_line_hit_ratio": 0.0,
-    }
-    for host, definition in (
-        ("host1", "full gold path only; basename-only hits reported separately"),
-        (
-            "host2",
-            "full gold path on path-token boundaries only; basename-only hits reported separately",
-        ),
+    for host, matcher, line_method, count, matched in (
+        ("host1", "strict", "same", 1, 1),
+        ("host2", definition, method, named, hits),
     ):
+        row = {
+            "instance_id": "inst-1",
+            "in_shard": host == "host1",
+            "gold_files": 1,
+            "gold_files_named": count,
+            "gold_files_named_by_basename_only": 1 - count,
+            "names_any_gold_file": bool(count),
+            "gold_added_lines": 2,
+            "gold_added_lines_in_prompt": matched,
+            "added_line_hit_ratio": matched / 2,
+        }
+        summary = {
+            "all_corpus": audit.summarise([row], "all corpus prompts"),
+            "measured_shard": audit.summarise([row] if row["in_shard"] else [], "shard"),
+        }
+        if matcher is not None:
+            summary["named_definition"] = matcher
+        if line_method is not None:
+            summary["method"] = line_method
         host_dir = tmp_path / host
         host_dir.mkdir()
         (host_dir / "prompt_disclosure_audit.json").write_text(
-            json.dumps(
-                {
-                    "summary": {
-                        "method": "same",
-                        "named_definition": definition,
-                        "all_corpus": {"instances": 1, "names_any_gold_file": 1},
-                        "measured_shard": {"instances": 1, "names_any_gold_file": 1},
-                    },
-                    "instances": [row],
-                }
-            ),
+            json.dumps({"summary": summary, "instances": [row]}),
             encoding="utf-8",
         )
 
-    guidance = analysis.prompt_guidance(str(tmp_path), {"host1": "host1", "host2": "host2"})
-    assert guidance["fix_disclosure"]["consistent_across_hosts"] is True
-    assert guidance["fix_disclosure"]["all_corpus"] == {"instances": 1, "names_any_gold_file": 1}
-    assert guidance["named_source_files"]["consistent_across_hosts"] is False
-    assert guidance["named_source_files"]["prompts_by_files_named"] is None
+    for order in (("host1", "host2"), ("host2", "host1")):
+        guidance = analysis.prompt_guidance(str(tmp_path), {h: h for h in order})
+        lines = guidance["fix_disclosure"]
+        paths = guidance["named_source_files"]
+        assert lines["consistent_across_hosts"] is line_agreement
+        assert paths["consistent_across_hosts"] is path_agreement
+        assert lines["measured_shard_by_host"]["host1"]["names_any_gold_file"] == 1
+        totals = lines["all_corpus"]
+        if line_agreement:
+            assert totals["gold_added_lines_total"] == 2
+            assert totals["gold_added_lines_in_prompt_total"] == 1
+            assert totals["disclosed_pct_overall"] == 50.0
+            if path_agreement:
+                assert totals["names_any_gold_file"] == 1
+            else:
+                assert "names_any_gold_file" not in totals
+        else:
+            assert totals is None
+        if path_agreement:
+            assert paths["definition"] == "strict"
+            assert paths["prompts_by_files_named"] == {"0": 0, "1": 1, "2": 0, "3+": 0}
+        else:
+            assert paths["prompts_by_files_named"] is None
 
 
 @pytest.mark.parametrize(
