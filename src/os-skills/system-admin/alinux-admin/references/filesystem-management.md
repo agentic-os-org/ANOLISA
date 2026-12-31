@@ -174,11 +174,51 @@ sudo mkdir /mnt/snapshot
 sudo mount /dev/vg_data/lv_data_snap /mnt/snapshot
 # XFS：快照与原卷 UUID 相同，必须加 nouuid
 sudo mount -o nouuid /dev/vg_data/lv_data_snap /mnt/snapshot
+```
 
-# 从快照恢复
-sudo lvconvert --merge /dev/vg_data/lv_data_snap
+**从快照恢复**
 
-# 删除快照
+合并会把原卷退回创建快照时的状态，此后的改动全部丢失，完成后快照自动删除。先停止读写并备份仍需要的新数据。
+
+原卷或快照仍在使用时，`lvconvert --merge` 只登记合并，仍返回 0。此时数据没有恢复，
+继续写入原卷的内容会在下次激活时丢失。下面先卸载两者，确认都已关闭再合并。按实际情况修改前四个变量。
+
+```bash
+(
+    lv=/dev/vg_data/lv_data
+    snap=/dev/vg_data/lv_data_snap
+    mnt=/mnt/data
+    snap_mnt=/mnt/snapshot
+    printf '确认将 %s 退回快照 %s，丢弃之后的改动？输入快照路径继续：' "$lv" "$snap"
+    IFS= read -r answer || exit 1
+    [[ $answer == "$snap" ]] || exit 1
+
+    for dir in "$snap_mnt" "$mnt"; do
+        if mountpoint -q "$dir"; then
+            sudo umount "$dir" || exit "$?"
+        fi
+    done
+    in_use=$(sudo lvs --noheadings -o lv_device_open "$lv" "$snap") || exit "$?"
+    if [[ $in_use == *open* ]]; then
+        echo "原卷或快照仍在使用，未合并" >&2
+        exit 1
+    fi
+
+    sudo lvconvert --merge "$snap" || exit "$?"
+    sudo mount "$lv" "$mnt"
+)
+```
+
+重新挂载后抽样核对数据。若之前的合并显示 `Delaying merge since origin is open`，请停止写入并卸载原卷，
+再依次运行 `sudo lvchange -an vg_data/lv_data` 和 `sudo lvchange -ay vg_data/lv_data`。
+根卷无法在线卸载，合并会在下次启动时进行，登记后应尽快重启，重启前的新写入都会丢失。
+
+**删除快照**
+
+不需要恢复时，先卸载快照再删除，原卷不受影响：
+
+```bash
+sudo umount /mnt/snapshot
 sudo lvremove /dev/vg_data/lv_data_snap
 ```
 
