@@ -47,8 +47,10 @@ from urllib.parse import urlsplit
 import httpx
 
 if __package__:
+    from .task_endpoints import validate_tool_endpoints
     from .worker_paths import has_control_chars, validate_file_path
 else:  # Direct CLI or a sibling import from session_trace_converter.py.
+    from task_endpoints import validate_tool_endpoints
     from worker_paths import has_control_chars, validate_file_path
 
 try:
@@ -484,9 +486,8 @@ class MockServiceManager:
         # Build tool -> endpoint map (first-match wins, apply port offset to URLs)
         tools = _validate_tools_list(self.task.get("tools"))
         endpoints: dict[str, dict] = {}
-        for ep in self.task.get("tool_endpoints") or []:
-            if isinstance(ep, dict) and ep.get("tool_name"):
-                endpoints.setdefault(ep["tool_name"], ep)
+        for ep in validate_tool_endpoints(self.task, source=self.task_yaml_path):
+            endpoints.setdefault(ep["tool_name"], ep)
         self.tool_endpoints = []
         for tool in tools:
             name = tool["name"]
