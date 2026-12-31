@@ -113,9 +113,10 @@ impl Distro {
             return distro;
         }
 
-        if let Some(pkg_manager) = id_like
-            .as_deref()
-            .and_then(|ids| ids.split_whitespace().find_map(pkg_manager_from_id_like))
+        // Anolis OS 23 and openEuler set no ID_LIKE, so ID is looked up as well.
+        if let Some(pkg_manager) = std::iter::once(id.as_str())
+            .chain(id_like.as_deref().unwrap_or_default().split_whitespace())
+            .find_map(pkg_manager_from_family)
         {
             return Distro::Compatible {
                 id,
@@ -211,9 +212,9 @@ fn strip_matching_outer_quotes(value: &str) -> &str {
     }
 }
 
-fn pkg_manager_from_id_like(id: &str) -> Option<PkgManager> {
+fn pkg_manager_from_family(id: &str) -> Option<PkgManager> {
     match id {
-        "alinux" | "centos" | "fedora" | "rhel" => Some(PkgManager::Dnf),
+        "alinux" | "anolis" | "centos" | "fedora" | "openeuler" | "rhel" => Some(PkgManager::Dnf),
         "debian" | "ubuntu" => Some(PkgManager::Apt),
         "opensuse" | "suse" => Some(PkgManager::Zypper),
         _ => None,
@@ -473,6 +474,28 @@ mod tests {
         );
         assert_eq!(distro.id_str(), "rocky");
         assert_eq!(distro.pkg_manager(), PkgManager::Dnf);
+    }
+
+    #[test]
+    fn test_detect_known_family_id_without_id_like() {
+        // os-release of the anolisos:23 and openeuler:24.03-lts images.
+        for (content, id, version) in [
+            ("ID=\"anolis\"\nVERSION_ID=\"23\"\n", "anolis", "23"),
+            (
+                "ID=\"openEuler\"\nVERSION_ID=\"24.03\"\n",
+                "openeuler",
+                "24.03",
+            ),
+        ] {
+            assert_eq!(
+                Distro::detect_from_content(content),
+                Distro::Compatible {
+                    id: id.into(),
+                    version: version.into(),
+                    pkg_manager: PkgManager::Dnf,
+                }
+            );
+        }
     }
 
     #[test]

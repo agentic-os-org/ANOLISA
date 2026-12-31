@@ -19,11 +19,11 @@ These `/etc/os-release` IDs have built-in routing:
 | `ubuntu`, `debian` | apt |
 | `opensuse-leap`, `opensuse-tumbleweed`, `sles` | zypper |
 
-An unlisted distribution can use a package family when its `ID_LIKE` contains one of these values:
+An unlisted distribution can use a package family when its `ID` or `ID_LIKE` contains one of these values. Anolis OS 23 and openEuler set only `ID`:
 
-| `ID_LIKE` family | Package manager |
+| `ID` or `ID_LIKE` family | Package manager |
 |---|---|
-| `alinux`, `centos`, `fedora`, `rhel` | dnf |
+| `alinux`, `anolis`, `centos`, `fedora`, `openeuler`, `rhel` | dnf |
 | `debian`, `ubuntu` | apt |
 | `opensuse`, `suse` | zypper |
 
