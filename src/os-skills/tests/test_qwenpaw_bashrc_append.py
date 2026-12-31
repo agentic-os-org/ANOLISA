@@ -102,6 +102,37 @@ class QwenPawBashrcAppendTests(unittest.TestCase):
         updated = self._run_fresh_install(None)
         self.assertEqual(updated, f"{PATH_LINE}\n")
 
+    def test_inactive_and_lookalike_entries_do_not_skip_append(self) -> None:
+        cases = (
+            ("comment", b'# export PATH="$HOME/.qwenpaw/bin:$PATH"\n'),
+            ("suffix_lookalike", b'export PATH="$HOME/.qwenpaw/bin-custom:$PATH"\n'),
+            ("prefix_lookalike", b'export PATH="/opt/home/alice/.qwenpaw/bin:$PATH"\n'),
+            ("echo_text", b'echo "$HOME/.qwenpaw/bin"\n'),
+            ("function_body", b'foo() {\n  export PATH="$HOME/.qwenpaw/bin:$PATH"\n}\n'),
+            ("heredoc", b"cat <<'EOF'\nexport PATH=\"$HOME/.qwenpaw/bin:$PATH\"\nEOF\n"),
+            ("subshell", b'( export PATH="$HOME/.qwenpaw/bin:$PATH" )\n'),
+            ("alias", b"alias q='export PATH=\"$HOME/.qwenpaw/bin:$PATH\"'\n"),
+            ("literal_home_dot_wildcard", b'export PATH="/home/alice/Xqwenpaw/bin:$PATH"\n'),
+            ("literal_root_dot_wildcard", b'export PATH="/root/Xqwenpaw/bin:$PATH"\n'),
+        )
+        for label, content in cases:
+            with self.subTest(case=label):
+                updated = self._run_fresh_install(content)
+                self.assertEqual(updated, content.decode("utf-8") + PATH_LINE + "\n")
+
+    def test_effective_entries_are_not_duplicated(self) -> None:
+        cases = (
+            ("plain", b'export PATH="$HOME/.qwenpaw/bin:$PATH"\n'),
+            ("braced", b'export PATH="${HOME}/.qwenpaw/bin:$PATH"\n'),
+            ("tilde", b'export PATH=~/.qwenpaw/bin:$PATH\n'),
+            ("literal_home", b"export PATH='/home/alice/.qwenpaw/bin:$PATH'\n"),
+            ("appended", b'export PATH="$PATH:$HOME/.qwenpaw/bin"\n'),
+        )
+        for label, content in cases:
+            with self.subTest(case=label):
+                updated = self._run_fresh_install(content)
+                self.assertEqual(updated, content.decode("utf-8"))
+
     @unittest.skipIf(os.geteuid() == 0, "root can write read-only fixtures")
     def test_read_only_bashrc_does_not_abort_install(self) -> None:
         updated = self._run_fresh_install(b"alias ll='ls -l'\n", read_only=True)

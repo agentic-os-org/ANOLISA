@@ -324,7 +324,7 @@ hermes gateway status  # 6. 检查网关
 - 网关启动在安装 systemd 用户服务前先探测 `systemctl --user show-environment` 是否可达；在容器、WSL2（未启用 systemd）或无用户级 systemd 总线的会话中即使存在 `systemctl` 二进制也会自动回退为 `nohup` 后台启动，并校验进程存活（含僵尸进程判定），若进程立即退出（例如入口脚本缺失或不可执行），只告警并提示 `hermes gateway`，不再打印 `Gateway started`
 - Debian/Ubuntu 的构建工具（build-essential、python3-dev、libffi-dev）安装：以 root 运行（常见于无 `sudo` 的容器/CI）时直接调用 `apt-get`，失败仅告警；非 root 且 `sudo` 需要密码时，仅在交互式终端或存在可用控制终端（如 `curl ... | bash` 时通过 `/dev/tty` 读取确认与密码）才调用 `sudo apt-get`，无终端的非交互场景自动跳过并打印手动 `sudo apt-get` 命令；既非 root 又无 `sudo` 时输出手动安装提示；依赖安装失败的提示不再固定要求 `sudo apt install`
 - 默认最小安装（不含重型 extras），需要完整功能时加 `--full`：
-- `setup_path()` 追加 PATH 前检查 shell 配置可写性（`[ -e ] && [ ! -w ]`），不存在时再检查父目录可写性，写入仍失败（磁盘满等）只告警：只读配置、不可写目录下的缺失配置和失败写入都会跳过并继续处理其它可写配置，不再因 `set -e` 中断后续配置、向导与网关步骤；全部未能更新时打印 `Add manually:` 提示；安装结束的 reload 提示会列出实际更新的配置文件
+- `setup_path()` 追加 PATH 前检查 shell 配置可写性（`[ -e ] && [ ! -w ]`），不存在时再检查父目录可写性，写入仍失败（磁盘满等）只告警：只读配置、不可写目录下的缺失配置和失败写入都会跳过并继续处理其它可写配置，不再因 `set -e` 中断后续配置、向导与网关步骤；全部未能更新时打印 `Add manually:` 提示；安装结束的 reload 提示会列出实际更新的配置文件；判断配置是否已有 `~/.local/bin` 时会解析实际生效的顶层 `PATH=`/`PATH+=` 赋值，注释、引号内文本、函数体、heredoc、子 shell 与命令替换中的文本不会阻止追加，`~/.local/bin-custom` 或 `/opt/home/...` 等相似路径也不算已有条目，并支持 `$HOME`、`${HOME}`、`~` 与字面 `/home/<user>`、`/Users/<user>`、`/root` 路径
   ```bash
   bash install.sh --full
   ```

@@ -15,7 +15,7 @@ sys.dont_write_bytecode = True
 
 SCRIPT = Path(__file__).resolve().parents[1] / "ai/install-hermes/scripts/install.sh"
 BASH = shutil.which("bash") or "/bin/bash"
-REQUIRED_UTILS = ("dirname", "mkdir", "ln", "tr", "grep", "basename", "touch")
+REQUIRED_UTILS = ("dirname", "mkdir", "ln", "tr", "grep", "basename", "touch", "awk")
 
 
 @unittest.skipUnless(
@@ -112,6 +112,9 @@ class HermesRcPathMatchTests(unittest.TestCase):
             ("home_subdir", 'export PATH="$HOME/tools/.local/bin:$PATH"\n'),
             ("nested_home_prefix", 'export PATH="/opt/home/alice/.local/bin:$PATH"\n'),
             ("home_subdir_literal", 'export PATH="/home/alice/tools/.local/bin:$PATH"\n'),
+            ("literal_home_dot_wildcard", 'export PATH="/home/alice/Xlocal/bin:$PATH"\n'),
+            ("literal_users_dot_wildcard", 'export PATH="/Users/alice/Xlocal/bin:$PATH"\n'),
+            ("literal_root_dot_wildcard", 'export PATH="/root/Xlocal/bin:$PATH"\n'),
         )
         for label, content in cases:
             with self.subTest(case=label), tempfile.TemporaryDirectory() as directory:
@@ -124,6 +127,27 @@ class HermesRcPathMatchTests(unittest.TestCase):
                 appended = updated[len(content) :]
                 self.assertIn('export PATH="$HOME/.local/bin:$PATH"', appended)
                 # Second run must be idempotent once the real entry exists.
+                self._run_setup_path(home, shell="/bin/bash")
+                self.assertEqual(bashrc.read_text(encoding="utf-8"), updated)
+
+    def test_inactive_quoted_and_command_substitution_entries_still_append_local_bin(self) -> None:
+        cases = (
+            ("function_body", 'foo() {\n  export PATH="$HOME/.local/bin:$PATH"\n}\n'),
+            ("heredoc", "cat <<'EOF'\nexport PATH=\"$HOME/.local/bin:$PATH\"\nEOF\n"),
+            ("subshell", '( export PATH="$HOME/.local/bin:$PATH" )\n'),
+            ("alias", "alias h='export PATH=\"$HOME/.local/bin:$PATH\"'\n"),
+            ("command_substitution", 'x=$(export PATH="$HOME/.local/bin:$PATH")\n'),
+        )
+        for label, content in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory).resolve()
+                bashrc = home / ".bashrc"
+                bashrc.write_text(content, encoding="utf-8")
+                self._run_setup_path(home, shell="/bin/bash")
+                updated = bashrc.read_text(encoding="utf-8")
+                self.assertTrue(updated.startswith(content))
+                appended = updated[len(content):]
+                self.assertIn('export PATH="$HOME/.local/bin:$PATH"', appended)
                 self._run_setup_path(home, shell="/bin/bash")
                 self.assertEqual(bashrc.read_text(encoding="utf-8"), updated)
 
