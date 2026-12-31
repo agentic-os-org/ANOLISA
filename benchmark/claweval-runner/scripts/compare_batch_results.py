@@ -34,6 +34,7 @@ _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 from comparison_paths import resolve_file_path, validate_parent_ancestors  # noqa: E402
+from report_formatting import csv_safe_cell  # noqa: E402
 
 COLUMNS = (
     "task_id",
@@ -279,7 +280,10 @@ def _iter_comparison_rows(
 def _write_rows(stream: IO[str], rows: Iterable[dict[str, str]]) -> None:
     writer = csv.DictWriter(stream, fieldnames=COLUMNS)
     writer.writeheader()
-    writer.writerows(rows)
+    writer.writerows(
+        {column: csv_safe_cell(value) for column, value in row.items()}
+        for row in rows
+    )
 
 
 def _preflight_output(
