@@ -627,16 +627,31 @@ blockdev --rereadpt "/dev/$DISK"                        # VirtIO/SATA
 
 ### 1. 扩容前清理空间
 
+不要用 `rm -rf /tmp/*` 清理临时文件。运行中的服务可能把套接字、锁文件和私有临时目录放在那里，删除后服务会出错。`systemd-tmpfiles` 按主机已有的规则只清理过期文件，规则的核对方法见 [alinux-admin 的文件系统指南](../alinux-admin/references/filesystem-management.md)。
+
 ```bash
 # 清理包管理器缓存
 yum clean all
 
-# 清理旧内核
-package-cleanup --oldkernels --count=1
+# 按现有规则清理过期的临时文件
+systemd-tmpfiles --clean --prefix=/tmp --prefix=/var/tmp
 
-# 清理临时文件
-rm -rf /tmp/*
+# 查看正在运行的内核和已安装的内核
+uname -r
+rpm -q kernel-core
 ```
+
+需要删除旧内核时，保留最新的两个版本，新内核无法启动时还能回退。先列出将删除的软件包，征得用户同意后再执行删除：
+
+```bash
+# 列出除最新两个版本以外的内核软件包，没有输出表示不需要清理
+dnf repoquery -q --installonly --latest-limit=-2
+
+# 删除上面列出的软件包
+dnf remove $(dnf repoquery -q --installonly --latest-limit=-2)
+```
+
+正在运行的内核不在最新的两个版本之内时，dnf 会拒绝删除。先重启到新内核再清理。
 
 ### 2. 扩容后优化
 
