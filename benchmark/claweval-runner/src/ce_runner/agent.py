@@ -43,6 +43,7 @@ from ._common import (MAX_ENV_TIMEOUT_S, OPENCLAW_CONFIG, SESSIONS_DIR,
                        parse_positive_float_env)
 from .session_files import SessionSnapshot, read_session_id
 from . import session_order
+from .user_agent_config import load_user_agent_settings
 from .worker_paths import validate_file_path
 
 _INITIAL_OPENCLAW_CONFIG = OPENCLAW_CONFIG
@@ -1466,12 +1467,9 @@ def run_agent_with_user_agent(session_id: str, task_yaml: str, timeout: int,
     Returns session file path.
     """
     task = load_task_yaml(task_yaml)
-    raw_ua = task.get("user_agent")
-    ua_task_cfg = raw_ua if isinstance(raw_ua, dict) else {}
-    raw_persona = ua_task_cfg.get("persona")
-    persona = raw_persona if isinstance(raw_persona, str) else ""
-    raw_max_rounds = ua_task_cfg.get("max_rounds")
-    max_rounds = 8 if raw_max_rounds is None else raw_max_rounds
+    ua_settings = load_user_agent_settings(task)
+    persona = ua_settings.persona
+    max_rounds = ua_settings.max_rounds
 
     # Step 1: Initial run
     log(f"  [user-agent] Starting multi-round dialogue (max_rounds={max_rounds})")
