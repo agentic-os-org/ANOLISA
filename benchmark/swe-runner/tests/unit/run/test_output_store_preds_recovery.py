@@ -25,6 +25,7 @@ import json
 import sys
 from io import StringIO
 from pathlib import Path
+from typing import TextIO
 from unittest.mock import patch
 
 import pytest
@@ -215,3 +216,66 @@ def test_prediction_tokens_across_read_boundaries(token):
         padding = " " * (64 * 1024 - len(prefix) - split)
         document = prefix + padding + token + ', "other": null}'
         assert _read_predictions(StringIO(document)) == json.loads(document)
+
+
+@pytest.mark.parametrize("as_array", [False, True])
+def test_resume_releases_patch_bodies_between_records(store: RunOutputStore, as_array: bool) -> None:
+    rows = {str(i): _prediction(str(i), "x" * 32768).model_dump() for i in range(32)}
+    document = json.dumps(list(rows.values()) if as_array else rows)
+    store.output_dir.mkdir(parents=True)
+    store.predictions_path.write_text(document, encoding="utf-8")
+
+    class BoundedReader(StringIO):
+        def read(self, size: int = -1, /) -> str:
+            assert 0 < size <= 256 * 1024, "buffered the prediction batch"
+            return super().read(size)
+
+    def observe(source: TextIO, **kwargs: bool) -> dict[str, object]:
+        result = _read_predictions(BoundedReader(source.read()), **kwargs)
+        assert set(result) == set(rows)
+        for key, row in result.items():
+            assert set(row) == {"instance_id", "model_name_or_path"}
+            assert row["instance_id"] == key
+        return result
+
+    with patch("swe_runner.run.io.output_store._read_predictions", observe):
+        assert store.check_resume("test") == set()
+    assert store._load_predictions() == rows
+
+
+@pytest.mark.parametrize("as_array", [False, True])
+def test_resume_checks_the_last_agent_after_large_patches(store: RunOutputStore, as_array: bool) -> None:
+    rows = {str(i): _prediction(str(i), "x" * 70000).model_dump() for i in range(4)}
+    rows["3"]["model_name_or_path"] = "other"
+    document = json.dumps(list(rows.values()) if as_array else rows).encode()
+    store.output_dir.mkdir(parents=True)
+    store.predictions_path.write_bytes(document)
+    with pytest.raises(RunResumeError, match="records agent 'other'"):
+        store.check_resume("test")
+    assert store.predictions_path.read_bytes() == document
+
+
+@pytest.mark.parametrize(
+    ("suffix", "message"),
+    [
+        ('{"instance_id":"a"}]', "duplicate instance_id"),
+        ('{"instance_id":"b","extra":{"x":1,"x":2}}]', "duplicate keys"),
+        ('{"instance_id":"b","extra":0.1234567890123456789}]', "precision"),
+        ('{"instance_id":"b","extra":1e400}]', "non-finite"),
+        ("false]", "item 2"),
+    ],
+)
+def test_resume_validates_discarded_fields_before_checking_agents(
+    store: RunOutputStore, suffix: str, message: str
+) -> None:
+    store.output_dir.mkdir(parents=True)
+    data = '[{"instance_id":"a","model_name_or_path":"other"},' + suffix
+    store.predictions_path.write_text(data, encoding="utf-8")
+    with pytest.raises(RunResumeError, match=message):
+        store.check_resume("test")
+
+
+def test_incomplete_array_still_uses_prediction_recovery(store: RunOutputStore) -> None:
+    store.output_dir.mkdir(parents=True)
+    store.predictions_path.write_text('[{"instance_id":"a","extra":1e400},', encoding="utf-8")
+    assert store.check_resume("test") == set()
