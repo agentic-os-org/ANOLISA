@@ -47,6 +47,7 @@ from swe_runner.common.dataset_json import (
     unique_fields,
 )
 from swe_runner.common.dataset_registry import _has_available_home, get_dataset_name, resolve_dataset_source
+from swe_runner.common.dataset_splits import discovered_split_files
 from swe_runner.common.models import EvaluationConfig
 from swe_runner.common.path_validation import has_control_chars, resolve_directory_path, resolve_file_path
 from swe_runner.evaluation.models import EvalReport
@@ -441,6 +442,16 @@ def _check_local_dataset(report: Path, run_id: str, dataset_name: str, split: st
         if directory:
             ids, files = _directory_split(source, split)
             _check_selected_ids(ids, selected)
+            # Protect the original inputs as well as the cache, but keep the
+            # existing digest based on the Arrow files in their load order.
+            if not (source / split / "dataset_info.json").is_file() and (
+                report.exists() or (report.parent / "predictions.normalized.json").exists()
+            ):
+                try:
+                    inputs = discovered_split_files(source, split)
+                except ValueError as exc:
+                    raise PredictionInputError(str(exc)) from exc
+                _verify_dataset_destinations(report, inputs)
         elif file_backed and source.suffix in {".json", ".jsonl"}:
             text_digest = hashlib.sha256()
             _check_selected_ids(_local_instance_ids(source, update=text_digest.update), selected)

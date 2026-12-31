@@ -108,8 +108,25 @@ def _is_broken_symlink(path: Path) -> bool:
     return path.is_symlink() and not path.exists()
 
 
+def discovered_split_files(dataset: Path, split: str) -> list[Path]:
+    """Get local source paths before Datasets converts them to cached Arrow files."""
+    from datasets import load_dataset_builder
+    from datasets.data_files import EmptyDatasetError
+    from datasets.exceptions import DatasetsError
+
+    try:
+        files = load_dataset_builder(str(dataset)).config.data_files or {}
+        # A split expression can draw rows from more than one named split.
+        groups = [files[split]] if split in files else files.values()
+        return [Path(path) for group in groups for path in group if Path(path).is_absolute()]
+    except EmptyDatasetError:
+        return []  # No local files to protect. Leave loading errors to the reader.
+    except (DatasetsError, OSError, TypeError, ValueError) as exc:
+        raise ValueError(f"Cannot check --subset source files in {dataset}: {exc}") from exc
+
+
 def local_dataset_files(subset: str, split: str) -> list[Path]:
-    """Return explicit local inputs without triggering automatic discovery."""
+    """Return local inputs without materializing a dataset."""
     dataset = Path(resolve_dataset_source(subset, anchor_local=True))
     if not dataset.is_absolute():
         return []
@@ -117,7 +134,7 @@ def local_dataset_files(subset: str, split: str) -> list[Path]:
         require_local_dataset_path(dataset)
     selected = local_split_path(dataset, split)
     if selected is None:
-        return [dataset]
+        return discovered_split_files(dataset, split) if dataset.is_dir() else [dataset]
     if selected.is_file():
         return [selected]
 

@@ -374,6 +374,25 @@ def test_run_checks_split_before_reading_previous_outputs(tmp_path: Path, name: 
     assert "--subset" in result.output and name in result.output
 
 
+@pytest.mark.parametrize("command", ["run", "evaluate"])
+def test_log_preserves_discovered_source_files(tmp_path: Path, command: str) -> None:
+    log = tmp_path / command / f"swe-runner.{command}.log"
+    log.parent.mkdir()
+    original = b'[{"instance_id":"i1"}]'
+    log.write_bytes(original)
+    dataset = tmp_path / "dataset"
+    dataset.mkdir()
+    (dataset / "test.json").symlink_to(log)
+    preds = tmp_path / "input.json"
+    _write_preds(preds)
+    args = ["--agent", "cosh"] if command == "run" else ["--predictions", str(preds)]
+
+    result = _invoke_guarded([command, *args, "--output", str(tmp_path), "--subset", str(dataset)])
+    assert result.exit_code == 1
+    assert "--subset" in result.output and log.name in result.output
+    assert log.read_bytes() == original
+
+
 def test_bad_split_manifest_keeps_the_previous_log(tmp_path: Path) -> None:
     root = tmp_path / "tasks"
     saved = root / "test"
