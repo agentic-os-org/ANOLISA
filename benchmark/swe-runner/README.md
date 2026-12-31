@@ -1161,7 +1161,10 @@ cannot inspect or list an existing profile, agents or sessions directory,
 it reports the path and stops before replacing prior traces or CSVs.
 
 If multiple paths point to the same OpenClaw profile directory, collection
-reads it once per invocation. Distinct profile directories still count
+reads it once per invocation. Where available, the collector uses the
+directory’s device and inode to recognize aliases even when paths differ
+in case or Unicode spelling. Otherwise it compares resolved paths. Traces
+keep the first selected path. Distinct profile directories still count
 separately even when they contain matching session IDs.
 
 In linked OpenClaw JSONL sessions, `analyze-traces` follows the last entry's

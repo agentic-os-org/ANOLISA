@@ -1305,14 +1305,19 @@ def reconstruct_openclaw_jsonl_session(
     return result
 
 
-def _profile_path_mode(path: Path) -> int:
+def _profile_path_stat(path: Path) -> os.stat_result | None:
     """Treat absent optional paths as missing, not inaccessible ones."""
     try:
-        return path.stat().st_mode
+        return path.stat()
     except (FileNotFoundError, NotADirectoryError):
-        return 0
+        return None
     except OSError as exc:
         raise ExtractionError(f"Cannot inspect OpenClaw path {path}: {exc}") from exc
+
+
+def _profile_path_mode(path: Path) -> int:
+    info = _profile_path_stat(path)
+    return info.st_mode if info is not None else 0
 
 
 def _profile_entries(directory: Path, *, optional: bool = True) -> list[Path]:
@@ -1389,22 +1394,23 @@ def _iter_session_files(
         candidates = [resolve_trace_path(path, label="profile_dirs") for path in profile_dirs]
 
     session_files: list[Path] = []
-    seen_profiles: set[Path] = set()
+    seen_profiles: set[tuple[int, int] | Path] = set()
     for profile_dir in candidates:
-        mode = _profile_path_mode(profile_dir)
-        if not mode:
+        info = _profile_path_stat(profile_dir)
+        if info is None:
             logger.warning("OpenClaw profile dir not found, skipping JSONL trace record: %s", profile_dir)
             continue
-        if not stat.S_ISDIR(mode):
+        if not stat.S_ISDIR(info.st_mode):
             continue
-        # Use the resolved path for identity but retain the selected path in each trace.
+        # Resolved paths can still differ in case or Unicode spelling.
+        # Keep the first selected path for reporting.
         try:
-            resolved = profile_dir.resolve()
+            identity = (info.st_dev, info.st_ino) if info.st_ino else profile_dir.resolve()
         except OSError as exc:
             raise ExtractionError(f"Cannot resolve OpenClaw profile {profile_dir}: {exc}") from exc
-        if resolved in seen_profiles:
+        if identity in seen_profiles:
             continue
-        seen_profiles.add(resolved)
+        seen_profiles.add(identity)
         session_files.extend(_session_files_in_profile(profile_dir))
     return sorted(session_files)
 
