@@ -559,7 +559,9 @@ bash "<skill-dir>/scripts/mysql_replica_status.sh" mysql
 # Set the last argument to mysql-legacy on earlier 8.0 (SHOW SLAVE STATUS),
 # or mariadb for all MariaDB connections (SHOW ALL SLAVES STATUS).
 # Append --defaults-extra-file=PATH if supplied. The helper disables
-# vertical client defaults and keeps batch escaping for multi-line errors.
+# vertical client defaults, keeps batch escaping for multi-line errors,
+# normalizes CRLF output, and rejects embedded NUL bytes, trailing blank
+# rows, and duplicate required columns.
 # Check each channel's thread states, lag and errors separately. NULL lag
 # is unknown.
 

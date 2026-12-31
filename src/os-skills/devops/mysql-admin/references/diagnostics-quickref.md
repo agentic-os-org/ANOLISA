@@ -67,6 +67,7 @@ automatically.
 ## Replication
 
 The helper below disables vertical client defaults and uses escaped batch fields to keep one row per channel.
+It normalizes CRLF (`\r\n`) client output and rejects embedded NUL bytes, trailing blank rows, and duplicate required columns before printing.
 Use `mysql` for MySQL 8.0.22+ (`SHOW REPLICA STATUS`), `mysql-legacy`
 for earlier 8.0 (`SHOW SLAVE STATUS`) or `mariadb` for MariaDB
 (`SHOW ALL SLAVES STATUS`, including named connections). Append a
