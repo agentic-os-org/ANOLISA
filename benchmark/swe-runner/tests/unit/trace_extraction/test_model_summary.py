@@ -70,6 +70,35 @@ def test_repeated_models_preserve_first_seen_order_and_distinct_case(tmp_path: P
     assert rows[0]["执行次数"] == "1"
 
 
+def test_literal_semicolon_model_names_do_not_merge_with_model_groups(tmp_path: Path) -> None:
+    root = tmp_path / "traces"
+    _trace(root, "single", 1, model="A;B", total_input_tokens=7)
+    _trace(root, "one-item-list", 1, models=["A;B"], total_input_tokens=11)
+    _trace(root, "step", 1, steps=[{"model": "A;B"}], total_input_tokens=13)
+    _trace(root, "string", 1, models="A;B", total_input_tokens=17)
+    _trace(root, "group", 1, models=["A", "B"], total_input_tokens=23)
+
+    rows = _model_rows(root, tmp_path / "report")
+
+    assert {row["模型"]: (row["执行次数"], row["总输入Token数"]) for row in rows} == {
+        "A;B": ("1", "23"),
+        r"A\;B": ("4", "48"),
+    }
+
+
+def test_literal_backslashes_remain_distinct_from_escaped_semicolons(tmp_path: Path) -> None:
+    root = tmp_path / "traces"
+    _trace(root, "semicolon", 1, model="A;B", total_input_tokens=7)
+    _trace(root, "backslash-semicolon", 1, model=r"A\;B", total_input_tokens=5)
+
+    rows = _model_rows(root, tmp_path / "report")
+
+    assert {row["模型"]: row["总输入Token数"] for row in rows} == {
+        r"A\;B": "7",
+        r"A\\\;B": "5",
+    }
+
+
 def test_models_are_separated_within_a_case_and_combined_across_cases(tmp_path: Path) -> None:
     root = tmp_path / "traces"
     _trace(root, "case-1", 1, model="model-a", total_input_tokens=10, total_output_tokens=5, total_steps=1)
