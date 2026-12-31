@@ -485,6 +485,13 @@ A checkpoint entry's `web_real_warned` must be a boolean when present.
 Older entries without it can still recover search warnings from matching
 trials in `batch_results.json`.
 
+Trial `task_score` values and single-trial dimension scores must be finite
+numbers between 0 and 1. Resume rejects out-of-range recorded values before
+pending trials, and batch aggregation rejects out-of-range fresh scores before
+publishing reports. The retained wall-time total must also stay finite; resume
+stops before pending trials if it overflows, and final summary publication
+rejects an overflowing wall-time total.
+
 During `--retry-failed`, errored trials selected for retry are discarded after
 validation and do not need to be deep-copied. This lets a recoverable batch
 continue when discarded metadata is unusually deeply nested. Retained trials
