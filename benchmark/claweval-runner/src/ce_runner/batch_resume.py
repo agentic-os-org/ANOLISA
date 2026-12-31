@@ -1097,7 +1097,12 @@ def write_batch_checkpoint(
     warned_ids = {e["task_id"] for e in snapshot if e["web_real_warned"]}
     results = []
     for task in final_results:
-        notes = [note for note in task.get("task_note", []) if note != SEARCH_WARNING]
+        raw_notes = task.get("task_note")
+        notes = [
+            note
+            for note in (raw_notes if isinstance(raw_notes, list) else [])
+            if note != SEARCH_WARNING
+        ]
         if task["task_id"] in warned_ids:
             notes.append(SEARCH_WARNING)
         results.append({**task, "task_note": notes})
