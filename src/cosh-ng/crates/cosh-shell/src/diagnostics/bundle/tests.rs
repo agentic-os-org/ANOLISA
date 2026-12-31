@@ -228,6 +228,47 @@ fn truncated_source_keeps_begin_marker_on_single_long_line() {
 }
 
 #[test]
+fn truncated_source_keeps_begin_line_when_cut_follows_it() {
+    for (label, cut_into_key) in [("after-begin-newline", 0usize), ("inside-body", 12usize)] {
+        let directory = test_directory(label);
+        fs::create_dir_all(&directory).unwrap_or_else(|error| panic!("mkdir failed: {error}"));
+        let path = directory.join("large-pem.log");
+        let header = b"-----BEGIN RSA PRIVATE KEY-----";
+        let body_prefix = b"SUPERSECRETKEYBODYmaterial0123456789ABCDEF";
+        let trailer = b"\n-----END RSA PRIVATE KEY-----\n";
+        // Place the 1 MiB tail cut immediately after the BEGIN line's newline
+        // (or partway into the body) so the old line-start backtrack dropped
+        // the complete BEGIN header and exposed the key body.
+        let prefix_len = 100usize;
+        let tail_start = prefix_len + header.len() + 1 + cut_into_key;
+        let total_len = MAX_SOURCE_BYTES as usize + tail_start;
+        let fixed = prefix_len + header.len() + 1 + body_prefix.len() + trailer.len();
+        let padding_len = total_len - fixed;
+        let mut content = vec![b'q'; prefix_len];
+        content.extend_from_slice(header);
+        content.push(b'\n');
+        content.extend_from_slice(body_prefix);
+        content.extend(std::iter::repeat_n(b'A', padding_len));
+        content.extend_from_slice(trailer);
+        assert_eq!(content.len(), total_len);
+        fs::write(&path, content).unwrap_or_else(|error| panic!("write failed: {error}"));
+
+        let (files, errors) =
+            collect_named_files(Some(directory.clone()), Duration::from_secs(3600), |_| true);
+        assert!(errors.is_empty(), "{errors:?}");
+        let collected = files.into_iter().next().expect("collect large source");
+        assert!(collected.truncated);
+        assert!(
+            !collected.content.contains("SUPERSECRETKEYBODYmaterial"),
+            "{label}: private key body leaked: {}",
+            collected.content
+        );
+        assert!(collected.content.contains("<redacted private key block>"));
+        cleanup(&directory);
+    }
+}
+
+#[test]
 fn truncated_source_short_read_after_metadata_shrinks_does_not_panic() {
     let directory = test_directory("pem-short-read");
     fs::create_dir_all(&directory).unwrap_or_else(|error| panic!("mkdir failed: {error}"));
