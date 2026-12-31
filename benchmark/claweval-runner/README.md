@@ -1848,7 +1848,9 @@ read `claw-eval/tasks/T001zh_email_triage/task.yaml` instead.
 Session conversion writes assistant `usage.input` and `usage.output` as
 integer token counts. For example, `"8"` and `8.0` both produce `8`. Missing
 counts still default to zero. An invalid count such as `true`, `-1` or `1.5`
-stops conversion before it writes a trace.
+stops conversion before it writes a trace. The converter checks the original
+JSON digits of decimal counts. For example, `8.0000000000000001` is fractional
+even when a floating-point reader rounds it to `8`.
 
 The offline token comparison marks a trial `insufficient_evidence` when any
 supplied token count is not a non-negative integer. Other trials still appear
