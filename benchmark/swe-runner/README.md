@@ -1186,6 +1186,10 @@ still identifies the case. The first nonblank prompt takes precedence.
 Direct executable paths count too. For example, `.venv/bin/pytest -q`
 counts as a test command and `/usr/bin/git -C src diff` counts as a diff.
 Reading a file with `cat .venv/bin/pytest` does not count as a test.
+For direct invocations, the counters ignore tool names in arguments.
+For example, `rg pytest tests` counts only a search, `pytest -k rg` counts
+only a test, and `git diff -- pytest` counts only a diff inspection.
+A separate command after a pipe or inside `$(...)` still counts.
 
 The diff counter recognizes Git global options such as `-C`, `-c` and
 `--no-pager`. For example, `git -C src diff` counts as a diff inspection,
