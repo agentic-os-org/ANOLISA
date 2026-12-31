@@ -638,6 +638,15 @@ def test_analyze_traces_dry_run_emits_plain_json_when_color_is_forced() -> None:
     assert json.loads(result.output)["collection_plan"]["should_collect"] is False
 
 
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_analyze_traces_dry_run_rejects_nonfinite_floats(value: float) -> None:
+    with patch("swe_runner.cli.analyze_traces_command", return_value={"trim_ratio": value}):
+        result = runner.invoke(app, ["analyze-traces", "--dry-run"])
+
+    assert isinstance(result.exception, ValueError)
+    assert result.output == ""
+
+
 def test_analyze_traces_dry_run_keeps_literal_emoji_codes_in_paths() -> None:
     output = Path("run:rocket:1")
     result = runner.invoke(app, ["analyze-traces", "--dry-run", "--output", str(output)])
@@ -1229,6 +1238,22 @@ def test_token_report_preserves_previous_report_on_io_error(tmp_path: Path, fail
     assert "simulated I/O failure" in result.output
     assert output.read_bytes() == previous
     assert list(reports.iterdir()) == [output]
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_token_report_rejects_nonfinite_floats(tmp_path: Path, value: float) -> None:
+    profiles = tmp_path / "profiles"
+    profiles.mkdir()
+    output = tmp_path / "report.json"
+    previous = b'{"previous": true}\n'
+    output.write_bytes(previous)
+    report = {"profiles_root": str(profiles), "totals": {"prompt_tokens": value}}
+
+    with patch("swe_runner.cli.build_usage_report", return_value=report):
+        result = runner.invoke(app, ["token-report", "--profiles-dir", str(profiles), "--arm", "a", "-o", str(output)])
+
+    assert isinstance(result.exception, ValueError)
+    assert output.read_bytes() == previous
 
 
 def test_token_report_replaces_existing_report(tmp_path: Path) -> None:

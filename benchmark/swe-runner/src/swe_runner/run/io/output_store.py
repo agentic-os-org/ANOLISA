@@ -241,7 +241,7 @@ def _read_predictions(source: TextIO) -> Any:
 
 def _write_json_atomic(path: Path, payload: Any, *, stream: bool = False) -> None:
     """Replace *path* with *payload* without leaving a truncated or temp file behind."""
-    serialized = None if stream else json.dumps(payload, indent=2)
+    serialized = None if stream else json.dumps(payload, indent=2, allow_nan=False)
     path.parent.mkdir(parents=True, exist_ok=True)
     previous_mode: int | None = None
     with suppress(OSError):
@@ -258,7 +258,7 @@ def _write_json_atomic(path: Path, payload: Any, *, stream: bool = False) -> Non
         fd_closed = True
         if serialized is None:
             with tmp_path.open("w", encoding="utf-8") as output:
-                json.dump(payload, output, indent=2)
+                json.dump(payload, output, indent=2, allow_nan=False)
         else:
             tmp_path.write_text(serialized, encoding="utf-8")
         if previous_mode is not None:

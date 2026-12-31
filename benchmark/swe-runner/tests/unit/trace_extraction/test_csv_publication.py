@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+from swe_runner.trace_extraction import analysis
 from swe_runner.trace_extraction.export import write_trace_analysis_csvs
 from swe_runner.trace_extraction.helpers import ExtractionError
 
@@ -84,6 +85,27 @@ def test_cli_reports_literal_duplicate_key_and_keeps_csvs(tmp_path: Path, key: s
     assert str(path) in message
     assert f"duplicate trace field {key!r}" in message
     assert {path: path.read_bytes() for path in reports.rglob("*.csv")} == original
+
+
+@pytest.mark.parametrize("stage", ["trace", "summary"])
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_nonfinite_counters_preserve_previous_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str, value: float
+) -> None:
+    root, output = tmp_path / "traces", tmp_path / "out"
+    _trace(root, "case", tool_call_counts={"exec": 1})
+    write_trace_analysis_csvs(root, output)
+    original = _files(output)
+
+    # Inject after parsing or integer filtering so each JSON writer sees the bad count.
+    if stage == "trace":
+        monkeypatch.setattr(analysis, "_read_trace_object", lambda _: {"tool_call_counts": {"exec": value}})
+    else:
+        monkeypatch.setattr(analysis, "_counter_from_mapping", lambda _: {"exec": value})
+
+    with pytest.raises(ValueError, match="Out of range float"):
+        write_trace_analysis_csvs(root, output)
+    assert _files(output) == original
 
 
 @pytest.mark.parametrize("field", ["model", "tool_call_counts"])

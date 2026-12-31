@@ -364,6 +364,30 @@ def test_write_json_atomic_does_not_create_temp_file_on_serialization_error(tmp_
     assert [entry.name for entry in tmp_path.iterdir()] == ["data.json"]
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_write_json_atomic_rejects_nonfinite_floats(tmp_path: Path, stream: bool, value: float) -> None:
+    target = tmp_path / "data.json"
+    original = b'{"version": 1}'
+    target.write_bytes(original)
+
+    with pytest.raises(ValueError, match="Out of range float"):
+        _write_json_atomic(target, {"version": 2, "values": [value]}, stream=stream)
+
+    assert target.read_bytes() == original
+
+
+def test_write_json_atomic_preserves_finite_float_formatting(tmp_path: Path) -> None:
+    target = tmp_path / "data.json"
+    payload = {"values": [sys.float_info.max, -sys.float_info.max, -0.0]}
+    expected = json.dumps(payload, indent=2)
+
+    for stream in (False, True):
+        target.write_text("{}", encoding="utf-8")
+        _write_json_atomic(target, payload, stream=stream)
+        assert target.read_text(encoding="utf-8") == expected
+
+
 def test_write_json_atomic_unlinks_temp_file_when_write_text_fails(tmp_path: Path) -> None:
     target = tmp_path / "data.json"
     target.write_text('{"version": 1}', encoding="utf-8")

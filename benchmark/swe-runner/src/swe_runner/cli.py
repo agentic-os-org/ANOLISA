@@ -277,7 +277,7 @@ def analyze_traces(
         raise typer.Exit(code=1) from None
 
     if isinstance(result, dict):
-        typer.echo(json.dumps(result, ensure_ascii=True, sort_keys=True, indent=2))
+        typer.echo(json.dumps(result, ensure_ascii=True, sort_keys=True, indent=2, allow_nan=False))
         return
 
     if result.recorded_trace_count is not None:
@@ -329,7 +329,7 @@ def _write_token_report(output: Path, report: dict[str, Any]) -> None:
     fd, temporary = tempfile.mkstemp(dir=destination.parent, prefix=".token-report-", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(report, handle, indent=2)
+            json.dump(report, handle, indent=2, allow_nan=False)
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
