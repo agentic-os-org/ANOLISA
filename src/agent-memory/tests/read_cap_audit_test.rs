@@ -79,3 +79,23 @@ fn diff_cap_failure_is_audited() {
             .is_some_and(|message| message.contains("exceeds read limit"))
     );
 }
+
+#[test]
+fn non_utf8_read_failure_is_audited_with_utf8_wording() {
+    let (_tmp, svc) = service(32);
+    std::fs::create_dir_all(svc.mount.root.join("notes")).unwrap();
+    std::fs::write(svc.mount.root.join("notes/bin.dat"), [0xff, 0xfe, 0x00, b'a']).unwrap();
+
+    let err = svc.read("notes/bin.dat").unwrap_err();
+
+    assert!(err.to_string().contains("UTF-8"));
+    let entries = audit_entries(&svc, "mem_read");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["ok"], false);
+    assert_eq!(entries[0]["path"], "notes/bin.dat");
+    assert!(
+        entries[0]["error"]
+            .as_str()
+            .is_some_and(|message| message.contains("UTF-8"))
+    );
+}

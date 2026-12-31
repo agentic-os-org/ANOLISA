@@ -149,3 +149,46 @@ fn diff_rejects_missing_second_input() {
         "expected NotFound, got {err:?}"
     );
 }
+
+#[test]
+fn read_rejects_non_utf8_file_with_utf8_wording() {
+    let (_tmp, svc) = service(32);
+    std::fs::create_dir_all(svc.mount.root.join("notes")).unwrap();
+    std::fs::write(svc.mount.root.join("notes/bin.dat"), [0xff, 0xfe, 0x00, b'a']).unwrap();
+
+    let err = svc.read("notes/bin.dat").unwrap_err();
+
+    let message = err.to_string();
+    assert!(
+        message.contains("UTF-8"),
+        "expected the documented UTF-8 wording, got {message}"
+    );
+    assert!(
+        message.contains("notes/bin.dat"),
+        "expected the failing path in {message}"
+    );
+}
+
+#[test]
+fn diff_rejects_non_utf8_input_with_utf8_wording() {
+    let (_tmp, svc) = service(32);
+    svc.write("notes/text.md", "text\n", false).unwrap();
+    std::fs::write(svc.mount.root.join("notes/bin.dat"), [0xff, 0xfe, 0x00, b'a']).unwrap();
+
+    for (left, right) in [
+        ("notes/bin.dat", "notes/text.md"),
+        ("notes/text.md", "notes/bin.dat"),
+    ] {
+        let err = svc.diff(left, right).unwrap_err();
+
+        let message = err.to_string();
+        assert!(
+            message.contains("UTF-8"),
+            "expected the documented UTF-8 wording for {left} vs {right}, got {message}"
+        );
+        assert!(
+            message.contains("notes/bin.dat"),
+            "expected the non-UTF-8 path in {message}"
+        );
+    }
+}

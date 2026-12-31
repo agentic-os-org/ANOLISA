@@ -356,6 +356,11 @@ All tools are invoked via MCP `tools/call` with JSON object arguments. Errors re
 lines in the same file. Returned line numbers are 1-based positions in the
 original file, including skipped lines.
 
+`mem_read` and `mem_diff` refuse non-UTF-8 input: the call fails with
+`isError: true` and reports the file as not valid UTF-8 text, naming the path
+and returning no partial content. `mem_read` checks `max_read_bytes` first, so
+a file that is both oversized and non-UTF-8 reports the read-limit error.
+
 `mem_write(overwrite=false)` and `mem_promote` refuse existing destinations. On a
 write failure, they remove the incomplete file they created so the same request
 can be retried; a cleanup failure is reported alongside the write error. This is

@@ -23,7 +23,11 @@ pub(crate) fn read_limited<R: Read>(mut reader: R, cap: u64, rel: &str) -> Resul
         )));
     }
     String::from_utf8(body).map_err(|error| {
-        MemoryError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+        let invalid = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file '{rel}' is not valid UTF-8 text: {error}"),
+        );
+        MemoryError::Io(invalid)
     })
 }
 
@@ -113,6 +117,25 @@ mod tests {
         assert_eq!(
             read_limited(Cursor::new(b""), 0, "notes/empty.md").unwrap(),
             ""
+        );
+    }
+
+    #[test]
+    fn bounded_read_rejects_non_utf8_text_and_names_file() {
+        let err =
+            read_limited(Cursor::new([0xff, 0xfe, 0x00, b'a']), 8, "notes/bin.dat").unwrap_err();
+        assert!(
+            matches!(&err, MemoryError::Io(io) if io.kind() == std::io::ErrorKind::InvalidData),
+            "expected InvalidData error, got {err:?}"
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains("UTF-8"),
+            "message lost UTF-8 wording: {message}"
+        );
+        assert!(
+            message.contains("notes/bin.dat"),
+            "message lost the file name: {message}"
         );
     }
 

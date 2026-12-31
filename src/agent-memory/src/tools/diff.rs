@@ -11,7 +11,8 @@ use crate::tools::read::read_limited;
 const TOOL: &str = "mem_diff";
 
 /// Return a unified-diff string between two files. Both must exist and be
-/// UTF-8 text.
+/// UTF-8 text; a non-UTF-8 input fails with an error naming that file and
+/// saying it is not valid UTF-8 text.
 pub fn diff(svc: &MemoryService, path1: &str, path2: &str) -> Result<String> {
     let r1 = match resolve_path(&svc.mount, path1) {
         Ok(p) => p,
