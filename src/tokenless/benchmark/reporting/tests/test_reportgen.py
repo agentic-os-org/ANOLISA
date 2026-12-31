@@ -109,6 +109,27 @@ def test_l2_aggregate_input_asymmetry_stays_with_the_category(tmp_path):
     assert not any(line.startswith("| L2 |") for line in comparisons(rows))
 
 
+def test_l2_aggregate_warning_follows_table_order_and_deduplicates_labels(tmp_path):
+    categories = [
+        {
+            "category": key,
+            "input_asymmetry": "private-reason",
+            "tokenless": {"compression_mean": 0.4, "n": 3},
+        }
+        for key in ("text", "search_results", "search", "json")
+    ]
+    source = save(tmp_path / "report.json", {"categories": categories})
+    rows = combine(l2(source))
+    for comparison in (False, True):
+        text = report(rows, comparison=comparison)
+        warnings = [line for line in text.splitlines() if "两侧输入不同" in line]
+        table = [line for line in warnings if line.startswith("| ")]
+        labels = ("结构化文本", "搜索结果", "搜索结果", "普通文本")
+        assert all(label in line for label, line in zip(labels, table, strict=True))
+        (finding,) = (line for line in warnings if line.startswith("- "))
+        assert "中的结构化文本、搜索结果、普通文本，" in finding
+
+
 @pytest.mark.parametrize("category", ["code", "private\n## private-heading"])
 def test_l2_aggregate_cli_scopes_missing_side_warning_to_its_source(tmp_path, category):
     flagged = {
@@ -131,7 +152,8 @@ def test_l2_aggregate_cli_scopes_missing_side_warning_to_its_source(tmp_path, ca
         text = (out / name).read_text(encoding="utf-8")
         warnings = [line for line in text.splitlines() if "两侧输入不同" in line]
         assert len(warnings) == 2
-        finding, row = warnings
+        (finding,) = (line for line in warnings if line.startswith("- "))
+        (row,) = (line for line in warnings if line.startswith("| "))
         assert row.startswith("| 样本-") and "| Tokenless |" in row and "| 40.0% | 3 |" in row
         assert "| 25.0% | 1 |" in text
         assert ("| 10.0% | 1 |" in text) == name.startswith("comparison")
