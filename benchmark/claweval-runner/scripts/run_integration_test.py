@@ -71,8 +71,10 @@ sys.path.insert(0, str(_SCRIPT_DIR))
 
 from report_formatting import (
     count_passed_trials,
+    load_batch_results,
     pass_count_bounds,
     pass_estimate_bounds,
+    trial_totals,
     unique_batch_fields,
     validate_batch_average,
     validate_batch_wall_time,
@@ -345,12 +347,10 @@ def _check_batch_artifacts(
     mixed = 0
     pass_ranges: list[tuple[int, int]] = []
     try:
-        data = json.loads(
-            results.read_text(encoding="utf-8-sig"),
-            object_pairs_hook=unique_batch_fields,
-            parse_constant=_finite_batch_number,
-            parse_float=_finite_batch_number,
-        )
+        with results.open(encoding="utf-8-sig") as stream:
+            data = load_batch_results(
+                stream, parse_constant=_finite_batch_number, reject_overflow=True
+            )
         if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
             raise ValueError("expected a list of task objects")
         # Native substring filtering can select extra tasks.
@@ -369,7 +369,9 @@ def _check_batch_artifacts(
         task_count = len(seen)
         # Only an absent or null verdict can still go either way. Check
         # the requested rows before computing bounds for either backend.
-        validate_pass_flags(list(by_id.values()))
+        requested_rows = list(by_id.values())
+        validate_pass_flags(requested_rows)
+        trial_totals(requested_rows)
         for task_id in task_ids:
             if task_id not in by_id:
                 raise ValueError(f"missing task {task_id}")

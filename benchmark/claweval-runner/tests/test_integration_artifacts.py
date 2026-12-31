@@ -482,6 +482,35 @@ def test_integration_checks_single_attempt_rate(
 
 
 @pytest.mark.parametrize(
+    ("mode", "field", "literal", "problem"),
+    [
+        ("ce-runner", "input_tokens", "true", "input_tokens"),
+        ("native", "output_tokens", "-1", "output_tokens"),
+        ("ce-runner", "input_tokens", "9007199254740992.5", "input_tokens"),
+        ("native", "wall_time_s", "-0.5", "wall_time_s"),
+        ("ce-runner", "other", "[1e400]", "non-finite"),
+        ("native", "input_tokens", "9007199254740993.0", None),
+        ("ce-runner", "wall_time_s", "null", None),
+    ],
+)
+def test_integration_checks_trial_usage_without_summary_totals(
+    tmp_path, monkeypatch, capsys, mode, field, literal, problem
+):
+    def produce(command):
+        run = tmp_path / "traces" / command
+        row = {"task_id": "T001", "trials": [{"error": "timeout", field: "VALUE"}]}
+        _write_batch(run, [row], {"pass_hat_1": 0})
+        # Preserve numeric literals which would round in a Python float.
+        (run / "batch_results.json").write_text(
+            json.dumps([row]).replace('"VALUE"', literal), encoding="utf-8"
+        )
+
+    assert _run_cli(tmp_path, monkeypatch, mode, produce) == int(problem is not None)
+    if problem:
+        assert problem in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
     ("mode", "marker", "seconds", "total", "problem"),
     [
         ("ce-runner", "trial_score_sum", 1, 1, "total_wall_time_s"),
@@ -489,7 +518,7 @@ def test_integration_checks_single_attempt_rate(
         ("ce-runner", "task_mean_sum", 1, 4, "total_wall_time_s"),
         ("ce-runner", "task_mean_sum", None, 1, "total_wall_time_s"),
         ("ce-runner", "task_mean_sum", None, 4, None),
-        ("ce-runner", "trial_score_sum", True, 3.5, "invalid wall_time_s"),
+        ("ce-runner", "trial_score_sum", True, 3.5, "task[0].trials[1].wall_time_s"),
         ("ce-runner", "trial_score_sum", 1, None, "total_wall_time_s"),
         ("ce-runner", "mean_pass_at_1", 1, 1, "total_wall_time_s"),
         ("ce-runner", None, 1, 1, None),
