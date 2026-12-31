@@ -61,6 +61,7 @@ from report_formatting import (
     fallback_failure_reason,
     fmt as fmt,
     index_trial_report,
+    parse_batch_float,
     pass_count_bounds,
     pass_estimate_bounds,
     render_csv as render_csv,
@@ -932,7 +933,11 @@ Examples:
     print(f"Step 2: Reading {batch_results_path}", file=sys.stderr)
     try:
         with open(batch_results_path, encoding="utf-8-sig") as f:
-            data = json.load(f, object_pairs_hook=unique_batch_fields)
+            data = json.load(
+                f,
+                object_pairs_hook=unique_batch_fields,
+                parse_float=parse_batch_float,
+            )
         validate_pass_flags(data)
         totals = _trial_totals(data)
     except ValueError as error:

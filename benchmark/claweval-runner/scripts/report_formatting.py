@@ -16,12 +16,14 @@
 
 import csv
 import io
+import json
 import math
 import ntpath
 import os
 import posixpath
 import sys
 import unicodedata
+from decimal import Decimal, InvalidOperation
 from itertools import zip_longest
 from pathlib import PurePath, PurePosixPath, PureWindowsPath
 from typing import Any
@@ -210,6 +212,33 @@ def _fmt_metric(value: Any) -> str:
     return fmt(value)
 
 
+class _RoundedFloat(float):
+    """A fractional JSON token that binary float cannot keep exact."""
+
+    token: str
+
+
+def parse_batch_float(token: str) -> int | float:
+    """Decode JSON numbers without rounding whole counts or fractions.
+
+    Whole-number tokens become exact integers, including values beyond binary
+    float precision. Fractional tokens that cannot round-trip keep a marker so
+    token validation can reject them before either exporter replaces a report.
+    """
+    try:
+        exact = Decimal(token)
+    except InvalidOperation:
+        raise ValueError(f"invalid JSON number: {token}") from None
+    if exact == exact.to_integral_value():
+        return int(exact)
+    value = float(token)
+    if not math.isfinite(value) or exact != Decimal(json.dumps(value)):
+        rounded = _RoundedFloat(value)
+        rounded.token = token
+        return rounded
+    return value
+
+
 def unique_batch_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     """Check keys before JSON decoding discards earlier trial verdicts."""
     result = dict(pairs)
@@ -314,6 +343,10 @@ def trial_totals(data: list) -> tuple[int, int, float]:
                 value = trial.get(key)
                 if value is None:
                     continue
+                if isinstance(value, _RoundedFloat):
+                    # Reject fractional counts before float rounding can make
+                    # them look like whole numbers.
+                    raise ValueError(f"{field}.{key} must be a nonnegative integer or null")
                 if isinstance(value, float) and value.is_integer():
                     value = int(value)
                 if not isinstance(value, int) or isinstance(value, bool) or value < 0:

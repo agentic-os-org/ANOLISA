@@ -2181,8 +2181,13 @@ the field named in the error and rerun the command.
 
 Both tools check trial usage before replacing a report. Use nonnegative
 whole numbers for `input_tokens` and `output_tokens` (`8.0` is accepted)
-and finite nonnegative seconds for `wall_time_s`. Omit unknown values or
-use `null` to display `N/A`. A measured zero stays zero.
+and finite nonnegative seconds for `wall_time_s`. Whole token counts are
+kept exactly, including values beyond binary floating-point precision such
+as `9007199254740993.0`, in both each trial and the exported total.
+Fractional counts are rejected before any report is replaced, even when a
+binary float would round them to a whole number, such as
+`8.0000000000000001` or `-1e-400`. Omit unknown values or use `null` to
+display `N/A`. A measured zero stays zero.
 
 In both tools, the table and CSV keep extra digits for Task Score, Avg Score,
 Pass@1 and PassHatK when rounding would make a different value look like
