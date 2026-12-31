@@ -31,6 +31,36 @@ def _sanitized_task_id(task_id: str) -> str:
     return cleaned or "mcp"
 
 
+def _has_lone_surrogate(text: str) -> bool:
+    for character in text:
+        if 0xD800 <= ord(character) <= 0xDFFF:
+            return True
+    return False
+
+
+def _validate_task_id(task_id: object) -> str:
+    if not isinstance(task_id, str):
+        raise TypeError(f"task_id must be a string, got {type(task_id).__name__}")
+    if _has_lone_surrogate(task_id):
+        raise ValueError("task_id must not contain lone surrogate code points")
+    return task_id
+
+
+def _validate_prefix(prefix: object) -> str:
+    if not isinstance(prefix, str) or not prefix:
+        raise ValueError("server key prefix must be a non-empty string")
+    if len(prefix) >= _MAX_SERVER_KEY_LEN:
+        raise ValueError("server key prefix must leave room for a task identifier")
+    if _UNSAFE_TASK_ID_RE.search(prefix):
+        raise ValueError("server key prefix must use only [A-Za-z0-9_-] characters")
+    return prefix
+
+
+def _task_id_digest(task_id: str, length: int) -> str:
+    digest = hashlib.md5(task_id.encode("utf-8"), usedforsecurity=False).hexdigest()
+    return digest[:length]
+
+
 def _mcp_server_key(prefix: str, task_id: str) -> str:
     """Return the MCP server key for a claw-eval task, ensuring ≤ 30 chars.
 
@@ -43,17 +73,15 @@ def _mcp_server_key(prefix: str, task_id: str) -> str:
     Short task_ids use a readable prefix; long or non-alphanumeric task_ids
     fall back to MD5 hash so the key matches the gateway's sanitized name.
     """
-    if not isinstance(task_id, str):
-        raise TypeError(f"task_id must be a string, got {type(task_id).__name__}")
+    task_id = _validate_task_id(task_id)
+    prefix = _validate_prefix(prefix)
     key = f"{prefix}{task_id}"
     if len(key) <= _MAX_SERVER_KEY_LEN and _sanitized_task_id(task_id) == task_id:
         return key
-    # Hash fallback: prefix(≤8) + md5_hex[:remainder] = 30 chars
     max_hash_len = _MAX_SERVER_KEY_LEN - len(prefix)
-    hashed = hashlib.md5(task_id.encode(), usedforsecurity=False).hexdigest()[
-        :max_hash_len
-    ]
-    return f"{prefix}{hashed}"
+    if max_hash_len <= 0:
+        raise ValueError("server key prefix leaves no room for a task hash")
+    return f"{prefix}{_task_id_digest(task_id, max_hash_len)}"
 
 
 def mock_mcp_name(task_id: str) -> str:
