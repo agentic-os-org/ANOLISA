@@ -255,6 +255,29 @@ def test_report_belongs_to_its_original_model_and_run(
     assert backend.call_count == 3
 
 
+def test_harness_report_can_mix_a_verdict_and_worker_error(tmp_path: Path, mocker: MockerFixture) -> None:
+    from swebench.harness.constants import LOG_REPORT, RUN_EVALUATION_LOG_DIR
+    from swebench.harness.reporting import make_run_report
+
+    def report_only(*, predictions_path: str, run_id: str, **_kwargs: object) -> Path:
+        predictions = json.loads(Path(predictions_path).read_bytes())
+        verdict = RUN_EVALUATION_LOG_DIR / run_id / "cosh" / "i1" / LOG_REPORT
+        verdict.parent.mkdir(parents=True, exist_ok=True)
+        verdict.write_text('{"i1":{"resolved":false}}', encoding="utf-8")
+        rows = [{"instance_id": key} for key in ("i1", "i2", "unsubmitted")]
+        return make_run_report(predictions, rows, run_id)
+
+    source = tmp_path / "preds.json"
+    source.write_text(json.dumps([_PRED_I1, _PRED_I2]), encoding="utf-8")
+    mocker.patch("swebench.run_evaluation", side_effect=report_only)
+    run_evaluation(source, tmp_path / "out", run_id="mixed")
+    report = json.loads((tmp_path / "out/cosh.mixed.json").read_bytes())
+    assert report["unresolved_ids"] == ["i1"]
+    assert report["error_ids"] == ["i2"]
+    assert report["incomplete_ids"] == ["unsubmitted"]
+
+
+
 def test_interrupted_evaluation_keeps_its_report_name(tmp_path: Path, mocker: MockerFixture) -> None:
     source = tmp_path / "preds.json"
     dataset = tmp_path / "cases.json"
