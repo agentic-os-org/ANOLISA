@@ -607,6 +607,7 @@ def main():
     parser = argparse.ArgumentParser(
         description="Run tasks in both native and ce-runner modes for comparison",
         formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
         epilog="""
 Single-task mode (default):
   %(prog)s T009zh_contact_lookup

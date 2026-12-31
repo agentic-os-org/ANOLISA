@@ -1190,7 +1190,7 @@ def main():
         except ValueError as exc:
             raise argparse.ArgumentTypeError(str(exc)) from None
 
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--task-yaml", required=True, type=_task_yaml_arg)
     parser.add_argument("--http-port", type=int, default=17090,
                         help="Port for audit HTTP server (default: 17090)")

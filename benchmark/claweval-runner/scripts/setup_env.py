@@ -369,6 +369,7 @@ def parse_cli_args(argv: list[str]) -> argparse.Namespace:
         prog="setup_env.py",
         description="Prepare the claw-eval + ce-runner environment.",
         add_help=False,
+        allow_abbrev=False,
     )
     parser.add_argument(
         "--check", action="store_true", help="check only; make no changes"

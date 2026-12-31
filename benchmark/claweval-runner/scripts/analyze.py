@@ -811,6 +811,7 @@ def main():
     parser = argparse.ArgumentParser(
         description="One-click analysis: generate trial reports + summary table from trace directory.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
         epilog="""
 Examples:
   # Use config YAML for judge settings, latest trace dir

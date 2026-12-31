@@ -505,13 +505,14 @@ def _nonnegative_int(value: str) -> int:
 def main():
     parser = argparse.ArgumentParser(
         description="Run claw-eval tasks using openclaw agent.",
+        allow_abbrev=False,
     )
     parser.add_argument("-v", "--version", action="version", version=VERSION)
 
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     # run subcommand
-    p_run = subparsers.add_parser("run", help="Run a single task")
+    p_run = subparsers.add_parser("run", help="Run a single task", allow_abbrev=False)
     p_run.add_argument(
         "task", type=_cli_path_arg("task"), help="Task directory or task.yaml file path"
     )
@@ -538,6 +539,7 @@ def main():
         "batch",
         help="Run multiple tasks in parallel",
         formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
         epilog="""\
 Task filtering examples:
 

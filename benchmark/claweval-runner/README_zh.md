@@ -1278,6 +1278,11 @@ python scripts/list_tasks.py --prefix T --difficulty hard --tag general
 `--config` 需指向不同的文件。脚本会在清理轨迹前检查两者是否指向同一文件，
 包括通过符号链接或硬链接指向同一文件的情况。
 
+所有 ClawEval runner 命令行入口（`scripts/` 下的辅助脚本以及
+`python -m ce_runner`，包括其 `run` 与 `batch` 子命令）均禁用 argparse
+长选项缩写。只接受文档列出的完整选项名；`--conf` 等缩写形式会以状态码 2
+退出，而不会被猜测为 `--config`。
+
 | 脚本 | 描述 |
 |---|---|
 | `scripts/setup_env.py` | 一键环境搭建(见上表) |

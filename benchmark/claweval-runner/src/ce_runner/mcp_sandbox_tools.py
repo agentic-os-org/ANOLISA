@@ -477,7 +477,7 @@ def main():
         except ValueError as exc:
             raise argparse.ArgumentTypeError(str(exc)) from None
 
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--sandbox-url", required=True,
                         help="Sandbox container HTTP URL (e.g. http://localhost:32778)")
     parser.add_argument("--task-yaml", type=_task_yaml_arg, default=None,

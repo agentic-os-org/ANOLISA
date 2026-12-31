@@ -538,6 +538,7 @@ def main():
     parser = argparse.ArgumentParser(
         description="一键完整集成测试：批量运行任务 → 对比结果 → 执行全量pytest测试",
         formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
         epilog="""
 使用示例:
   # 默认：运行前5个T任务 + 全量pytest

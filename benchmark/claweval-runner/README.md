@@ -1632,6 +1632,12 @@ When running `scripts/run_integration_test.py` with pytest enabled, choose
 a `--report` file separate from `--config`. The script checks for a shared
 file, including symbolic and hard links, before trace cleanup.
 
+All ClawEval runner CLIs (the helper scripts under `scripts/` and
+`python -m ce_runner`, including its `run` and `batch` subcommands) disable
+argparse long-option abbreviations. Only the documented full option names are
+accepted; abbreviated forms such as `--conf` exit with status 2 instead of
+being guessed as `--config`.
+
 | Script | Description |
 |---|---|
 | `scripts/setup_env.py` | One-shot environment setup (see table above) |

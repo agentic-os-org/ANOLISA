@@ -117,6 +117,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Print a mapping of 1-based index -> task_id for claw-eval tasks",
         epilog="Index ordering matches ce_runner discover_tasks (name-sorted, 1-based).",
+        allow_abbrev=False,
     )
     parser.add_argument(
         "--tasks-dir",

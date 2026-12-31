@@ -252,6 +252,7 @@ def print_grouped(tasks: list[dict]):
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="List and group claw-eval tasks by prefix and difficulty",
+        allow_abbrev=False,
     )
     parser.add_argument("--prefix", choices=["T", "M", "C"],
                         help="Filter by task prefix (T, M, or C)")
