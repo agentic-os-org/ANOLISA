@@ -1678,6 +1678,116 @@ install_python_packages() {
 }
 
 setup_path() {
+
+    config_has_path_entry() {
+        local config_file="$1" bin_dir="$2"
+        [ -r "$config_file" ] || return 1
+        if ! command -v awk >/dev/null 2>&1; then
+            grep -qF -- "$bin_dir" "$config_file" 2>/dev/null
+            return
+        fi
+        LC_ALL=C awk -v bin="$bin_dir" '
+        function regex_escape(s,    i, c, out) {
+            out = ""
+            for (i = 1; i <= length(s); i++) {
+                c = substr(s, i, 1)
+                out = out (c ~ /[A-Za-z0-9_\/]/ ? c : "\\" c)
+            }
+            return out
+        }
+        function entry_matches(e) {
+            sub(/\/$/, "", e); sub(/\$\{[^}]*\}$/, "", e); sub(/\$[A-Za-z_][A-Za-z0-9_]*$/, "", e)
+            return e == "$HOME/" bin || e == "${HOME}/" bin || e == "~/" bin || e ~ ("^/(home/[^/]+|Users/[^/]+|root)/" bin_re "$")
+        }
+        function line_has_entry(s,    i, n, c, q, esc, depth, start, value, j, ch, q2, esc2, e) {
+            n = length(s); q = ""; esc = 0; depth = 0
+            for (i = 1; i <= n; i++) {
+                c = substr(s, i, 1)
+                if (esc) { esc = 0; continue }
+                if (c == "\\" && q != "\047") { esc = 1; continue }
+                if (q != "") { if (c == q) q = ""; continue }
+                if (c == "\"" || c == "\047") { q = c; continue }
+                if (c == "#" && (i == 1 || substr(s, i - 1, 1) ~ /[ \t]/)) break
+                if (c == "(") { depth++; continue }
+                if (c == ")") { if (depth > 0) depth--; continue }
+                if (depth > 0) continue
+                if (substr(s, i, 5) != "PATH=" && substr(s, i, 6) != "PATH+=") continue
+                if (i > 1 && substr(s, i - 1, 1) !~ /[ \t;&|]/) continue
+                start = i + (substr(s, i, 5) == "PATH=" ? 5 : 6)
+                j = start; value = ""; q2 = ""; esc2 = 0
+                while (j <= n) {
+                    ch = substr(s, j, 1)
+                    if (esc2) { value = value ch; esc2 = 0; j++; continue }
+                    if (ch == "\\" && q2 != "\047") { esc2 = 1; j++; continue }
+                    if (q2 != "") { if (ch == q2) { q2 = ""; j++; continue } value = value ch; j++; continue }
+                    if (ch == "\"" || ch == "\047") { q2 = ch; j++; continue }
+                    if (ch ~ /[ \t;&|()]/) break
+                    value = value ch; j++
+                }
+                sub(/\\$/, "", value); gsub(/\$\{HOME\}/, "$HOME", value)
+                while (match(value, /\$\{[^}]*\}/)) value = substr(value, 1, RSTART - 1) substr(value, RSTART + RLENGTH)
+                e = ""
+                for (k = 1; k <= length(value) + 1; k++) {
+                    ch = (k <= length(value) ? substr(value, k, 1) : ":")
+                    if (ch == ":") { if (entry_matches(e)) return 1; e = "" } else e = e ch
+                }
+                i = j - 1
+            }
+            return 0
+        }
+        function count_parens(s,    i, c, q, esc, depth) {
+            q = ""; esc = 0; depth = 0
+            for (i = 1; i <= length(s); i++) {
+                c = substr(s, i, 1)
+                if (esc) { esc = 0; continue }
+                if (c == "\\" && q != "\047") { esc = 1; continue }
+                if (q != "") { if (c == q) q = ""; continue }
+                if (c == "\"" || c == "\047") { q = c; continue }
+                if (c == "(") depth++
+                else if (c == ")") depth--
+            }
+            return depth
+        }
+        BEGIN { found = 0; in_func = 0; brace = 0; in_sub = 0; heredoc = ""; heredoc_tabs = 0; bin_re = regex_escape(bin) }
+        {
+            line = $0
+            if (heredoc != "") {
+                check = line; if (heredoc_tabs) sub(/^\t+/, "", check)
+                if (check == heredoc) heredoc = ""
+                next
+            }
+            if (!in_func) {
+                t = line; sub(/^[ \t]+/, "", t)
+                if (t ~ /^(function[ \t]+)?[A-Za-z_][A-Za-z0-9_]*[ \t]*\(\)[ \t]*\{/ || t ~ /^function[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*\{/) { in_func = 1; brace = 0 }
+            }
+            if (in_func) {
+                q = ""; esc = 0
+                for (i = 1; i <= length(line); i++) {
+                    c = substr(line, i, 1)
+                    if (esc) { esc = 0; continue }
+                    if (c == "\\" && q != "\047") { esc = 1; continue }
+                    if (q != "") { if (c == q) q = ""; continue }
+                    if (c == "\"" || c == "\047") { q = c; continue }
+                    if (c == "{") brace++; else if (c == "}") brace--
+                }
+                if (brace <= 0) in_func = 0
+                next
+            }
+            t = line; sub(/^[ \t]+/, "", t)
+            if (t == "") next
+            if (in_sub > 0) { in_sub += count_parens(line); next }
+            if (t ~ /^\(/) { d = count_parens(line); if (d > 0) in_sub = d; next }
+            if (line_has_entry(line)) { found = 1; exit }
+            if (match(line, /<<-?[ \t]*["\047]?[A-Za-z_][A-Za-z0-9_]*["\047]?/)) {
+                tok = substr(line, RSTART, RLENGTH)
+                heredoc_tabs = (substr(tok, 1, 3) == "<<-")
+                sub(/^<<-?[ \t]*["\047]?/, "", tok); sub(/["\047]?$/, "", tok)
+                heredoc = tok
+            }
+        }
+        END { exit (found ? 0 : 1) }
+        ' "$config_file"
+    }
     log_info "Setting up hermes command..."
     HERMES_PATH_CONFIGS=()
     HERMES_PATH_ON_PATH=false
@@ -1888,7 +1998,7 @@ setup_path() {
                 log_warn "Skipping $SHELL_CONFIG: not a regular file"
                 continue
             fi
-            if ! grep -v '^[[:space:]]*#' "$SHELL_CONFIG" 2>/dev/null | grep -qE '(^|[[:space:];&|(])PATH=([^#;&|]*[=:"'\''[:space:]})])?(\$HOME|\$\{HOME\}|~|/home/[^/:[:space:]#&|)]+|/Users/[^/:[:space:]#&|)]+|/root)/\.local/bin/?($|\\$|[:;"'\''[:space:]&#|)$])'; then
+            if ! config_has_path_entry "$SHELL_CONFIG" ".local/bin"; then
                 if [ -e "$SHELL_CONFIG" ] && [ ! -w "$SHELL_CONFIG" ]; then
                     log_warn "Could not update $SHELL_CONFIG; add ~/.local/bin to PATH there if needed."
                     continue
