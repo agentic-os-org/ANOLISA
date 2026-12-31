@@ -668,30 +668,32 @@ mod tests {
         }
     }
 
-    #[test]
-    fn redacts_suffixed_secret_key_assignments() {
-        for input in [
-            "echo PASSWORD_FILE=marker-value",
-            "TOKEN_PATH=/tmp/token-value",
-            "API_KEY_FILE=api-marker-value",
-            "SECRET_VALUE=secret-marker-value",
-        ] {
-            let redacted = redact_text(input);
-            assert!(redacted.contains("<redacted>"), "{redacted}");
-            assert!(!redacted.contains("marker-value"), "{redacted}");
-            assert!(!redacted.contains("token-value"), "{redacted}");
-        }
+    library_tests! {
+        #[test]
+        fn redacts_suffixed_secret_key_assignments() {
+            for input in [
+                "echo PASSWORD_FILE=marker-value",
+                "TOKEN_PATH=/tmp/token-value",
+                "API_KEY_FILE=api-marker-value",
+                "SECRET_VALUE=secret-marker-value",
+            ] {
+                let redacted = redact_text(input);
+                assert!(redacted.contains("<redacted>"), "{redacted}");
+                assert!(!redacted.contains("marker-value"), "{redacted}");
+                assert!(!redacted.contains("token-value"), "{redacted}");
+            }
 
-        let mut value = json!({
-            "PASSWORD_FILE": "marker-value",
-            "safe": "visible",
-            "command": "echo TOKEN_PATH=token-value"
-        });
-        redact_value(&mut value);
-        assert_eq!(value["PASSWORD_FILE"], "<redacted>");
-        assert_eq!(value["safe"], "visible");
-        assert!(!value.to_string().contains("marker-value"));
-        assert!(!value.to_string().contains("token-value"));
+            let mut value = json!({
+                "PASSWORD_FILE": "marker-value",
+                "safe": "visible",
+                "command": "echo TOKEN_PATH=token-value"
+            });
+            redact_value(&mut value);
+            assert_eq!(value["PASSWORD_FILE"], "<redacted>");
+            assert_eq!(value["safe"], "visible");
+            assert!(!value.to_string().contains("marker-value"));
+            assert!(!value.to_string().contains("token-value"));
+        }
     }
 
     library_tests! {
