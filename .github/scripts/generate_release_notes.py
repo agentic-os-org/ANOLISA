@@ -53,16 +53,19 @@ def markdown_lines(text: str) -> Iterator[tuple[str, bool]]:
     """Identify fenced examples so their headings and links stay literal."""
     fence = ""
     for line in text.splitlines(keepends=True):
-        marker = re.match(r" {0,3}(`{3,}|~{3,})", line)
-        literal = bool(fence or marker)
+        marker = re.match(r" {0,3}(`{3,}|~{3,})([^\r\n]*)", line)
+        opener = marker
+        if opener and opener[1].startswith("`") and "`" in opener[2]:
+            opener = None
+        literal = bool(fence or opener)
         if fence:
             if re.fullmatch(
                 r" {0,3}" + re.escape(fence[0]) + r"{" + str(len(fence)) + r",}[ \t]*\n?",
                 line,
             ):
                 fence = ""
-        elif marker:
-            fence = marker[1]
+        elif opener:
+            fence = opener[1]
         yield line, literal
 
 
