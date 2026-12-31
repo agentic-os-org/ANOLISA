@@ -267,7 +267,8 @@ if [ ! -d "$VENV_DIR" ]; then
         conda tos accept --override-channels --channel https://repo.anaconda.com/pkgs/r  2>/dev/null || true
 
         CONDA_ENVS="$(conda env list)"
-        if ! CONDA_ENV_NAME="$CONDA_ENV_NAME" awk '!/^#/ && $1 == ENVIRON["CONDA_ENV_NAME"] { found = 1 } END { exit !found }' <<< "$CONDA_ENVS"; then
+        # Force a string comparison so awk treats names like 01 and 1 as distinct.
+        if ! CONDA_ENV_NAME="$CONDA_ENV_NAME" awk '!/^#/ && ($1 "") == ENVIRON["CONDA_ENV_NAME"] { found = 1 } END { exit !found }' <<< "$CONDA_ENVS"; then
             echo "==> Creating conda env '$CONDA_ENV_NAME' with Python 3.12 ..."
             conda create -y -n "$CONDA_ENV_NAME" python=3.12
         fi

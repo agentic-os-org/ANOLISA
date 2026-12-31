@@ -75,6 +75,16 @@ class SetupCondaEnvDetectionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("create -y -n my.env python=3.12", log)
 
+    def test_numeric_env_names_preserve_leading_zeros(self) -> None:
+        result, log = self._run_block("01", "1  /opt/conda/envs/1\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(log, "create -y -n 01 python=3.12\n")
+
+    def test_version_env_names_preserve_trailing_zeros(self) -> None:
+        result, log = self._run_block("3.10", "3.1  /opt/conda/envs/3.1\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(log, "create -y -n 3.10 python=3.12\n")
+
     def test_conda_env_list_failure_aborts_instead_of_creating(self) -> None:
         result, log = self._run_block("terminal-runner-py312", "", conda_rc=7)
         self.assertNotEqual(result.returncode, 0)

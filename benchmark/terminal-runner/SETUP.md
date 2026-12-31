@@ -23,7 +23,7 @@ arguments exit with status 2 and print usage on stderr.
 | `HARBOR_REF` | `v0.15.0` | Harbor branch or tag |
 | `DATASET_URL` | `https://huggingface.co/datasets/harborframework/terminal-bench-2.0` | Dataset Git URL |
 | `DATASET_REF` | `main` | Dataset branch or tag |
-| `CONDA_ENV_NAME` | `terminal-runner-py312` | Conda environment created when Python < 3.12 |
+| `CONDA_ENV_NAME` | `terminal-runner-py312` | Conda environment created when Python < 3.12. The name is matched against `conda env list` as a literal string, so numeric-looking names such as `01` and `1` (or `3.10` and `3.1`) stay distinct and existing environments are reused instead of recreated. |
 
 Leave a variable unset to use its default. For example, `unset DATASET_REF`
 selects `main`. Setting `DATASET_REF=""` is an error.
