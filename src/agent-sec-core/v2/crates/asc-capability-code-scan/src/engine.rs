@@ -621,6 +621,23 @@ impl CompiledRegex {
         }
     }
 
+    fn find_iter_spans(&self, code: &str) -> Result<Vec<(usize, String)>, CodeScanError> {
+        match self {
+            Self::Linear(pattern) => Ok(pattern
+                .find_iter(code)
+                .map(|found| (found.start(), found.as_str().to_owned()))
+                .collect()),
+            Self::Fancy(pattern) => {
+                let mut out = Vec::new();
+                for found in pattern.find_iter(code) {
+                    let text = found.map_err(|_| CodeScanError::EngineResource)?;
+                    out.push((text.start(), text.as_str().to_owned()));
+                }
+                Ok(out)
+            }
+        }
+    }
+
     fn first_match_start(&self, code: &str) -> Result<Option<usize>, CodeScanError> {
         match self {
             Self::Linear(pattern) => Ok(pattern.find(code).map(|found| found.start())),
@@ -1000,11 +1017,23 @@ pub(crate) fn run_regex_rules_for_inputs(
         let mut evidence = Vec::new();
         // Match independently: joining calls could manufacture a shell pipeline.
         for (idx, code) in inputs.iter().enumerate() {
-            let mut matched =
-                match_single_input(code, &pattern, &targets, prefilter.as_ref(), language)?;
+            let mut matched = match_single_input(
+                code,
+                &pattern,
+                &targets,
+                prefilter.as_ref(),
+                rule.rule_id.as_str(),
+                language,
+            )?;
             if let Some(norm) = normalized_inputs[idx].as_deref() {
-                let normalized =
-                    match_single_input(norm, &pattern, &targets, prefilter.as_ref(), language)?;
+                let normalized = match_single_input(
+                    norm,
+                    &pattern,
+                    &targets,
+                    prefilter.as_ref(),
+                    rule.rule_id.as_str(),
+                    language,
+                )?;
                 let mut seen: HashSet<&str> = matched.iter().map(String::as_str).collect();
                 let additions: Vec<_> = normalized
                     .iter()
@@ -1034,15 +1063,182 @@ fn match_single_input(
     pattern: &CompiledRegex,
     targets: &[CompiledRegex],
     prefilter: Option<&prefilter::Prefilter>,
+    rule_id: &str,
     language: Language,
 ) -> Result<Vec<String>, CodeScanError> {
     if targets.is_empty() {
+        let is_py_unsafe_deser =
+            language == Language::Python && rule_id == "py-unsafe-deserialization";
         if let Some(matches) = prefilter.and_then(|matcher| matcher.find_all(code)) {
-            return Ok(matches);
+            return Ok(if is_py_unsafe_deser {
+                filter_python_unsafe_deserialization_matches(code, matches)
+            } else {
+                matches
+            });
+        }
+        if is_py_unsafe_deser {
+            let spans = pattern.find_iter_spans(code)?;
+            return Ok(filter_python_unsafe_deserialization_spans(code, spans));
         }
         return pattern.find_iter_text(code);
     }
     match_with_targets(code, pattern, targets, language)
+}
+
+fn filter_python_unsafe_deserialization_matches(code: &str, matches: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(matches.len());
+    let mut search_from = 0usize;
+    for matched in matches {
+        if matched.starts_with("yaml.load")
+            && let Some(rel) = code.get(search_from..).and_then(|tail| tail.find(&matched))
+        {
+            let start = search_from + rel;
+            let end = start + matched.len();
+            search_from = end;
+            if is_suppressed_yaml_load_match(code, start, &matched) {
+                continue;
+            }
+        }
+        out.push(matched);
+    }
+    out
+}
+
+fn filter_python_unsafe_deserialization_spans(
+    code: &str,
+    spans: Vec<(usize, String)>,
+) -> Vec<String> {
+    let mut out = Vec::with_capacity(spans.len());
+    for (start, matched) in spans {
+        if matched.starts_with("yaml.load") && is_suppressed_yaml_load_match(code, start, &matched)
+        {
+            continue;
+        }
+        out.push(matched);
+    }
+    out
+}
+
+fn is_suppressed_yaml_load_match(code: &str, match_start: usize, matched: &str) -> bool {
+    let Some(rel_open) = matched.find('(') else {
+        return false;
+    };
+    let open_paren = match_start + rel_open;
+    python_yaml_load_has_loader_kwarg(code, open_paren)
+}
+
+fn is_python_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80
+}
+
+fn python_string_delim(bytes: &[u8], i: usize) -> Option<(usize, &[u8])> {
+    if i > 0 && is_python_ident_byte(bytes[i - 1]) {
+        return None;
+    }
+    let mut j = i;
+    while j < bytes.len()
+        && j - i < 2
+        && matches!(
+            bytes[j],
+            b'r' | b'R' | b'u' | b'U' | b'b' | b'B' | b'f' | b'F'
+        )
+    {
+        j += 1;
+    }
+    if j < bytes.len() && (bytes[j] == b'\'' || bytes[j] == b'"') {
+        let q = bytes[j];
+        let delim = if j + 2 < bytes.len() && bytes[j + 1] == q && bytes[j + 2] == q {
+            &bytes[j..j + 3]
+        } else {
+            &bytes[j..=j]
+        };
+        return Some((j, delim));
+    }
+    None
+}
+
+/// Scans the argument list of `yaml.load(...)` starting at `open_paren` (`'('`)
+/// in linear time, skipping string literals, comments, and nested parentheses, and
+/// reports whether a top-level `Loader=` keyword argument is present.
+fn python_yaml_load_has_loader_kwarg(code: &str, open_paren: usize) -> bool {
+    let bytes = code.as_bytes();
+    if open_paren >= bytes.len() || bytes[open_paren] != b'(' {
+        return false;
+    }
+    let mut i = open_paren + 1;
+    let mut depth: usize = 0;
+    let mut at_arg_start = true;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some((quote_pos, delim)) = python_string_delim(bytes, i) {
+            let mut j = quote_pos + delim.len();
+            while j < bytes.len() {
+                if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                    j += 2;
+                } else if bytes[j..].starts_with(delim) {
+                    j += delim.len();
+                    break;
+                } else {
+                    j += 1;
+                }
+            }
+            i = j;
+            at_arg_start = false;
+            continue;
+        }
+        if b == b'(' {
+            depth += 1;
+            at_arg_start = false;
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            if depth == 0 {
+                return false;
+            }
+            depth -= 1;
+            at_arg_start = false;
+            i += 1;
+            continue;
+        }
+        if b == b',' && depth == 0 {
+            at_arg_start = true;
+            i += 1;
+            continue;
+        }
+        if depth == 0 && at_arg_start {
+            if bytes[i..].starts_with(b"Loader") {
+                let mut k = i + 6;
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < bytes.len() && bytes[k] == b'=' && bytes.get(k + 1) != Some(&b'=') {
+                    return true;
+                }
+            }
+            if is_python_ident_byte(b) {
+                while i < bytes.len() && is_python_ident_byte(bytes[i]) {
+                    i += 1;
+                }
+                at_arg_start = false;
+                continue;
+            }
+        }
+        at_arg_start = false;
+        i += code[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
 }
 
 #[cfg(test)]

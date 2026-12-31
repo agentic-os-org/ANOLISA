@@ -1586,6 +1586,16 @@ PY_UNSAFE_DESERIALIZATION_CASES = [
     ("marshal.loads(data)", "python", "py-unsafe-deserialization", 1),
     # === TP: shelve ===
     ("shelve.open('data.db')", "python", "py-unsafe-deserialization", 1),
+    # === TP: yaml.load lexical edge cases ===
+    ('yaml.load("Loader=fake")', "python", "py-unsafe-deserialization", 1),
+    ('yaml.load(x, comment="Loader=fake")', "python", "py-unsafe-deserialization", 1),
+    ('yaml.load("a)b")', "python", "py-unsafe-deserialization", 1),
+    (
+        "yaml.load(x, other(Loader=yaml.SafeLoader))",
+        "python",
+        "py-unsafe-deserialization",
+        1,
+    ),
     # === True Negatives ===
     (
         "yaml.load(f, Loader=yaml.SafeLoader)",
@@ -1601,6 +1611,24 @@ PY_UNSAFE_DESERIALIZATION_CASES = [
     ),
     (
         "yaml.load(data, Loader=yaml.BaseLoader)",
+        "python",
+        "py-unsafe-deserialization",
+        0,
+    ),
+    (
+        'yaml.load("a)b", Loader=yaml.SafeLoader)',
+        "python",
+        "py-unsafe-deserialization",
+        0,
+    ),
+    (
+        'yaml.load("a # )", Loader=yaml.SafeLoader)',
+        "python",
+        "py-unsafe-deserialization",
+        0,
+    ),
+    (
+        "yaml.load(str(data), Loader=yaml.SafeLoader)",
         "python",
         "py-unsafe-deserialization",
         0,

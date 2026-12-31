@@ -12,7 +12,7 @@ regex: |-
   |\bpickle\.Unpickler\s*\(
   |\bdill\.(load|loads)\s*\(
   |\bcPickle\.(load|loads)\s*\(
-  |\byaml\.load\s*\((?![^)]*Loader\s*=)
+  |\byaml\.load\s*\(
   |\byaml\.(unsafe_load|full_load)\s*\(
   |\bmarshal\.(load|loads)\s*\(
   |\bshelve\.open\s*\(

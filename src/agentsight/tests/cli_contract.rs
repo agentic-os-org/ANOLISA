@@ -492,6 +492,77 @@ fn serve_malformed_json_uses_defaults_and_keeps_health_available() {
     );
 }
 
+#[test]
+fn serve_rejects_non_object_json_config_without_rewriting_or_creating_token() {
+    for (label, body) in [
+        ("empty_array", "[]"),
+        ("str_array", r#"["x"]"#),
+        ("number", "42"),
+        ("string", r#""hello""#),
+    ] {
+        let dir = fixture_dir(&format!("serve_reject_non_object_{label}"));
+        let config = dir.join("config.json");
+        std::fs::write(&config, body).expect("write non-object config");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve a port");
+        let port = listener.local_addr().unwrap().port().to_string();
+        drop(listener);
+        let db = dir.join("genai_events.db");
+
+        let output = agentsight()
+            .args([
+                "serve",
+                "--config",
+                config.to_str().unwrap(),
+                "--db",
+                db.to_str().unwrap(),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &port,
+            ])
+            .output()
+            .expect("run agentsight serve");
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{label}: expected exit code 1, got {:?}; stderr: {stderr}",
+            output.status
+        );
+        assert!(
+            stderr.contains("Configuration error"),
+            "{label}: stderr missing 'Configuration error': {stderr}"
+        );
+        assert!(
+            stderr.contains("rejected by schema"),
+            "{label}: stderr missing schema rejection: {stderr}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            body,
+            "{label}: config file bytes must remain unchanged"
+        );
+        let backups = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("config.json.bak.")
+            })
+            .count();
+        assert_eq!(backups, 0, "{label}: must not create backup file");
+        assert!(
+            !dir.join(".dashboard_token").exists(),
+            "{label}: must not create .dashboard_token on rejected config"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// Insert one interruption in `dir/interruption_events.db` and return the
 /// path together with the id the store generated.
 fn interruption_fixture(dir: &std::path::Path) -> (PathBuf, String) {

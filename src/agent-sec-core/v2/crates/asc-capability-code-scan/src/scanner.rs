@@ -543,6 +543,45 @@ mod tests {
     }
 
     #[test]
+    fn large_yaml_load_arguments_do_not_exhaust_engine_or_drop_findings() {
+        let literal = "a".repeat(1_100_000);
+
+        // Unsafe 1.1 MB yaml.load plus other dangerous calls must return all findings.
+        let unsafe_code = format!(
+            "yaml.load(\"{literal}\")\nimport pickle; pickle.loads(raw)\nimport shutil; shutil.rmtree(p)\n"
+        );
+        let unsafe_result = scan(&unsafe_code, Language::Python, None, "regex");
+        assert!(unsafe_result.ok, "{}", unsafe_result.summary);
+        assert_eq!(unsafe_result.verdict, Verdict::Warn);
+        let unsafe_ids: Vec<&str> = unsafe_result
+            .findings
+            .iter()
+            .map(|f| f.rule_id.as_str())
+            .collect();
+        assert!(
+            unsafe_ids.contains(&"py-unsafe-deserialization"),
+            "{unsafe_ids:?}"
+        );
+        assert!(
+            unsafe_ids.contains(&"py-recursive-delete"),
+            "{unsafe_ids:?}"
+        );
+
+        // Benign 1.1 MB yaml.load with Loader=yaml.SafeLoader (including ')' inside string)
+        // must pass cleanly without resource exhaustion or false positives.
+        for benign in [
+            format!("yaml.load(\"{literal}\", Loader=yaml.SafeLoader)\n"),
+            format!("yaml.load(\"a){literal}\", Loader=yaml.SafeLoader)\n"),
+            format!("yaml.load(str(\"{literal}\"), Loader=yaml.SafeLoader)\n"),
+        ] {
+            let result = scan(&benign, Language::Python, None, "regex");
+            assert!(result.ok, "{}", result.summary);
+            assert_eq!(result.verdict, Verdict::Pass, "{}", result.summary);
+            assert!(result.findings.is_empty(), "{:?}", result.findings);
+        }
+    }
+
+    #[test]
     fn result_serializes_in_v1_field_order_without_escaping_utf8() {
         // The whole JSON contract in one place: top-level key order, finding
         // key order, two-space indent, and raw UTF-8 for desc_zh.
