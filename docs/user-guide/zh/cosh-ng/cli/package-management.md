@@ -62,6 +62,8 @@ cosh-cli pkg search 'lib[0-9]*'
 仍返回 `ok: true` 和空列表，退出码为 `0`。
 
 Zypper 的退出码 `106` 表示部分仓库元数据被跳过。已安装软件包查询仍读取本地
-`@System` 数据，因此会成功返回软件包列表，包括空列表。
+`@System` 数据，因此会成功返回软件包列表，包括空列表。`pkg search` 和 `pkg install`
+对这两个退出码的处理相同：搜索无匹配时返回空列表；有仓库被跳过时，两者都返回其余仓库的结果。
+安装时找不到软件包仍返回 `PkgNotFound`。
 
 常见错误包括 `PkgNotFound`、`PkgBackendError`、`UnsupportedDistro` 和 `PermissionDenied`。请根据响应中的 `error.hint` 采取下一步操作。路由详情见[支持的平台](../supported-distros.md)，响应封装见[输出格式](../output-format.md)。
