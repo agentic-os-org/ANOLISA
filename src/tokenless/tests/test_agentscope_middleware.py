@@ -10,6 +10,7 @@ import json
 import sys
 import types
 import unittest
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
@@ -763,6 +764,14 @@ class MiddlewareTest(unittest.IsolatedAsyncioTestCase):
             "Bash",
             "Glob",
             "Grep",
+            "PowerShell",
+            "AskUser",
+            "reset_tools",
+            "Skill",
+            "TaskCreate",
+            "TaskGet",
+            "TaskList",
+            "TaskUpdate",
             "execute_shell_command",
             "execute_python_code",
             "view_text_file",
@@ -845,6 +854,63 @@ class MiddlewareTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(post_requests[0].command)
         self.assertEqual(post_requests[1].content_origin, core.ContentOrigin.COMMAND_OUTPUT)
         self.assertIsNone(post_requests[1].command)
+
+    async def test_v2_builtin_calls_route_by_origin(self) -> None:
+        self.middleware.config = replace(self.middleware.config, rtk_enabled=True)
+        command = "Get-ChildItem -Name"
+        pre = mock.AsyncMock(
+            return_value=core.PreToolResponse(
+                arguments={"command": command},
+                action=core.PreToolAction.PASSTHROUGH,
+                output_optimization=core.OutputOptimization.NONE,
+            )
+        )
+        post = mock.AsyncMock(return_value=_post_response("ok"))
+        self.middleware.sdk.pre_tool = pre
+        self.middleware.sdk.post_tool = post
+
+        async def forward(*, tool_call: _Call) -> AsyncIterator[_ToolResponse]:
+            self.assertEqual(json.loads(tool_call.input), arguments)
+            yield _ToolResponse([_TextBlock("ok")])
+
+        for name, origin in (
+            ("PowerShell", core.ContentOrigin.COMMAND_OUTPUT),
+            ("Skill", core.ContentOrigin.FILE_CONTENT),
+            ("AskUser", core.ContentOrigin.API_RESPONSE),
+            ("reset_tools", core.ContentOrigin.API_RESPONSE),
+            ("TaskCreate", core.ContentOrigin.API_RESPONSE),
+            ("TaskGet", core.ContentOrigin.API_RESPONSE),
+            ("TaskList", core.ContentOrigin.API_RESPONSE),
+            ("TaskUpdate", core.ContentOrigin.API_RESPONSE),
+        ):
+            with self.subTest(name=name):
+                pre.reset_mock()
+                post.reset_mock()
+                arguments = {"command": command} if name == "PowerShell" else {}
+                call = _Call(name, name, json.dumps(arguments))
+                await _collect(
+                    self.middleware.on_acting(self.agent, {"tool_call": call}, forward)
+                )
+                if name == "PowerShell":
+                    pre.assert_awaited_once()
+                    self.assertEqual(pre.await_args.args[0].tool_name, name)
+                    self.assertEqual(pre.await_args.args[0].command_field, "command")
+                else:
+                    pre.assert_not_awaited()
+                post.assert_awaited_once()
+                request = post.await_args.args[0]
+                self.assertEqual(request.tool_name, name)
+                self.assertEqual(request.content_origin, origin)
+                self.assertEqual(request.command, arguments.get("command"))
+
+    def test_v2_builtin_contract_can_be_overridden(self) -> None:
+        override = api.ToolContract(core.ContentOrigin.API_RESPONSE)
+        middleware = api.TokenlessMiddleware(
+            rtk_enabled=False, tool_contracts={"PowerShell": override}
+        )
+        self.assertEqual(middleware.contract_for("PowerShell"), override)
+        with self.assertRaisesRegex(ValueError, "ToolContract"):
+            middleware.contract_for("ResetTools")
 
 
 if __name__ == "__main__":

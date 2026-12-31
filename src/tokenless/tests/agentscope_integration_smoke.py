@@ -16,7 +16,7 @@ from agentscope.agent import Agent
 from agentscope.message import TextBlock, ToolCallBlock
 from agentscope.model import ChatResponse
 from agentscope.permission import PermissionBehavior, PermissionDecision
-from agentscope.tool import ToolBase, ToolChunk, Toolkit
+from agentscope.tool import TaskList, ToolBase, ToolChunk, Toolkit
 from anolisa_tokenless import ContentOrigin
 from tokenless_agentscope import TokenlessAgentScope, TokenlessConfig, ToolContract
 
@@ -179,6 +179,7 @@ async def main() -> None:
             tools=[
                 LargeResultTool(),
                 ShellCaptureTool(),
+                TaskList(),
                 existing_retrieve,
                 *integration.tools,
             ]
@@ -204,6 +205,7 @@ async def main() -> None:
             serialized_tools,
         )
         assert any(tool["function"]["name"] == "tenant_tokenless_retrieve" for tool in model.tools)
+        assert any(tool["function"]["name"] == "TaskList" for tool in model.tools)
 
         _SHELL_COMMANDS.clear()
         shell_call = ToolCallBlock(

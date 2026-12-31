@@ -126,10 +126,22 @@ _API_TOOLS = frozenset(
         "lsp",
     }
 )
+_V2_API_TOOLS = frozenset(
+    {
+        "AskUser",
+        "reset_tools",  # Toolkit registers ResetTools under this name.
+        "TaskCreate",
+        "TaskGet",
+        "TaskList",
+        "TaskUpdate",
+    }
+)
 
 
 def build_tool_contracts(
     overrides: Mapping[str, ToolContract] | None,
+    *,
+    include_v2: bool = False,
 ) -> dict[str, ToolContract]:
     """Returns built-in contracts merged with explicit application contracts."""
     contracts = {
@@ -138,6 +150,12 @@ def build_tool_contracts(
         **{name: ToolContract(ContentOrigin.FILE_CONTENT) for name in _FILE_TOOLS},
         **{name: ToolContract(ContentOrigin.API_RESPONSE) for name in _API_TOOLS},
     }
+    if include_v2:
+        contracts["PowerShell"] = ToolContract(ContentOrigin.COMMAND_OUTPUT, "command")
+        # Toolkit's Skill viewer returns the selected SKILL.md verbatim.
+        contracts["Skill"] = ToolContract(ContentOrigin.FILE_CONTENT)
+        for name in _V2_API_TOOLS:
+            contracts[name] = ToolContract(ContentOrigin.API_RESPONSE)
     for name, contract in (overrides or {}).items():
         if not name:
             raise ValueError("tool contract name must not be empty")

@@ -134,6 +134,11 @@ Middleware 发布 Tool 和持久化 Middleware 状态的能力。
 契约才设置 `command_field`。未知自定义工具在 AgentScope 1.x 注册时或 AgentScope 2.x
 Model 边界快速失败，绝不通过输出文本猜测 Origin。
 
+在 AgentScope 2.x 中，`PowerShell` 使用 `COMMAND_OUTPUT` 契约，命令字段为 `command`。
+`Skill` 返回的 `SKILL.md` 按 `FILE_CONTENT` 处理。`AskUser`、`reset_tools`、`TaskCreate`、
+`TaskGet`、`TaskList` 和 `TaskUpdate` 的结果按 `API_RESPONSE` 处理。应用可以通过
+`tool_contracts` 覆盖这些默认契约。
+
 `TokenlessConfig` 包含 `data_dir`、`retrieve_tool_name`、`rtk_enabled` 和
 [共享压缩开关](index.md#配置)。AgentScope 同样继承环境默认值，显式配置优先。
 压缩阈值、内容检测、TOON 选择、错误诊断、Marker 授权和 Stash 策略都由 Rust Core 持有。
