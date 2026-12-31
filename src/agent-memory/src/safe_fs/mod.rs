@@ -235,14 +235,9 @@ pub fn exists(root: BorrowedFd<'_>, rel: &Path) -> bool {
 /// search, context assembly, listing, grep, and export. Shared by all
 /// traversal paths so the reserved-path set stays consistent.
 pub fn is_reserved_memory_path(path: &Path, root: &Path) -> bool {
-    path.strip_prefix(root).ok().is_some_and(|rel| {
-        rel.components().any(|component| match component {
-            std::path::Component::Normal(segment) => segment
-                .to_str()
-                .is_some_and(crate::ns::is_reserved_first_segment),
-            _ => false,
-        })
-    })
+    path.strip_prefix(root)
+        .ok()
+        .is_some_and(crate::ns::paths::is_reserved_relative_path)
 }
 
 /// Probe a path to confirm no symlink lies anywhere on the resolution

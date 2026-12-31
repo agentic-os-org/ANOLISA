@@ -110,7 +110,7 @@ pub fn pick_strategy(kind: MountStrategyKind) -> Result<PickedStrategy> {
 /// Common helper: write the starter README + manifest into a freshly
 /// created mount root. Used by both strategies after the path is decided.
 pub(crate) fn populate_mount_dir(root: &Path, ns: &Namespace) -> Result<()> {
-    let meta_dir = root.join(crate::ns::RESERVED_FIRST_SEGMENTS[0]);
+    let meta_dir = root.join(crate::ns::RESERVED_SEGMENTS[0]);
     std::fs::create_dir_all(&meta_dir)?;
 
     let readme = root.join("README.md");

@@ -99,9 +99,7 @@ impl IndexHandle {
 
     pub fn search(&self, query: &str, top_k: usize) -> Result<Vec<SearchHit>> {
         let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-        let mut hits = store.search(query, top_k, self.exclude_cold)?;
-        retain_non_reserved_hits(&mut hits);
-        Ok(hits)
+        collect_non_reserved_hits(top_k, |limit| store.search(query, limit, self.exclude_cold))
     }
 
     /// Search with agent scope filter and optional fact-category filter.
@@ -116,18 +114,15 @@ impl IndexHandle {
         category: Option<&str>,
     ) -> Result<Vec<SearchHit>> {
         let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-        let mut hits =
-            store.search_scoped(query, top_k, self.exclude_cold, agent_scope, category)?;
-        retain_non_reserved_hits(&mut hits);
-        Ok(hits)
+        collect_non_reserved_hits(top_k, |limit| {
+            store.search_scoped(query, limit, self.exclude_cold, agent_scope, category)
+        })
     }
 
     /// Deep search: include cold files too.
     pub fn search_deep(&self, query: &str, top_k: usize) -> Result<Vec<SearchHit>> {
         let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-        let mut hits = store.search(query, top_k, false)?;
-        retain_non_reserved_hits(&mut hits);
-        Ok(hits)
+        collect_non_reserved_hits(top_k, |limit| store.search(query, limit, false))
     }
 
     /// Rank vector matches with the configured cold-file policy.
@@ -136,18 +131,18 @@ impl IndexHandle {
     /// Vector rows without a matching file entry remain eligible.
     pub fn search_vec(&self, query_vec: &[f32], top_k: usize) -> Result<Vec<SearchHit>> {
         let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-        let raw = store.search_vec(query_vec, top_k)?;
-        let mut hits: Vec<SearchHit> = raw
-            .into_iter()
-            .map(|(path, score)| SearchHit {
-                path,
-                snippet: String::new(),
-                score,
-                suspicious: false,
-            })
-            .collect();
-        retain_non_reserved_hits(&mut hits);
-        Ok(hits)
+        collect_non_reserved_hits(top_k, |limit| {
+            let raw = store.search_vec(query_vec, limit)?;
+            Ok(raw
+                .into_iter()
+                .map(|(path, score)| SearchHit {
+                    path,
+                    snippet: String::new(),
+                    score,
+                    suspicious: false,
+                })
+                .collect())
+        })
     }
 
     pub fn search_hybrid(
@@ -157,9 +152,7 @@ impl IndexHandle {
         top_k: usize,
     ) -> Result<Vec<SearchHit>> {
         let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-        let mut hits = store.search_hybrid(query, query_vec, top_k)?;
-        retain_non_reserved_hits(&mut hits);
-        Ok(hits)
+        collect_non_reserved_hits(top_k, |limit| store.search_hybrid(query, query_vec, limit))
     }
 
     /// Synchronously upsert a single file into the BM25 index. Used by
@@ -258,4 +251,37 @@ fn retain_non_reserved_hits(hits: &mut Vec<SearchHit>) {
     hits.retain(|hit| {
         !crate::ns::paths::is_reserved_relative_path(std::path::Path::new(&hit.path))
     });
+}
+
+/// Fetch enough ranked hits to fill `top_k` after removing reserved paths.
+///
+/// Filtering only the already-truncated store result would let stale reserved
+/// rows consume the top-k window and produce zero recall. Widen the underlying
+/// request until `top_k` visible hits are available or the store is exhausted.
+fn collect_non_reserved_hits<F>(top_k: usize, mut fetch: F) -> Result<Vec<SearchHit>>
+where
+    F: FnMut(usize) -> Result<Vec<SearchHit>>,
+{
+    if top_k == 0 {
+        return Ok(Vec::new());
+    }
+    let mut limit = top_k;
+    loop {
+        let raw = fetch(limit)?;
+        let exhausted = raw.len() < limit;
+        let mut hits = raw;
+        retain_non_reserved_hits(&mut hits);
+        if hits.len() >= top_k {
+            hits.truncate(top_k);
+            return Ok(hits);
+        }
+        if exhausted {
+            return Ok(hits);
+        }
+        let next = limit.saturating_mul(2);
+        if next == limit {
+            return Ok(hits);
+        }
+        limit = next;
+    }
 }

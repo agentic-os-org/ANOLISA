@@ -18,6 +18,8 @@ use agent_memory::index::IndexHandle;
 use agent_memory::service::MemoryService;
 use agent_memory::tools::memory_export::{ExportFilter, memory_export};
 use agent_memory::tools::memory_index::refresh_index;
+use agent_memory::tools::memory_sovereignty::memory_auto_created;
+use agent_memory::tools::memory_summary_tool::memory_summary;
 use agent_memory::tools::{GrepOptions, ListOptions};
 
 fn setup() -> (tempfile::TempDir, MemoryService) {
@@ -1220,7 +1222,10 @@ fn reserved_git_paths_are_rejected_and_excluded_from_memory_views() {
     for (path, content) in [
         ("notes/.gitignore", "GITIGNORE_SECRET_TOKEN nested ignore"),
         (".git/secret.md", "GITIGNORE_SECRET_TOKEN root git secret"),
-        (".gitignore.md", "GITIGNORE_SECRET_TOKEN root ignore file"),
+        (
+            ".gitignore.md",
+            "---\nsource: auto-capture\ntitle: root-ignore\ncreated_at: 2026-01-01T00:00:00Z\n---\nGITIGNORE_SECRET_TOKEN root ignore file",
+        ),
         (".gitattributes", "GITIGNORE_SECRET_TOKEN root attributes"),
         (
             "notes/.git/config",
@@ -1228,7 +1233,7 @@ fn reserved_git_paths_are_rejected_and_excluded_from_memory_views() {
         ),
         (
             "notes/.git/hidden.md",
-            "GITIGNORE_SECRET_TOKEN nested hidden markdown",
+            "---\nsource: auto-capture\ntitle: nested-git-hidden\ncreated_at: 2026-01-02T00:00:00Z\n---\nGITIGNORE_SECRET_TOKEN nested hidden markdown",
         ),
     ] {
         let full = root.join(path);
@@ -1264,6 +1269,25 @@ fn reserved_git_paths_are_rejected_and_excluded_from_memory_views() {
     assert!(
         !context.contains("GITIGNORE_SECRET_TOKEN"),
         "reserved files leaked into context: {context}"
+    );
+
+    let summary = memory_summary(&svc, 10).unwrap();
+    assert_eq!(
+        summary.total_memories, 1,
+        "reserved files leaked into memory_summary: {summary:?}"
+    );
+    let summary_json = serde_json::to_string(&summary).unwrap();
+    assert!(
+        !summary_json.contains("GITIGNORE_SECRET_TOKEN"),
+        "{summary_json}"
+    );
+    assert!(!summary_json.contains(".git"), "{summary_json}");
+    let auto_created = memory_auto_created(&svc, 10).unwrap();
+    assert!(
+        !auto_created.contains("root-ignore")
+            && !auto_created.contains("nested-git-hidden")
+            && !auto_created.contains(".git"),
+        "reserved files leaked into memory_auto_created: {auto_created}"
     );
 
     let export = memory_export(&svc, &ExportFilter::default()).unwrap();
@@ -1304,4 +1328,52 @@ fn reserved_git_paths_are_rejected_and_excluded_from_memory_views() {
         .grep("GITIGNORE_SECRET_TOKEN", GrepOptions::default())
         .unwrap();
     assert!(grep_hits.is_empty(), "reserved path in grep: {grep_hits:?}");
+}
+
+#[test]
+fn reserved_index_rows_do_not_consume_top_k_window() {
+    let (_tmp, svc) = setup();
+    let index = svc.index.as_ref().expect("index enabled");
+    assert!(wait_for_index(&svc, 1), "initial scan did not finish");
+
+    let marker = "RESERVED_WINDOW_MARKER";
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    {
+        let store = index.store_arc();
+        let mut store = store.lock().unwrap();
+        for path in [".gitattributes", "notes/.gitignore"] {
+            store
+                .upsert(path, now_ms, 64, &format!("{marker} {path}"), None)
+                .unwrap();
+        }
+        store
+            .upsert(
+                "notes/alpha.md",
+                now_ms,
+                64,
+                &format!("{marker} legal"),
+                None,
+            )
+            .unwrap();
+    }
+
+    for top_k in [1, 2] {
+        let hits = svc
+            .memory_search(marker, top_k, Some("bm25"), None, None)
+            .unwrap();
+        assert_eq!(
+            hits.iter().map(|h| h.path.as_str()).collect::<Vec<_>>(),
+            vec!["notes/alpha.md"],
+            "reserved rows consumed the bm25 top-{top_k} window"
+        );
+    }
+
+    let hybrid = index
+        .search_hybrid(marker, &[1.0, 0.0], 1)
+        .expect("hybrid search");
+    assert_eq!(
+        hybrid.iter().map(|h| h.path.as_str()).collect::<Vec<_>>(),
+        vec!["notes/alpha.md"],
+        "reserved rows consumed the hybrid top-1 window"
+    );
 }

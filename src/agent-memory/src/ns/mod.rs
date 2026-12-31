@@ -76,15 +76,14 @@ pub struct MountPoint {
 /// diff/merge behavior; one that overwrites `.gitignore` can neutralize the
 /// `.anolisa/` exclusion and cause the next auto-commit to begin tracking
 /// audit logs, snapshots, and the FTS DB.
-pub(crate) const RESERVED_FIRST_SEGMENTS: &[&str] = &[".anolisa", ".git", ".gitignore"];
+pub(crate) const RESERVED_SEGMENTS: &[&str] = &[".anolisa", ".git", ".gitignore"];
 
 /// Returns true when `seg` is a reserved path segment name. Matches the
 /// explicit list plus any `.git*` prefix that is version-control infrastructure.
 /// `.github` and similar non-VCS `.git*` names are NOT blocked — they are
 /// user content, not git internals.
-pub(crate) fn is_reserved_first_segment(seg: &str) -> bool {
-    RESERVED_FIRST_SEGMENTS.contains(&seg)
-        || (seg.starts_with(".git") && !seg.starts_with(".github"))
+pub(crate) fn is_reserved_segment(seg: &str) -> bool {
+    RESERVED_SEGMENTS.contains(&seg) || (seg.starts_with(".git") && !seg.starts_with(".github"))
 }
 
 pub(crate) const README_TEXT: &str = r#"# Agent Memory Store
@@ -113,7 +112,7 @@ impl MountPoint {
     /// syscalls and return a different absolute path (e.g. `/mnt/memory/<ns>/`).
     pub fn ensure_with(ns: Namespace, base: &Path, strategy: &dyn MountStrategy) -> Result<Self> {
         let root = strategy.ensure(&ns, base)?;
-        let meta_dir = root.join(RESERVED_FIRST_SEGMENTS[0]);
+        let meta_dir = root.join(RESERVED_SEGMENTS[0]);
         let root_fd = Arc::new(crate::safe_fs::open_root(&root)?);
         Ok(Self {
             ns,
@@ -134,7 +133,7 @@ impl MountPoint {
     }
 
     pub fn meta_dir_name(&self) -> &'static str {
-        RESERVED_FIRST_SEGMENTS[0]
+        RESERVED_SEGMENTS[0]
     }
 }
 

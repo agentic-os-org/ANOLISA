@@ -37,8 +37,9 @@ pub struct GrepHit {
     pub text: String,
 }
 
-/// Regex search across files under `opts.dir`. Reserved top-level segments
-/// (`.anolisa`, `.git*`) are always excluded; non-UTF8 lines are skipped.
+/// Regex search across files under `opts.dir`. Reserved path segments
+/// (`.anolisa`, `.git*`) are always excluded at any depth; non-UTF8 lines
+/// are skipped.
 pub fn grep(svc: &MemoryService, pattern: &str, opts: GrepOptions) -> Result<Vec<GrepHit>> {
     if pattern.is_empty() {
         let err = MemoryError::InvalidArgument("empty pattern".into());

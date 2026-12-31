@@ -1,6 +1,6 @@
 use std::path::{Component, Path, PathBuf};
 
-use super::{MountPoint, is_reserved_first_segment, validate_segment};
+use super::{MountPoint, is_reserved_segment, validate_segment};
 use crate::error::{MemoryError, Result};
 
 /// Resolve a user-supplied relative path against the namespace mount.
@@ -29,7 +29,7 @@ pub fn resolve_path(mount: &MountPoint, raw: &str) -> Result<PathBuf> {
                     MemoryError::InvalidArgument(format!("non-utf8 path segment in '{raw}'"))
                 })?;
                 validate_segment(s)?;
-                if is_reserved_first_segment(s) {
+                if is_reserved_segment(s) {
                     return Err(MemoryError::TargetIsReserved(raw.into()));
                 }
             }
@@ -88,7 +88,7 @@ pub fn relative_to_mount(mount: &MountPoint, target: &Path) -> String {
 /// `.github` and ordinary user content return false, matching [`resolve_path`].
 pub(crate) fn is_reserved_relative_path(path: &Path) -> bool {
     path.components().any(|component| match component {
-        Component::Normal(segment) => segment.to_str().is_some_and(is_reserved_first_segment),
+        Component::Normal(segment) => segment.to_str().is_some_and(is_reserved_segment),
         _ => false,
     })
 }
@@ -107,7 +107,7 @@ pub(crate) fn is_reserved_mount_path(mount: &MountPoint, target: &Path) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ns::{MountPoint, Namespace, RESERVED_FIRST_SEGMENTS, is_reserved_first_segment};
+    use crate::ns::{MountPoint, Namespace, RESERVED_SEGMENTS, is_reserved_segment};
     use tempfile::tempdir;
 
     fn setup() -> (tempfile::TempDir, MountPoint) {
@@ -141,7 +141,7 @@ mod tests {
     #[test]
     fn rejects_reserved_segments() {
         let (_t, mp) = setup();
-        for seg in RESERVED_FIRST_SEGMENTS {
+        for seg in RESERVED_SEGMENTS {
             let path = format!("{seg}/something");
             assert!(matches!(
                 resolve_path(&mp, &path),
@@ -165,14 +165,14 @@ mod tests {
     }
 
     #[test]
-    fn is_reserved_first_segment_matches_git_family() {
-        assert!(is_reserved_first_segment(".anolisa"));
-        assert!(is_reserved_first_segment(".git"));
-        assert!(is_reserved_first_segment(".gitignore"));
-        assert!(is_reserved_first_segment(".gitattributes"));
-        assert!(is_reserved_first_segment(".gitmodules"));
-        assert!(!is_reserved_first_segment("notes"));
-        assert!(!is_reserved_first_segment(".github"));
+    fn is_reserved_segment_matches_git_family() {
+        assert!(is_reserved_segment(".anolisa"));
+        assert!(is_reserved_segment(".git"));
+        assert!(is_reserved_segment(".gitignore"));
+        assert!(is_reserved_segment(".gitattributes"));
+        assert!(is_reserved_segment(".gitmodules"));
+        assert!(!is_reserved_segment("notes"));
+        assert!(!is_reserved_segment(".github"));
     }
 
     #[test]
