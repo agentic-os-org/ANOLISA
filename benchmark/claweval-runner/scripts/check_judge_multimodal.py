@@ -34,12 +34,12 @@ import os
 import re
 import sys
 from pathlib import Path
-from urllib.parse import urlsplit, urlunsplit
 from credential_validation import CredentialError, clean_credential
 from probe_paths import (
     expand_config_path as _expand_config_path,
     validate_config_target as _validate_config_target,
 )
+from url_redaction import redact_text as _redact_text, redact_url as _redact_url
 
 # Phrases emitted by text-only models or image-stripping proxies that refuse
 # vision inputs without echoing the exact ``NO_IMAGE`` token.
@@ -52,20 +52,6 @@ _NO_VISION_PATTERNS = (
     re.compile(r"\btext[- ]only\b"),
     re.compile(r"\bimage\s+(?:was|is)\s+not\s+(?:provided|attached|visible|included)\b"),
 )
-
-
-def _redact_url(url: object) -> str:
-    """Strip embedded userinfo credentials from a URL before printing."""
-    if not isinstance(url, str):
-        return "<invalid-url>"
-    try:
-        parts = urlsplit(url)
-    except ValueError:
-        return "<invalid-url>"
-    if "@" not in parts.netloc:
-        return url
-    host = parts.netloc.rsplit("@", 1)[1]
-    return urlunsplit((parts.scheme, f"***@{host}", parts.path, parts.query, parts.fragment))
 
 
 def _configure_stdio_safe() -> None:
@@ -351,7 +337,7 @@ def main(argv: list[str] | None = None):
     try:
         ok = check_multimodal(model, base_url, api_key, timeout=timeout)
     except Exception as exc:
-        detail = str(exc)
+        detail = _redact_text(str(exc))
         if base_url:
             detail = detail.replace(base_url, _redact_url(base_url))
         print(f"  Error: {detail}")
