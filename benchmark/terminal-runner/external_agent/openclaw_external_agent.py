@@ -2805,9 +2805,11 @@ class OpenClawExternalAgent(BaseAgent):
                     return data, stream
                 elif "payloads" in data and _has_reply_fields(data):
                     # Only filtered payloads can hide a warning that rules out a retry.
-                    rank = 4
+                    rank = 5
                 elif "agentMeta" in _dict_or_empty(data.get("meta")):
-                    rank = 3
+                    # A startup log may carry agentMeta before OpenClaw
+                    # reports the session needed to resume a timed-out turn.
+                    rank = 4 if _reply_session_id(data) else 3
                 else:
                     rank = 2
 
