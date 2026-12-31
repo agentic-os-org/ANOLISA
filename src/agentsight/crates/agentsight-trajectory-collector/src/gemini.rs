@@ -26,8 +26,8 @@ use agentsight_atif::{
 /// existing negative-fingerprint namespace to invalidate pre-fix byte sizes.
 pub(crate) fn scan_fingerprint(project: &str, file_size: i64, mtime_ns: i64) -> i64 {
     let mut digest = Sha256::new();
-    // Retry cached notice-only rewinds that previously retained withdrawn turns.
-    digest.update(b"agentsight-gemini-project-v3\0");
+    // Recollect sessions cached without tool result times.
+    digest.update(b"agentsight-gemini-project-v4\0");
     digest.update(file_size.to_le_bytes());
     digest.update(mtime_ns.to_le_bytes());
     digest.update(project.as_bytes());
@@ -391,6 +391,13 @@ fn apply_tool_call_patch(calls: &mut [serde_json::Value], call_patch: &serde_jso
         .get("status")
         .filter(|v| v.as_str().is_some_and(|s| !s.is_empty()))
     {
+        // A scheduled call's timestamp cannot date a later completion.
+        if fields.get("status") != Some(status) {
+            fields.remove("timestamp");
+        }
+        if let Some(timestamp) = call_patch.get("timestamp") {
+            fields.insert("timestamp".to_string(), timestamp.clone());
+        }
         fields.insert("status".to_string(), status.clone());
     }
 }
@@ -412,6 +419,23 @@ fn user_step(step_id: usize, ts: Option<&str>, message: String) -> Step {
         is_copied_context: None,
         message_is_content_parts: false,
     }
+}
+
+// Gemini CLI records a new timestamp when it writes completed calls.
+// It can record a batch together, so this is not an execution duration.
+fn result_timestamp(call: &serde_json::Value, issued: Option<&str>) -> Option<String> {
+    if !matches!(call["status"].as_str(), Some("success" | "error")) || call["result"].is_null() {
+        return None;
+    }
+    let raw = call["timestamp"].as_str()?;
+    let recorded = chrono::DateTime::parse_from_rfc3339(raw).ok()?;
+    if issued
+        .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+        .is_some_and(|start| recorded < start)
+    {
+        return None;
+    }
+    Some(raw.to_owned())
 }
 
 /// Build the agent step for one `gemini` record: text message, thought
@@ -441,7 +465,12 @@ fn gemini_step(
                     .unwrap_or("")
                     .to_string(),
                 arguments,
-                extra: None,
+                extra: result_timestamp(call, ts).map(|time| {
+                    HashMap::from([(
+                        "result_timestamp".to_string(),
+                        serde_json::Value::String(time),
+                    )])
+                }),
             });
             if let Some(result) = call.get("result").filter(|v| !v.is_null()) {
                 let failed = match call.get("status").and_then(|v| v.as_str()) {
@@ -813,6 +842,44 @@ mod tests {
         let extra = extract_private_metadata(&events, "proj");
         assert_eq!(extra["user_message_count"], serde_json::json!(1));
         assert_eq!(extra["project"], serde_json::json!("proj"));
+    }
+
+    #[test]
+    fn gemini_result_time_requires_terminal_evidence() {
+        use serde_json::json;
+        let events = [
+            json!({"sessionId":"s","projectHash":"h"}),
+            json!({"id":"g","type":"gemini","timestamp":"2026-08-03T09:00:02Z","toolCalls":[
+                {"id":"a","name":"one","status":"scheduled","timestamp":"2026-08-03T09:00:03Z"},
+                {"id":"b","name":"two","status":"scheduled","timestamp":"2026-08-03T09:00:04Z"},
+                {"id":"c","name":"three","status":"success","timestamp":"bad","result":"ok"},
+                {"id":"d","name":"four","status":"success","timestamp":"2026-08-03T10:00:01+01:00","result":"ok"},
+                {"id":"e","name":"five","status":"scheduled","timestamp":"2026-08-03T10:10:00Z"},
+                {"id":"f","name":"six","status":"success","timestamp":"2026-08-03T10:00:00Z","result":null}
+            ]}),
+            json!({"$patch":{"id":"g","toolCalls":[
+                {"id":"b","result":"failed","status":"error","timestamp":"2026-08-03T10:03:00+01:00"},
+                {"id":"a","result":"ok","status":"success"}
+            ]}}),
+        ];
+        let trajectory = convert_gemini_events(&events, "gemini-cli").unwrap();
+        let calls = trajectory.steps[0].tool_calls.as_ref().unwrap();
+        assert_eq!(calls.len(), 6);
+        for call in calls {
+            let time = call
+                .extra
+                .as_ref()
+                .and_then(|extra| extra.get("result_timestamp"));
+            if call.tool_call_id == "b" {
+                assert_eq!(time, Some(&json!("2026-08-03T10:03:00+01:00")));
+            } else {
+                assert_eq!(time, None, "{}", call.tool_call_id);
+            }
+        }
+        assert_eq!(
+            crate::last_activity(&trajectory).as_deref(),
+            Some("2026-08-03T10:03:00+01:00")
+        );
     }
 
     #[test]

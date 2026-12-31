@@ -674,6 +674,50 @@ mod tests {
     }
 
     #[test]
+    fn gemini_rescan_keeps_terminal_result_time_on_the_issuing_call() {
+        let base = tmp_dir("gemini-tool-time");
+        let root = base.join(".gemini/tmp");
+        let chats = root.join("demo/chats");
+        std::fs::create_dir_all(&chats).unwrap();
+        let path = chats.join("session-2026-08-03T09-00-ab12cd34.jsonl");
+        let mut chat = String::from(
+            r#"{"sessionId":"s","projectHash":"h"}
+{"id":"g","type":"gemini","timestamp":"2026-08-03T09:00:02Z","toolCalls":[{"id":"tc","name":"run_shell_command","status":"scheduled","timestamp":"2026-08-03T09:00:03Z"}]}
+"#,
+        );
+        std::fs::write(&path, &chat).unwrap();
+        let store = TrajectoryStore::new_with_path(&base.join("t.db")).unwrap();
+        let config = CollectorConfig {
+            scan_interval_secs: 1,
+            scan_dirs: Some(vec![root]),
+            maintenance: TrajectoryMaintenancePolicy::default(),
+        };
+        let read = || {
+            store
+                .get("session-2026-08-03T09-00-ab12cd34")
+                .unwrap()
+                .unwrap()
+        };
+        scan_once(&store, &config);
+        assert_eq!(read().end_time.as_deref(), Some("2026-08-03T09:00:02Z"));
+        chat.push_str(r#"{"id":"g","type":"gemini","timestamp":"2026-08-03T09:00:02Z","toolCalls":[{"id":"tc","name":"run_shell_command","status":"success","timestamp":"2026-08-03T09:13:02Z","result":"done"}]}
+"#);
+        std::fs::write(path, chat).unwrap();
+        scan_once(&store, &config);
+        let row = read();
+        assert_eq!(row.end_time.as_deref(), Some("2026-08-03T09:13:02Z"));
+        let doc: serde_json::Value = serde_json::from_str(&row.atif_json).unwrap();
+        assert_eq!(doc["steps"].as_array().unwrap().len(), 1);
+        let step = &doc["steps"][0];
+        assert_eq!(step["timestamp"], "2026-08-03T09:00:02Z");
+        assert_eq!(
+            step["tool_calls"][0]["extra"]["result_timestamp"],
+            "2026-08-03T09:13:02Z"
+        );
+        assert_eq!(step["observation"]["results"][0]["source_call_id"], "tc");
+    }
+
+    #[test]
     fn test_scan_once_routes_gemini_chat() {
         let base = tmp_dir("gemini-route");
         // Gemini CLI layout: <root>/<project>/chats/session-*.jsonl
