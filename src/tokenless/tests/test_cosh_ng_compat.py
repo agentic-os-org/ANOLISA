@@ -418,7 +418,11 @@ class TestCoshNGShellFraming(CoshNGEnvTestCase):
     """
 
     def _unwrap(
-        self, text: str, tool_name: str = "shell", is_error: bool = False
+        self,
+        text: str,
+        tool_name: str = "shell",
+        is_error: bool = False,
+        host_exit: int | None = None,
     ):
         """Return ``(content, exit_code, replace_output, result)`` for a shell result.
 
@@ -430,6 +434,8 @@ class TestCoshNGShellFraming(CoshNGEnvTestCase):
             "is_error": is_error,
             "tool_response": {"llmContent": text},
         }
+        if host_exit is not None:
+            payload["exit_code"] = host_exit
         result = cosh_adapter.response(payload)
         content, exit_code, replace_output = result_utils.post_tool_payload_fields(
             result, payload
@@ -563,8 +569,10 @@ class TestCoshNGShellFraming(CoshNGEnvTestCase):
             "x" * 500,
             "x" * 500 + "\n[stderr]",
             "(exit code: 1)",
-            # An exit-status line is framing only behind a status banner.
+            # Without a status banner or a failure, an exit-status line is
+            # what the command printed.
             "[exit code: 0]\n" + "x" * 500,
+            "[exit code: 3]\n" + "x" * 500,
         ):
             with self.subTest(text=text[-12:]):
                 content, exit_code, _, result = self._unwrap(text)
@@ -572,6 +580,66 @@ class TestCoshNGShellFraming(CoshNGEnvTestCase):
                 self.assertIsNone(result.recompose)
                 self.assertFalse(result.text_slot)
                 self.assertIsNone(exit_code)
+
+    def test_failed_shell_starts_with_the_host_exit_status(self):
+        """A failed ``shell`` command has its exit status without a banner."""
+        out = "o" * 500 + "\n"
+        err = "e" * 300
+        status = "[exit code: 3]\n"
+        for label, body, stream in (
+            ("stdout", out, out),
+            ("stdout and stderr", f"{out}\n[stderr]\n{err}", out),
+            ("stderr only", f"[stderr]\n{err}", err),
+            ("budget cut", f"{out}{_ENGINE_NOTICE}", out),
+            # Only the first line is the host's.
+            ("command prints one too", f"{status}{out}", f"{status}{out}"),
+        ):
+            text = f"{status}{body}"
+            with self.subTest(shape=label):
+                content, exit_code, replace_output, result = self._unwrap(
+                    text, is_error=True, host_exit=3
+                )
+                self.assertEqual(content, stream)
+                self.assertEqual(exit_code, 3)
+                self.assertTrue(replace_output)
+                start = text.rindex(stream)
+                self.assertEqual(
+                    result.recompose("<C>"),
+                    f"{text[:start]}<C>{text[start + len(stream) :]}",
+                )
+
+        # A signal death has no exit code; the host prints -1.
+        _, exit_code, _, _ = self._unwrap(f"[exit code: -1]\n{out}", is_error=True)
+        self.assertEqual(exit_code, -1)
+        # ``run_command`` puts its status last, so this line is its output.
+        content, exit_code, _, _ = self._unwrap(
+            f"{status}{out}\n[exit code: 1]\n",
+            "run_command",
+            is_error=True,
+            host_exit=1,
+        )
+        self.assertEqual((content, exit_code), (f"{status}{out}", 1))
+
+    def test_status_line_that_is_not_the_host_status_stays_in_the_output(self):
+        """``is_error`` alone does not make a leading status line framing."""
+        out = "o" * 500 + "\n"
+        for label, line, host_exit in (
+            # A redacted credential sets ``is_error`` on a successful command.
+            ("redacted success", "[exit code: 3]\n", 0),
+            ("redacted success, same number", "[exit code: 0]\n", 0),
+            ("another number", "[exit code: 3]\n", 1),
+            ("signal", "[exit code: 3]\n", None),
+            # Longer than Python converts to an integer.
+            ("huge number", f"[exit code: {'9' * 5000}]\n", 1),
+        ):
+            text = f"{line}{out}"
+            with self.subTest(case=label):
+                content, _, _, result = self._unwrap(
+                    text, is_error=True, host_exit=host_exit
+                )
+                self.assertEqual(content, text)
+                self.assertIsNone(result.recompose)
+                self.assertIsNone(result.exit_code)
 
     def test_shell_command_exit_line_is_not_host_framing(self):
         """The shell tool does not append a trailing host exit-status line."""

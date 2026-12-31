@@ -123,12 +123,13 @@ non-replaceable envelopes untouched, and keeps object and array types for struct
 MCP results. Cosh-NG unwraps shell JSON carried in `llmContent` and serializes the updated
 envelope into its required string replacement; shell text that carries host framing is split
 around it at any length, so only the primary stream goes to Core and the framing — status
-lines for an incomplete capture, the `[stderr]` section, the host's output-truncation notice,
-and the retained or not-retained line behind a truncation notice — is restored verbatim around
-the replacement. A trailing `[exit code: N]` line is framing only for `run_command`; `shell`
-prints one only for an incomplete capture. The exit status the host printed is forwarded as
-`exit_code`, and the peeled stream is handled as text even when it parses as JSON. OpenCode keeps its
-string output contract and forwards integer `metadata.exit` as `exit_code`.
+lines for an incomplete capture or a failed `shell` command, the `[stderr]` section, the host's
+output-truncation notice, and the retained or not-retained line behind a truncation notice — is
+restored verbatim around the replacement. A trailing `[exit code: N]` line is framing only for
+`run_command`; `shell` prints one ahead of the output, for a failed command or an incomplete
+capture. The exit status the host printed is forwarded as `exit_code`, and the peeled stream is
+handled as text even when it parses as JSON. OpenCode keeps its string output contract and
+forwards integer `metadata.exit` as `exit_code`.
 
 The Common BeforeModel hook likewise has no marker-authorized recovery path. Current schema
 transformations are lossy, so Core passes the tools through unchanged, including OpenCode's V1

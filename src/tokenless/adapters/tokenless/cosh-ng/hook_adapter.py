@@ -115,8 +115,29 @@ _SHELL_TRUNCATION_BANNER_RE = re.compile(
 _SHELL_EXIT_CODE_LINE_RE = re.compile(r"\[exit code: (-?\d+)\]\n")
 
 
-def _peel_status_header(text: str) -> tuple[str, str, int | None]:
+def _failed_shell_status(data: dict, tool_name: str) -> int | None:
+    """Return the status ``shell`` prints ahead of a failed command's output.
+
+    ``is_error`` alone does not mean that the command failed: a redacted
+    credential sets it too, with ``exit_code`` 0. A command ended by a signal
+    has no ``exit_code``, and the host prints -1.
+    """
+    if tool_name != "shell" or data.get("is_error") is not True:
+        return None
+    code = data.get("exit_code")
+    if code is None:
+        return -1
+    return code if type(code) is int and code != 0 else None
+
+
+def _peel_status_header(
+    text: str, failed_status: int | None
+) -> tuple[str, str, int | None]:
     """Split the status lines ``format_shell_output`` prepends to the output.
+
+    The exit-status line follows a banner, or stands alone when the ``shell``
+    command failed with ``failed_status``. Any other line of that form is
+    command output.
 
     Returns the header, the remaining body and the exit status the host
     printed in it, or ``None`` when it printed none.
@@ -131,18 +152,18 @@ def _peel_status_header(text: str) -> tuple[str, str, int | None]:
     if truncated is not None:
         header += truncated.group()
         body = body[truncated.end() :]
-    if header:
-        exit_line = _SHELL_EXIT_CODE_LINE_RE.match(body)
-        if exit_line is not None:
-            header += exit_line.group()
-            body = body[exit_line.end() :]
-            exit_code = int(exit_line.group(1))
+    exit_line = _SHELL_EXIT_CODE_LINE_RE.match(body)
+    if exit_line is not None and (header or exit_line.group(1) == str(failed_status)):
+        header += exit_line.group()
+        body = body[exit_line.end() :]
+        exit_code = int(exit_line.group(1))
     return header, body, exit_code
 
 
 def _unwrap_cosh_shell_text(
     text: str,
     tool_name: str,
+    failed_status: int | None,
 ) -> tuple[str, Callable[[str], str], int | None] | None:
     """Unwrap Cosh-NG shell framing around the primary stream.
 
@@ -151,7 +172,8 @@ def _unwrap_cosh_shell_text(
     the stream and restored verbatim by ``recompose``:
 
     - the status lines ``format_public_command_output`` (``run_command``) and
-      ``format_shell_output`` (``shell``) prepend for an incomplete capture;
+      ``format_shell_output`` (``shell``) prepend for an incomplete capture,
+      and the ``[exit code: N]\\n`` line that starts a failed ``shell`` result;
     - the ``[stderr]`` section, which opens at the last ``\\n[stderr]\\n``
       marker and may start a stderr-only ``shell`` body as ``[stderr]\\n``;
     - the ``\\n[exit code: N]\\n`` that ends ``run_command`` output,
@@ -162,8 +184,10 @@ def _unwrap_cosh_shell_text(
       that notice when the cut result is retained.
 
     ``exit_code`` is the status the host printed in one of its exit-status
-    lines, or ``None`` when it printed none. The ``shell`` tool prints one only
-    for an incomplete capture, so an ordinary failure has no exit status here.
+    lines, or ``None`` when it printed none. The ``shell`` tool prints one for
+    an incomplete capture and, depending on the Cosh-NG version, for every
+    failed command that printed output. ``failed_status`` is the status such a
+    line has to show, or ``None`` when the command did not fail.
 
     Stdout that prints a ``[stderr]`` marker line itself is split at the last
     one: the primary stream ends early and the rest is kept verbatim in the
@@ -177,7 +201,7 @@ def _unwrap_cosh_shell_text(
         if matched is not None:
             prefix += matched.group()
             body = body[matched.end() :]
-    header, body, exit_code = _peel_status_header(body)
+    header, body, exit_code = _peel_status_header(body, failed_status)
     prefix += header
     suffix = ""
     exit_match = (
@@ -282,7 +306,7 @@ def response(data: dict) -> ToolResult:
     recompose = None
     exit_code = None
     if tool in SHELL_TOOLS and isinstance(value, str):
-        framed = _unwrap_cosh_shell_text(value, tool)
+        framed = _unwrap_cosh_shell_text(value, tool, _failed_shell_status(data, tool))
         if framed is not None:
             value, recompose, exit_code = framed
     envelope = value
