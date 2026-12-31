@@ -15,6 +15,9 @@
 
 from __future__ import annotations
 
+import os
+from pathlib import PurePosixPath, PureWindowsPath
+
 _WINDOWS_RESERVED_DEVICE_NAMES = frozenset(
     {"CON", "PRN", "AUX", "NUL"}
     | {f"COM{index}" for index in range(1, 10)}
@@ -23,12 +26,8 @@ _WINDOWS_RESERVED_DEVICE_NAMES = frozenset(
 
 
 def _final_component(raw: str) -> str:
-    if len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha():
-        raw = raw[2:]
-    trimmed = raw.rstrip("/\\")
-    if not trimmed:
-        return ""
-    return trimmed.replace("\\", "/").rsplit("/", 1)[-1]
+    path = PureWindowsPath(raw) if os.name == "nt" else PurePosixPath(raw)
+    return path.name
 
 
 def _invalid_windows_component(raw: str) -> bool:

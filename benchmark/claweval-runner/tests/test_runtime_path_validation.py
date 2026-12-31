@@ -200,7 +200,6 @@ def test_home_env_values_must_be_absolute_and_nonblank(
         "C:/work/LPT9.txt",
         "C:/work/aux",
         "C:/work/prn.tar.gz",
-        "C:\\work\\nul.json",
         "nul.json",
         "dir/trace.",
         "dir/trace..",
@@ -243,3 +242,10 @@ def test_runtime_paths_keep_lookalikes_and_literal_spaces(
     local = tmp_path / "nul1.json"
     assert rp.normalize_runtime_file_path(local, label="--output") == str(local)
     assert rp.validate_output_file_path(local, tmp_path / "input.jsonl", label="--output") == local.resolve()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX literal backslash basenames")
+def test_runtime_paths_keep_posix_backslash_filenames() -> None:
+    for good in ("notes\\CON.log", "C:\\work\\nul.json"):
+        assert rp.normalize_runtime_file_path(good, label="--output") == good
+        assert rp.validate_runtime_file_path(good, label="--output", must_exist=False) == Path(good)

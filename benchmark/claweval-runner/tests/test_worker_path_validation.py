@@ -137,7 +137,6 @@ def test_broken_symlink_config_path_is_rejected(tmp_path: Path, monkeypatch: pyt
         "C:/work/LPT9.txt",
         "C:/work/aux",
         "C:/work/prn.tar.gz",
-        "C:\\work\\nul.json",
         "nul.json",
         "dir/trace.",
         "dir/trace..",
@@ -185,3 +184,10 @@ def test_worker_paths_reject_existing_reserved_targets(tmp_path: Path) -> None:
     dotted_dir.mkdir()
     with pytest.raises(ValueError, match="trailing dot"):
         worker_paths.validate_dir_path(dotted_dir, label="dir")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX literal backslash basenames")
+def test_worker_paths_keep_posix_backslash_filenames(tmp_path: Path) -> None:
+    for good in ("notes\\CON.log", "C:\\work\\nul.json"):
+        assert worker_paths.validate_file_path(good, label="file", must_exist=False) == Path(good)
+        assert worker_paths.validate_dir_path(good, label="dir", must_exist=False) == Path(good)
