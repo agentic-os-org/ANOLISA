@@ -139,17 +139,18 @@ _TOKEN_STOP_CHARS = set(" \t\r\n\"'`()[]{}<>,;=:")
 _QUOTE_CHARS = ("\"", "'", "`")
 _ABS_OR_DOT_PREFIX_RE = re.compile(r"^(?:/|~[/\\]|\.[/\\])")
 _QUOTED_ROOT_PREFIX_RE = re.compile(r"^(?:/|~[/\\]|\.[/\\]|[A-Za-z]:[/\\])")
-_DIFF_HEADER_A_B_RE = re.compile(r"^(diff --git|---|\+\+\+) [ab]/", re.MULTILINE)
-_DIFF_PREFIX_RE = re.compile(r"^[-+](?=\S)", re.MULTILINE)
+# Only Markdown indentation and blockquotes may precede a diff marker.
+# A sign after ordinary text can belong to a filename (docs/example -patch.md).
+_DIFF_PREFIX_RE = re.compile(
+    r"^[ \t>]*(?:(?:diff --git|---|\+\+\+) [ab]/|[-+](?=\S))", re.MULTILINE
+)
 _PATH_CONT_CHAR_RE = re.compile(r"[A-Za-z0-9_./\\-]")
 _BASENAME_LEFT_CONT_RE = re.compile(r"[A-Za-z0-9_.-]")
 
 
 def _normalize_prompt_for_paths(prompt: str) -> str:
-    """Strip line-leading diff markers before folding whitespace."""
-    # A sign after an ordinary space can belong to a filename (example -patch.md).
-    text = _DIFF_HEADER_A_B_RE.sub(r"\1 ", prompt)
-    return re.sub(r"\s+", " ", _DIFF_PREFIX_RE.sub("", text))
+    """Strip diff markers on plain, indented or quoted lines before folding whitespace."""
+    return re.sub(r"\s+", " ", _DIFF_PREFIX_RE.sub("", prompt))
 
 
 def _has_checkout_root_prefix(text: str, match_start: int) -> bool:

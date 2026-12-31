@@ -381,6 +381,10 @@ def test_path_mentions_enforce_boundaries_and_prefix_semantics(tmp_path: Path) -
         ("文件src/parser.py已修改", 1, 0),
         ("请检查src/parser.py的实现", 1, 0),
     ]
+    # Markdown indentation and quote markers apply to every pasted line.
+    for prefix in ("  ", "    ", "\t", "> ", "  > > "):
+        pasted = "".join(prefix + line for line in diff.splitlines(keepends=True))
+        cases.append(("Please apply:\n\n" + pasted, 1, 0))
     prompts_by_id = {f"c{i:02d}": prompt for i, (prompt, _, _) in enumerate(cases)}
     gold_by_id = {iid: diff for iid in prompts_by_id}
     result = _run_audit_cli(tmp_path, prompts_by_id, gold_by_id, list(prompts_by_id))
@@ -423,6 +427,7 @@ def test_root_level_and_spaced_gold_paths_respect_boundaries(tmp_path: Path) -> 
         ("root_nested", "Edit tests/setup.py", root_diff, 0, 1),
         ("root_a_dir", "Edit a/setup.py", root_diff, 0, 1),
         ("root_b_dir", "Edit b/setup.py", root_diff, 0, 1),
+        ("quoted_a_dir", "> a/setup.py", root_diff, 0, 1),
         ("spaced_hit", "Inspect docs/example patch.md.", spaced_diff, 1, 0),
         (
             "literal_minus",
@@ -510,6 +515,11 @@ def test_prompt_guidance_rejects_mismatched_named_definitions(tmp_path: Path) ->
         ("diff --git a/src/parser.py b/src/parser.py", "src/parser.py", True, True),
         ("--- a/src/parser.py", "src/parser.py", True, True),
         ("+++ b/src/parser.py", "src/parser.py", True, True),
+        ("    --- a/src/parser.py", "src/parser.py", True, True),
+        ("> +++ b/src/parser.py", "src/parser.py", True, True),
+        ("  > -src/parser.py", "src/parser.py", True, True),
+        ("\t+src/parser.py", "src/parser.py", True, True),
+        ("> docs/example -patch.md", "docs/example -patch.md", True, True),
         ("Edit a/setup.py", "setup.py", True, False),
         ("Edit a/setup.py", "setup.py", False, True),
         ('See "/my work/src/parser.py"', "src/parser.py", True, True),
@@ -522,5 +532,5 @@ def test_prompt_guidance_rejects_mismatched_named_definitions(tmp_path: Path) ->
 def test_mentions_path_direct_helper_cases(
     audit: ModuleType, text: str, path: str, full_path: bool, expected: bool
 ) -> None:
-    norm = audit._normalize_prompt_for_paths(" ".join(text.split()))
+    norm = audit._normalize_prompt_for_paths(text)
     assert audit._mentions_path(norm, path, full_path=full_path) is expected
