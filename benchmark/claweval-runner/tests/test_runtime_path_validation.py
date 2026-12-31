@@ -187,3 +187,59 @@ def test_home_env_values_must_be_absolute_and_nonblank(
         assert not rp._has_available_home()
         with pytest.raises(ValueError, match="home directory"):
             rp.normalize_runtime_file_path("~/trace.jsonl", label="--session")
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "C:/work/nul.json",
+        "C:/work/NUL",
+        "C:/work/con.txt",
+        "C:/work/COM1.log",
+        "C:/work/com9",
+        "C:/work/LPT9.txt",
+        "C:/work/aux",
+        "C:/work/prn.tar.gz",
+        "C:\\work\\nul.json",
+        "nul.json",
+        "dir/trace.",
+        "dir/trace..",
+        "C:\\work\\trace.",
+        "nul.",
+    ],
+)
+def test_runtime_paths_reject_windows_device_names_and_trailing_dots(
+    tmp_path: Path, bad: str
+) -> None:
+    source = tmp_path / "input.jsonl"
+    source.write_text("{}\n", encoding="utf-8")
+    for raw in (bad, str(tmp_path / bad)):
+        with pytest.raises(ValueError, match="reserved device|trailing dot"):
+            rp.normalize_runtime_file_path(raw, label="--output")
+        with pytest.raises(ValueError, match="reserved device|trailing dot"):
+            rp.validate_runtime_file_path(raw, label="--output", must_exist=False)
+        with pytest.raises(ValueError, match="reserved device|trailing dot"):
+            rp.validate_output_file_path(raw, source, label="--output")
+
+
+@pytest.mark.parametrize(
+    "good",
+    [
+        "C:/work/nul1.json",
+        "C:/work/console.log",
+        "C:/work/com10.txt",
+        "C:/work/aux-1.log",
+        "C:/work/COM0.txt",
+        "C:/work/ spaced dir /trace.jsonl",
+        "C:/work/trace. ",
+        " C:/work/nul1.json ",
+    ],
+)
+def test_runtime_paths_keep_lookalikes_and_literal_spaces(
+    tmp_path: Path, good: str
+) -> None:
+    assert rp.normalize_runtime_file_path(good, label="--output") == good
+    assert rp.validate_runtime_file_path(good, label="--output", must_exist=False) == Path(good)
+    local = tmp_path / "nul1.json"
+    assert rp.normalize_runtime_file_path(local, label="--output") == str(local)
+    assert rp.validate_output_file_path(local, tmp_path / "input.jsonl", label="--output") == local.resolve()

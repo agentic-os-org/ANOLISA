@@ -124,3 +124,64 @@ def test_broken_symlink_config_path_is_rejected(tmp_path: Path, monkeypatch: pyt
     monkeypatch.delenv("OPENCLAW_CONFIG", raising=False)
     assert tool_injector.ToolInjector(valid_link).config_path == str(valid_link)
     assert tool_injector._load_openclaw_config(str(valid_link)) == {}
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "C:/work/nul.json",
+        "C:/work/NUL",
+        "C:/work/con.txt",
+        "C:/work/COM1.log",
+        "C:/work/com9",
+        "C:/work/LPT9.txt",
+        "C:/work/aux",
+        "C:/work/prn.tar.gz",
+        "C:\\work\\nul.json",
+        "nul.json",
+        "dir/trace.",
+        "dir/trace..",
+        "C:\\work\\trace.",
+        "nul.",
+    ],
+)
+def test_worker_paths_reject_windows_device_names_and_trailing_dots(
+    tmp_path: Path, bad: str
+) -> None:
+    with pytest.raises(ValueError, match="reserved device|trailing dot"):
+        worker_paths.validate_file_path(bad, label="file", must_exist=False)
+    with pytest.raises(ValueError, match="reserved device|trailing dot"):
+        worker_paths.validate_dir_path(bad, label="dir", must_exist=False)
+    with pytest.raises(ValueError, match="reserved device|trailing dot"):
+        worker_paths.validate_file_path(str(tmp_path / bad), label="file", must_exist=False)
+
+
+@pytest.mark.parametrize(
+    "good",
+    [
+        "C:/work/nul1.json",
+        "C:/work/console.log",
+        "C:/work/com10.txt",
+        "C:/work/aux-1.log",
+        "C:/work/COM0.txt",
+        "C:/work/ spaced dir /trace.jsonl",
+        "C:/work/trace. ",
+        " C:/work/nul1.json ",
+    ],
+)
+def test_worker_paths_keep_lookalikes_and_literal_spaces(
+    tmp_path: Path, good: str
+) -> None:
+    assert worker_paths.validate_file_path(good, label="file", must_exist=False) == Path(good)
+    assert worker_paths.validate_dir_path(good, label="dir", must_exist=False) == Path(good)
+
+
+def test_worker_paths_reject_existing_reserved_targets(tmp_path: Path) -> None:
+    reserved_file = tmp_path / "nul.json"
+    reserved_file.write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="reserved device"):
+        worker_paths.validate_file_path(reserved_file, label="file")
+    dotted_dir = tmp_path / "trace."
+    dotted_dir.mkdir()
+    with pytest.raises(ValueError, match="trailing dot"):
+        worker_paths.validate_dir_path(dotted_dir, label="dir")

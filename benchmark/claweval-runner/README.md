@@ -124,7 +124,7 @@ startup: leading `~` expands only when a non-blank, control-free home directory
 is available, `./~/...` (plus Windows `~user` and POSIX `~\...`) stays anchored
 to the current directory, literal spaces and missing output file paths are
 allowed, and blank explicit paths, Unicode `Cc` control characters (including
-tabs, checked before blank fallbacks), trailing platform separators,
+tabs, checked before blank fallbacks), Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, case-insensitive with or without an extension) in the final component, final components ending with a dot, trailing platform separators,
 directory-only file syntax, directory/file type mismatches, non-regular files,
 non-directory ancestors, and existing broken symlinks are rejected. As fallback
 exceptions, an empty `preserve_session_file` (`""`) still skips session

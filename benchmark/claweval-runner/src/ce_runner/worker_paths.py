@@ -20,6 +20,8 @@ import sys
 import unicodedata
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
+from .path_safety import validate_windows_path_component
+
 
 def has_control_chars(text: str) -> bool:
     return any(unicodedata.category(ch) == "Cc" for ch in text)
@@ -141,6 +143,7 @@ def _stat_target(path: Path, *, label: str, must_exist: bool) -> os.stat_result 
 def validate_file_path(value: object, *, label: str, must_exist: bool = False) -> Path:
     path = expand_worker_path(value, label=label)
     raw = _raw_str(value, label=label)
+    validate_windows_path_component(raw, label=label)
     seps = _seps()
     bare_home = raw == "~" or (
         os.name != "nt" and raw.startswith("~") and not raw.startswith("~\\") and "/" not in raw
@@ -158,6 +161,7 @@ def validate_file_path(value: object, *, label: str, must_exist: bool = False) -
 
 def validate_dir_path(value: object, *, label: str, must_exist: bool = False) -> Path:
     path = expand_worker_path(value, label=label)
+    validate_windows_path_component(_raw_str(value, label=label), label=label)
     st = _stat_target(path, label=label, must_exist=must_exist)
     if st is not None and not stat.S_ISDIR(st.st_mode):
         raise ValueError(f"{label} must be a directory: {path}")
