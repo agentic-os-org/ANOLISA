@@ -3154,6 +3154,26 @@ def _raw_mcporter_payload(text: str, *, split: bool = False) -> str:
     )
 
 
+def _raw_mcporter_template_payload(text: str, *, status: int | None = None) -> str:
+    escaped = (
+        text.replace("\\", "\\\\")
+        .replace("\r", "\\r")
+        .replace("\n", "\\n")
+        .replace("\t", "\\t")
+        .replace("\x00", "\\x00")
+        .replace("\x1b", "\\x1B")
+    )
+    tail = (
+        "isError: false"
+        if status is None
+        else f"structuredContent: {{ clawEvalStatus: {status} }},\n  isError: true"
+    )
+    return (
+        "{\n  content: [\n    {\n      type: 'text',\n"
+        f"      text: `{escaped}`\n    }}\n  ],\n  {tail}\n}}\n"
+    )
+
+
 @pytest.mark.parametrize(
     ("name", "key", "value", "error", "status"),
     [
@@ -3282,3 +3302,103 @@ def test_raw_mcporter_web_rejects_expressions_and_multiple_blocks(
             response_body=variant,
         )
         assert module._grading_dispatch(dispatch, real_web=True) is dispatch
+
+
+def test_raw_mcporter_template_literal_web_rejection(
+    grader_env: SimpleNamespace,
+) -> None:
+    module = grader_env.module
+    query = 'who said "it\'s fine"'
+    url = "https://example.test/don't"
+    cases = [
+        (
+            "web_search",
+            {"query": query},
+            {
+                "query": query,
+                "error": "Session search limit reached",
+                "total": 0,
+                "results": [],
+            },
+            429,
+        ),
+        (
+            "web_fetch",
+            {"url": url},
+            {
+                "url": url,
+                "status_code": 404,
+                "content": None,
+                "error": "HTTP 404",
+            },
+            404,
+        ),
+    ]
+    for tool, request, body, status in cases:
+        raw = _raw_mcporter_template_payload(json.dumps(body))
+        dispatch = SimpleNamespace(
+            tool_name=tool,
+            tool_use_id="mcporter_1",
+            request_body=request,
+            response_status=200,
+            response_body=raw,
+        )
+        graded = module._grading_dispatch(dispatch, real_web=True)
+        assert graded.response_status == status
+        assert dispatch.response_status == 200
+        assert dispatch.response_body == raw
+
+
+def test_raw_mcporter_template_literal_bridge_failure(
+    grader_env: SimpleNamespace,
+) -> None:
+    module = grader_env.module
+    text = json.dumps({"error": "Call failed: can't reach upstream"})
+    raw = _raw_mcporter_template_payload(text, status=503)
+    dispatch = SimpleNamespace(
+        tool_name="notes_get",
+        tool_use_id="mcporter_1",
+        request_body={"note_id": "mem_missing"},
+        response_status=200,
+        response_body=raw,
+    )
+    graded = module._grading_dispatch(dispatch)
+    assert graded.response_status == 503
+    assert dispatch.response_status == 200
+    assert dispatch.response_body == raw
+
+
+def test_generic_node_warnings_around_mcporter_receipts(
+    grader_env: SimpleNamespace,
+) -> None:
+    module = grader_env.module
+    warning = (
+        "(node:4821) Warning: Use of deprecated API\n"
+        "(Use `node --trace-warnings ...` to show where the warning was created)\n"
+    )
+    deprecation = (
+        "(node:4821) [DEP0005] DeprecationWarning: Buffer() is deprecated\n"
+        "(Use `node --trace-deprecation ...` to show where the warning was created)\n"
+    )
+    raw = _raw_mcporter_template_payload(
+        json.dumps({"error": "Call failed: can't reach upstream"}), status=503
+    )
+    missing = json.dumps({"error": "Note mem_missing not found"})
+    cases = [
+        (warning + raw, 503),
+        (raw + "\n" + deprecation, 503),
+        (deprecation + '{"clawEvalStatus": 404}\n' + warning, 404),
+        (warning + missing + "\n" + deprecation, 404),
+    ]
+    for body, expected in cases:
+        dispatch = SimpleNamespace(
+            tool_name="notes_get",
+            tool_use_id="mcporter_1",
+            request_body={"note_id": "mem_missing"},
+            response_status=200,
+            response_body=body,
+        )
+        graded = module._grading_dispatch(dispatch)
+        assert graded.response_status == expected
+        assert dispatch.response_status == 200
+        assert dispatch.response_body == body

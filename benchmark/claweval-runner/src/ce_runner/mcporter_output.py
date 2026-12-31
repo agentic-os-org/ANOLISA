@@ -20,7 +20,7 @@ import re
 
 _NODE_WARNING_RE = re.compile(r"^\(node:\d+\) (?:\[DEP\d+\] )?(?:[A-Za-z]+)?Warning: .*$")
 _NODE_TRACE_WARNING_RE = re.compile(
-    r"^\(Use `node --trace-warnings \.\.\.` to show where the warning was created\)$"
+    r"^\(Use `node --trace-[a-z-]+ \.\.\.` to show where the warning was created\)$"
 )
 
 
@@ -56,6 +56,8 @@ _JS_SIMPLE_ESCAPES = {
     "0": "\0",
     "'": "'",
     '"': '"',
+    "`": "`",
+    "$": "$",
     "\\": "\\",
     "/": "/",
 }
@@ -152,7 +154,7 @@ def _parse_raw_text_expression(expr: str) -> str | None:
     while True:
         while i < len(expr) and expr[i].isspace():
             i += 1
-        if i >= len(expr) or expr[i] not in "'\"":
+        if i >= len(expr) or expr[i] not in "'\"`":
             return None
         quote = expr[i]
         i += 1
@@ -170,7 +172,14 @@ def _parse_raw_text_expression(expr: str) -> str | None:
                 chars.append(expr[i + 1])
                 i += 2
                 continue
-            if char in "\n\r\u2028\u2029":
+            if char in "\n\r\u2028\u2029" and quote != "`":
+                return None
+            if (
+                quote == "`"
+                and char == "$"
+                and i + 1 < len(expr)
+                and expr[i + 1] == "{"
+            ):
                 return None
             if char == quote:
                 i += 1
