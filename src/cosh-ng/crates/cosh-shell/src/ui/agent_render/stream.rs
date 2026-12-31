@@ -534,7 +534,9 @@ fn write_styled_card_line<W: Write>(
     truncation_notice: &str,
 ) -> io::Result<()> {
     let width = content_width.max(1) as u16;
-    let paragraph = Paragraph::new(line).wrap(Wrap { trim: true });
+    // Trimming would drop the indentation of a nested list item.
+    let trim = !line_to_string(&line).starts_with(' ');
+    let paragraph = Paragraph::new(line).wrap(Wrap { trim });
     let height = paragraph.line_count(width).max(1);
     // Ratatui shrinks both dimensions above u16::MAX cells.
     let max_height = usize::from(u16::MAX / width);

@@ -212,7 +212,15 @@ fn lines_from_markdown(text: &str) -> Vec<MarkdownLine> {
             continue;
         }
 
-        if is_indented_code_line(line) {
+        // Blank lines may separate a nested item from its parent. A stream
+        // flushes list items one by one, so the parent can also be in an
+        // earlier fragment.
+        let nested_item = list_item(line).is_some()
+            && lines
+                .iter()
+                .rfind(|line| !markdown_line_is_empty(line))
+                .is_none_or(|last| matches!(last, MarkdownLine::ListItem { .. }));
+        if is_indented_code_line(line) && !nested_item {
             if !lines.last().is_none_or(markdown_line_is_empty) {
                 lines.push(MarkdownLine::Text(inline_text("")));
             }
@@ -298,9 +306,9 @@ fn lines_from_markdown(text: &str) -> Vec<MarkdownLine> {
     }
 }
 
-/// Trims like `str::trim` but keeps the indentation of a leading code fence:
-/// its closing fence is measured against it, and a stream can flush the block
-/// as a fragment of its own.
+/// Trims like `str::trim` but keeps the indentation of a leading code fence
+/// or list item, which a stream can flush as a fragment of its own. The
+/// closing fence is measured against it, and it is the item's nesting level.
 fn trim_outer_blank(text: &str) -> &str {
     let text = text.trim_end();
     let body = text.trim_start();
@@ -308,7 +316,7 @@ fn trim_outer_blank(text: &str) -> &str {
         .rfind('\n')
         .map_or(0, |newline| newline + 1);
     let first_line = text[line_start..].lines().next().unwrap_or_default();
-    if code_fence_opening(first_line).is_some() {
+    if code_fence_opening(first_line).is_some() || list_item(first_line).is_some() {
         &text[line_start..]
     } else {
         body
