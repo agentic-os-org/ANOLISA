@@ -34,6 +34,7 @@ _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 from comparison_paths import resolve_file_path, validate_parent_ancestors  # noqa: E402
+from report_paths import check_batch_output
 
 COLUMNS = (
     "task_id",
@@ -298,6 +299,8 @@ def _preflight_output(
             or (resolved.exists() and source.exists() and resolved.samefile(source))
             for source in sources
         )
+        if not aliases_source:
+            check_batch_output(resolved_target, *sources)
     except (OSError, RuntimeError, ValueError) as error:
         raise BatchComparisonError(
             f"Cannot resolve output path {output}: {error}"

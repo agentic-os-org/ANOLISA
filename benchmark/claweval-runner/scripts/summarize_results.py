@@ -62,6 +62,7 @@ from report_formatting import (
 )
 
 from report_paths import (
+    check_batch_output,
     expand_report_path,
     find_latest_batch_dir,
     has_control_chars,
@@ -340,6 +341,11 @@ def main():
         output += f"Trials: {total_trials} total, {passed_trials} passed ({trial_pct}%)\n"
 
     if args.output is not None:
+        if args.output != os.devnull:
+            try:
+                check_batch_output(Path(args.output), input_file)
+            except (OSError, RuntimeError, ValueError) as error:
+                parser.error(f"--output {error}")
         newline = "" if args.format == "csv" else None
         write_summary(args.output, output, newline, sources, parser)
         print(f"Written to {report_path_text(args.output)}")

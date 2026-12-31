@@ -39,6 +39,7 @@ from comparison_paths import (  # noqa: E402
     resolve_file_path,
     validate_parent_ancestors,
 )
+from report_paths import batch_artifacts
 from trace_events import EXECUTION_EVENTS, TRIAL_EVIDENCE
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src" / "ce_runner"))
@@ -523,7 +524,7 @@ def find_pairs(run_dir: Path, *, csv_inputs: set[Path] | None = None):
     if csv_inputs is not None:
         # A new same-stem file wins over a worker mapping on the next scan.
         # Preserve both original slots before the join changes their names.
-        csv_inputs.add(run_dir / "session_map.json")
+        csv_inputs.update(batch_artifacts(run_dir))
         for stem, session, trace in pairs:
             csv_inputs.add(session or sess_dir / f"{stem}.session.jsonl")
             csv_inputs.add(trace or run_dir / f"{stem}.jsonl")
