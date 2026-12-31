@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import glob
+import hashlib
 import logging
 import os
 import re
@@ -109,10 +110,12 @@ def _load_split(path: str, split: str) -> hf_datasets.Dataset:
             # The file supplies the requested split. Datasets expands glob patterns.
             if path.endswith(".parquet"):
                 return hf_datasets.Dataset.from_parquet(glob.escape(path), split=split)
-            # Check the original objects before Arrow or a cached table can hide duplicate keys.
-            for _ in iter_dataset_json(source):
+            # Hash the input while checking for duplicate keys. Datasets can otherwise
+            # reuse an old Arrow table when a replacement preserves the file's mtime.
+            digest = hashlib.sha256()
+            for _ in iter_dataset_json(source_file, update=digest.update):
                 pass
-            return hf_datasets.Dataset.from_json(glob.escape(path), split=split)
+            return hf_datasets.Dataset.from_json(glob.escape(path), split=split, hash=digest.hexdigest())
         if not source_file.exists():
             require_local_dataset_path(source_file)
     return hf_datasets.load_dataset(path, split=split)
