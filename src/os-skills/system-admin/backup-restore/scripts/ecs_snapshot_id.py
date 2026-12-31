@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Read the snapshot ID from one ECS CreateSnapshot response on stdin."""
 
+import argparse
 import json
 import os
 import re
@@ -62,6 +63,21 @@ def extract_snapshot_id(response) -> str:
     return snapshot_id
 
 
+def _silence_stdout() -> None:
+    """Point stdout at devnull so the shutdown flush cannot raise again."""
+    try:
+        target = sys.stdout.fileno()
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        # If fd 1 was already closed, devnull reuses it; keep it open.
+        if devnull != target:
+            try:
+                os.dup2(devnull, target)
+            finally:
+                os.close(devnull)
+    except (AttributeError, OSError, ValueError):
+        pass
+
+
 def emit(value: str) -> None:
     """Print the ID, exiting 1 if stdout is unavailable or broken."""
     write_error = "Cannot write the ID to stdout"
@@ -77,22 +93,13 @@ def emit(value: str) -> None:
             buffer.write((value + "\n").encode("ascii"))
             buffer.flush()
     except OSError:
-        # Python flushes sys.stdout at shutdown; point it at devnull so a
-        # closed pipe cannot raise again and change the exit status.
-        try:
-            target = sys.stdout.fileno()
-            devnull = os.open(os.devnull, os.O_WRONLY)
-            # If fd 1 was already closed, devnull reuses it; keep it open.
-            if devnull != target:
-                try:
-                    os.dup2(devnull, target)
-                finally:
-                    os.close(devnull)
-        except (AttributeError, OSError, ValueError):
-            pass
+        _silence_stdout()
         sys.exit(write_error)
 
-def main() -> None:
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.parse_args([] if argv is None else argv)
     try:
         response = parse_response(read_response(sys.stdin))
     except (ValueError, RecursionError):
@@ -105,5 +112,29 @@ def main() -> None:
     emit(snapshot_id)
 
 
+def _flush_stdout() -> None:
+    """Exit 1 when stdout is unavailable or its flush fails."""
+    if sys.stdout is None:
+        sys.exit("Cannot write the ID to stdout")
+    try:
+        sys.stdout.flush()
+    except OSError:
+        _silence_stdout()
+        sys.exit("Cannot write the ID to stdout")
+
+
+def _run_cli(argv: list[str]) -> None:
+    """Run main() and report closed or broken stdout from help output."""
+    try:
+        main(argv)
+    except BrokenPipeError:
+        _silence_stdout()
+        sys.exit("Cannot write the ID to stdout")
+    except SystemExit as error:
+        if error.code not in (None, 0):
+            raise
+    _flush_stdout()
+
+
 if __name__ == "__main__":
-    main()
+    _run_cli(sys.argv[1:])

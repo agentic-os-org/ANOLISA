@@ -159,5 +159,45 @@ class EcsSnapshotIdResponseTests(unittest.TestCase):
                 self.assertIn(b"Missing or invalid SnapshotId", result.stderr)
 
 
+    def test_unknown_arguments_are_rejected_before_reading_stdin(self) -> None:
+        for args in (("--bogus",), ("--bogus", "x"), ("extra",), ("snapshot",)):
+            with self.subTest(args=args):
+                result = subprocess.run(
+                    [sys.executable, str(SCRIPT), *args],
+                    input=b'{"SnapshotId":"s-abc123"}',
+                    capture_output=True,
+                    timeout=10,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, b"")
+                self.assertIn(b"usage:", result.stderr)
+                self.assertNotIn(b"s-abc123", result.stdout)
+
+    def test_help_prints_usage_without_reading_stdin(self) -> None:
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "--help"],
+            input=b'{"SnapshotId":"s-abc123"}',
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(b"usage:", result.stdout)
+        self.assertNotIn(b"s-abc123", result.stdout)
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "requires Bash")
+    def test_help_with_closed_stdout_exits_with_diagnostic(self) -> None:
+        result = subprocess.run(
+            ["bash", "-c", 'exec "$@" 1>&-', "bash", sys.executable, str(SCRIPT), "--help"],
+            input=b"",
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stderr, b"Cannot write the ID to stdout\n")
+
+
 if __name__ == "__main__":
     unittest.main()
