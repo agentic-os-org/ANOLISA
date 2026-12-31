@@ -98,19 +98,51 @@ def test_l2_aggregate_input_asymmetry_stays_with_the_category(tmp_path):
     for comparison in (False, True):
         text = report(rows, comparison=comparison)
         assert "private-reason" not in text
-        flagged = [line for line in text.splitlines() if warning in line]
+        flagged = [line for line in text.splitlines() if line.startswith("| ") and warning in line]
         assert len(flagged) == (2 if comparison else 1)
         assert any("| 40.0% | 3 |" in line for line in flagged)
         assert any("| 10.0% | 3 |" in line for line in flagged) == comparison
         assert "| 25.0% | 1 |" in text
+        findings = [line for line in text.splitlines() if line.startswith("- ") and warning in line]
+        assert len(findings) == len(flagged)
+        assert all("代码与文档" in line and "结构化文本" not in line for line in findings)
     assert not any(line.startswith("| L2 |") for line in comparisons(rows))
+
+
+@pytest.mark.parametrize("category", ["code", "private\n## private-heading"])
+def test_l2_aggregate_cli_scopes_missing_side_warning_to_its_source(tmp_path, category):
+    flagged = {
+        "category": category,
+        "input_asymmetry": "private-reason",
+        "tokenless": {"compression_mean": 0.4, "n": 3},
+        "headroom": None,
+    }
+    other = {
+        "category": category,
+        "tokenless": {"compression_mean": 0.25, "n": 1},
+        "headroom": {"compression_mean": 0.1, "n": 1},
+    }
+    first = save(tmp_path / "first.json", {"categories": [flagged]})
+    second = save(tmp_path / "second.json", {"categories": [other]})
+    out = tmp_path / "out"
+    args = ["--l2", str(first), "--l2", str(second), "--out", str(out), "--forbid", "private"]
+    assert main(args) == 0
+    for name in ("tokenless-report_zh.md", "comparison-report_zh.md"):
+        text = (out / name).read_text(encoding="utf-8")
+        warnings = [line for line in text.splitlines() if "两侧输入不同" in line]
+        assert len(warnings) == 2
+        finding, row = warnings
+        assert row.startswith("| 样本-") and "| Tokenless |" in row and "| 40.0% | 3 |" in row
+        assert "| 25.0% | 1 |" in text
+        assert ("| 10.0% | 1 |" in text) == name.startswith("comparison")
+        assert finding.startswith("- Tokenless") and row.split("|")[1].strip() in finding
 
 
 @pytest.mark.parametrize("reason", [False, 1, [], " ", ""])
 def test_l2_aggregate_rejects_invalid_input_asymmetry(tmp_path, reason):
     category = {"category": "code", "input_asymmetry": reason, "tokenless": {}}
     path = save(tmp_path / "report.json", {"categories": [category]})
-    with pytest.raises(ReportError, match="input_asymmetry"):
+    with pytest.raises(ReportError, match="L2 行 0 的 input_asymmetry 必须是非空白字符串或 null"):
         l2(path)
 
 

@@ -104,7 +104,7 @@ def legacy_l2(doc):
         label = text_field(category.get("category"), "l2", index, "category")
         reason = category.get("input_asymmetry")
         if reason is not None and (not isinstance(reason, str) or not reason.strip()):
-            raise ReportError(f"L2 行 {index} 的 input_asymmetry 必须是非空字符串或 null")
+            raise ReportError(f"L2 行 {index} 的 input_asymmetry 必须是非空白字符串或 null")
         for side in ("tokenless", "headroom"):
             values = category.get(side)
             if values is not None:

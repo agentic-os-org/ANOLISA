@@ -45,10 +45,11 @@ symlink and hard-link aliases, before any write.
 | L4 | Root containing `out/repeat-N/arm-X`, optional `eval/`; or collected host directories with that layout | Selection, prediction digest and matching scoring evidence determine solved counts. Each resolved ID must occur in the selected tasks and in the predictions matching that digest. Object-form predictions use a non-empty nested `instance_id` when present, otherwise the dictionary key; list-form entries require a unique, nonblank `instance_id`; colliding or blank identities are refused. Missing recorded run identity is explicit: metadata-byte hashes identify an input window, not a stable production run; cumulative metadata and duplicate observations remain visible. Invalid recorded IDs are refused. Missing scoring stays unscored; a partial evaluation whose submitted task is listed in `error_ids` also stays unscored, and completed zero-prediction tasks stay in the denominator. |
 
 When an L2 category in `report.json` has a nonblank `input_asymmetry` string,
-both reports keep each side's savings rate and flag the different inputs in
-the limitations column. The reports use a fixed warning and omit the original
-reason. A missing or null field adds no warning. A blank string or any other
-non-null type stops generation before either report is written.
+both reports keep each available side's savings rate and flag the different
+inputs in the limitations column. The findings identify affected categories
+by source dataset and side. Both places use a fixed warning and omit the
+original reason. A missing or null field adds no warning. A blank string or
+any other non-null type stops generation before either report is written.
 
 For L2 rows with `input_ref` or `output_ref`, omit the corresponding inline
 field or set it to `null` to use only the referenced text. Any other inline
