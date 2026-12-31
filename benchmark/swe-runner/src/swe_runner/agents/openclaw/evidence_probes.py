@@ -147,11 +147,10 @@ def _id_conflicts(actual: object, expected: str | None) -> bool:
     return not isinstance(actual, str) or actual.strip() not in ("", expected)
 
 
-def read_session_jsonl(
-    path: Path | None, *, session_id: str | None, agent_id: str | None, instance_id: str | None
-) -> JsonlReadResult:
-    """Keep session evidence scoped to the run even when transcripts share a file."""
-    result = read_json_lines(path)
+def matches_session_ids(
+    item: dict[str, Any], *, session_id: str | None, agent_id: str | None, instance_id: str | None
+) -> bool:
+    """Every supplied spelling must agree with the requested run."""
     expected = {
         "session_id": session_id,
         "sessionId": session_id,
@@ -160,6 +159,14 @@ def read_session_jsonl(
         "instance_id": instance_id,
         "instanceId": instance_id,
     }
+    return not any(_id_conflicts(item.get(key), wanted) for key, wanted in expected.items())
+
+
+def read_session_jsonl(
+    path: Path | None, *, session_id: str | None, agent_id: str | None, instance_id: str | None
+) -> JsonlReadResult:
+    """Keep session evidence scoped to the run even when transcripts share a file."""
+    result = read_json_lines(path)
     selected = []
     in_session = True
     for item in result.items:
@@ -171,7 +178,7 @@ def read_session_jsonl(
                 in_session = header == session_id
         if not in_session:
             continue
-        if any(_id_conflicts(item.get(key), wanted) for key, wanted in expected.items()):
+        if not matches_session_ids(item, session_id=session_id, agent_id=agent_id, instance_id=instance_id):
             continue
         selected.append(item)
 

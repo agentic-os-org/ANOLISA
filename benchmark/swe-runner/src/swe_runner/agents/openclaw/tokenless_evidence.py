@@ -37,6 +37,7 @@ from swe_runner.agents.openclaw.artifacts import OpenClawArtifacts
 from swe_runner.agents.openclaw.evidence_probes import (
     dir_probe,
     file_probe,
+    matches_session_ids,
     plugin_config_probe,
     plugin_trajectory_probe,
     read_json_file,
@@ -788,12 +789,6 @@ def _is_rtk_command(command: str) -> bool:
     return any(_segment_invokes_rtk(segment) for segment in _split_shell_segments(command))
 
 
-def _first_present_id(item: dict[str, Any], primary: str, alias: str) -> object:
-    if primary in item and item[primary] is not None:
-        return item[primary]
-    return item.get(alias)
-
-
 def _matches_optional_id(actual: object, expected: str | None) -> bool:
     expected_normalized = expected.strip() if isinstance(expected, str) else ""
     if not expected_normalized or actual is None:
@@ -927,12 +922,12 @@ def _read_sqlite_session_events(
             partial = True
             continue
 
-        ev_session = _first_present_id(item, "session_id", "sessionId")
-        if not _matches_optional_id(ev_session, session_id):
-            continue
-        ev_agent = _first_present_id(item, "agent_id", "agentId")
-        ev_instance = _first_present_id(item, "instance_id", "instanceId")
-        if not _matches_optional_id(ev_agent, agent_id) or not _matches_optional_id(ev_instance, instance_id):
+        if not matches_session_ids(
+            item,
+            session_id=session_id.strip(),
+            agent_id=agent_id.strip() if agent_id else None,
+            instance_id=instance_id.strip() if instance_id else None,
+        ):
             continue
         matched_items.append(item)
 

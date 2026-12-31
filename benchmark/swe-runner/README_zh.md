@@ -655,6 +655,11 @@ OpenClaw 退出码为零时，当前轮次仍可能失败。若标准输出是�
 `plugins.load.paths` 中移除对应路径。为防止自动加载，运行器还会将该插件加入
 `plugins.deny`，并从中移除本次指定的插件。
 
+Tokenless 和 Headroom 读取 SQLite 事件时，和读取 JSONL 一样，会检查会话、
+代理和实例 ID 的两种写法。例如，即使 `agent_id` 匹配，只要 `agentId` 不匹配，
+两个读取器都会跳过该事件，并保留同一数据库中其他匹配的调用。
+缺失或留空的 ID 仍可省略。
+
 Headroom 回退到 SQLite 读取会话证据时，仅统计会话 ID 文本完全一致的记录。
 代理、实例与时间戳使用生成列时，也按普通列的规则校验。SQLite 回退优先读取
 非 NULL 的 `event_json`，并在带有标准库模块 `compression.zstd` 的 Python

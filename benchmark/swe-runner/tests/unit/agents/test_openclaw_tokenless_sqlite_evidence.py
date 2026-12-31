@@ -329,6 +329,35 @@ def test_jsonl_evidence_excludes_foreign_session_until_matching_header(tmp_path:
     assert proxy["headroom_tool_call_count"] is None
 
 
+@pytest.mark.parametrize(
+    ("primary", "alias", "expected"),
+    [("session_id", "sessionId", "session-1"), ("agent_id", "agentId", "case-1"), ("instance_id", "instanceId", "case-1")],
+)
+@pytest.mark.parametrize("conflict", ["other", 42])
+def test_sqlite_event_requires_both_ids_to_agree(
+    tmp_path: Path, primary: str, alias: str, expected: str, conflict: object
+) -> None:
+    metadata, store = _make_profile(tmp_path)
+    retrieval = [{"type": "toolCall", "name": "headroom_retrieve"}]
+    events = [
+        _exec_event("git status"),
+        _exec_event("rtk git diff", extra_tools=retrieval, **{primary: expected, alias: conflict}),
+        _exec_event("rtk ls", **{primary: " ", alias: conflict}),
+        _exec_event("rtk log", **{primary: conflict, alias: expected}),
+        _exec_event("git log", **{primary: expected, alias: f" {expected} "}),
+    ]
+    _write_sqlite_events(store, [("session-1", json.dumps(event), i) for i, event in enumerate(events, 1)])
+
+    updates = write_tokenless_evidence(output_dir=tmp_path, instance_id="case-1", metadata=metadata, raw_output="")
+    headroom = write_headroom_evidence(output_dir=tmp_path, instance_id="case-1", metadata=metadata)
+    token = json.loads(Path(updates["openclaw_tokenless_evidence_path"]).read_text(encoding="utf-8"))["session"]
+    proxy = json.loads(Path(headroom["openclaw_headroom_evidence_path"]).read_text(encoding="utf-8"))["session"]
+    assert updates["openclaw_tokenless_hook_seen"] == updates["openclaw_tokenless_evidence_strong"] == "false"
+    assert token["sample_exec_commands"] == ["git status", "git log"]
+    assert token["rtk_command_count"] == proxy["headroom_tool_call_count"] == 0
+    assert token["tool_call_count"] == proxy["tool_call_count"] == 2
+
+
 @pytest.mark.parametrize("wrong_id", ["session_id", "sessionId", "instance_id", "instanceId", "agent_id", "agentId"])
 def test_jsonl_event_identity_only_filters_the_conflicting_row(tmp_path: Path, wrong_id: str) -> None:
     metadata, store = _make_profile(tmp_path)
