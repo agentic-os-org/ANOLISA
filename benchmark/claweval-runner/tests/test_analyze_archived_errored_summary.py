@@ -49,6 +49,25 @@ def _run_analyze(
     return result, output_dir
 
 
+def test_string_trial_score_cannot_replace_a_report_with_a_pass(tmp_path: Path) -> None:
+    saved = tmp_path / "out/run/report.json"
+    saved.parent.mkdir(parents=True)
+    saved.write_bytes(b"prior report")
+    task = {
+        "task_id": "A", "trials": [{"task_score": "0.0"}],
+        "avg_score": 1.0, "avg_passed": True,
+    }
+    result, _ = _run_analyze(
+        tmp_path,
+        {"trials_per_task": 1, "trial_score_sum": "fsum", "avg_score": 1.0},
+        task=task,
+    )
+    assert result.returncode == 1
+    assert "invalid task_score for task 'A'" in result.stderr
+    assert saved.read_bytes() == b"prior report"
+    assert not (saved.parent / "summary.csv").exists()
+
+
 def test_archived_verdict_cannot_replace_a_report_below_the_cutoff(tmp_path: Path) -> None:
     saved = tmp_path / "out/run/report.json"
     saved.parent.mkdir(parents=True)

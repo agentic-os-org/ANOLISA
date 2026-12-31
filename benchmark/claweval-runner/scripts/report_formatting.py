@@ -425,12 +425,21 @@ def pass_count_bounds(
 def validate_task_grade(task: dict[str, Any]) -> None:
     """Check reported grades for one task using the runner's scored attempts."""
     trials = [] if task.get("error") else task.get("trials", [])
-    scores = [trial.get("task_score") for trial in trials if not trial.get("error")]
+    scores = []
+    for index, trial in enumerate(trials):
+        if trial.get("error"):
+            continue
+        score = trial.get("task_score")
+        # Missing evidence limits what we can check. It must not hide a
+        # malformed score in another trial of the same task.
+        if score is not None and (
+            type(score) not in (int, float) or not -sys.float_info.max <= score <= sys.float_info.max
+        ):
+            raise ValueError(f"invalid task_score for task {task['task_id']!r} at trials[{index}]")
+        scores.append(score)
     average = task.get("avg_score")
     passed = task.get("avg_passed")
-    if (not trials and not task.get("error")) or any(
-        type(score) not in (int, float) for score in scores
-    ):
+    if (not trials and not task.get("error")) or None in scores:
         # The runner applies its cutoff to the published average. That
         # comparison survives archiving even when the raw mean is lost.
         if average is None or passed is None:
