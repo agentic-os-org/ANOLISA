@@ -508,6 +508,7 @@ class AlinuxAdminNetworkGatewayTests(unittest.TestCase):
             "0", "00", "04", "-1", "+4", "1.5", "abc",
             " 4", "4 ", "\t4", "   ", "2 3", "2\n3",
             "-c", "--help", "-w 1",
+            "2147483648", "99999999999999999999",
         )
         for bad_count in invalid_counts:
             with self.subTest(ping_count=bad_count), tempfile.TemporaryDirectory() as tmpdir:
@@ -527,6 +528,38 @@ class AlinuxAdminNetworkGatewayTests(unittest.TestCase):
                 self.assertIn("Usage:", result.stderr)
                 self.assertEqual(result.stdout, "")
                 self.assertEqual(self._log_lines(log_file), [])
+
+    def test_ping_count_within_int_range_is_accepted(self) -> None:
+        routes = ["default via 192.168.1.1 dev eth0"]
+        for count in ("2147483647", "2147483646"):
+            with self.subTest(ping_count=count), tempfile.TemporaryDirectory() as tmpdir:
+                result, lines, _ = self._run_script(tmpdir, routes, ping_count=count)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(lines, [f"ping -c {count} 192.168.1.1"])
+
+    def test_ping_count_overflow_reports_invalid_before_route_lookup(self) -> None:
+        routes = ["default via 192.168.1.1 dev eth0"]
+        # Values above the C int range fail before ping runs.
+        for bad_count in ("2147483648", "99999999999999999999", "1" + "0" * 10):
+            with self.subTest(ping_count=bad_count), tempfile.TemporaryDirectory() as tmpdir:
+                result, lines, _ = self._run_script(tmpdir, routes, ping_count=bad_count)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(f"Error: invalid PING_COUNT: {bad_count}", result.stderr)
+                self.assertEqual(lines, [])
+
+    def test_usage_documents_ping_count_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, lines, _ = self._run_script(tmpdir, [], ("--help",))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("2147483647", result.stdout)
+            self.assertEqual(lines, [])
+
+    def test_ten_digit_ping_count_within_limit_is_accepted(self) -> None:
+        routes = ["default via 192.168.1.1 dev eth0"]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, lines, _ = self._run_script(tmpdir, routes, ping_count="1000000000")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(lines, ["ping -c 1000000000 192.168.1.1"])
 
     def test_unset_and_empty_ping_count_default_to_four(self) -> None:
         routes = ["default via 192.168.1.1 dev eth0"]

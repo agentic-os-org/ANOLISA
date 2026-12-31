@@ -16,5 +16,6 @@ PING_COUNT=2 bash scripts/network_gateway.sh
 - 路由查询失败时保留失败状态，输出 `default route lookup failed`，即使已经读到部分路由也不执行 `ping`。
 - 查询结果中没有合法 IPv4 网关时，向 stderr 输出 `Error: no IPv4 default gateway found` 并以状态 1 退出，不调用 `ping`。
 - `ping` 失败时保留 `ping` 的退出状态。
-- `PING_COUNT` 未设置或为空时默认为 `4`；设置非空值时必须是无前导零的正整数（如 `1`、`2`、`4`），否则在查询路由和执行 `ping` 前向 stderr 输出 `Error: invalid PING_COUNT:` 与用法并以状态 2 退出。
+- `PING_COUNT` 未设置或为空时默认为 `4`；设置非空值时必须是无前导零的正整数（如 `1`、`2`、`4`）且不超过 `2147483647`（`ping -c` 的 C int 上限），否则在查询路由和执行 `ping` 前向 stderr 输出 `Error: invalid PING_COUNT:` 与用法并以状态 2 退出。
 - `-h`/`--help` 输出用法并以状态 0 退出（不受 `PING_COUNT` 影响）；只接受无参数或单个 `-h`/`--help`，显式空参数、多余参数或其他未知参数以状态 2 退出，且不调用 `ping`。
+- `PING_COUNT` 超过 `2147483647` 时同样在查询路由前以状态 2 退出，不会把溢出值传给 `ping -c`。

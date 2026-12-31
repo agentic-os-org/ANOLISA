@@ -9,13 +9,21 @@ usage() {
         'Usage: ./network_gateway.sh [-h|--help]' \
         '' \
         'Print the first IPv4 default gateway from `ip route show default` and ping it.' \
-        'Set PING_COUNT to a positive integer to change the ping count (default: 4).'
+        'Set PING_COUNT to a positive integer up to 2147483647 to change the ping count (default: 4).'
 }
+
+# ping parses -c as a C int; larger counts overflow or are rejected by ping.
+MAX_PING_COUNT=2147483647
 
 is_valid_ping_count() {
     local value="$1"
     local LC_ALL=C
-    [[ "$value" =~ ^[1-9][0-9]*$ ]]
+    [[ "$value" =~ ^[1-9][0-9]*$ ]] || return 1
+    # Reject counts that overflow a C int before the route lookup or ping.
+    if [ "${#value}" -gt 10 ]; then
+        return 1
+    fi
+    (( 10#$value <= MAX_PING_COUNT ))
 }
 
 is_ipv4() {
