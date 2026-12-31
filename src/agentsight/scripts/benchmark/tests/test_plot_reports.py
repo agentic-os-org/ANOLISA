@@ -21,6 +21,38 @@ def test_report_scripts_compile_on_runtime_interpreter() -> None:
         compile(path.read_text(encoding="utf-8"), str(path), "exec")
 
 
+@pytest.mark.parametrize("module_name", ["plot_metrics", "plot_ab_comparison"])
+@pytest.mark.parametrize("value", ["0", "-1"])
+def test_report_parsers_reject_nonpositive_point_budget(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    module_name: str,
+    value: str,
+) -> None:
+    module = __import__(module_name)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            f"{module_name}.py",
+            "--baseline-dir",
+            "baseline",
+            "--optimized-dir",
+            "optimized",
+            "--output",
+            "report.html",
+            "--max-points",
+            value,
+        ]
+        if module_name == "plot_ab_comparison"
+        else ["plot_metrics.py", "metrics.csv", "--max-points", value],
+    )
+    with pytest.raises(SystemExit) as error:
+        module.parse_args()
+    assert error.value.code == 2
+    assert "--max-points must be positive" in capsys.readouterr().err
+
+
 def test_warmup_slope_excludes_future_samples() -> None:
     from plot_metrics import warmup_slope
 
