@@ -279,3 +279,21 @@ def test_operator_adjacent_comments_do_not_consume_steps(tmp_path: Path) -> None
         assert "2. `printf next`" in skill
     for line in ("echo 'a;#b'", r"echo a\;#b", "echo name#part"):
         assert f"`{line}`" in _skill(line + "\n", tmp_path)
+
+
+def test_multiple_heredocs_keep_each_body_in_the_same_step(tmp_path: Path) -> None:
+    cmd = "cat <<'ONE' > first; cat <<-TWO > second"
+    skill = _skill(f"{cmd}\nfirst data\nONE\n\t# literal\n\tsecond data\n\tTWO\nprintf done\n", tmp_path)
+    assert cmd in skill
+    assert "first data" in skill
+    assert "# literal\nsecond data" in skill
+    assert "2. `printf done`" in skill
+    assert "3. " not in skill
+
+
+def test_repeated_delimiters_and_quoted_operator(tmp_path: Path) -> None:
+    cmd = 'cat <<END; echo "<<example"; cat <<END'
+    skill = _skill(f"{cmd}\na\nEND\nb\nEND\nprintf next\n", tmp_path)
+    assert cmd in skill
+    assert "\na\n" in skill and "\nb\n" in skill
+    assert "2. `printf next`" in skill

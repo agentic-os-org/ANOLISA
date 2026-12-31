@@ -583,16 +583,10 @@ def _strip_trailing_shell_comment(line: str) -> str:
     return line
 
 
-def _find_unquoted_heredoc(line: str) -> tuple[str, str, str, bool] | None:
-    """Locate the first <<MARK / <<'MARK' / <<"MARK" / <<-MARK operator outside quotes.
-
-    Returns (marker, before, after, strip_tabs) or None when the line
-    has no unquoted heredoc operator. Only <<- strips leading tabs. An
-    operator inside a quoted string (echo "<<'EOF'") is data, not a
-    heredoc: matching it would swallow the following commands as body.
-    """
+def _iter_unquoted_heredocs(line: str) -> Iterator[re.Match[str]]:
+    """Yield shell heredoc operators in the order their bodies are read."""
     if "<<" not in line:
-        return None
+        return
 
     quote: str | None = None
     escaped = False
@@ -620,11 +614,8 @@ def _find_unquoted_heredoc(line: str) -> tuple[str, str, str, bool] | None:
             arithmetic.pop()
         elif char == "<" and not (arithmetic and arithmetic[-1]):
             m = _HEREDOC_OP_RE.match(line, index)
-            if not m:
-                continue
-            marker = m.group(2) or m.group(3) or m.group(4)
-            return marker, line[: m.start()], line[m.end() :], m.group(1) == "-"
-    return None
+            if m:
+                yield m
 
 
 def _heredoc_write_target(command: str) -> str | None:
@@ -2011,18 +2002,32 @@ class OpenClawExternalAgent(BaseAgent):
             # A comment may contain an example operator or follow a
             # redirect. Strip it only on the command line, never in the body.
             line = _strip_trailing_shell_comment(line)
-            heredoc = _find_unquoted_heredoc(line)
-            if heredoc:
-                marker, before, after, strip_tabs = heredoc
-                # Redirections and arguments can occur on either side of <<MARK.
+            docs = list(_iter_unquoted_heredocs(line))
+            if not docs:
+                if line:
+                    steps.append(line)
+                i += 1
+                continue
+
+            if len(docs) == 1:
+                doc = docs[0]
+                before, after = line[:doc.start()], line[doc.end():]
                 cmd_text = f"{before.rstrip()} {after.lstrip()}".strip()
                 target_file = _heredoc_write_target(cmd_text)
                 if target_file:
                     label = f"Write {target_file} with heredoc:"
                 else:
                     label = f"Provide heredoc input to `{cmd_text}`:"
-                block = [label]
-                i += 1
+            else:
+                # Keep each redirect attached to its original command.
+                label = f"Provide heredoc inputs in order to `{line}`:"
+            block = [label]
+            i += 1
+            for doc in docs:
+                marker = doc.group(2) or doc.group(3) or doc.group(4)
+                strip_tabs = doc.group(1) == "-"
+                if len(docs) > 1:
+                    block.append(f"Input for {marker}:")
                 body_lines: list[str] = []
                 while i < len(lines):
                     # Spaces and trailing tabs are significant even with <<-.
@@ -2038,12 +2043,7 @@ class OpenClawExternalAgent(BaseAgent):
                         + "\n... (truncated)"
                     )
                 block.append(body)
-                steps.append("\n".join(block))
-                continue
-
-            if line:
-                steps.append(line)
-            i += 1
+            steps.append("\n".join(block))
 
         if not steps:
             return ""
