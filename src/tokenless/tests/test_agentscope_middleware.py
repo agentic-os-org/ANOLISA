@@ -753,7 +753,7 @@ class MiddlewareTest(unittest.IsolatedAsyncioTestCase):
                 next_handler,
             )
 
-    async def test_builtin_write_edit_and_v1_tools_have_default_contracts(self) -> None:
+    async def test_v1_and_v2_builtins_have_default_contracts(self) -> None:
         middleware = api.TokenlessMiddleware(
             _config=api.TokenlessConfig(rtk_enabled=False),
         )
@@ -764,6 +764,12 @@ class MiddlewareTest(unittest.IsolatedAsyncioTestCase):
             "Bash",
             "Glob",
             "Grep",
+            "execute_shell_command",
+            "execute_python_code",
+            "view_text_file",
+            "write_text_file",
+            "insert_text_file",
+            # These names are built-ins only in AgentScope 2.x.
             "PowerShell",
             "AskUser",
             "reset_tools",
@@ -772,11 +778,6 @@ class MiddlewareTest(unittest.IsolatedAsyncioTestCase):
             "TaskGet",
             "TaskList",
             "TaskUpdate",
-            "execute_shell_command",
-            "execute_python_code",
-            "view_text_file",
-            "write_text_file",
-            "insert_text_file",
         ]
 
         async def before_model(request):

@@ -685,7 +685,16 @@ class AgentScopeV1Test(unittest.IsolatedAsyncioTestCase):
             self.toolkit.register_tool_function(unknown)
 
     def test_v2_builtin_names_remain_custom_in_v1(self) -> None:
-        for name in ("PowerShell", "Skill", "reset_tools", "AskUser", "TaskList"):
+        for name in (
+            "PowerShell",
+            "AskUser",
+            "reset_tools",
+            "Skill",
+            "TaskCreate",
+            "TaskGet",
+            "TaskList",
+            "TaskUpdate",
+        ):
             with self.subTest(name=name):
                 with self.assertRaisesRegex(ValueError, "ToolContract"):
                     self.integration.contract_for(name)

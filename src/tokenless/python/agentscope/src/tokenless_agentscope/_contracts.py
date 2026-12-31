@@ -126,6 +126,9 @@ _API_TOOLS = frozenset(
         "lsp",
     }
 )
+_V2_COMMAND_TOOLS = frozenset({"PowerShell"})
+# Toolkit's Skill viewer returns the selected SKILL.md verbatim.
+_V2_FILE_TOOLS = frozenset({"Skill"})
 _V2_API_TOOLS = frozenset(
     {
         "AskUser",
@@ -143,7 +146,11 @@ def build_tool_contracts(
     *,
     include_v2: bool = False,
 ) -> dict[str, ToolContract]:
-    """Returns built-in contracts merged with explicit application contracts."""
+    """Merge built-in contracts with application overrides.
+
+    Only the 2.x middleware sets include_v2. The 1.x adapter must keep
+    the default False so those names still require explicit contracts.
+    """
     contracts = {
         **{name: ToolContract(ContentOrigin.COMMAND_OUTPUT, "command") for name in _COMMAND_TOOLS},
         **{name: ToolContract(ContentOrigin.COMMAND_OUTPUT) for name in _CODE_EXECUTION_TOOLS},
@@ -151,11 +158,14 @@ def build_tool_contracts(
         **{name: ToolContract(ContentOrigin.API_RESPONSE) for name in _API_TOOLS},
     }
     if include_v2:
-        contracts["PowerShell"] = ToolContract(ContentOrigin.COMMAND_OUTPUT, "command")
-        # Toolkit's Skill viewer returns the selected SKILL.md verbatim.
-        contracts["Skill"] = ToolContract(ContentOrigin.FILE_CONTENT)
-        for name in _V2_API_TOOLS:
-            contracts[name] = ToolContract(ContentOrigin.API_RESPONSE)
+        contracts |= {
+            **{
+                name: ToolContract(ContentOrigin.COMMAND_OUTPUT, "command")
+                for name in _V2_COMMAND_TOOLS
+            },
+            **{name: ToolContract(ContentOrigin.FILE_CONTENT) for name in _V2_FILE_TOOLS},
+            **{name: ToolContract(ContentOrigin.API_RESPONSE) for name in _V2_API_TOOLS},
+        }
     for name, contract in (overrides or {}).items():
         if not name:
             raise ValueError("tool contract name must not be empty")
