@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Read a dotted JSON field from stdin without eval."""
 
+import errno
 import io
 import json
 import os
@@ -44,11 +45,14 @@ def _report_stdout_failure(what, error):
     # Python flushes sys.stdout at shutdown; point it at devnull so a closed
     # pipe cannot raise again and change the exit status.
     try:
+        target = sys.stdout.fileno()
         devnull = os.open(os.devnull, os.O_WRONLY)
         try:
-            os.dup2(devnull, sys.stdout.fileno())
+            if devnull != target:
+                os.dup2(devnull, target)
         finally:
-            os.close(devnull)
+            if devnull != target:
+                os.close(devnull)
     except (AttributeError, OSError, ValueError):
         pass
     return 1
@@ -56,6 +60,8 @@ def _report_stdout_failure(what, error):
 
 def write_output(output):
     """Write one line as UTF-8 even if stdout still uses a legacy codec."""
+    if sys.stdout is None:
+        raise OSError(errno.EBADF, os.strerror(errno.EBADF))
     text = output + "\n"
     try:
         sys.stdout.write(text)
@@ -65,7 +71,8 @@ def write_output(output):
             raise
         buffer.write(text.encode("utf-8"))
     finally:
-        sys.stdout.flush()
+        if sys.stdout is not None:
+            sys.stdout.flush()
 
 def reject_invalid_unicode(value):
     """Reject lone surrogates anywhere in the decoded document."""
