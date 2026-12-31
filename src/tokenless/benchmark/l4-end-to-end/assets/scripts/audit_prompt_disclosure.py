@@ -139,18 +139,21 @@ _TOKEN_STOP_CHARS = set(" \t\r\n\"'`()[]{}<>,;=:")
 _QUOTE_CHARS = ("\"", "'", "`")
 _ABS_OR_DOT_PREFIX_RE = re.compile(r"^(?:/|~[/\\]|\.[/\\])")
 _QUOTED_ROOT_PREFIX_RE = re.compile(r"^(?:/|~[/\\]|\.[/\\]|[A-Za-z]:[/\\])")
-# Only Markdown indentation and blockquotes may precede a diff marker.
-# A sign after ordinary text can belong to a filename (docs/example -patch.md).
-_DIFF_PREFIX_RE = re.compile(
-    r"^[ \t>]*(?:(?:diff --git|---|\+\+\+) [ab]/|[-+](?=\S))", re.MULTILINE
+# Headers can appear in prose or Markdown lists. A leading sign in
+# "+diff --git" means the header itself is hunk content.
+_DIFF_HEADER_RE = re.compile(
+    r"(?<![A-Za-z0-9_./\\+-])(diff --git|---|\+\+\+) [ab]/"
 )
+# A sign inside a line can belong to a filename (docs/example -patch.md).
+_DIFF_PREFIX_RE = re.compile(r"^[ \t>]*[-+](?=\S)", re.MULTILINE)
 _PATH_CONT_CHAR_RE = re.compile(r"[A-Za-z0-9_./\\-]")
 _BASENAME_LEFT_CONT_RE = re.compile(r"[A-Za-z0-9_.-]")
 
 
 def _normalize_prompt_for_paths(prompt: str) -> str:
-    """Strip diff markers on plain, indented or quoted lines before folding whitespace."""
-    return re.sub(r"\s+", " ", _DIFF_PREFIX_RE.sub("", prompt))
+    """Strip diff path prefixes and line markers before folding whitespace."""
+    text = _DIFF_HEADER_RE.sub(r"\1 ", prompt)
+    return re.sub(r"\s+", " ", _DIFF_PREFIX_RE.sub("", text))
 
 
 def _has_checkout_root_prefix(text: str, match_start: int) -> bool:
@@ -328,7 +331,8 @@ def main():
         # counted either a full path or a basename hit. Common basenames produce
         # false positives, so the strict headline uses full paths only and keeps
         # basename-only hits in a separate per-instance field.
-        "named_definition": "full gold path on path-token boundaries only; "
+        "named_definition": "full gold path on path-token boundaries, including "
+                            "inline diff headers; "
                             "basename-only hits reported separately",
     }
     payload = json.dumps({"summary": summary, "instances": rows}, ensure_ascii=False)
