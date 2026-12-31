@@ -990,7 +990,11 @@ the latest predictions. Use a fresh `--run-id` to keep the old run intact.
 
 If the runner cannot decode a saved `report.json` or finds duplicate fields,
 it cannot verify the verdict. Use a fresh `--run-id` to regrade the patches
-and keep the original run directory for inspection.
+and keep the original run directory for inspection. When a saved report
+includes `tests_status`, its `resolved` flag must match SWE-bench's full
+resolution rule: every FAIL_TO_PASS and PASS_TO_PASS test must have succeeded.
+A contradictory report stops before publishing predictions and recommends a
+fresh `--run-id`. Older reports with only a boolean `resolved` remain readable.
 
 Only one `evaluate` process can use a given run ID in the same output
 directory at a time. A competing evaluation stops before reading saved

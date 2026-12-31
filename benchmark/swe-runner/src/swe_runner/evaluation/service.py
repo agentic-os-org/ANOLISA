@@ -510,6 +510,29 @@ def _verify_retry_outputs(directory: Path) -> None:
             )
 
 
+def _saved_resolution_from_tests_status(tests_status: object) -> bool | None:
+    """Mirror SWE-bench FULL resolution from a saved tests_status block.
+
+    SWE-bench resolves an instance only when every FAIL_TO_PASS and PASS_TO_PASS
+    test succeeded. Return ``None`` when the block cannot be interpreted.
+    """
+    if not isinstance(tests_status, dict):
+        return None
+    for key in ("FAIL_TO_PASS", "PASS_TO_PASS"):
+        section = tests_status.get(key)
+        if not isinstance(section, dict):
+            return None
+        success = section.get("success")
+        failure = section.get("failure")
+        if not isinstance(success, list) or not isinstance(failure, list):
+            return None
+        if not all(isinstance(item, str) for item in (*success, *failure)):
+            return None
+        if failure:
+            return False
+    return True
+
+
 def _verify_completed_patches(output_dir: Path, run_id: str, predictions: dict[str, dict[str, Any]]) -> None:
     """Verify both the verdict and the patch before SWE-bench skips an instance."""
     from swebench.harness.constants import LOG_REPORT, RUN_EVALUATION_LOG_DIR
@@ -544,6 +567,15 @@ def _verify_completed_patches(output_dir: Path, run_id: str, predictions: dict[s
         verdict = report.get(instance) if isinstance(report, dict) else None
         if not isinstance(verdict, dict) or not isinstance(verdict.get("resolved"), bool):
             raise PredictionInputError(report_error)
+        if "tests_status" in verdict:
+            expected_resolved = _saved_resolution_from_tests_status(verdict["tests_status"])
+            if expected_resolved is None:
+                raise PredictionInputError(f"{report_error} The saved tests_status is malformed.")
+            if expected_resolved != verdict["resolved"]:
+                raise PredictionInputError(
+                    f"Saved {LOG_REPORT} for {instance} in run {run_id} is inconsistent: "
+                    f"resolved={verdict['resolved']} contradicts tests_status. Use a fresh --run-id."
+                )
 
         patch = directory / "patch.diff"
         try:
