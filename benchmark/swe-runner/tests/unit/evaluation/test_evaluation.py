@@ -79,7 +79,10 @@ def test_evaluate_loads_the_callers_local_dataset(
         assert result.exit_code == 0, result.exception
         assert loaded == [case]
     else:
-        assert isinstance(result.exception, FileNotFoundError)
+        assert result.exit_code == 1
+        assert "Local dataset path not found" in result.output
+        assert not (evaluation_dir / "swe-runner.evaluate.log").exists()
+        assert not (evaluation_dir / "predictions.normalized.json").exists()
         assert loaded == []
     assert Path.cwd() == tmp_path
 

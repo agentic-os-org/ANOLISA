@@ -233,6 +233,9 @@ opening logs or checking the agent environment and report
 `Error: Local dataset path not found: ...`. When HuggingFace `datasets` raises
 an `OSError` while loading a local dataset, both commands print `Error: ...`
 and exit with status 1 instead of a traceback.
+This also protects earlier outputs when a parent directory has a literal
+name such as `cases[1]`. A broken dataset link stops both commands before
+logging. Restore its target or select an existing file before retrying.
 
 Custom datasets must expose SWE-bench-compatible fields: `instance_id`, `repo`,
 `version`, `base_commit`, `problem_statement`, `patch`, and `test_patch`.

@@ -218,6 +218,8 @@ SWE-bench 评测时一致。两者都不存在时，仍由 Datasets 自动查找
 之前停止，并报告 `Error: Local dataset path not found: ...`。当 HuggingFace
 `datasets` 在加载本地数据集时抛出 `OSError`，两条命令都会打印 `Error: ...` 并以
 状态码 1 退出，而不是输出 traceback。
+即使上级目录名含有 `cases[1]` 这样的字面方括号，文件缺失时也会保留原有输出。
+如果数据集链接失效，两条命令都会在打开日志前停止。请恢复链接目标或改用已有文件。
 
 自定义数据集需要提供 SWE-bench 兼容字段：`instance_id`、`repo`、
 `version`、`base_commit`、`problem_statement`、`patch`、`test_patch`。

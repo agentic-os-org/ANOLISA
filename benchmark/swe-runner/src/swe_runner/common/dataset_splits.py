@@ -99,9 +99,17 @@ def local_split_path(source: Path, split: str) -> Path | None:
 
 def require_local_dataset_path(dataset: Path) -> Path:
     """Reject a missing local dataset path before reading rows or opening logs."""
-    if not dataset.exists() and not glob.has_magic(str(dataset)):
-        raise ValueError(f"Local dataset path not found: {dataset}")
-    return dataset
+    if dataset.exists():
+        return dataset
+    # An existing directory such as cases[1] is a literal prefix. Only
+    # pattern characters in the unresolved suffix can select missing rows.
+    part = dataset
+    while True:
+        if glob.has_magic(part.name):
+            return dataset
+        if part.parent == part or part.parent.exists():
+            raise ValueError(f"Local dataset path not found: {dataset}")
+        part = part.parent
 
 
 def _is_broken_symlink(path: Path) -> bool:
@@ -130,8 +138,9 @@ def local_dataset_files(subset: str, split: str) -> list[Path]:
     dataset = Path(resolve_dataset_source(subset, anchor_local=True))
     if not dataset.is_absolute():
         return []
-    if not _is_broken_symlink(expand_home_path(subset)):
-        require_local_dataset_path(dataset)
+    if _is_broken_symlink(expand_home_path(subset)):
+        raise ValueError(f"Dataset subset is a broken symlink: {subset!r}")
+    require_local_dataset_path(dataset)
     selected = local_split_path(dataset, split)
     if selected is None:
         return discovered_split_files(dataset, split) if dataset.is_dir() else [dataset]

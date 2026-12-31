@@ -177,6 +177,7 @@ def resolve_dataset_source(subset: str, *, anchor_local: bool = False) -> str:
         is_home_path
         or source.is_absolute()
         or source.exists()
+        or source.is_symlink()
         or source.suffix in _LOCAL_DATASET_SUFFIXES
         or subset.startswith(("./", "../", f".{os.sep}", f"..{os.sep}"))
     )

@@ -162,6 +162,8 @@ def test_resume_compares_the_dataset_passed_to_the_harness(
     run.mkdir(parents=True)
     subset = "./tasks.json" if local else "lite"
     dataset = str(Path(subset).resolve()) if local else get_dataset_name(subset)
+    if local:
+        _write_cases(Path(dataset), [{"instance_id": "case-1"}])
     metadata = {"dataset": dataset, "split": "dev", "task_repo": None, "created_at": "2026-01-01"}
     (run / "run.json").write_text(json.dumps(metadata), encoding="utf-8")
     args = ["evaluate", "-p", str(source), "-o", str(tmp_path), "-s", subset, "--split", "dev", "--run-id", "manual"]
@@ -571,6 +573,7 @@ def test_unverifiable_local_dataset_does_not_replace_record(tmp_path: Path, dama
         assert CliRunner().invoke(app, args).exit_code == 0
         record = run / "local-dataset.sha256"
         if damage == "missing-source":
+            previous = record.read_bytes()
             dataset.unlink()
         elif damage == "other-source":
             args[args.index(str(dataset))] = "lite"  # Older harnesses leave no run.json.
@@ -580,7 +583,10 @@ def test_unverifiable_local_dataset_does_not_replace_record(tmp_path: Path, dama
             record.unlink()
             record.mkdir()
         result = CliRunner().invoke(app, args)
-        assert result.exit_code == 1 and "--run-id" in result.output
+        expected = "Local dataset path not found" if damage == "missing-source" else "--run-id"
+        assert result.exit_code == 1 and expected in result.output
+        if damage == "missing-source":
+            assert record.read_bytes() == previous
         assert backend.call_count == 1
         if damage == "bad-digest":
             assert record.read_bytes() == b"truncated"
