@@ -34,7 +34,7 @@ def _valid_reference_name(name: str) -> bool:
     """Reject names whose destination would escape or alias the workspace."""
     if not name or name.endswith("/"):
         return False
-    if any(ord(char) < 0x20 or 0x7F <= ord(char) <= 0x9F for char in name):
+    if any(ord(char) < 0x20 or 0x7F <= ord(char) <= 0x9F or 0xD800 <= ord(char) <= 0xDFFF for char in name):
         return False
     if "\\" in name:
         return False

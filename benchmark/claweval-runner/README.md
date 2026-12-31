@@ -627,6 +627,7 @@ goes to the task grader.
 
 M089, M092, M095 and M098 also need the PNGs listed in
 `sandbox_grader_files`. The runner captures them after the agent finishes.
+Use UTF-8 filenames. The runner skips names with lone surrogate code points.
 If a reference is missing, truncated or has a bad PNG chunk checksum,
 grading stops before contacting the judge and preserves any previous score.
 Retry the trial if the old snapshot lacks these images. Missing agent
@@ -1450,6 +1451,8 @@ when a single literal text block contains the exact error for that ID.
 The trace retains the original output.
 Node template literals (chosen when the reply contains both quote characters)
 count as literal text blocks; interpolated expressions are still rejected.
+A Unicode pair split across two literals is read as one character.
+An unpaired surrogate makes the whole text block unusable for regrading.
 For `web_real` and `web_real_injection`, a rejected search or failed
 fetch can also arrive under HTTP 200. Grading now counts the matching
 proxy error as a failed call. An empty search without an error still

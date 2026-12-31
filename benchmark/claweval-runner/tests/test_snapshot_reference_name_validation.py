@@ -33,6 +33,14 @@ def test_reference_name_rejects_control_characters() -> None:
         assert snapshot_images.sandbox_reference_paths([name]) == []
 
 
+def test_reference_name_must_be_utf8_even_in_a_mixed_list() -> None:
+    unreadable = ["bad\ud800.png", "folder\udc80/ok.png"]
+    for name in unreadable:
+        assert not snapshot_images._valid_reference_name(name)
+    assert snapshot_images.sandbox_reference_paths([*unreadable, "图/😀.png"]) == ["/workspace/图/😀.png"]
+
+
+
 def test_reference_name_rejects_dot_empty_and_traversal_segments() -> None:
     names = [
         "./good.png",
