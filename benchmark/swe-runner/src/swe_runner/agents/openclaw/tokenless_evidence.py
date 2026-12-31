@@ -44,6 +44,7 @@ from swe_runner.agents.openclaw.evidence_probes import (
     read_session_jsonl,
     safe_int,
     safe_is_file,
+    session_message_role,
     string_bool,
     write_evidence_json,
 )
@@ -949,8 +950,10 @@ def _accumulate_session_items(summary: dict[str, object], items: Iterable[dict[s
         message = item.get("message")
         if not isinstance(message, dict):
             continue
-        if message.get("role") == "toolResult":
+        role = session_message_role(item, message)
+        if role == "toolResult":
             tool_result_count += 1
+        if role != "assistant":
             continue
 
         content = message.get("content")

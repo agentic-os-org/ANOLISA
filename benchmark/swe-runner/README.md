@@ -532,6 +532,12 @@ only that event. If either check drops records, the JSONL evidence is
 `partial`. The runner keeps matching calls and does not add SQLite counts.
 Older transcripts without IDs still use the session filename.
 
+In JSONL and SQLite session evidence, only assistant messages contribute tool
+calls. A `custom` event quoting an RTK command or a Headroom retrieval still
+counts toward the line count, but supplies no hook evidence. A tool result
+counts as a result even when its content quotes a call. Legacy messages
+without an event type or role remain supported.
+
 Only executable regular files (including executable symlink targets) are
 eligible host binaries. Non-executable candidates are skipped so later
 installed candidates remain available. Both helpers must resolve before any
