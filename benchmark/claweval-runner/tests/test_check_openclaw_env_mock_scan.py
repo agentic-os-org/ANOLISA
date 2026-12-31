@@ -122,6 +122,31 @@ def test_scan_matches_long_service_exec_env_and_module_form_workers(
     assert found[0][1] == long_service_exec
 
 
+def test_scan_matches_module_launched_service_exec_and_bounds_nesting(
+    check_env_mod: ModuleType,
+) -> None:
+    res = _ps_result(
+        "  PID  PPID ARGS",
+        [
+            " 3101     1 python3 -m ce_runner._service_exec python3 mock_services/gmail/server.py --port 9107",
+            " 3102     1 env FOO=1 python -m ce_runner._service_exec python -m uvicorn mock_services.slack:app --port 9108",
+            (
+                " 3104     1 python3 -m ce_runner._service_exec python3 -m ce_runner._service_exec "
+                "python3 -m ce_runner._service_exec python3 -m ce_runner._service_exec "
+                "python3 mock_services/gmail/server.py"
+            ),
+        ],
+    )
+    with (
+        patch.object(check_env_mod.subprocess, "run", return_value=res),
+        patch.object(check_env_mod.os, "getpid", return_value=99999),
+    ):
+        found, err = check_env_mod._scan_mock_processes()
+
+    assert err is None
+    assert [pid for pid, _ in found] == [3101, 3102]
+
+
 def _mixed_process_rows(*, include_worker_1: bool = True, include_worker_2: bool = True) -> list[str]:
     rows = [
         "    1     0 python mock_services/init/server.py",

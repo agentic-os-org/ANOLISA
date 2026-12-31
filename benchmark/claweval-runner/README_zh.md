@@ -125,10 +125,13 @@ MCP 桥接进程，避免误杀 `openclaw gateway` 及无关的宿主机工具�
 `ps -ww -eo pid,ppid,args` 命令行，解析 `uvicorn`、`gunicorn`、
 `python -m uvicorn`/`gunicorn`、POSIX shell（`-o`/`+o`）与 Python
 （`--check-hash-based-pycs`）等带值选项以仅匹配真正的 `mock_services` 调用目标
-（含 `_service_exec.py` 和 `env` 包装），不会误杀仅在 `--log-config`、`--chdir`、
+（含 `_service_exec.py`、`python -m ce_runner._service_exec` 和 `env` 包装），不会误杀仅在 `--log-config`、`--chdir`、
 `--access-logfile`、`--env-file` 等选项值中提及 `mock_services` 的无关服务，同时
 避开 PID 1、自身祖先进程链、`mcp_mock_services` 桥接进程以及 `grep`、`rg`、编辑
-器、`git`、`pytest`/`unittest` 等无关宿主机工具。
+器、`git`、`pytest`/`unittest` 等无关宿主机工具。执行清理时会连同匹配到的 mock 服务
+进程的后代一起发送信号，仅当进程组内全部成员都是清理目标时才按进程组回收；若进程组
+包含无关进程或脚本自身祖先进程，则逐个 PID 发送信号。详见
+[进程清理契约](references/openclaw-process-cleanup-contract.md)。
 
 当 `scripts/setup_env.py` 或 `scripts/check_openclaw_env.py` 收到空字符串或仅含空白的
 `--config` / `-c`、Unicode `Cc` 控制字符（先于空白校验与 `$OPENCLAW_CONFIG` 回退）、尾随平台路径分隔符、目录型
