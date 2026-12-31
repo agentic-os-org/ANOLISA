@@ -645,10 +645,44 @@ impl CompiledRegex {
 /// Lowers a parsed pattern to `regex` crate syntax when it uses only regular
 /// constructs; returns `None` for lookarounds, backreferences, conditionals,
 /// atomic groups, subroutine calls, and fancy-only word boundaries (`\<`, `\>`).
+/// Returns `true` when `pattern` contains an inline flag group that disables
+/// Unicode mode (for example `(?-u)`, `(?i-u:...)`, or `(?-iu:...)`).
+fn disables_unicode_mode(pattern: &str) -> bool {
+    let bytes = pattern.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'(' && bytes[i + 1] == b'?' {
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'-' {
+                j += 1;
+                let mut disables_u = false;
+                while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+                    if bytes[j] == b'u' {
+                        disables_u = true;
+                    }
+                    j += 1;
+                }
+                if disables_u && j < bytes.len() && matches!(bytes[j], b':' | b')') {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn lower_to_regex(pattern: &str) -> Option<String> {
     // Unicode mode affects class and word-boundary semantics in ways the AST
     // does not carry; keep such patterns on the original matcher.
-    if pattern.contains("(?-u") {
+    if disables_unicode_mode(pattern) {
         return None;
     }
     let tree = Expr::parse_tree(pattern).ok()?;
@@ -1433,6 +1467,212 @@ mod tests {
                 ),
                 "{pattern} should use regex"
             );
+        }
+    }
+
+    #[test]
+    fn possessive_and_atomic_rules_preserve_fancy_semantics() {
+        for (pattern, input) in [
+            (r"\ba++a\b", "aa"),
+            (r"a++a", "aa"),
+            (r"\ba*+a\b", "aa"),
+            (r"\ba?+a\b", "a"),
+            (r"\ba{1,2}+a\b", "aa"),
+            (r"(?>a+)a", "aa"),
+        ] {
+            assert!(
+                lower_to_regex(pattern).is_none(),
+                "{pattern} must stay on fancy-regex"
+            );
+            assert!(
+                matches!(
+                    compile(pattern, "possessive", 1_000).expect("pattern compiles"),
+                    CompiledRegex::Fancy(_)
+                ),
+                "{pattern} must compile to CompiledRegex::Fancy"
+            );
+            let rule = plain_rule("possessive-guard", pattern, Severity::Warn);
+            let findings = run_regex_rules(input, &[rule], Language::Bash).unwrap();
+            assert!(
+                findings.is_empty(),
+                "{pattern} on {input:?} must preserve possessive/atomic no-match semantics: {findings:?}"
+            );
+        }
+
+        // Combined flag groups disabling Unicode mode must also stay on fancy-regex
+        // (and preserve fancy's ASCII-only \w semantics on non-ASCII input).
+        for pattern in [r"(?-u:\w+)", r"(?i-u:\w+)", r"(?-iu:\w+)", r"(?m-u)\w+"] {
+            assert!(
+                lower_to_regex(pattern).is_none(),
+                "{pattern} disables Unicode mode and must not lower"
+            );
+            match compile(pattern, "unicode-off", 1_000) {
+                Ok(compiled) => {
+                    assert!(
+                        matches!(compiled, CompiledRegex::Fancy(_)),
+                        "{pattern} must stay on CompiledRegex::Fancy"
+                    );
+                    let rule = plain_rule("unicode-off", pattern, Severity::Warn);
+                    let findings = run_regex_rules("caf\u{e9}", &[rule], Language::Python).unwrap();
+                    assert_eq!(findings.len(), 1, "{pattern}");
+                    assert_eq!(
+                        findings[0].evidence,
+                        ["caf"],
+                        "{pattern} must not match non-ASCII \u{e9}"
+                    );
+                }
+                Err(err) => {
+                    // If fancy-regex itself rejects the flag syntax, compile() must
+                    // preserve that error rather than silently lowering it to regex.
+                    assert!(
+                        FancyRegex::new(pattern).is_err(),
+                        "{pattern}: compile failed ({err}) when fancy accepted it"
+                    );
+                }
+            }
+        }
+
+        // Ordinary quantifiers still lower to linear regex and match as expected.
+        for (pattern, input, expected) in [
+            (r"\ba+a\b", "aa", "aa"),
+            (r"a+a", "aa", "aa"),
+            (r"\ba*a\b", "aa", "aa"),
+            (r"\ba?a\b", "a", "a"),
+            (r"\ba{1,2}a\b", "aa", "aa"),
+        ] {
+            assert!(
+                matches!(
+                    compile(pattern, "ordinary", 1_000).expect("pattern compiles"),
+                    CompiledRegex::Linear(_)
+                ),
+                "{pattern} should use CompiledRegex::Linear"
+            );
+            let rule = plain_rule("ordinary-repeat", pattern, Severity::Warn);
+            let findings = run_regex_rules(input, &[rule], Language::Bash).unwrap();
+            assert_eq!(findings.len(), 1, "{pattern} on {input:?}");
+            assert_eq!(findings[0].evidence, [expected], "{pattern} on {input:?}");
+        }
+
+        // Lookaround rules stay on Fancy and still match when satisfied.
+        let lookaround = plain_rule("lookaround-rule", r"a(?=b)b", Severity::Deny);
+        assert!(matches!(
+            compile(&lookaround.regex, &lookaround.rule_id, 1_000).expect("pattern compiles"),
+            CompiledRegex::Fancy(_)
+        ));
+        let findings = run_regex_rules("ab", &[lookaround], Language::Bash).unwrap();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].evidence, ["ab"]);
+        assert_eq!(findings[0].severity, Severity::Deny);
+    }
+
+    #[test]
+    fn linear_lowering_matches_fancy_on_shared_subset() {
+        let cases: &[(&str, &[&str])] = &[
+            // Unicode word boundaries
+            (
+                r"\bcaf\u{e9}\b",
+                &[
+                    "caf\u{e9}",
+                    "caf\u{e9}s",
+                    "x caf\u{e9} y",
+                    "\u{4e2d} caf\u{e9} \u{6587}",
+                ],
+            ),
+            (
+                r"\b\w+\b",
+                &["alpha caf\u{e9} \u{4e2d}\u{6587} 123", "", "---"],
+            ),
+            (r"\Bfoo\B", &["xfooy", "foo", "xfoo", "fooy"]),
+            // Ordered alternations
+            (r"ab|a", &["ab a aba", "a", "ab"]),
+            (r"a|ab", &["ab a aba", "a", "ab"]),
+            (
+                r"\b(?:foo|foobar|bar)\b",
+                &["foo foobar bar foobarx", "bar foo"],
+            ),
+            // Greedy and lazy repetitions
+            (r"<.*>", &["<a><b><c>", "<>", "none"]),
+            (r"<.*?>", &["<a><b><c>", "<>", "none"]),
+            (r"a+?", &["aaa b aa", ""]),
+            (r"a{1,3}?", &["aaaaa", "a", "b"]),
+            // Multiple and zero-length / empty matches
+            (r"a*", &["aba", "", "bb"]),
+            (r"(?:^|[ \t])x?", &["  x  x", "", "x y"]),
+        ];
+
+        for &(pattern, inputs) in cases {
+            let compiled = compile(pattern, "diff-test", 4_096).expect("pattern compiles");
+            let CompiledRegex::Linear(linear) = compiled else {
+                panic!("{pattern} should lower to CompiledRegex::Linear");
+            };
+            let fancy = FancyRegexBuilder::new(pattern)
+                .backtrack_limit(backtrack_limit(4_096))
+                .build()
+                .expect("fancy compiles");
+
+            for &input in inputs {
+                let linear_spans: Vec<(usize, usize, &str)> = linear
+                    .find_iter(input)
+                    .map(|m| (m.start(), m.end(), m.as_str()))
+                    .collect();
+                let fancy_spans: Vec<(usize, usize, &str)> = fancy
+                    .find_iter(input)
+                    .map(|m| {
+                        let m = m.expect("fancy match succeeds");
+                        (m.start(), m.end(), m.as_str())
+                    })
+                    .collect();
+                assert_eq!(
+                    linear_spans, fancy_spans,
+                    "linear vs fancy mismatch for {pattern:?} on {input:?}"
+                );
+            }
+        }
+
+        // End-to-end run_regex_rules metadata, evidence, and rule-order parity.
+        let rules = vec![
+            RuleDefinition {
+                rule_id: "r-unicode".to_owned(),
+                cwe_id: "CWE-295".to_owned(),
+                desc_en: "unicode en".to_owned(),
+                desc_zh: "unicode zh".to_owned(),
+                regex: r"\bcaf\u{e9}\b".to_owned(),
+                severity: Severity::Warn,
+                target_regexes: None,
+            },
+            RuleDefinition {
+                rule_id: "r-lazy".to_owned(),
+                cwe_id: "CWE-200".to_owned(),
+                desc_en: "lazy en".to_owned(),
+                desc_zh: "lazy zh".to_owned(),
+                regex: r"<.*?>".to_owned(),
+                severity: Severity::Deny,
+                target_regexes: None,
+            },
+            RuleDefinition {
+                rule_id: "r-alt".to_owned(),
+                cwe_id: "CWE-78".to_owned(),
+                desc_en: "alt en".to_owned(),
+                desc_zh: "alt zh".to_owned(),
+                regex: r"\b(?:foo|foobar|bar)\b".to_owned(),
+                severity: Severity::Warn,
+                target_regexes: None,
+            },
+        ];
+        let input = "caf\u{e9} <a><b> foo foobar bar caf\u{e9}";
+        let findings = run_regex_rules(input, &rules, Language::Python).unwrap();
+        assert_eq!(findings.len(), 3);
+        for (finding, rule) in findings.iter().zip(rules.iter()) {
+            let fancy = FancyRegex::new(&rule.regex).unwrap();
+            let expected_evidence: Vec<String> = fancy
+                .find_iter(input)
+                .map(|m| m.unwrap().as_str().to_owned())
+                .collect();
+            assert_eq!(finding.rule_id, rule.rule_id);
+            assert_eq!(finding.severity, rule.severity);
+            assert_eq!(finding.desc_en, rule.desc_en);
+            assert_eq!(finding.desc_zh, rule.desc_zh);
+            assert_eq!(finding.evidence, expected_evidence);
         }
     }
 
