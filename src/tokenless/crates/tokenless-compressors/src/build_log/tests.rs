@@ -602,6 +602,42 @@ fn pytest_verbose_literal_brackets_in_parameter_ids_still_compress() {
 }
 
 #[test]
+fn pytest_progress_keeps_skips_between_passing_runs() {
+    let input = pytest_quiet_log(30)
+        .replace("test_module_015.py ........", "test_module_015.py ...s....")
+        .replace("240 passed", "239 passed, 1 skipped");
+    let store = InMemoryStore::new();
+    let outcome = BuildLogCompressor.compress(&input, Some(&store));
+
+    let skipped = input
+        .lines()
+        .find(|line| line.contains("...s...."))
+        .unwrap();
+    assert!(outcome.output.lines().any(|line| line == skipped));
+    assert_eq!(outcome.metrics.omitted_blocks, 2);
+    let mut restored = outcome.output.clone();
+    for write in &outcome.stash_writes {
+        let payload = store.retrieve(&write.key).unwrap().unwrap();
+        restored = replace_marker_line(&restored, &write.key, &payload);
+    }
+    assert_eq!(restored, input);
+}
+
+#[test]
+fn pytest_count_progress_keeps_consecutive_skipped_files() {
+    let mut input = String::new();
+    for i in 1..=30 {
+        input.push_str(&format!("tests/test_{i:02}.py ssss [{:3}/120]\n", i * 4));
+    }
+    input.push_str("120 skipped in 0.12s\n");
+    let store = InMemoryStore::new();
+    let outcome = BuildLogCompressor.compress(&input, Some(&store));
+
+    assert_eq!(outcome.output, input);
+    assert!(outcome.stash_writes.is_empty());
+}
+
+#[test]
 fn pytest_quiet_progress_reduces_but_xpass_remains_visible() {
     let mut input = pytest_quiet_log(30);
     let position = input.find("tests/test_module_015.py").unwrap();
