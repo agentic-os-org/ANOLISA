@@ -1444,6 +1444,8 @@ uv run python scripts/prompt_task.py T001zh_email_triage --prompt "查看邮件�
 转换会话时，助手消息的 `usage.input` 和 `usage.output` 以整数写入轨迹。
 例如，`"8"` 和 `8.0` 都会写为 `8`。缺失的计数仍默认为零。
 遇到 `true`、`-1` 或 `1.5` 等无效计数时，转换会在写入轨迹前停止。
+转换器会按 JSON 中的原始数字检查小数形式的计数。例如，即使浮点数读取器将
+`8.0000000000000001` 舍入为 `8`，转换器仍会拒绝这个带小数部分的计数。
 
 离线 Token 对比会将包含无效计数的 trial 标为 `insufficient_evidence`，其余
 trial 仍会写入汇总和 CSV。提供的计数须为非负整数，支持整数字符串和显式零值。

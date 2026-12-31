@@ -48,7 +48,7 @@ import uuid
 from collections import defaultdict
 from collections.abc import Iterator
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -1319,6 +1319,28 @@ def _prompt_media_loads(first: dict) -> Iterator[dict]:
         }
 
 
+def _restore_usage_counts(message: dict, line: str) -> None:
+    """Recover decimal counts before a rounded float can look like an integer."""
+    usage = message.get("usage")
+    if message.get("role") != "assistant" or not isinstance(usage, dict):
+        return
+    # Ordinary integer counts need no second decode. Restrict the conversion
+    # to these two fields so timestamps and tool arguments keep their types.
+    literals = None
+    for field in ("input", "output"):
+        value = usage.get(field)
+        if not isinstance(value, float) or not value.is_integer():
+            continue
+        if literals is None:
+            literals = json.loads(line, parse_float=str)["message"]["usage"]
+        try:
+            count = Decimal(literals[field])
+        except InvalidOperation:
+            count = None
+        # Only _usage_count on the active branch should reject invalid counts.
+        usage[field] = int(count) if count is not None and count == count.to_integral_value() else None
+
+
 def _usage_count(usage: dict, field: str) -> int:
     """Keep the audit's integral counts usable by the integer-only grading reader."""
     value = usage.get(field, 0)
@@ -1392,6 +1414,7 @@ def convert_session_to_trace(
                 # Normalize once for message conversion and final_text extraction.
                 message = event.get("message")
                 if isinstance(message, dict):
+                    _restore_usage_counts(message, line)
                     raw_content = message.get("content")
                     if isinstance(raw_content, str):
                         message["content"] = (

@@ -611,6 +611,36 @@ class TestTokenConsistency:
         assert end["final_text"] == f"reply@{ts}"
         assert (end["model_input_tokens"], end["model_output_tokens"]) == (13, 7)
 
+    @pytest.mark.parametrize(
+        ("field", "literal"),
+        [("input", "8.0000000000000001"), ("output", "-1e-400")],
+    )
+    def test_fractional_usage_cannot_round_to_an_integer(self, tmp_path, field, literal):
+        line = self._assistant_msg("2024-01-15T10:00:00Z", 8, 0)
+        original = 8 if field == "input" else 0
+        raw = line.replace(f'"{field}": {original}', f'"{field}": {literal}')
+        output = tmp_path / "output.jsonl"
+        output.write_bytes(b"previous trace")
+        with pytest.raises(ValueError, match=rf"usage\.{field}"):
+            self._run(tmp_path, [raw])
+        assert output.read_bytes() == b"previous trace"
+
+    def test_integral_session_usage_keeps_all_digits(self, tmp_path):
+        line = self._assistant_msg("2024-01-15T10:00:00Z", 9007199254740993, 8)
+        raw = line.replace("9007199254740993,", "9007199254740993.0,").replace(
+            '"output": 8,', '"output": 8e0,'
+        )
+        events = self._run(tmp_path, [raw])
+        turn = next(e for e in events if e["type"] == "message")
+        assert turn["usage"] == {"input_tokens": 9007199254740993, "output_tokens": 8}
+        assert events[-1]["total_tokens"] == 9007199254741001
+
+    def test_discarded_fractional_usage_does_not_block_active_reply(self, tmp_path):
+        old = '{"id":"a","parentId":null,"message":{"role":"assistant","usage":{"input":-1e-400}}}'
+        new = '{"id":"b","parentId":null,"message":{"role":"assistant","usage":{"input":3.0}}}'
+        events = self._run(tmp_path, [old + "\n", new + "\n"])
+        assert events[-1]["input_tokens"] == 3
+
     def test_zero_token_session(self, tmp_path):
         """A session with no assistant turns yields zero totals (and no NaN)."""
         events = self._run(tmp_path, [self._user_msg("2024-01-15T10:00:00.000Z")])
