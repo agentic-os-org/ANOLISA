@@ -3625,19 +3625,27 @@ def main():
     print_summary(metadata, args)
 
 
+def _silence_stdout() -> None:
+    """Point fd 1 at devnull so the shutdown flush cannot raise again."""
+    try:
+        target = sys.stdout.fileno()
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        # When fd 1 was already closed, os.open() returns fd 1 itself;
+        # dup2/close would close it again and the shutdown flush of the
+        # buffered output would fail with exit status 120.
+        if devnull != target:
+            try:
+                os.dup2(devnull, target)
+            finally:
+                os.close(devnull)
+    except (AttributeError, OSError, ValueError):
+        pass
+
+
 def _report_stdout_failure(what: str, error: OSError) -> int:
     """Report a failed stdout write and keep shutdown from raising again."""
     sys.stderr.write("error: cannot write %s: %s\n" % (what, error))
-    # Python flushes sys.stdout at shutdown; point it at devnull so a closed
-    # pipe cannot raise again and change the exit status.
-    try:
-        devnull = os.open(os.devnull, os.O_WRONLY)
-        try:
-            os.dup2(devnull, sys.stdout.fileno())
-        finally:
-            os.close(devnull)
-    except (AttributeError, OSError, ValueError):
-        pass
+    _silence_stdout()
     return 1
 
 
@@ -3649,6 +3657,12 @@ def _run_cli() -> int:
         return _report_stdout_failure("installer output", error)
     except SystemExit as error:
         if error.code not in (None, 0):
+            # Keep the original message and status, but do not let buffered
+            # stdout that can no longer flush turn the exit status into 120.
+            try:
+                sys.stdout.flush()
+            except (AttributeError, OSError, ValueError):
+                _silence_stdout()
             raise
     if sys.stdout is not None:
         try:
