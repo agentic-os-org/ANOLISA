@@ -335,6 +335,33 @@ def test_integration_counts_task_error_when_trials_omit_it(
 
 
 @pytest.mark.parametrize(
+    ("mode", "marked", "retry", "expected"),
+    [
+        ("ce-runner", True, {"passed": True}, 1),
+        ("ce-runner", True, {"passed": True, "error": "timeout"}, 0),
+        ("ce-runner", True, {"passed": False}, 0),
+        ("ce-runner", True, {}, 0),
+        ("ce-runner", False, {"passed": True}, 0),
+        ("native", True, {"passed": True}, 0),
+    ],
+)
+def test_integration_checks_pass_before_inferring_missing_errors(
+    tmp_path, monkeypatch, capsys, mode, marked, retry, expected
+):
+    def produce(command):
+        trials = [{"error": "timeout"}, retry]
+        rows = [{"task_id": "T001", "error": "timeout", "trials": trials}]
+        summary = {"trials_per_task": 2, "errored": 1, "pass_hat_2": 0, "pass_at_2": 0}
+        if marked:
+            summary["trial_score_sum"] = "fsum"
+        _write_batch(tmp_path / "traces" / "run", rows, summary)
+
+    assert _run_cli(tmp_path, monkeypatch, mode, produce, trials=2) == expected
+    if expected:
+        assert "T001: task error disagrees with trials" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
     ("mode", "task_error", "retry", "pass_at", "expected"),
     [
         ("ce-runner", "timeout", {"error": None, "passed": True}, 0, 1),
