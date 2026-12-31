@@ -68,6 +68,9 @@ Anything else works too — add a rule, as described in
   so use a binary rebuilt with the new entries. Requests sent before the probe attaches may still
   be missed. Custom CA settings such as `CODEX_CA_CERTIFICATE` or `SSL_CERT_FILE` can select rustls;
   these OpenSSL offsets do not cover that transport or WebSocket TLS.
+  In local rollouts, the trajectory collector records Codex web searches, page opens and
+  in-page lookups as `web_search` calls. Filter steps by `tool_call` to find them. The action
+  appears in the call arguments. A hosted search does not imply a separate tool result.
 - **Cline** trajectories are collected automatically from each task's
   `api_conversation_history.json` under
   `~/.config/Code/User/globalStorage/saoudrizwan.claude-dev/tasks` on Linux or

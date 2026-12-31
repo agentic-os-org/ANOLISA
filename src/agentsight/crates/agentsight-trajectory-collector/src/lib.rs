@@ -133,7 +133,7 @@ fn process_session(
     } else if session.source == "gemini-cli" {
         gemini::scan_fingerprint(&session.project, file_size, file_mtime_ns)
     } else if session.source == "codex" {
-        codex::scan_fingerprint_v1(file_size)
+        codex::scan_fingerprint_v2(file_size)
     } else if matches!(
         session.source.as_str(),
         "claude-code" | "qoder" | "qoderwork" | "cursor"
@@ -635,6 +635,67 @@ mod tests {
 
         scan_once(&store, &config);
         assert_eq!(store.count().unwrap(), 0);
+    }
+
+    #[test]
+    fn codex_web_only_turn_is_searchable() {
+        let base = tmp_dir("codex-web");
+        let sessions = base.join(".codex/sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let content = r#"{"type":"session_meta","payload":{"id":"demo","cwd":"/w/demo"}}
+{"type":"event_msg","payload":{"type":"user_message","message":"find it"}}
+{"type":"response_item","payload":{"type":"web_search_call","action":{"type":"open_page","url":"https://example.org"}}}
+{"type":"response_item","payload":{"type":"web_search_call","action":{"type":"find_in_page","pattern":"installation"}}}
+{"type":"response_item","payload":{"type":"web_search_call","status":"in_progress","id":"ws_partial"}}
+"#;
+        std::fs::write(sessions.join("rollout-demo.jsonl"), content).unwrap();
+        let store = TrajectoryStore::new_with_path(&base.join("t.db")).unwrap();
+        let config = CollectorConfig {
+            scan_interval_secs: 1,
+            scan_dirs: Some(vec![sessions]),
+            maintenance: TrajectoryMaintenancePolicy::default(),
+        };
+        scan_once(&store, &config);
+        let rec = store.get("rollout-demo").unwrap().unwrap();
+        // Recreate the old cache entry without touching the source file.
+        let mut legacy = rec;
+        legacy.file_size = !(content.len() as i64);
+        legacy.atif_json = "{}".into();
+        store.upsert_trajectory(&legacy).unwrap();
+        scan_once(&store, &config);
+        let rec = store.get("rollout-demo").unwrap().unwrap();
+        assert_eq!(rec.file_mtime_ns, legacy.file_mtime_ns);
+        assert_ne!(rec.file_size, legacy.file_size);
+        assert_eq!(store.count().unwrap(), 1);
+        let doc: serde_json::Value = serde_json::from_str(&rec.atif_json).unwrap();
+        assert_eq!(doc["extra"]["assistant_message_count"], 1);
+        let step = &doc["steps"][1];
+        let calls = step["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0]["arguments"]["type"], "open_page");
+        assert_eq!(calls[1]["arguments"]["pattern"], "installation");
+        assert_ne!(calls[0]["tool_call_id"], calls[1]["tool_call_id"]);
+        assert_eq!(calls[2]["arguments"], serde_json::json!({}));
+        assert!(step["observation"].is_null());
+        let hits = store
+            .scan_steps(&StepScanFilter {
+                project: None,
+                source: None,
+                agent_name: None,
+                session_id: None,
+                categories: vec![agentsight_atif::StepCategory::ToolCall],
+                limit: 10,
+                context_radius: 0,
+                max_scan: 10,
+            })
+            .unwrap()
+            .hits;
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0]
+            .step
+            .tool_names
+            .iter()
+            .any(|name| name == "web_search"));
     }
 
     #[test]

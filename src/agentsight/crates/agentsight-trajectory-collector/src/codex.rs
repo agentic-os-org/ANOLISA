@@ -8,7 +8,7 @@
 //!   - `response_item`: payload.type ∈ `message` (role user/assistant/developer,
 //!     content blocks `input_text`/`output_text`), `reasoning`,
 //!     `custom_tool_call`/`function_call`/`local_shell_call` and their
-//!     `*_output` counterparts
+//!     `*_output` counterparts, and hosted `web_search_call` actions
 //!   - `event_msg`: payload.type ∈ `user_message` (the authoritative user
 //!     input; the role=user `response_item` also carries injected context),
 //!     `token_count`, `agent_message` (duplicate of assistant response_item),
@@ -35,10 +35,11 @@ pub fn is_codex_rollout(events: &[serde_json::Value]) -> bool {
     })
 }
 
-/// Version 1 complements the byte count so every pre-classification (raw size)
-/// entry is rescanned. The store compares mtime separately.
-pub(crate) fn scan_fingerprint_v1(file_size: i64) -> i64 {
-    !file_size
+/// Revisit rollouts cached before hosted web calls were collected.
+/// Set the sign bit to distinguish raw sizes and keep the low bits intact
+/// to distinguish v1's complemented sizes. The store checks mtime separately.
+pub(crate) fn scan_fingerprint_v2(file_size: i64) -> i64 {
+    file_size | i64::MIN
 }
 
 pub(crate) fn is_subagent(events: &[serde_json::Value]) -> bool {
@@ -196,7 +197,7 @@ pub fn convert_codex_events(
         }
     };
 
-    for e in events {
+    for (index, e) in events.iter().enumerate() {
         let ts = e.get("timestamp").and_then(|v| v.as_str());
         let payload = e.get("payload").unwrap_or(&serde_json::Value::Null);
 
@@ -292,6 +293,32 @@ pub fn convert_codex_events(
                         let t = ensure_turn(&mut turn, ts, &current_model, &current_effort);
                         t.reasoning.push(summary);
                     }
+                }
+                "web_search_call" => {
+                    // Hosted searches have no paired output. They must not participate
+                    // in the pending-command fallback used for local executions.
+                    let t = ensure_turn(&mut turn, ts, &current_model, &current_effort);
+                    let mut extra = HashMap::new();
+                    if let Some(timestamp) = ts {
+                        extra.insert("start_timestamp".into(), timestamp.into());
+                    }
+                    if let Some(status) = payload["status"].as_str() {
+                        extra.insert("status".into(), status.into());
+                    }
+                    t.tool_calls.push(ToolCall {
+                        tool_call_id: payload["id"]
+                            .as_str()
+                            .filter(|id| !id.is_empty())
+                            .map(String::from)
+                            .unwrap_or_else(|| format!("web_search:{index}")),
+                        function_name: "web_search".into(),
+                        arguments: payload["action"]
+                            .as_object()
+                            .cloned()
+                            .unwrap_or_default()
+                            .into(),
+                        extra: (!extra.is_empty()).then_some(extra),
+                    });
                 }
                 "custom_tool_call" | "function_call" | "local_shell_call" => {
                     let t = ensure_turn(&mut turn, ts, &current_model, &current_effort);
@@ -790,7 +817,7 @@ fn response_item_is_turn_content(e: &serde_json::Value) -> bool {
     match payload_type(e) {
         // Only the plaintext summary is content; `encrypted_content` is not.
         "reasoning" => !joined_text(payload.get("summary")).is_empty(),
-        "custom_tool_call" | "function_call" | "local_shell_call" => true,
+        "custom_tool_call" | "function_call" | "local_shell_call" | "web_search_call" => true,
         "custom_tool_call_output" | "function_call_output" | "local_shell_call_output" => true,
         _ => false,
     }
@@ -1228,6 +1255,36 @@ mod tests {
             extra["assistant_message_count"], agent_steps as i64,
             "a turn that only reported tokens still produced a step"
         );
+    }
+
+    #[test]
+    fn web_search_does_not_take_command_results() {
+        let events = serde_json::json!([
+            {"type":"session_meta","payload":{"id":"s"}},
+            {"type":"response_item","payload":{"type":"function_call","call_id":"cmd","name":"shell"}},
+            {"type":"response_item","timestamp":"2026-12-31T10:00:00Z","payload":{
+                "type":"web_search_call","id":"ws_1","status":"completed",
+                "action":{"type":"search","queries":["one","two"]}}},
+            {"type":"event_msg","payload":{"type":"item_completed","item":{
+                "type":"CommandExecution","id":"exec-1","status":"failed","exit_code":1}}},
+            {"type":"response_item","payload":{"type":"function_call_output","call_id":"cmd","output":"failed"}}
+        ]);
+        let events = events.as_array().unwrap();
+        let trajectory = convert_codex_events(events, "codex").unwrap();
+        assert_eq!(trajectory.steps.len(), 1);
+        let step = &trajectory.steps[0];
+        let calls = step.tool_calls.as_ref().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].tool_call_id, "ws_1");
+        assert_eq!(calls[1].function_name, "web_search");
+        assert_eq!(calls[1].arguments, events[2]["payload"]["action"]);
+        let extra = calls[1].extra.as_ref().unwrap();
+        assert_eq!(extra["status"], "completed");
+        assert_eq!(extra["start_timestamp"], "2026-12-31T10:00:00Z");
+        let results = &step.observation.as_ref().unwrap().results;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].source_call_id.as_deref(), Some("cmd"));
+        assert_eq!(results[0].is_error(), Some(true));
     }
 
     #[test]
