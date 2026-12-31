@@ -192,6 +192,37 @@ iptables -P FORWARD DROP
 iptables -P OUTPUT ACCEPT
 ```
 
+### IPv6 配置
+
+`iptables` 只管理 IPv4。主机有 IPv6 地址时，上面的规则不限制 IPv6 流量，还要用 `ip6tables` 单独设置。可用 `ip -6 addr show scope global` 查看。
+
+邻居发现等基本功能依赖 ICMPv6，不能屏蔽。IPv6 地址由 DHCPv6 分配时，还要放行 546 端口的回复。
+
+```bash
+# 先放开默认策略再清空规则，避免断开 SSH
+ip6tables -P INPUT ACCEPT
+ip6tables -F
+ip6tables -X
+
+# 允许回环接口和已建立的连接
+ip6tables -A INPUT -i lo -j ACCEPT
+ip6tables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+
+# 允许 ICMPv6 和 DHCPv6 回复
+ip6tables -A INPUT -p ipv6-icmp -j ACCEPT
+ip6tables -A INPUT -d fe80::/10 -p udp --dport 546 -j ACCEPT
+
+# 允许 SSH 和 HTTP/HTTPS，与 IPv4 规则保持一致
+ip6tables -A INPUT -p tcp --dport 22 -j ACCEPT
+ip6tables -A INPUT -p tcp -m multiport --dports 80,443 -j ACCEPT
+
+# 丢弃其他流量，最后设置默认策略
+ip6tables -A INPUT -j DROP
+ip6tables -P INPUT DROP
+ip6tables -P FORWARD DROP
+ip6tables -P OUTPUT ACCEPT
+```
+
 ### SSH 速率限制（防暴力破解）
 
 规则按顺序匹配，限速规则必须排在放行 22 端口的规则之前，因此插入到链开头。只执行一次，重复添加会重复计数。
@@ -307,11 +338,13 @@ iptables -t nat -A OUTPUT -p tcp --dport 8080 -j REDIRECT --to-port 80
 ```bash
 # 保存当前规则
 iptables-save > /etc/sysconfig/iptables
+ip6tables-save > /etc/sysconfig/ip6tables
 
 # 或使用 iptables-services
 sudo yum install iptables-services
-sudo systemctl enable iptables
+sudo systemctl enable iptables ip6tables
 sudo service iptables save
+sudo service ip6tables save
 ```
 
 ### 恢复规则
@@ -319,9 +352,10 @@ sudo service iptables save
 ```bash
 # 从文件恢复
 iptables-restore < /etc/sysconfig/iptables
+ip6tables-restore < /etc/sysconfig/ip6tables
 
-# 重启 iptables 服务
-sudo systemctl restart iptables
+# 重启 iptables 和 ip6tables 服务
+sudo systemctl restart iptables ip6tables
 ```
 
 ### 规则文件格式
@@ -359,25 +393,38 @@ COMMIT
 
 ### 切换到 iptables
 
-如果需要使用原生 iptables：
+firewalld 同时管理 IPv4 和 IPv6。改用原生 iptables 时，要同时启动 `iptables` 和 `ip6tables` 两个服务，否则停用 firewalld 后 IPv6 端口会全部开放。
+
+```bash
+# 先安装，两个服务都在这个包里
+sudo yum install iptables-services
+
+# 核对启动时加载的规则
+sudo cat /etc/sysconfig/iptables /etc/sysconfig/ip6tables
+```
+
+软件包自带的规则只放行 22 端口的 SSH 和 ICMP 等基本流量。SSH 使用其他端口时，先修改这两个文件，否则切换后无法新建连接。其他需要开放的端口也在这里添加。
 
 ```bash
 # 停止并禁用 firewalld
 sudo systemctl stop firewalld
 sudo systemctl disable firewalld
 
-# 安装并启用 iptables-services
-sudo yum install iptables-services
-sudo systemctl enable iptables
-sudo systemctl start iptables
+# 启用 IPv4 和 IPv6 规则
+sudo systemctl enable iptables ip6tables
+sudo systemctl start iptables ip6tables
+
+# 确认两边都已加载规则
+sudo iptables -S INPUT
+sudo ip6tables -S INPUT
 ```
 
 ### 切换回 firewalld
 
 ```bash
-# 停止 iptables
-sudo systemctl stop iptables
-sudo systemctl disable iptables
+# 停止 iptables 和 ip6tables
+sudo systemctl stop iptables ip6tables
+sudo systemctl disable iptables ip6tables
 
 # 启用 firewalld
 sudo systemctl enable firewalld
@@ -433,6 +480,7 @@ iptables -L -n -v
 | 操作 | 命令 |
 |------|------|
 | 查看规则 | `iptables -L -n -v` |
+| 查看 IPv6 规则 | `ip6tables -L -n -v` |
 | 清空规则 | `iptables -F` |
 | 添加规则 | `iptables -A INPUT ...` |
 | 插入规则 | `iptables -I INPUT ...` |
