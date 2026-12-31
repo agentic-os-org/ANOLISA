@@ -33,7 +33,9 @@ pub(super) fn read_opened_source(mut source: OpenedSource) -> io::Result<Collect
         // BEGIN line straddles the truncation boundary is still visible.
         // If read_start is 0 the whole prefix is one line and is kept; if the
         // lookback starts mid-file without a newline, keep a straddling BEGIN
-        // marker when present and otherwise fall back to the exact tail.
+        // marker when present and otherwise drop the partial first line: its
+        // start is beyond the lookback, so it may hold only part of a secret
+        // key name that the redactor cannot recognise.
         let start = if cut == 0 {
             0
         } else if let Some(marker_start) = private_key_block_start_before(&window[..cut]) {
@@ -42,7 +44,13 @@ pub(super) fn read_opened_source(mut source: OpenedSource) -> io::Result<Collect
             match window[..cut].iter().rposition(|byte| *byte == b'\n') {
                 Some(index) => index + 1,
                 None if read_start == 0 => 0,
-                None => last_begin_marker_before(&window[..cut]).unwrap_or(cut),
+                None => match last_begin_marker_before(&window[..cut]) {
+                    Some(marker_start) => marker_start,
+                    None => window[cut..]
+                        .iter()
+                        .position(|byte| *byte == b'\n')
+                        .map_or(window.len(), |index| cut + index + 1),
+                },
             }
         };
         window.split_off(start)

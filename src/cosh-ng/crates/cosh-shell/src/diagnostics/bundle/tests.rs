@@ -120,6 +120,33 @@ fn truncated_sources_keep_the_recent_tail() {
 
 #[cfg(unix)]
 library_tests! {
+    #[test]
+    fn truncation_does_not_leak_a_secret_whose_key_is_cut() {
+        let directory = test_directory("straddle");
+        fs::create_dir_all(&directory).unwrap_or_else(|error| panic!("mkdir failed: {error}"));
+        let path = directory.join("evidence.log");
+        // The secret line starts before the lookback window, so its start
+        // cannot be recovered and the partial first line must be dropped.
+        let prefix_len = TRUNCATION_LINE_LOOKBACK_BYTES as usize + 1021;
+        let mut content = vec![b'x'; prefix_len];
+        content.extend_from_slice(b"API_KEY_V2=supersecret-value
+");
+        let padding = MAX_SOURCE_BYTES as usize - (content.len() - prefix_len - 3);
+        content.resize(content.len() + padding, b'y');
+        fs::write(&path, content).unwrap_or_else(|error| panic!("write failed: {error}"));
+
+        let (files, errors) =
+            collect_named_files(Some(directory.clone()), Duration::from_secs(3600), |_| true);
+        assert!(errors.is_empty(), "{errors:?}");
+        let collected = files.into_iter().next().expect("collect large source");
+        assert!(collected.truncated);
+        assert!(!collected.content.contains("supersecret-value"));
+        cleanup(&directory);
+    }
+}
+
+#[cfg(unix)]
+library_tests! {
 #[test]
 fn truncated_source_keeps_pem_begin_line_at_the_cut_boundary() {
     let directory = test_directory("pem-boundary");
