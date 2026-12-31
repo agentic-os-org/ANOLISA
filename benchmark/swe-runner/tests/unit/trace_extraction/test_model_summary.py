@@ -70,6 +70,31 @@ def test_repeated_models_preserve_first_seen_order_and_distinct_case(tmp_path: P
     assert rows[0]["执行次数"] == "1"
 
 
+@pytest.mark.parametrize("include_steps", [False, True])
+def test_openclaw_keeps_model_order_across_capture_and_export(tmp_path: Path, include_steps: bool) -> None:
+    from swe_runner.trace_extraction.openclaw_jsonl import reconstruct_openclaw_jsonl_session
+
+    root = tmp_path / "traces"
+    for case, order in [("first", ["b", "a", "b"]), ("second", ["a", "b", "a"])]:
+        path = tmp_path / f"{case}.jsonl"
+        with path.open("w", encoding="utf-8") as stream:
+            for model in order:
+                message = {"role": "assistant", "model": model, "usage": {"input": 7, "output": 3}}
+                stream.write(json.dumps({"type": "message", "message": message}) + "\n")
+        trace = reconstruct_openclaw_jsonl_session(path, include_steps=include_steps)
+        assert trace is not None
+        assert trace["models"] == order[:2]
+        _trace(root, case, 1, **trace)
+
+    # A steps-only archive with the same order belongs with the first session.
+    _trace(root, "legacy", 1, steps=[{"model": "b"}, {"model": "a"}], total_input_tokens=15)
+    rows = _model_rows(root, tmp_path / "report")
+    assert [(row["模型"], row["用例数"], row["总Token数"]) for row in rows] == [
+        ("a;b", "1", "30"),
+        ("b;a", "2", "45"),
+    ]
+
+
 def test_models_are_separated_within_a_case_and_combined_across_cases(tmp_path: Path) -> None:
     root = tmp_path / "traces"
     _trace(root, "case-1", 1, model="model-a", total_input_tokens=10, total_output_tokens=5, total_steps=1)

@@ -1238,6 +1238,11 @@ object supplies the measurements. For example, if `usage.provider` contains
 only spaces, the reader can use `message.usage.provider` while keeping
 `usage.model`.
 
+New OpenClaw traces list each model once in the order it first appeared.
+For example, turns using `b`, `a`, then `b` contribute to the `b;a` row
+in `trace_model_summary.csv`. A session using `a` then `b` contributes to `a;b`.
+To recover the order in older sorted lists, collect the original JSONL again.
+
 When neither `models` nor `model` provides a name, the exporter uses distinct
 nonblank model names from the `steps` array in first-seen order. If `steps`
 is missing or is not an array, the model cell stays empty and analysis
