@@ -251,8 +251,22 @@ enum BuiltAction {
 }
 
 fn build_action(args: &CheckArgs) -> BuiltAction {
-    // Highest priority: raw string input. (Wins over per-field flags so
-    // that `--action-string "..."` is unambiguously the input mode.)
+    // Raw string and structured action fields are mutually exclusive. Silently
+    // preferring one form lets a caller attach an allowlisted action string to
+    // an otherwise mutating structured action and bypass approval.
+    if args.action_string.is_some()
+        && (args.subsystem.is_some()
+            || args.operation.is_some()
+            || args.target.is_some()
+            || !args.arg_key.is_empty()
+            || !args.arg_value.is_empty())
+    {
+        return BuiltAction::Malformed(
+            "--action-string cannot be combined with structured action arguments              (--subsystem, --operation, --target, --arg-key, --arg-value)"
+                .to_string(),
+        );
+    }
+
     if let Some(s) = args.action_string.as_deref() {
         return match parse_action_string(s) {
             Ok(a) => BuiltAction::Structured(a),
@@ -909,5 +923,38 @@ mod tests {
         );
         assert_eq!(structured_decision.outcome, raw_decision.outcome);
         assert_eq!(structured_decision.matched_rule, raw_decision.matched_rule);
+    }
+
+    #[test]
+    fn action_string_combined_with_structured_fields_is_rejected() {
+        let cases = [
+            CheckArgs {
+                subsystem: Some("pkg".to_string()),
+                operation: Some("install".to_string()),
+                target: None,
+                arg_key: vec![],
+                arg_value: vec![],
+                action_string: Some("ls -la".to_string()),
+            },
+            CheckArgs {
+                subsystem: Some("shell".to_string()),
+                operation: Some("grep".to_string()),
+                target: None,
+                arg_key: vec!["-f".to_string()],
+                arg_value: vec!["/etc/passwd".to_string()],
+                action_string: Some("ls -la".to_string()),
+            },
+            CheckArgs {
+                subsystem: None,
+                operation: None,
+                target: Some("nginx".to_string()),
+                arg_key: vec![],
+                arg_value: vec![],
+                action_string: Some("ls -la".to_string()),
+            },
+        ];
+        for args in cases {
+            assert!(matches!(build_action(&args), BuiltAction::Malformed(_)));
+        }
     }
 }

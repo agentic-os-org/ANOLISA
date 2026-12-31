@@ -973,6 +973,49 @@ fn test_audit_check_fails_closed_for_non_allow_when_storage_is_unavailable() {
 }
 
 #[test]
+fn test_audit_check_rejects_action_string_combined_with_structured_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("audit.log");
+    let cases: &[&[&str]] = &[
+        &[
+            "audit",
+            "check",
+            "--action-string",
+            "ls -la",
+            "--subsystem",
+            "pkg",
+            "--operation",
+            "install",
+        ],
+        &[
+            "audit",
+            "check",
+            "--action-string",
+            "ls -la",
+            "--subsystem",
+            "shell",
+            "--operation",
+            "grep",
+            "--arg-key=-f",
+            "--arg-value=/etc/passwd",
+        ],
+    ];
+
+    for args in cases {
+        let output = cosh_bin_with_audit_sandbox(&log)
+            .args(*args)
+            .output()
+            .unwrap();
+        let json = assert_audit_failure(&output);
+        assert_eq!(json["error"]["code"], "AuditActionMalformed");
+        assert!(json["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--action-string"));
+    }
+}
+
+#[test]
 fn test_audit_check_missing_required_flags_is_403() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("audit.log");
