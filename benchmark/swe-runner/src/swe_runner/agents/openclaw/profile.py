@@ -38,7 +38,7 @@ from swe_runner.agents.openclaw.config import (
     resolve_openclaw_home_dir,
 )
 from swe_runner.agents.openclaw.identifiers import safe_session_component
-from swe_runner.common.path_validation import resolve_directory_path
+from swe_runner.common.path_validation import is_windows_reserved_name, resolve_directory_path
 
 logger = logging.getLogger(__name__)
 
@@ -62,7 +62,10 @@ def validate_profile_instance_id(instance_id: str) -> None:
         not isinstance(instance_id, str)
         or not instance_id.isprintable()
         or not any(ch.isalnum() for ch in instance_id)
-        or any(part in (".", "..") for part in instance_id.replace("\\", "/").split("/"))
+        or any(
+            part in (".", "..") or part.endswith(" ") or is_windows_reserved_name(part)
+            for part in instance_id.replace("\\", "/").split("/")
+        )
     ):
         raise ValueError(f"Invalid OpenClaw instance_id: {instance_id!r}")
     posix_path = PurePosixPath(instance_id)

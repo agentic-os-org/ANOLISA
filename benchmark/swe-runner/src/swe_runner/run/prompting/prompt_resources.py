@@ -80,7 +80,10 @@ def validate_instance_id(instance_id: str) -> str:
         or bool(windows_path.drive)
         or bool(windows_path.root)
         or any(
-            part in ("", ".", "..") or not part.strip() or part.endswith(".") or is_windows_reserved_name(part)
+            part in ("", ".", "..")
+            or not part.strip()
+            or part.endswith((" ", "."))
+            or is_windows_reserved_name(part)
             for part in instance_id.split("/")
         )
     ):
