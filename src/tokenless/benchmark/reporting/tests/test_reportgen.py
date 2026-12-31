@@ -16,7 +16,7 @@ from reportgen.__main__ import generate, main, parser
 from reportgen.loaders import l1, l2, l3
 from reportgen.model import combine, digest
 from reportgen.privacy import check_output
-from reportgen.render import comparisons, report
+from reportgen.render import comparisons, dataset_name, report
 from reportgen.semantic import attach
 from reportgen.statistics import summary
 
@@ -109,25 +109,59 @@ def test_l2_aggregate_input_asymmetry_stays_with_the_category(tmp_path):
     assert not any(line.startswith("| L2 |") for line in comparisons(rows))
 
 
-def test_l2_aggregate_warning_follows_table_order_and_deduplicates_labels(tmp_path):
+@pytest.mark.parametrize("clean_alias", [None, "search"])
+def test_l2_aggregate_warning_follows_table_order_and_deduplicates_labels(tmp_path, clean_alias):
     categories = [
         {
             "category": key,
-            "input_asymmetry": "private-reason",
-            "tokenless": {"compression_mean": 0.4, "n": 3},
+            "input_asymmetry": None if key == clean_alias else "private-reason",
+            "tokenless": {"compression_mean": 0.9 if key == "search" else 0.4, "n": 3},
         }
         for key in ("text", "search_results", "search", "json")
     ]
     source = save(tmp_path / "report.json", {"categories": categories})
     rows = combine(l2(source))
     for comparison in (False, True):
-        text = report(rows, comparison=comparison)
-        warnings = [line for line in text.splitlines() if "两侧输入不同" in line]
-        table = [line for line in warnings if line.startswith("| ")]
+        lines = report(rows, comparison=comparison).splitlines()
+        table = [line for line in lines if line.startswith("| 样本-")]
         labels = ("结构化文本", "搜索结果", "搜索结果", "普通文本")
         assert all(label in line for label, line in zip(labels, table, strict=True))
-        (finding,) = (line for line in warnings if line.startswith("- "))
+        assert "| 90.0% |" in table[1]
+        assert ("两侧输入不同" in table[1]) == (clean_alias is None)
+        assert all("两侧输入不同" in line for line in (table[0], table[2], table[3]))
+        (finding,) = (line for line in lines if line.startswith("- ") and "两侧输入不同" in line)
         assert "中的结构化文本、搜索结果、普通文本，" in finding
+
+
+def test_l2_aggregate_warning_order_is_local_to_each_source_and_side(tmp_path):
+    rows = []
+    expected = {}
+    for name, key, label in (("first", "text", "普通文本"), ("second", "search", "搜索结果")):
+        categories = [
+            {
+                "category": category,
+                "input_asymmetry": "private-reason",
+                "tokenless": {"compression_mean": 0.4, "n": 3},
+                "headroom": {"compression_mean": 0.1, "n": 3},
+            }
+            for category in (key, "json")
+        ]
+        source = l2(save(tmp_path / f"{name}.json", {"categories": categories}))
+        rows.extend(source)
+        expected[dataset_name(source[0])] = ("结构化文本", label)
+
+    assert len(expected) == 2
+    lines = report(combine(rows), comparison=True).splitlines()
+    warnings = [line for line in lines if "两侧输入不同" in line]
+    findings = [line for line in warnings if line.startswith("- ")]
+    assert len(findings) == 4
+    for dataset, labels in expected.items():
+        for product in ("Tokenless", "Headroom"):
+            prefix = f"| {dataset} | {product} |"
+            table = [line for line in warnings if line.startswith(prefix)]
+            assert all(label in line for label, line in zip(labels, table, strict=True))
+            note = f"源数据集 {dataset} 中的{'、'.join(labels)}，"
+            assert any(line.startswith(f"- {product}：") and note in line for line in findings)
 
 
 @pytest.mark.parametrize("category", ["code", "private\n## private-heading"])

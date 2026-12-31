@@ -299,10 +299,12 @@ def findings(rows):
             note = (
                 f"- {PRODUCTS[side]}：只有源汇总数据，不反推逐行样本，不参与新的独立N或配对统计。"
             )
-            affected = dict.fromkeys(
-                safe_choice(row.category, CATEGORIES)
-                for row in items
-                if L2_INPUT_ASYMMETRY in row.notes
+            affected = list(
+                dict.fromkeys(
+                    safe_choice(row.category, CATEGORIES)
+                    for row in items
+                    if L2_INPUT_ASYMMETRY in row.notes
+                )
             )
             if affected:
                 categories = "、".join(affected)
