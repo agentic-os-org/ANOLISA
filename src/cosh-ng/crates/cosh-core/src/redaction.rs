@@ -570,7 +570,11 @@ fn sensitive_assignment_pattern() -> &'static Regex {
                    client[_-]?secret|security[_-]?token|refresh[_-]?token|
                    access[_-]?token|github[_-]?token|id[_-]?token|
                    password|passphrase|passwd|api[_-]?key|apikey|token|secret)
-                (?:[_-][a-z0-9]+)*
+                # Suffix segments stay case-sensitive: only uppercase env-var
+                # shapes (PASSWORD_FILE, API_KEY_V2) extend the keyword, so
+                # lowercase compound keys (token_type, api_key_id_shape) keep
+                # their precision.
+                (?:[_-](?-i:[A-Z0-9]+))*
                 ["']?
                 \s*(?:\+?=|:)\s*
             )
