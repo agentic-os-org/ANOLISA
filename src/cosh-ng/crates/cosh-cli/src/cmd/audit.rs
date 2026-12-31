@@ -262,7 +262,7 @@ fn build_action(args: &CheckArgs) -> BuiltAction {
             || !args.arg_value.is_empty())
     {
         return BuiltAction::Malformed(
-            "--action-string cannot be combined with structured action arguments              (--subsystem, --operation, --target, --arg-key, --arg-value)"
+            "--action-string cannot be combined with structured action arguments (--subsystem, --operation, --target, --arg-key, --arg-value)"
                 .to_string(),
         );
     }

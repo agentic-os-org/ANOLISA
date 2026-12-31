@@ -1008,10 +1008,11 @@ fn test_audit_check_rejects_action_string_combined_with_structured_fields() {
             .unwrap();
         let json = assert_audit_failure(&output);
         assert_eq!(json["error"]["code"], "AuditActionMalformed");
-        assert!(json["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("--action-string"));
+        assert_eq!(
+            json["error"]["message"].as_str().unwrap(),
+            "--action-string cannot be combined with structured action arguments \
+             (--subsystem, --operation, --target, --arg-key, --arg-value)"
+        );
     }
 }
 
