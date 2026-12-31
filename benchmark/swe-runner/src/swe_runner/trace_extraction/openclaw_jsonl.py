@@ -938,6 +938,13 @@ def _strip_executable_dir(command: str, quoted: str) -> str:
     return name + command[first.end():] if re.fullmatch(r"[\w.-]+", name) else command
 
 
+_PYTEST_COMMAND = r"(^|[\s;&|])(?:python\s+-m\s+)?(?:pytest|py\.test)(\s|$)"
+_SEARCH_COMMAND = r"(^|[\s;&|])(?:rg|grep)(\s|$)"
+# Consume Git global option operands so a directory named "diff" is not a subcommand.
+_GIT_OPTION = r"(?:-[Cc]\s*\S+|--(?:git-dir|work-tree|config-env)=\S+|--no-pager|--paginate|-[pP])"
+_GIT_DIFF_COMMAND = rf"(^|[\s;&|])git\s+(?:{_GIT_OPTION}\s+)*diff(\s|$)"
+
+
 def _matches_scope(command: str, pattern: str, quoted: str, *, _depth: int = 0) -> bool:
     # Keep quoted arguments intact until we know whether one is a shell
     # script. For other commands do not turn "git diff" into two words.
@@ -972,6 +979,12 @@ def _matches_scope(command: str, pattern: str, quoted: str, *, _depth: int = 0) 
         masked = re.sub(quoted, "_", current, flags=re.DOTALL)
         if "'" in masked or '"' in masked:
             return bool(re.search(pattern, current))
+        # A direct tool owns its operands. In "rg pytest" only rg runs.
+        # Pipelines and command substitutions have separate scopes.
+        direct = masked.lstrip()
+        for tool in (_PYTEST_COMMAND, _SEARCH_COMMAND, _GIT_DIFF_COMMAND):
+            if re.match(tool, direct):
+                return tool == pattern
         return bool(re.search(pattern, masked))
 
     # A redirect ends the preceding word. Keep its operand attached to the
@@ -997,18 +1010,15 @@ def _matches_scope(command: str, pattern: str, quoted: str, *, _depth: int = 0) 
 
 
 def _is_pytest_command(command: str) -> bool:
-    return _matches_command(command, r"(^|[\s;&|])(?:python\s+-m\s+)?(?:pytest|py\.test)(\s|$)")
+    return _matches_command(command, _PYTEST_COMMAND)
 
 
 def _is_git_diff_command(command: str) -> bool:
-    # Consume the operand of each global option before looking for the
-    # subcommand. A directory named "diff" is not itself a diff inspection.
-    option = r"(?:-[Cc]\s*\S+|--(?:git-dir|work-tree|config-env)=\S+|--no-pager|--paginate|-[pP])"
-    return _matches_command(command, rf"(^|[\s;&|])git\s+(?:{option}\s+)*diff(\s|$)")
+    return _matches_command(command, _GIT_DIFF_COMMAND)
 
 
 def _is_search_command(command: str) -> bool:
-    return _matches_command(command, r"(^|[\s;&|])(?:rg|grep)(\s|$)")
+    return _matches_command(command, _SEARCH_COMMAND)
 
 
 def reconstruct_openclaw_jsonl_session(
