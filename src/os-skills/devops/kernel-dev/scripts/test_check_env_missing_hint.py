@@ -151,6 +151,17 @@ class CheckEnvMissingHintTests(unittest.TestCase):
             section,
         )
 
+    def test_old_gcc_banner_with_backslash_escape_is_printed_literally(self):
+        self.write_gcc_stub(
+            "#!/bin/sh\n"
+            "printf '%s\\n' 'gcc (stub) 9.5.0 \\033[31mred'\n"
+        )
+        result, output = self.run_check()
+        self.assertEqual(result.returncode, 1)
+        section = self.compiler_section(output)
+        self.assertIn(r"\033[31m", section)
+        self.assertNotIn("\x1b[31m", section)
+
     def test_failed_gcc_probe_prints_failure_under_compiler_information(self):
         self.write_gcc_stub("#!/bin/sh\nexit 1\n")
         result, output = self.run_check()

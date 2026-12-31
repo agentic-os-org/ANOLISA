@@ -152,7 +152,7 @@ else
     GCC_ERROR="gcc not found"
 fi
 if [ -n "$GCC_ERROR" ]; then
-    echo -e "  ${RED}✗${NC} $GCC_ERROR"
+    printf '  %b✗%b %s\n' "$RED" "$NC" "$GCC_ERROR"
 fi
 echo ""
 
