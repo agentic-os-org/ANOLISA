@@ -91,6 +91,10 @@ check_value() {
     echo "$option must not contain control characters" >&2
     return 2
   fi
+  if is_blank "$value"; then
+    missing_value "$option"
+    return 2
+  fi
   return 0
 }
 
@@ -166,7 +170,7 @@ main() {
       -*) ;;
       *)
         if [ -z "$cmd" ]; then
-          if [ -z "$arg" ]; then
+          if is_blank "$arg"; then
             usage >&2
             return 2
           fi
