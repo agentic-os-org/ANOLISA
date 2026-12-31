@@ -215,9 +215,59 @@ def test_parallel_container_check_keeps_usable_ids(
     backend = mocker.patch("swebench.run_evaluation")
     mocker.patch("swe_runner.evaluation.service._ensure_docker_host_for_rootless_context")
 
+    mocker.patch("swe_runner.evaluation.service._case_insensitive_logs", return_value=False)
     run_evaluation(path, tmp_path / "out", workers=workers)
 
     assert backend.call_args.kwargs["instance_ids"] == (["Repo-1", "repo-1"] if patch.strip() else ["Repo-1"])
+
+
+def test_serial_log_probe_failure_is_retryable(tmp_path: Path, mocker: MockerFixture) -> None:
+    source = tmp_path / "preds.json"
+    rows = [dict(_PRED_I1, instance_id="Repo-1"), dict(_PRED_I2, instance_id="repo-1")]
+    source.write_text(json.dumps(rows), encoding="utf-8")
+    output = tmp_path / "out"
+    backend = mocker.patch("swebench.run_evaluation")
+    mocker.patch("swe_runner.evaluation.service._ensure_docker_host_for_rootless_context")
+    probe = mocker.patch("swe_runner.evaluation.service.tempfile.NamedTemporaryFile", side_effect=PermissionError())
+
+    with pytest.raises(PredictionInputError, match="case sensitivity"):
+        run_evaluation(source, output, workers=1)
+    backend.assert_not_called()
+    assert not (output / "predictions.normalized.json").exists()
+    mocker.stop(probe)
+
+    source.write_text(json.dumps(rows[:1]), encoding="utf-8")
+    run_evaluation(source, output, workers=1)
+    assert backend.call_args.kwargs["instance_ids"] == ["Repo-1"]
+
+
+def test_serial_case_collision_preserves_grading_inputs(tmp_path: Path, mocker: MockerFixture) -> None:
+    source = tmp_path / "preds.json"
+    rows = [dict(_PRED_I1, instance_id="demo__Lib-1"), dict(_PRED_I2, instance_id="demo__lib-1")]
+    source.write_text(json.dumps(rows), encoding="utf-8")
+    output = tmp_path / "out/evaluate"
+    output.mkdir(parents=True)
+    latest = output / "predictions.normalized.json"
+    latest.write_bytes(b"{}")
+    backend = mocker.patch("swebench.run_evaluation")
+    probe = mocker.patch("swe_runner.evaluation.service._ensure_docker_host_for_rootless_context")
+
+    result = CliRunner().invoke(app, ["evaluate", "-p", str(source), "-o", str(output.parent), "-w", "1"])
+
+    if not (output / "PREDICTIONS.NORMALIZED.JSON").exists():
+        assert result.exit_code == 0, result.output
+        assert backend.call_args.kwargs["instance_ids"] == ["demo__Lib-1", "demo__lib-1"]
+        return
+    assert result.exit_code == 1, result.output
+    assert "demo__Lib-1" in result.output and "demo__lib-1" in result.output
+    assert "report.json" in result.output and "separate run IDs" in result.output
+    assert latest.read_bytes() == b"{}"
+    assert not (output / "prediction-inputs").exists()
+    assert not (output / "logs").exists()
+    assert not (output / ".report-owners").exists()
+    assert not list(output.glob(".swe-case-*"))
+    backend.assert_not_called()
+    probe.assert_not_called()
 
 
 @pytest.mark.parametrize(

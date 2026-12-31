@@ -879,10 +879,12 @@ path and exits with status 1. Check the evaluation logs before retrying.
 A batch with at least one verdict still exits with status 0, even if
 all graded patches are unresolved or other instances had errors.
 
-SWE-bench lowercases instance IDs in container names. When two submitted
-IDs differ only in case, use `--workers 1` or evaluate them with separate
-run IDs. Parallel evaluation rejects the pair before starting Docker
-so one worker cannot remove the other's container.
+SWE-bench lowercases instance IDs in container names. Parallel evaluation
+rejects IDs that differ only in case. With `--workers 1`, the runner checks
+the log filesystem before grading such a pair. On a case-insensitive volume
+the second instance would reuse the first instance's `report.json` without
+running its patch. Use separate run IDs or run serially on a case-sensitive
+volume.
 
 Use one `model_name_or_path` per evaluation. SWE-bench names the combined
 report after the first model. To avoid attributing other models' results to
