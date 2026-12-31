@@ -633,6 +633,15 @@ def test_load_normalized_predictions_reads_utf8_under_a_c_locale(
         ({"submitted_ids": "i1", "resolved_ids": []}, "submitted_ids"),
         ({"resolved_ids": ["old"]}, "resolved_ids"),
         ({"unresolved_ids": ["old"]}, "unresolved_ids"),
+        ({"resolved_ids": ["i1", "i1"]}, "resolved_ids"),
+        ({"resolved_ids": ["i1"], "unresolved_ids": ["i1"]}, "unresolved_ids"),
+        ({"submitted_ids": ["i1"], "unresolved_ids": ["i1"], "error_ids": ["i1"]}, "error_ids"),
+        ({"submitted_ids": ["i1"], "error_ids": ["old"]}, "error_ids"),
+        ({"submitted_ids": ["i1"], "error_ids": "i1"}, "error_ids"),
+        ({"submitted_ids": ["i1"], "resolved_ids": [], "unresolved_ids": [], "error_ids": []}, "outcome"),
+        ({"submitted_ids": ["i1"], "submitted_instances": 2}, "submitted_instances"),
+        ({"resolved_ids": ["i1"], "resolved_instances": True}, "resolved_instances"),
+        ({"unresolved_ids": ["i1"], "unresolved_instances": 0}, "unresolved_instances"),
     ],
 )
 def test_evaluate_rejects_report_from_a_different_batch(
