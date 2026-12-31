@@ -21,6 +21,33 @@ from collections.abc import Iterator, Mapping
 from typing import Any
 
 
+def _validate_key(key: object) -> str:
+    if not isinstance(key, str):
+        raise TypeError(
+            f"ReadOnlyMapping keys must be strings, got {type(key).__name__}"
+        )
+    return key
+
+
+def _snapshot_mapping(data: Mapping[str, object]) -> dict[str, object]:
+    if not isinstance(data, Mapping):
+        raise TypeError(
+            f"ReadOnlyMapping requires a mapping, got {type(data).__name__}"
+        )
+    snapshot: dict[str, object] = {}
+    for key, value in data.items():
+        snapshot[_validate_key(key)] = value
+    return copy.deepcopy(snapshot)
+
+
+def _copy_mapping(
+    data: Mapping[str, object], memo: dict[int, Any] | None = None
+) -> dict[str, object]:
+    if memo is None:
+        return copy.deepcopy(dict(data))
+    return copy.deepcopy(dict(data), memo)
+
+
 class ReadOnlyMapping(Mapping[str, object]):
     """Read-only metadata view that merges back as a plain dictionary.
 
@@ -30,11 +57,13 @@ class ReadOnlyMapping(Mapping[str, object]):
     this view copies to a plain dictionary instead.
     """
 
-    def __init__(self, data: dict[str, object]) -> None:
-        self._data = data
+    def __init__(self, data: Mapping[str, object]) -> None:
+        self._data = _snapshot_mapping(data)
 
     def __getitem__(self, key: str) -> object:
-        return self._data[key]
+        if key not in self._data:
+            raise KeyError(key)
+        return copy.deepcopy(self._data[key])
 
     def __iter__(self) -> Iterator[str]:
         return iter(self._data)
@@ -43,10 +72,14 @@ class ReadOnlyMapping(Mapping[str, object]):
         return len(self._data)
 
     def copy(self) -> dict[str, object]:
-        """Return a plain dictionary copy, like ``mappingproxy.copy()``."""
-        return dict(self._data)
+        """Return an isolated plain dictionary copy."""
+        if not self._data:
+            return {}
+        return _copy_mapping(self._data)
 
     def __deepcopy__(self, memo: dict[int, Any]) -> dict[str, object]:
-        result = copy.deepcopy(self._data, memo)
+        if id(self) in memo:
+            return memo[id(self)]
+        result = _copy_mapping(self._data, memo)
         memo[id(self)] = result
         return result
