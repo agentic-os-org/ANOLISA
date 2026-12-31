@@ -412,9 +412,12 @@ chmod 755 file                     # rwxr-xr-x
 chmod 600 file                     # rw-------
 chmod 777 file                     # rwxrwxrwx (避免使用！)
 
-# 递归
-chmod -R 755 directory
+# 递归，仅用于允许所有人读取的目录
+chmod -R u=rwX,go=rX directory
 ```
+
+大写 `X` 只给目录和已有执行权限的文件添加执行权限。`chmod -R 755` 会让所有文件都可执行。
+两种写法都会让其他用户读到原本私密的文件，例如权限为 600 的密钥，执行前先核对目录内容。
 
 **更改所有权:**
 ```bash
@@ -463,12 +466,15 @@ setfacl -x u:username file
 # 移除所有 ACL
 setfacl -b file
 
-# 目录的默认 ACL (新文件继承)
-setfacl -d -m u:username:rw directory
+# 目录的默认 ACL (新文件和新子目录继承)
+setfacl -d -m u:username:rwX directory
 
 # 递归
-setfacl -R -m u:username:rw directory
+setfacl -R -m u:username:rwX directory
 ```
+
+进入目录需要执行权限。只授予 `rw` 时，用户能列出文件名，但打不开其中的文件。大写 `X` 会给目录加上执行权限，普通文件不受影响。
+默认 ACL 只影响之后新建的条目，已有内容用递归命令授权。用户还需要有权进入上级目录。
 
 **复制 ACL:**
 ```bash
