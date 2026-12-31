@@ -759,18 +759,18 @@ fn parse_installed_names_with_status(output: &str) -> HashSet<String> {
 /// Falls back to parsing install output if the query fails.
 fn parse_installed_version(package: &str, mgr: PkgManager) -> String {
     let result = match mgr {
-        PkgManager::Dnf => run_command(
-            Command::new("rpm").args(["-q", "--qf", "%{VERSION}-%{RELEASE}", package]),
+        PkgManager::Dnf | PkgManager::Zypper => run_command(
+            Command::new("rpm").args([
+                "-q",
+                "--qf",
+                "%{INSTALLTIME} %{VERSION}-%{RELEASE}\n",
+                package,
+            ]),
             PKG_TIMEOUT,
             "pkg",
         ),
         PkgManager::Apt => run_command(
-            Command::new("dpkg-query").args(["-W", "-f", "${Version}", package]),
-            PKG_TIMEOUT,
-            "pkg",
-        ),
-        PkgManager::Zypper => run_command(
-            Command::new("rpm").args(["-q", "--qf", "%{VERSION}-%{RELEASE}", package]),
+            Command::new("dpkg-query").args(["-W", "-f", "${Version}\n", package]),
             PKG_TIMEOUT,
             "pkg",
         ),
@@ -783,13 +783,20 @@ fn parse_installed_version(package: &str, mgr: PkgManager) -> String {
     };
     match result {
         Ok(o) if o.status.success() => {
-            let ver = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            if mgr == PkgManager::Brew {
+            let stdout = String::from_utf8_lossy(&o.stdout);
+            let version = match mgr {
                 // brew list --versions output: "name ver1 ver2", take the first version
-                ver.split_whitespace().nth(1).unwrap_or("").to_string()
-            } else {
-                ver
-            }
+                PkgManager::Brew => stdout.split_whitespace().nth(1),
+                // Installed architectures of one package share a version.
+                PkgManager::Apt => stdout.lines().next(),
+                // Several kernels can be installed; report the latest install.
+                _ => stdout
+                    .lines()
+                    .filter_map(|line| line.split_once(' '))
+                    .max_by_key(|(time, _)| time.parse::<u64>().unwrap_or(0))
+                    .map(|(_, version)| version),
+            };
+            version.unwrap_or("").trim().to_string()
         }
         _ => String::new(),
     }
