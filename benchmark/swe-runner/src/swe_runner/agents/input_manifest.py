@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import copy
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -60,13 +60,19 @@ def _readonly_metadata(metadata: Mapping[str, object]) -> ReadOnlyMapping:
 
 def collect_input_manifest(prepared: PreparedAgentRun, metadata: Mapping[str, object]) -> CollectedInputManifest:
     """Collect agent-specific input manifest files and sections."""
+    return _merge_collected_input_manifests(_iter_input_manifests(prepared, metadata))
+
+
+def _iter_input_manifests(
+    prepared: PreparedAgentRun, metadata: Mapping[str, object]
+) -> Iterator[CollectedInputManifest]:
+    # Merge each result before the next callback can reuse its nested containers.
     collectors = _dedupe(
         (
             *(cast(InputManifestCollector, collector) for collector in iter_input_manifest_collectors()),
             *_LEGACY_REGISTERED_COLLECTORS,
         )
     )
-    collected_items: list[CollectedInputManifest] = []
     for collector in collectors:
         readonly_metadata: Mapping[str, object] = _readonly_metadata(metadata)
         result = collector(prepared, readonly_metadata)
@@ -75,8 +81,7 @@ def collect_input_manifest(prepared: PreparedAgentRun, metadata: Mapping[str, ob
                 f"Input manifest collector {collector!r} must return CollectedInputManifest, "
                 f"got {type(result).__name__}"
             )
-        collected_items.append(result)
-    return _merge_collected_input_manifests(collected_items)
+        yield result
 
 
 def _validated_manifest_mapping(entries: object, field_name: str) -> Mapping[str, Any]:
@@ -114,7 +119,7 @@ def _deep_merge_mapping(target: dict[str, Any], incoming: Mapping[str, Any]) -> 
         _merge_mapping_entry(target, key, value)
 
 
-def _merge_collected_input_manifests(items: list[CollectedInputManifest]) -> CollectedInputManifest:
+def _merge_collected_input_manifests(items: Iterable[CollectedInputManifest]) -> CollectedInputManifest:
     files: dict[str, Any] = {}
     sections: dict[str, Any] = {}
     for item in items:
