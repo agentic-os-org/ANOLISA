@@ -1136,12 +1136,36 @@ def _dispatch_evaluation(
 def _check_evaluation_outcome(report: Path, instance_ids: list[str]) -> None:
     """Distinguish an ungraded batch from a valid zero-resolution score."""
     data = _read_saved_json(report, f"Cannot read SWE-bench report {report}.")
-    if not isinstance(data, dict) or data.get("resolved_ids") or data.get("unresolved_ids"):
+    if not isinstance(data, dict):
+        return
+    expected = set(instance_ids)
+    if "submitted_ids" in data:
+        submitted = data["submitted_ids"]
+        if not isinstance(submitted, list) or not all(isinstance(item, str) for item in submitted):
+            raise EvaluationError(
+                f"SWE-bench report has an invalid submitted_ids field. Check {report}."
+            )
+        if len(submitted) != len(expected) or set(submitted) != expected:
+            raise EvaluationError(
+                "SWE-bench report submitted_ids do not match this batch "
+                f"(expected {len(expected)} IDs, report lists {len(submitted)}). Check {report}."
+            )
+    for field in ("resolved_ids", "unresolved_ids"):
+        if field not in data:
+            continue
+        values = data[field]
+        if not isinstance(values, list) or not all(isinstance(item, str) for item in values):
+            raise EvaluationError(f"SWE-bench report has an invalid {field} field. Check {report}.")
+        if any(item not in expected for item in values):
+            raise EvaluationError(
+                f"SWE-bench report {field} contains IDs outside this batch. Check {report}."
+            )
+    if data.get("resolved_ids") or data.get("unresolved_ids"):
         return
     errors = data.get("error_ids")
     if not isinstance(errors, list) or not errors or not all(isinstance(case, str) for case in errors):
         return
-    if set(errors) == set(instance_ids):
+    if set(errors) == expected:
         raise EvaluationError(
             f"SWE-bench returned no verdicts for this batch ({len(instance_ids)} submitted). Check {report}."
         )

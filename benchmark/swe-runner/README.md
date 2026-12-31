@@ -914,7 +914,9 @@ the report would overwrite the predictions or a local dataset. The runner
 reserves `predictions.normalized.json` regardless of case. You can refresh an
 existing report if it is a separate regular file. Report symlinks and hard-linked
 report files are refused, even when the other name is not an input to the
-current invocation.
+current invocation. The returned report must also identify this invocation's
+batch: `submitted_ids` must match the nonempty predictions actually dispatched,
+and `resolved_ids` / `unresolved_ids` must not reference other IDs.
 
 Before grading, the runner records the original model name and run ID under
 `.report-owners/` in the evaluation directory. Keep this directory with the

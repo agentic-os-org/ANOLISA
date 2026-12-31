@@ -615,3 +615,87 @@ def test_load_normalized_predictions_reads_utf8_under_a_c_locale(
     )
 
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    ("report", "offending_field"),
+    [
+        (
+            {"submitted_ids": ["old"], "resolved_ids": ["old"], "unresolved_ids": []},
+            "submitted_ids",
+        ),
+        (
+            {"submitted_ids": ["old"], "resolved_ids": [], "unresolved_ids": []},
+            "submitted_ids",
+        ),
+        ({"submitted_ids": ["i1", "old"], "resolved_ids": ["i1"]}, "submitted_ids"),
+        ({"submitted_ids": ["i1", "i1"], "resolved_ids": ["i1"]}, "submitted_ids"),
+        ({"submitted_ids": "i1", "resolved_ids": []}, "submitted_ids"),
+        ({"resolved_ids": ["old"]}, "resolved_ids"),
+        ({"unresolved_ids": ["old"]}, "unresolved_ids"),
+    ],
+)
+def test_evaluate_rejects_report_from_a_different_batch(
+    tmp_path: Path, mocker: MockerFixture, report: dict[str, object], offending_field: str
+) -> None:
+    source = tmp_path / "preds.json"
+    rows = [_PRED_I1, dict(_PRED_I2, instance_id="blank", model_patch="  ")]
+    source.write_text(json.dumps(rows), encoding="utf-8")
+    dataset = tmp_path / "cases.json"
+    dataset.write_text(json.dumps([{"instance_id": "i1"}]), encoding="utf-8")
+    saved = tmp_path / "evaluate/cosh.batch.json"
+    saved.parent.mkdir()
+    saved.write_text(json.dumps(report), encoding="utf-8")
+    backend = mocker.patch("swebench.run_evaluation", return_value=saved)
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "evaluate",
+            "-p",
+            str(source),
+            "-s",
+            str(dataset),
+            "-o",
+            str(tmp_path),
+            "--run-id",
+            "batch",
+        ],
+    )
+
+    assert backend.call_args.kwargs["instance_ids"] == ["i1"]
+    assert result.exit_code == 1
+    assert offending_field in result.output
+    assert str(saved) in result.output
+
+
+def test_evaluate_accepts_report_with_matching_batch(tmp_path: Path, mocker: MockerFixture) -> None:
+    source = tmp_path / "preds.json"
+    rows = [_PRED_I1, dict(_PRED_I2, instance_id="blank", model_patch="  ")]
+    source.write_text(json.dumps(rows), encoding="utf-8")
+    dataset = tmp_path / "cases.json"
+    dataset.write_text(json.dumps([{"instance_id": "i1"}]), encoding="utf-8")
+    saved = tmp_path / "evaluate/cosh.batch.json"
+    saved.parent.mkdir()
+    saved.write_text(
+        json.dumps({"submitted_ids": ["i1"], "resolved_ids": ["i1"], "unresolved_ids": []}),
+        encoding="utf-8",
+    )
+    mocker.patch("swebench.run_evaluation", return_value=saved)
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "evaluate",
+            "-p",
+            str(source),
+            "-s",
+            str(dataset),
+            "-o",
+            str(tmp_path),
+            "--run-id",
+            "batch",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
