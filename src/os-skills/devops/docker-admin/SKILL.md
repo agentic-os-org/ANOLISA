@@ -228,7 +228,8 @@ planner's `scripts/docker_prune_plan.py --until 24h --volumes` output includes
 this network preflight and the ordered prune commands without executing them.
 If stdout is closed or the pipe breaks, the planner writes
 `error: cannot write prune plan: ...` to stderr and exits 1; `--help` output
-handles a closed pipe the same way.
+handles a closed pipe the same way. The same single diagnostic and exit 1
+replace the shutdown error when fd 1 is closed after startup.
 
 With `--build-cache`, use a duration such as `--until 24h` or omit the
 cutoff. Buildx requires a duration for the `until` filter on
