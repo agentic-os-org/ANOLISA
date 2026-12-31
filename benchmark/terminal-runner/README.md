@@ -182,6 +182,7 @@ When an ID is known, the matching session JSONL must be present
 to include `session_tokens` in the trial metadata. If no turn returns an ID,
 the runner uses the newest regular session JSONL in the trial profile.
 It ignores `*.trajectory.jsonl` files even if they were written later.
+If multiple sessions share the newest timestamp, usage is omitted.
 If the selected transcript has no usable rounds, the runner omits usage
 instead of borrowing it from an older session.
 If the selected transcript contains conflicting session headers, or a header

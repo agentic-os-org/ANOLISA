@@ -246,3 +246,22 @@ def test_repeated_same_session_header_still_reports_usage(trial: Trial) -> None:
     assert report is not None
     assert report["num_rounds"] == 2
     assert report["total_tokens"] == 16
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_tied_latest_sessions_omit_ambiguous_usage(trial: Trial, failed: bool) -> None:
+    sessions, run = trial
+    write_rows(sessions / "old.jsonl", 10, usage(1, 1))
+    write_rows(sessions / "a.jsonl", 20, usage(90, 1))
+    write_rows(sessions / "b.jsonl", 20, usage(8, 2))
+    assert run(failed=failed) is None
+
+
+@pytest.mark.parametrize("known", [False, True])
+def test_session_identity_or_newer_file_resolves_a_tie(trial: Trial, known: bool) -> None:
+    sessions, run = trial
+    write_rows(sessions / "a.jsonl", 10, usage(90, 1))
+    write_rows(sessions / "b.jsonl", 10, usage(12, 1))
+    write_rows(sessions / "c.jsonl", 10 if known else 20, usage(8, 2))
+    report = run("c" if known else None)
+    assert report is not None and report["total_tokens"] == 10
