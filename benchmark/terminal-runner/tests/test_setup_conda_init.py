@@ -244,6 +244,7 @@ class SetupCondaInitTests(unittest.TestCase):
             '    : > "$dest/bin/activate"\n'
             "    cat <<'PYEOF' > \"$dest/bin/python\"\n"
             "#!/usr/bin/env bash\n"
+            'if [ "$1" = "-c" ]; then echo 3.12.0; exit 0; fi\n'
             'if [ "$*" = "-m pip --version" ]; then\n'
             "    exit 0\n"
             "fi\n"

@@ -316,6 +316,13 @@ if ! "$VENV_PYTHON" -m pip --version >/dev/null 2>&1; then
     _fail_invalid_venv
 fi
 
+# A reused venv can predate the host Python or come from an older conda env.
+VENV_VERSION="$("$VENV_PYTHON" -c 'import platform; print(platform.python_version())')" || _fail_invalid_venv
+if ! _min_python_version "$VENV_VERSION" 3.12; then
+    echo "ERROR: $VENV_DIR uses Python $VENV_VERSION. Recreate it with Python >= 3.12 and retry." >&2
+    exit 1
+fi
+
 # Keep the ref out of Git's option and path modes. A missing ref that names
 # a tracked file would otherwise restore that file and discard local edits.
 checkout_ref() {

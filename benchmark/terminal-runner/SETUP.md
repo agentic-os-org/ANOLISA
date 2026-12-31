@@ -41,6 +41,8 @@ install prefixes (`~/miniconda3`, `~/anaconda3`, `~/miniforge3`,
 
 Both `conda activate` and `source .venv/bin/activate` run with `nounset`
 (`set -u`) temporarily relaxed and restored immediately afterward, while
-non-zero activation failures still abort setup. Existing `.venv` directories
-must contain both `pyvenv.cfg` and `bin/activate` (as well as a working `pip`)
-before setup activates `.venv` or modifies `harbor/` and `dataset/`.
+non-zero activation failures still abort setup. Setup checks `pyvenv.cfg`
+and `bin/activate` before activation. It then checks pip and the Python
+version in `.venv` before cloning or switching `harbor/` or `dataset/`.
+If the interpreter is older than 3.12, recreate `.venv` with Python 3.12
+or newer and rerun setup.

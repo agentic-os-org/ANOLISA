@@ -109,11 +109,12 @@ exit with status 2.
 4. Clones the dataset (via Git LFS) from HuggingFace → `dataset/` if needed and selects `DATASET_REF` (default `main`)
 5. Installs Harbor with `.venv/bin/python -m pip install -e` after both checkouts succeed
 
-Setup validates `.venv/pyvenv.cfg`, `.venv/bin/activate`, and the virtual
-environment's pip before touching either checkout. If an existing `.venv` is
-incomplete or lacks pip, repair it with `.venv/bin/python -m ensurepip --upgrade`
-or recreate the environment, then rerun setup. A separate pip on `PATH` is not
-used. Third-party conda and `.venv` activation hooks run with `nounset`
+Before touching either checkout, setup checks `.venv/pyvenv.cfg`,
+`.venv/bin/activate`, pip and the virtual environment's Python version.
+If `.venv` uses Python below 3.12, recreate it with Python 3.12 or newer.
+For missing pip, run `.venv/bin/python -m ensurepip --upgrade` and retry.
+Setup uses the environment's pip even if another pip is on `PATH`.
+Third-party conda and `.venv` activation hooks run with `nounset`
 temporarily relaxed and restored immediately afterward, while non-zero
 activation failures still abort setup.
 

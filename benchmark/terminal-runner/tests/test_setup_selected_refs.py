@@ -59,6 +59,7 @@ def setup_environment(
     python.write_text(
         '#!/bin/sh\n'
         '[ "$*" = "-m pip --version" ] && exit 0\n'
+        'if [ "$1" = "-c" ]; then echo "${FIXTURE_PYTHON_VERSION:-3.12.0}"; exit 0; fi\n'
         'printf "%s\\n" "$@" >> "$SETUP_INSTALL_LOG"\n',
         encoding="utf-8",
     )
@@ -83,6 +84,7 @@ def setup_environment(
             "DATASET_REF": "selected",
             "SETUP_INSTALL_LOG": str(root / "install.log"),
             "GIT_TERMINAL_PROMPT": "0",
+            "FIXTURE_PYTHON_VERSION": "3.12.0",
         }
     )
     return root, environment
@@ -152,6 +154,25 @@ def test_unset_refs_select_defaults(setup_environment, repositories):
         assert git(root / name, "rev-parse", "HEAD") == git(
             root / name, "rev-parse", ref
         )
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_old_venv_leaves_both_checkouts_alone(setup_environment, repositories, existing):
+    root, environment = setup_environment
+    environment["FIXTURE_PYTHON_VERSION"] = "3.11.9"
+    if existing:
+        clone_existing(root, repositories)
+
+    result = run_setup(root, environment)
+
+    assert result.returncode != 0
+    assert "3.11.9" in result.stderr and "Python >= 3.12" in result.stderr
+    assert not (root / "install.log").exists()
+    for name in ("harbor", "dataset"):
+        if existing:
+            assert git(root / name, "symbolic-ref", "--short", "HEAD") == "main"
+        else:
+            assert not (root / name).exists()
 
 
 def test_pipless_venv_never_falls_back_to_path(setup_environment):
