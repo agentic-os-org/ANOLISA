@@ -20,8 +20,8 @@ import os
 import shutil
 import stat
 import tempfile
-from collections.abc import Iterable, Sequence
-from contextlib import ExitStack
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from hashlib import sha256
 from pathlib import Path
 from typing import BinaryIO
@@ -164,6 +164,17 @@ def write_trace_analysis_csvs(
     trace_files: Sequence[str | Path] | None = None,
 ) -> tuple[Path, Path]:
     """Write trace summary CSVs plus a separate detailed trace metrics CSV."""
+    return _write_trace_analysis_csvs(trace_root, output_dir, trim_ratio, trace_files, lock_held=False)
+
+
+def _write_trace_analysis_csvs(
+    trace_root: str | Path,
+    output_dir: str | Path,
+    trim_ratio: float,
+    trace_files: Sequence[str | Path] | None,
+    *,
+    lock_held: bool,
+) -> tuple[Path, Path]:
     validate_trim_ratio(trim_ratio)
     output_path = resolve_trace_io_path(output_dir, label="output_dir", expect_dir=True)
     resolved_files: list[Path] | None = None
@@ -185,14 +196,25 @@ def write_trace_analysis_csvs(
         with tempfile.TemporaryDirectory(dir=output_path, prefix=".trace-csv-") as temp:
             staged = Path(temp)
             _write_csvs(staged, per_trace_rows, per_instance_rows)
-            # Keep the lock path in place so all writers open the same file.
-            # Closing the descriptor releases the lock even if publication fails.
-            with (output_path / ".trace-export.lock").open("a+b") as lock:
-                _lock_csv_publication(lock, output_path)
+            with nullcontext() if lock_held else trace_export_lock(output_path):
                 _publish_csvs(staged, output_path)
     except (OSError, UnicodeError) as exc:
         raise ExtractionError(f"Could not export trace CSVs to {output_path}: {exc}") from exc
     return output_path / "trace_details", output_path / "trace_summary.csv"
+
+
+@contextmanager
+def trace_export_lock(output: Path) -> Iterator[None]:
+    """Reserve the report before collection or at publication for saved traces."""
+    with ExitStack() as stack:
+        try:
+            output.mkdir(parents=True, exist_ok=True)
+            # Keep the path in place so all writers open the same file.
+            lock = stack.enter_context((output / ".trace-export.lock").open("a+b"))
+            _lock_csv_publication(lock, output)
+        except OSError as exc:
+            raise ExtractionError(f"Could not lock trace CSVs in {output}: {exc}") from exc
+        yield
 
 
 def _lock_csv_publication(lock: BinaryIO, output: Path) -> None:
@@ -236,18 +258,58 @@ def is_trace_csv_output(source: Path, output: Path) -> bool:
     return any(path.match("*.csv") and source.samefile(path) for path in details.iterdir())
 
 
+def _check_report_folders(output: Path, *, create: bool) -> None:
+    # Linked children can belong to a different report with a different lock.
+    for folder in (output / "trace_details", output / "trace_metrics"):
+        if create:
+            with suppress(FileExistsError):
+                folder.mkdir()
+        try:
+            mode = folder.lstat().st_mode
+        except FileNotFoundError:
+            if create:
+                raise
+            continue
+        if not stat.S_ISDIR(mode) or folder.is_junction():
+            raise OSError(f"Expected a local report directory: {folder}")
+        if not create and not os.access(folder, os.W_OK | os.X_OK):
+            raise OSError(f"Not a writable report directory: {folder}")
+
+
+def _existing_csvs(output: Path) -> list[tuple[Path, int]]:
+    details = output / "trace_details"
+    try:
+        prior = [path for path in details.iterdir() if path.match("*.csv")]
+    except FileNotFoundError:
+        prior = []
+    existing = []
+    for old in [*prior, *_report_csvs(output)]:
+        try:
+            mode = old.lstat().st_mode
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(mode) or not os.access(old, os.W_OK):
+            raise OSError(f"Not a writable regular CSV: {old}")
+        existing.append((old, mode))
+    return existing
+
+
+def check_trace_csv_destinations(output: Path) -> None:
+    """Reject existing blockers before the recorder creates numbered traces."""
+    try:
+        if not os.access(output, os.W_OK | os.X_OK):
+            raise OSError(f"Not a writable report directory: {output}")
+        _check_report_folders(output, create=False)
+        _existing_csvs(output)
+    except OSError as exc:
+        raise ExtractionError(f"Could not export trace CSVs to {output}: {exc}") from exc
+
+
 def _publish_csvs(staged: Path, output: Path) -> None:
     """Roll back ordinary publication failures while the writer holds the lock."""
     details = output / "trace_details"
     metrics = output / "trace_metrics"
-    # Only the output root is locked. A linked child could belong to a
-    # different report whose CSVs we would retire as stale below.
-    for folder in (details, metrics):
-        try:
-            folder.mkdir()
-        except FileExistsError:
-            if not stat.S_ISDIR(folder.lstat().st_mode) or folder.is_junction():
-                raise OSError(f"Expected a local report directory: {folder}") from None
+    _check_report_folders(output, create=True)
     summary, model_summary, metrics_csv = _report_csvs(output)
     # Keep prior files outside the auto-cleaned staging area: if restoration
     # itself fails, never discard the remaining originals.
@@ -258,14 +320,7 @@ def _publish_csvs(staged: Path, output: Path) -> None:
             folder.mkdir()
             rollback.callback(folder.rmdir)
 
-        prior_details = [path for path in details.iterdir() if path.match("*.csv")]
-        for old in [*prior_details, summary, model_summary, metrics_csv]:
-            try:
-                mode = old.lstat().st_mode
-            except FileNotFoundError:
-                continue
-            if not stat.S_ISREG(mode) or not os.access(old, os.W_OK):
-                raise OSError(f"Not a writable regular CSV: {old}")
+        for old, mode in _existing_csvs(output):
             relative = old.relative_to(output)
             replacement = staged / relative
             if replacement.exists():

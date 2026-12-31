@@ -22,6 +22,7 @@ import os
 import re
 import stat
 import unicodedata
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
@@ -44,9 +45,14 @@ from swe_runner.run.dataset import check_run_dataset_alias
 from swe_runner.run.io.output_store import RunOutputStore
 from swe_runner.run.io.report import RunReport
 from swe_runner.run.session import RunSession
-from swe_runner.trace_extraction import TraceCollectionPlan, write_trace_analysis_csvs
+from swe_runner.trace_extraction import TraceCollectionPlan
 from swe_runner.trace_extraction.analysis import validate_trim_ratio
-from swe_runner.trace_extraction.export import is_trace_csv_output
+from swe_runner.trace_extraction.export import (
+    _write_trace_analysis_csvs,
+    check_trace_csv_destinations,
+    is_trace_csv_output,
+    trace_export_lock,
+)
 from swe_runner.trace_extraction.openclaw_sqlite import validate_report_arm
 
 logger = logging.getLogger(__name__)
@@ -494,15 +500,19 @@ def analyze_traces_command(
                 raise CommandUsageError("Trace CSV export would overwrite --run-metadata. Choose a different --output.")
         except (OSError, RuntimeError) as exc:
             raise CommandUsageError(f"Cannot check --run-metadata against {analyze_output}: {exc}") from exc
-    setup_logging(analyze_output, suffix=ANALYZE_TRACES_OUTPUT_SUBDIR)
-
-    trace_files = plan.collect(effective_trace_root)
-    detail_dir, summary_csv = write_trace_analysis_csvs(
-        trace_root=effective_trace_root,
-        output_dir=analyze_output,
-        trim_ratio=trim_ratio,
-        trace_files=trace_files,
-    )
+    # A rejected live export must not leave another execution for a retry.
+    with trace_export_lock(analyze_output) if plan.should_collect else nullcontext():
+        if plan.should_collect:
+            check_trace_csv_destinations(analyze_output)
+        setup_logging(analyze_output, suffix=ANALYZE_TRACES_OUTPUT_SUBDIR)
+        trace_files = plan.collect(effective_trace_root)
+        detail_dir, summary_csv = _write_trace_analysis_csvs(
+            trace_root=effective_trace_root,
+            output_dir=analyze_output,
+            trim_ratio=trim_ratio,
+            trace_files=trace_files,
+            lock_held=plan.should_collect,
+        )
     return TraceAnalysisCommandResult(
         recorded_trace_count=len(trace_files) if trace_files is not None else None,
         detail_dir=detail_dir,

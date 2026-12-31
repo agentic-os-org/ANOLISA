@@ -390,7 +390,7 @@ def test_analyze_traces_can_collect_from_openclaw_jsonl(tmp_path):
             return_value=fake_plan,
         ) as mock_resolve,
         patch(
-            "swe_runner.cli_commands.write_trace_analysis_csvs",
+            "swe_runner.cli_commands._write_trace_analysis_csvs",
             return_value=(tmp_path / "detail", tmp_path / "summary.csv"),
         ),
     ):
@@ -428,7 +428,7 @@ def test_analyze_traces_collects_openclaw_jsonl_by_session_ids_and_profile_dirs(
             return_value=fake_plan,
         ) as mock_resolve,
         patch(
-            "swe_runner.cli_commands.write_trace_analysis_csvs",
+            "swe_runner.cli_commands._write_trace_analysis_csvs",
             return_value=(tmp_path / "detail", tmp_path / "summary.csv"),
         ),
     ):
@@ -549,7 +549,7 @@ def _forbid_side_effects():
             side_effect=AssertionError("dry-run must not collect traces"),
         ),
         patch(
-            "swe_runner.cli_commands.write_trace_analysis_csvs",
+            "swe_runner.cli_commands._write_trace_analysis_csvs",
             side_effect=AssertionError("dry-run must not export CSVs"),
         ),
     )
@@ -1462,7 +1462,7 @@ def _invoke_analyze_no_side_effects(args: list[str]) -> Any:
     with (
         patch("swe_runner.cli_commands.setup_logging", side_effect=AssertionError("unexpected setup_logging")),
         patch("swe_runner.trace_extraction.plan.TraceCollectionPlan.collect", side_effect=AssertionError("unexpected collect")),
-        patch("swe_runner.cli_commands.write_trace_analysis_csvs", side_effect=AssertionError("unexpected export")),
+        patch("swe_runner.cli_commands._write_trace_analysis_csvs", side_effect=AssertionError("unexpected export")),
     ):
         return runner.invoke(app, ["analyze-traces", *args])
 
@@ -1578,3 +1578,78 @@ def test_analyze_traces_preserves_dot_slash_tilde_spaces_and_validates_collectio
             iter_openclaw_jsonl_traces(profiles_root=root_arg, profile_dirs=dirs_arg, start_ns=0, end_ns=10)
     direct = iter_openclaw_jsonl_traces(profiles_root="./~/profiles", start_ns=0, end_ns=10**20, session_ids={"s1"})
     assert len(direct) == 1 and direct[0]["session_id"] == "s1"
+
+
+@pytest.mark.parametrize("blocker", ["trace_metrics", "trace_details", "trace_summary.csv", "readonly", "lock"])
+def test_rejected_collection_leaves_one_execution_after_retry(tmp_path: Path, blocker: str) -> None:
+    profiles = tmp_path / "profiles"
+    session = profiles / "profile/agents/case-1/sessions/session.jsonl"
+    session.parent.mkdir(parents=True)
+    record = {"role": "assistant", "content": "done", "usage": {"input": 11, "output": 2}}
+    session.write_text(json.dumps({"type": "message", "message": record}) + "\n", encoding="utf-8")
+    output = tmp_path / "out"
+    report = output / "analyze-traces"
+    report.mkdir(parents=True)
+    log = report / "swe-runner.analyze-traces.log"
+    log.write_bytes(b"previous log")
+    args = ["analyze-traces", "--output", str(output)]
+    collect = [*args, "--start", "1000", "--end", "2000", "--openclaw-profiles-dir", str(profiles)]
+
+    if blocker == "lock":
+        from swe_runner.trace_extraction.export import _lock_csv_publication
+
+        with (report / ".trace-export.lock").open("a+b") as lock:
+            _lock_csv_publication(lock, report)
+            result = runner.invoke(app, collect)
+        assert "already being published" in result.output
+    elif blocker == "readonly":
+        metrics = report / "trace_metrics"
+        metrics.mkdir()
+        try:
+            metrics.chmod(0o555)
+            if os.access(metrics, os.W_OK):
+                pytest.skip("filesystem allows writes to read-only directories")
+            result = runner.invoke(app, collect)
+            assert "trace_metrics" in result.output
+        finally:
+            metrics.chmod(0o755)
+    else:
+        blocked = report / blocker
+        if blocker.endswith(".csv"):
+            blocked.mkdir()
+        else:
+            blocked.write_bytes(b"existing")
+        result = runner.invoke(app, collect)
+        assert blocker in result.output
+        blocked.rename(tmp_path / "preserved")
+    assert result.exit_code == 1
+    assert not list(report.rglob("trace*.json"))
+    assert log.read_bytes() == b"previous log"
+
+    for command in (collect, args):
+        result = runner.invoke(app, command)
+        assert result.exit_code == 0, result.output
+        with (report / "trace_summary.csv").open(encoding="utf-8", newline="") as stream:
+            _, row = csv.reader(stream)
+        assert row[:2] == ["case-1", "1"]
+
+
+def test_collection_holds_export_lock_and_releases_it_on_error(tmp_path: Path) -> None:
+    from swe_runner.trace_extraction import ExtractionError, write_trace_analysis_csvs
+
+    output = tmp_path / "out"
+    report = output / "analyze-traces"
+    args = ["analyze-traces", "--start", "1000", "--output", str(output)]
+
+    def fail_collection(trace_root: Path) -> None:
+        with pytest.raises(ExtractionError, match="already being published"):
+            write_trace_analysis_csvs(trace_root, report, trace_files=[])
+        raise ExtractionError("collection failed")
+
+    plan = SimpleNamespace(should_collect=True, collect=fail_collection)
+    with patch("swe_runner.cli_commands.TraceCollectionPlan.resolve", return_value=plan):
+        result = runner.invoke(app, args)
+    assert result.exit_code == 1
+    assert "collection failed" in result.output
+    _, summary = write_trace_analysis_csvs(tmp_path, report, trace_files=[])
+    assert summary.is_file()
