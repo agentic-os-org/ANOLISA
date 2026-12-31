@@ -1748,7 +1748,9 @@ def crawl_all_docs(reference_dir):
     success_count = 0
     final_urls = {}
     
-    for filename, url in DOC_URLS:
+    for idx, (filename, url) in enumerate(DOC_URLS):
+        if idx > 0:
+            time.sleep(0.5)  # 避免请求过快
         print(f"\n[{filename}] {url}")
         
         # 获取页面
@@ -1815,7 +1817,6 @@ def crawl_all_docs(reference_dir):
         })
         
         success_count += 1
-        time.sleep(0.5)  # 避免请求过快
     
     # 生成摘要
     summary = {
