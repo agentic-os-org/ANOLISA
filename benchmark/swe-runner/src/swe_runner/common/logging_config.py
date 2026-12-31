@@ -75,6 +75,8 @@ def _validate_log_destination(log_file: Path) -> None:
         raise ValueError(f"log_file must not be a symlink: {str(log_file)!r}")
     if not stat.S_ISREG(entry.st_mode):
         raise ValueError(f"log_file must be a regular file: {str(log_file)!r}")
+    if entry.st_nlink != 1:
+        raise ValueError(f"log_file must not be a hard link to another file: {str(log_file)!r}")
 
 
 def _install_handler(log_file: Path, verbose: bool) -> None:

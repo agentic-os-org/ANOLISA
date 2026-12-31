@@ -231,7 +231,7 @@ def evaluate(
             namespace=namespace,
             verbose=verbose,
         )
-    except (CommandUsageError, EvaluationError, PredictionInputError, OSError) as e:
+    except (CommandUsageError, EvaluationError, PredictionInputError, ValueError, OSError) as e:
         console.print(f"Error: {e}", style="red", markup=False, emoji=False, soft_wrap=True)
         raise typer.Exit(code=1) from None
 
@@ -272,7 +272,7 @@ def analyze_traces(
             run_metadata=run_metadata,
             dry_run=dry_run,
         )
-    except (CommandUsageError, ExtractionError, OSError) as e:
+    except (CommandUsageError, ExtractionError, ValueError, OSError) as e:
         console.print(f"Error: {e}", style="red", markup=False, emoji=False, soft_wrap=True)
         raise typer.Exit(code=1) from None
 

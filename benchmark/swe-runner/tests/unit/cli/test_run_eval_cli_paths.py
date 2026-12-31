@@ -556,3 +556,54 @@ def test_token_report_rejects_invalid_profiles_dir_and_output_symlinks_before_sc
         assert res.exit_code == 1
         assert "Invalid --output:" in res.output
         mock_build.assert_not_called()
+
+
+def test_evaluate_rejects_hard_linked_log_even_when_not_an_input(tmp_path: Path) -> None:
+    log = tmp_path / "evaluate" / "swe-runner.evaluate.log"
+    log.parent.mkdir(parents=True)
+    original = tmp_path / "older.log"
+    original.write_text("older log\n", encoding="utf-8")
+    log.hardlink_to(original)
+    preds = tmp_path / "preds.json"
+    _write_preds(preds)
+
+    result = runner.invoke(app, ["evaluate", "--predictions", str(preds), "--output", str(tmp_path)])
+
+    assert result.exit_code == 1
+    assert "swe-runner.evaluate.log" in result.output and "hard link" in result.output
+    assert original.read_text(encoding="utf-8") == "older log\n"
+
+
+def test_evaluate_rejects_hard_linked_summary_even_when_not_an_input(tmp_path: Path) -> None:
+    output = tmp_path / "out" / "evaluate"
+    output.mkdir(parents=True)
+    original = tmp_path / "older-summary.json"
+    original.write_text("older summary\n", encoding="utf-8")
+    report = output / "model.one.json"
+    report.hardlink_to(original)
+    source = tmp_path / "preds.json"
+    source.write_text(
+        json.dumps({"i1": {"instance_id": "i1", "model_name_or_path": "model", "model_patch": "d"}}),
+        encoding="utf-8",
+    )
+    dataset = tmp_path / "cases.json"
+    dataset.write_text('[{"instance_id": "i1"}]', encoding="utf-8")
+
+    result = runner.invoke(
+        app,
+        [
+            "evaluate",
+            "--predictions",
+            str(source),
+            "--subset",
+            str(dataset),
+            "--output",
+            str(tmp_path / "out"),
+            "--run-id",
+            "one",
+        ],
+    )
+
+    assert result.exit_code == 1
+    assert "report" in result.output and "hard link" in result.output
+    assert original.read_text(encoding="utf-8") == "older summary\n"
