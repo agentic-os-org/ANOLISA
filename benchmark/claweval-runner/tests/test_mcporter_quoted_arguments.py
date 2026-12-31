@@ -549,6 +549,41 @@ def test_raw_receipt_does_not_replace_a_failed_exec(tmp_path: Path) -> None:
     assert tool["response_status"] == 500
 
 
+def test_template_literal_raw_receipt_uses_bridge_status(tmp_path: Path) -> None:
+    text = '{"error": "Call failed: can\'t reach upstream"}'
+    raw = (
+        "{\n  content: [\n    {\n      type: 'text',\n"
+        f"      text: `{text}`\n"
+        "    }\n  ],\n  structuredContent: { clawEvalStatus: 503 },\n"
+        "  isError: true\n}\n"
+    )
+    raw_dispatch, tool = _dispatches(
+        tmp_path,
+        "mcporter call lookup | cat",
+        details={"status": "completed", "exitCode": 0},
+        text=raw,
+    )
+    assert raw_dispatch["response_status"] == 200
+    assert raw_dispatch["response_body"] == raw
+    assert tool["response_status"] == 503
+
+
+def test_generic_node_warning_receipt_uses_bridge_status(tmp_path: Path) -> None:
+    warning = (
+        "(node:77) Warning: legacy api\n"
+        "(Use `node --trace-warnings ...` to show where the warning was created)\n"
+    )
+    output = warning + '{"clawEvalStatus": 404}\n'
+    raw_dispatch, tool = _dispatches(
+        tmp_path,
+        "mcporter call lookup | cat",
+        details={"status": "completed", "exitCode": 0},
+        text=output,
+    )
+    assert raw_dispatch["response_status"] == 200
+    assert tool["response_status"] == 404
+
+
 @pytest.mark.parametrize(
     ("args", "expected"),
     [

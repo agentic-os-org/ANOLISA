@@ -87,6 +87,17 @@ before it can send a request to the default endpoint.
 See the [credential validation contract](references/credential-validation-contract.md)
 for blank values, diagnostics and recovery steps.
 
+# ClawEval MCPorter raw receipts
+
+MCPorter `--output raw` and JSON receipts are decoded after trimming Node
+edge diagnostics. `mcporter_output.py` accepts backtick template literals
+when a text block contains both quote characters, including escaped
+backticks and dollar signs plus CR/CRLF continuations, while unescaped
+`${` interpolation stays ambiguous. Edge warnings include generic
+`(node:N) Warning:` lines and `--trace-<kind>` hint lines, so failed web
+calls, missing records and raw 4xx/5xx bridge receipts keep their bridge
+status instead of HTTP 200.
+
 # ClawEval batch score and wall-time validation
 
 Resumed `task_score` values and aggregated valid-trial scores must be finite

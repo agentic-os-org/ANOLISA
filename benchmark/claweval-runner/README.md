@@ -1432,13 +1432,16 @@ mock can return only a “not found” error naming the requested ID. Grading
 and regrading count that exact reply as a failed read. A later successful
 lookup can still earn recovery credit. The trace keeps the HTTP response.
 When MCPorter combines stdout and stderr, Node warnings can appear
-before or after a JSON result or a single raw text block. Regrading uses
-the same checks for missing records, rejected dates and failed web calls
-in either format. Extra prose, warnings inside the result or multiple
-results remain ambiguous and keep their recorded status.
+before or after a JSON result or a single raw text block. Generic
+`Warning:` lines and deprecation hint lines count as edge warnings too.
+Regrading uses the same checks for missing records, rejected dates and
+failed web calls in either format. Extra prose, warnings inside the
+result or multiple results remain ambiguous and keep their recorded status.
 For MCPorter `--output raw`, regrading also recognizes a missing record
 when a single literal text block contains the exact error for that ID.
 The trace retains the original output.
+Node template literals (chosen when the reply contains both quote characters)
+count as literal text blocks; interpolated expressions are still rejected.
 For `web_real` and `web_real_injection`, a rejected search or failed
 fetch can also arrive under HTTP 200. Grading now counts the matching
 proxy error as a failed call. An empty search without an error still
@@ -1571,6 +1574,9 @@ The converter and grader recognize one `{"clawEvalStatus": 404}` receipt
 have both the structured status and `isError: true`. Node warning lines
 before or after the receipt are allowed. Regrade saved traces to update
 scores, or reconvert the session to also update the virtual tool status.
+Generic `Warning:` lines and `--trace-deprecation` hints count as edge
+warnings too, and template-literal text blocks are decoded when they
+contain no interpolation.
 
 For a declared tool, a quoted call such as
 `mcporter call 'claw-eval-demo.lookup(query: "a, b")'` also produces a

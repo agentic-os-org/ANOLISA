@@ -802,6 +802,16 @@ class TestMcporterDispatchStatus:
 
         assert self._virtual_dispatch(events)["response_status"] == 422
 
+    def test_generic_warning_around_raw_template_receipt_reports_503(self, tmp_path):
+        body = (
+            "(node:7) Warning: legacy api\n"
+            "{\n  content: [{ type: 'text', text: `{\"detail\": \"can't\"}` }],\n"
+            "  structuredContent: { clawEvalStatus: 503 },\n  isError: true\n}\n"
+        )
+        events = self._convert(tmp_path, body)
+
+        assert self._virtual_dispatch(events)["response_status"] == 503
+
 
 class TestAuditSnapshotUrls:
     """Verify audit_snapshot URLs stay isolated per service and honor port offsets."""
