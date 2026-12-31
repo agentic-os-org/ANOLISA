@@ -45,6 +45,16 @@ def string_bool(value: bool) -> str:
     return "true" if value else "false"
 
 
+def session_message_role(item: dict[str, Any], message: dict[str, Any]) -> str | None:
+    """Ignore quoted metadata and keep legacy tool calls without a role."""
+    if item.get("type", "message") != "message":
+        return None
+    role = message.get("role", item.get("role", "assistant"))
+    if not isinstance(role, str) or item.get("role", role) != role:
+        return None
+    return role
+
+
 def safe_int(value: object, default: int = 0) -> int:
     """Coerce a probe counter back to int after round-tripping through ``object``."""
     return value if isinstance(value, int) and not isinstance(value, bool) else default

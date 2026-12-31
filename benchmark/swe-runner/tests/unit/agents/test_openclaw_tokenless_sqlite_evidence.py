@@ -770,3 +770,40 @@ def test_sqlite_compound_command_rtk_call_marks_strong_evidence(tmp_path: Path) 
     evidence = json.loads(Path(updates["openclaw_tokenless_evidence_path"]).read_text(encoding="utf-8"))
     assert (evidence["session"]["source"], evidence["session"]["rtk_command_count"]) == ("sqlite", 2)
     assert evidence["session"]["observation_status"] == "observed"
+
+
+@pytest.mark.parametrize("source", ["jsonl", "sqlite"])
+def test_session_evidence_counts_only_calls_from_assistant_turns(tmp_path: Path, source: str) -> None:
+    metadata, store = _make_profile(tmp_path)
+    retrieval = {"type": "toolCall", "name": "headroom_retrieve"}
+    quoted = _exec_event("rtk git diff", extra_tools=[retrieval], type="custom")
+    content = [retrieval, {"type": "toolCall", "name": "exec", "arguments": {"command": "rtk ls"}}]
+    events = [
+        _exec_event("git status", type="message"),
+        quoted,
+        {"type": "custom", **_tool_result_event()},
+        {"type": "message", "message": {"role": "user", "content": content}},
+        {"role": "system", "message": {"content": content}},
+        {"role": "assistant", "message": {"role": "user", "content": content}},
+        {"message": {"role": None, "content": content}},
+        {"message": {"role": "toolResult", "content": content}},
+        {"message": {"content": [{"type": "toolCall", "name": "read"}]}},
+    ]
+    if source == "jsonl":
+        session = store.parent.parent / "sessions/session-1.jsonl"
+        session.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+    else:
+        _write_sqlite_events(store, [("session-1", json.dumps(event), i) for i, event in enumerate(events, 1)])
+
+    updates = write_tokenless_evidence(output_dir=tmp_path, instance_id="case-1", metadata=metadata, raw_output="")
+    headroom = write_headroom_evidence(output_dir=tmp_path, instance_id="case-1", metadata=metadata)
+    token = json.loads(Path(updates["openclaw_tokenless_evidence_path"]).read_text(encoding="utf-8"))["session"]
+    proxy = json.loads(Path(headroom["openclaw_headroom_evidence_path"]).read_text(encoding="utf-8"))["session"]
+    for summary in (token, proxy):
+        assert summary["source"] == source
+        assert summary["line_count"] == len(events)
+        assert summary["tool_call_count"] == 2
+    assert token["tool_result_count"] == 1
+    assert token["sample_exec_commands"] == ["git status"]
+    assert token["rtk_command_count"] == proxy["headroom_tool_call_count"] == 0
+    assert updates["openclaw_tokenless_hook_seen"] == updates["openclaw_tokenless_evidence_strong"] == "false"

@@ -49,6 +49,7 @@ from swe_runner.agents.openclaw.evidence_probes import (
     plugin_trajectory_probe,
     read_session_jsonl,
     safe_is_file,
+    session_message_role,
     string_bool,
     write_evidence_json,
 )
@@ -79,7 +80,7 @@ def _count_session_items(items: Iterable[dict[str, Any]]) -> tuple[int, int, int
             continue
         line_count += 1
         message = item.get("message")
-        if not isinstance(message, dict):
+        if not isinstance(message, dict) or session_message_role(item, message) != "assistant":
             continue
         content = message.get("content")
         if not isinstance(content, list):
