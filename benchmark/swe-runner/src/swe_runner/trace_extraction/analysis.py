@@ -195,7 +195,7 @@ def _read_trace_object(trace_file: Path) -> dict[str, Any]:
 def _json_counter_value(value: Any) -> str:
     if not isinstance(value, dict):
         return "{}"
-    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
 def _counter_from_mapping(value: Any) -> Counter[str]:
@@ -367,6 +367,7 @@ def analyze_trace_files(
                     sort_keys=True,
                     ensure_ascii=False,
                     separators=(",", ":"),
+                    allow_nan=False,
                 )
         per_instance_rows.append(summary_row)
 

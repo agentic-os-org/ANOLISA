@@ -417,6 +417,18 @@ def test_write_evidence_json_disambiguates_collisions_and_preserves_reruns(tmp_p
     assert leftovers == []
 
 
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_write_evidence_json_rejects_nonfinite_floats(tmp_path: Path, value: float) -> None:
+    target = write_evidence_json(tmp_path, "evidence", "case-1", {"instance_id": "case-1", "value": 1})
+    assert target is not None
+    original = target.read_bytes()
+
+    with pytest.raises(ValueError, match="Out of range float"):
+        write_evidence_json(tmp_path, "evidence", "case-1", {"instance_id": "case-1", "value": value})
+
+    assert target.read_bytes() == original
+
+
 def test_write_evidence_json_guards_symlinks_and_write_failures(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

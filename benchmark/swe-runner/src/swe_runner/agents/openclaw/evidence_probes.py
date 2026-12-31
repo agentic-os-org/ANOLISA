@@ -389,7 +389,7 @@ def write_evidence_json(
         if is_link_or_junction(evidence_dir) or not evidence_dir.is_dir():
             raise OSError(f"evidence directory is not a regular directory: {evidence_dir}")
         target = _resolve_evidence_path(evidence_dir, instance_id)
-        serialized = json.dumps(dict(evidence), indent=2)
+        serialized = json.dumps(dict(evidence), indent=2, allow_nan=False)
         with tempfile.NamedTemporaryFile(
             mode="w",
             encoding="utf-8",
