@@ -135,6 +135,12 @@ class UsageMetadataEnvelopeTests(unittest.TestCase):
         self.assertEqual(trace["total_cost"], 0.25)
         self.assertEqual(trace["total_input_tokens"], 0)
 
+    def test_overflowing_total_keeps_finite_step_costs(self) -> None:
+        trace = self._trace(_turn({"cost": 1e308}, {}), _turn({"estimatedCost": 1e308}, {}))
+        self.assertIsNone(trace["total_cost"])
+        self.assertEqual([step["cost"] for step in trace["steps"]], [1e308, 1e308])
+        json.dumps(trace, allow_nan=False)
+
     def test_nested_zero_and_cost_only_turns_still_count(self) -> None:
         trace = self._trace(
             _turn({"model": "first"}, {"total_tokens": 0}),

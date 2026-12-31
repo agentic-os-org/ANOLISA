@@ -1283,7 +1283,8 @@ def reconstruct_openclaw_jsonl_session(
         "search_command_count": search_command_count,
         "file_read_tool_count": file_read_tool_count,
         "file_edit_tool_count": file_edit_tool_count,
-        "total_cost": total_cost if has_cost else None,
+        # Finite step costs can still overflow when accumulated.
+        "total_cost": total_cost if has_cost and math.isfinite(total_cost) else None,
         "models": sorted(models),
         "providers": sorted(providers),
         "first_event_at": ns_to_iso(first_ts) if first_ts is not None else None,
