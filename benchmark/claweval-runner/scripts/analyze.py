@@ -492,24 +492,25 @@ def _check_task_grades(data: list) -> None:
 def _check_runner_means(
     summary: dict, groups: list, min_passes: int, max_passes: int, attempts: int,
     *, implied_min: int | None = None, implied_max: int | None = None, archived_error_attempts: int = 0,
-) -> None:
-    """Check the recorded rate against known trials even in a partial archive."""
+) -> int | None:
+    """Check the batch means and recover the number of passes when exact."""
     # A runner's score depends on numeric trial scores, not pass flags.
     # Older and native archives can use different score denominators.
     marked = "trial_score_sum" in summary or "task_mean_sum" in summary
     if marked and "avg_score" in summary:
         # All-error tasks contribute attempts to the pass rate but no score.
         validate_batch_average(summary, groups, attempts - archived_error_attempts)
-    if "mean_pass_at_1" not in summary:
-        return
     if implied_min is not None:
         min_passes = max(min_passes, implied_min)
     if implied_max is not None:
         max_passes = min(max_passes, implied_max)
-    validate_pass_rate(summary["mean_pass_at_1"], attempts, min_passes, max_passes)
+    if "mean_pass_at_1" not in summary:
+        return min_passes if min_passes == max_passes else None
+    passes = validate_pass_rate(summary["mean_pass_at_1"], attempts, min_passes, max_passes)
 
     if not marked and min_passes == max_passes and "avg_score" in summary:
         validate_batch_average(summary, groups, attempts)
+    return passes
 
 
 def _task_pass_bounds(task: dict, n: int, *, check_estimates: bool) -> tuple[int, int]:
@@ -562,12 +563,14 @@ def _with_inferred_trial_errors(task: dict) -> dict:
     }
 
 
-def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float | None]:
-    """Return the checked summary bytes and the verified wall time, if known."""
+def checked_batch_summary(
+    path: Path, data: list
+) -> tuple[bytes | None, float | None, tuple[int, int] | None]:
+    """Return the checked bytes, verified wall time and runner trial totals."""
     try:
         payload = path.read_bytes()
     except FileNotFoundError:
-        return None, None
+        return None, None, None
     summary = json.loads(payload, object_pairs_hook=unique_batch_fields)
     if not isinstance(summary, dict):
         raise ValueError("expected a JSON object")
@@ -594,6 +597,7 @@ def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float |
     missing = len(data) - len(groups)
     reported_errored = summary.get("errored")
 
+    trial_counts = None
     verified_time = None
     k = summary.get("trials_per_task")
     if "trials_per_task" in summary:
@@ -651,11 +655,15 @@ def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float |
                 bounds, k, any_passed, all_passed
             )
         if len(data):
-            _check_runner_means(
+            passes = _check_runner_means(
                 summary, groups, sum(minimum), sum(maximum),
                 len(data) * k, implied_min=implied_min, implied_max=implied_max,
                 archived_error_attempts=archived_errors * k,
             )
+            if check_estimates:
+                trial_counts = (
+                    (len(data) * k, passes) if passes is not None else _report_trial_counts(data, k)
+                )
         elif marked:
             # An empty runner batch has no denominator. Leave native archives alone.
             if summary.get("mean_pass_at_1") is not None:
@@ -667,14 +675,11 @@ def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float |
             verified_time = validate_batch_wall_time(summary, groups, complete=not missing)
     else:
         check("errored", errors, errors + missing)
-    return payload, verified_time
+    return payload, verified_time, trial_counts
 
 
-def _report_trial_counts(data: list, summary_bytes: bytes | None) -> tuple[int, int]:
+def _report_trial_counts(data: list, k: int | None = None) -> tuple[int, int]:
     """Use exact task counts without filling in individual trial verdicts."""
-    # Use the checked snapshot even if the batch has since resumed.
-    summary = json.loads(summary_bytes) if summary_bytes is not None else {}
-    k = summary.get("trials_per_task") if summary.get("trial_score_sum") == "fsum" else None
     total = passed = 0
     for task in data:
         trials = task.get("trials", [])
@@ -692,14 +697,14 @@ def _report_trial_counts(data: list, summary_bytes: bytes | None) -> tuple[int, 
 def build_structured_data(
     data: list, reports: dict, trace_name: str, *, verified_time: float | None = None,
     totals: tuple[int, int, float] | None = None,
-    summary_bytes: bytes | None = None,
+    trial_counts: tuple[int, int] | None = None,
 ) -> dict:
     """Build structured JSON for AI consumption."""
     sorted_data = sorted(data, key=lambda t: t["task_id"])
 
     total_tasks = len(data)
     passed_tasks = count_passed_tasks(data)
-    total_trials, passed_trials = _report_trial_counts(data, summary_bytes)
+    total_trials, passed_trials = trial_counts or _report_trial_counts(data)
 
     total_input, total_output, total_time = totals if totals is not None else _trial_totals(data)
     if verified_time is not None:
@@ -991,7 +996,7 @@ Examples:
 
     batch_summary_src = Path(trace_dir) / "batch_summary.json"
     try:
-        summary_bytes, verified_time = checked_batch_summary(batch_summary_src, data)
+        summary_bytes, verified_time, trial_counts = checked_batch_summary(batch_summary_src, data)
     except (OSError, ValueError) as error:
         sys.exit(f"Error: batch_summary.json: {error}. Check the batch before exporting.")
 
@@ -1091,7 +1096,7 @@ Examples:
                 report_path_text(trace_name),
                 verified_time=verified_time,
                 totals=totals,
-                summary_bytes=summary_bytes,
+                trial_counts=trial_counts,
             )
             summary = structured["summary"]
             summary_text = (

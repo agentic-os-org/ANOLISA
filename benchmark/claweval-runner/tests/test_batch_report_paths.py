@@ -289,6 +289,11 @@ def test_archived_batch_renders_summary_without_judge(
             50.0,
         ),
         ({"trial_score_sum": "fsum"}, {}, {"trials": [], "pass_hat_k": 0.25}, 4, 3, 75.0),
+        ({"trial_score_sum": "fsum", "pass_at_2": 1, "pass_hat_2": 1}, {}, {}, 4, 2, 50.0),
+        ({"trial_score_sum": "fsum", "pass_at_2": 2, "pass_hat_2": 1}, {}, {}, 4, 3, 75.0),
+        ({"trial_score_sum": "fsum", "mean_pass_at_1": 0.75}, {}, {}, 4, 3, 75.0),
+        ({"trial_score_sum": "fsum", "pass_at_2": 2}, {}, {}, 2, 2, 100.0),
+        ({"task_mean_sum": "fsum", "mean_pass_at_1": 0.75}, {}, {}, 2, 2, 100.0),
         ({"trial_score_sum": "fsum"}, {}, {"avg_passed": False}, 2, 2, 100.0),
         ({"task_mean_sum": "fsum"}, {}, {"error": "worker failed"}, 2, 2, 100.0),
         (

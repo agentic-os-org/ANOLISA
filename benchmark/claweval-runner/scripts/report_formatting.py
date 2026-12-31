@@ -542,8 +542,8 @@ def validate_batch_wall_time(
 
 def validate_pass_rate(
     rate: object, attempts: int, min_passes: int, max_passes: int
-) -> None:
-    """Check whether a nonempty batch can produce the recorded mean pass rate."""
+) -> int | None:
+    """Validate the rate and return a pass count only if it is unique."""
     if type(rate) not in (int, float) or not 0 <= rate <= 1:
         raise ValueError("mean_pass_at_1 disagrees with batch_results.json")
     # With equal trial counts, each pass contributes exactly 1 / attempts.
@@ -555,6 +555,11 @@ def validate_pass_rate(
     passes = min(max_passes, max(min_passes, nearest))
     if not math.isclose(rate, passes / attempts):
         raise ValueError("mean_pass_at_1 disagrees with batch_results.json")
+    # In large archives adjacent counts can round to the same rate.
+    for other in (passes - 1, passes + 1):
+        if min_passes <= other <= max_passes and math.isclose(rate, other / attempts):
+            return None
+    return passes
 
 
 def pass_estimate_bounds(task: dict, n: int, low: int, high: int) -> tuple[int, int]:
