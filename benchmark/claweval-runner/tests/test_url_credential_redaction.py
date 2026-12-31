@@ -56,6 +56,127 @@ def test_redact_url_masks_only_embedded_userinfo(raw: object, expected: str) -> 
     assert redact_url(raw) == expected
 
 
+@pytest.mark.parametrize("module_name", ["ce_runner.redaction", "url_redaction"])
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (
+            "https://api.example.org/v1?api-key=SECRET",
+            "https://api.example.org/v1?api-key=***",
+        ),
+        (
+            "https://api.example.org/v1?api-key=SECRET&api-version=2024-01-01",
+            "https://api.example.org/v1?api-key=***&api-version=2024-01-01",
+        ),
+        (
+            "https://api.example.org/v1?token=SECRET#sig=signature",
+            "https://api.example.org/v1?token=***#sig=***",
+        ),
+        (
+            "https://user:secret@api.example.org/v1?key=abc&region=west",
+            "https://***@api.example.org/v1?key=***&region=west",
+        ),
+        (
+            "https://api.example.org/v1?api%2Dkey=abc&access%5Ftoken=xyz",
+            "https://api.example.org/v1?api%2Dkey=***&access%5Ftoken=***",
+        ),
+        (
+            "https://api.example.org/v1?monkey=7&author=me&empty=&flag",
+            "https://api.example.org/v1?monkey=7&author=me&empty=&flag",
+        ),
+        (
+            "https://[bad/v1?key=malformed",
+            "<invalid-url>",
+        ),
+    ],
+)
+def test_redact_url_masks_query_and_fragment_credentials(
+    module_name: str, raw: str, expected: str
+) -> None:
+    module = importlib.import_module(module_name)
+
+    assert module.redact_url(raw) == expected
+
+
+@pytest.mark.parametrize("module_name", ["ce_runner.redaction", "url_redaction"])
+def test_redact_text_masks_urls_but_keeps_surrounding_text(module_name: str) -> None:
+    module = importlib.import_module(module_name)
+    text = (
+        "request https://user:secret@api.example.org/v1?api-key=abc&api-version=1 "
+        "failed after https://judge.example/v1?token=xyz"
+    )
+
+    redacted = module.redact_text(text)
+
+    assert redacted == (
+        "request https://***@api.example.org/v1?api-key=***&api-version=1 "
+        "failed after https://judge.example/v1?token=***"
+    )
+    assert "secret" not in redacted
+    assert "abc" not in redacted
+    assert "xyz" not in redacted
+
+
+def test_check_api_key_masks_query_credentials_in_header_and_error(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    spec = importlib.util.spec_from_file_location(
+        "redaction_check_api_key", SCRIPTS / "check_api_key.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    raw = "https://api.example.org/v1?api-key=SECRET&api-version=2024-01-01"
+    failure = {
+        "ok": False,
+        "error": f"APIConnectionError: request to {raw} failed",
+        "latency_ms": 3,
+        "reply": "",
+    }
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(module, "test_one", lambda *args, **kwargs: failure)
+        rc = module.main(["--api-key", "sk-1234567890abcd", "--base-url", raw, "--model-id", "m"])
+
+    assert rc == 1
+    output = capsys.readouterr().out
+    masked = "https://api.example.org/v1?api-key=***&api-version=2024-01-01"
+    assert f"[cli] m @ {masked}" in output
+    assert f"request to {masked} failed" in output
+    assert "SECRET" not in output
+
+
+def test_check_judge_multimodal_masks_query_credentials_in_header_and_error(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec = importlib.util.spec_from_file_location(
+        "redaction_check_judge_query", SCRIPTS / "check_judge_multimodal.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    raw = "https://judge.example/v1?api-key=SECRET&api-version=2024-01-01"
+    masked = "https://judge.example/v1?api-key=***&api-version=2024-01-01"
+
+    monkeypatch.setattr(module, "check_multimodal", lambda *args, **kwargs: True)
+    with pytest.raises(SystemExit) as raised:
+        module.main(["--model", "vl", "--api-key", "k", "--base-url", raw])
+    assert raised.value.code == 0
+    output = capsys.readouterr().out
+    assert f"Base URL:    {masked}" in output
+    assert "SECRET" not in output
+
+    def fail(model: str, base_url: str, api_key: str, *args: Any, **kwargs: Any) -> bool:
+        raise RuntimeError(f"probe failed for {base_url}")
+
+    monkeypatch.setattr(module, "check_multimodal", fail)
+    with pytest.raises(SystemExit) as raised:
+        module.main(["--model", "vl", "--api-key", "k", "--base-url", raw])
+    assert raised.value.code == 1
+    output = capsys.readouterr().out
+    assert f"probe failed for {masked}" in output
+    assert "SECRET" not in output
+
+
 def test_check_judge_multimodal_redacts_base_url_and_error(capsys, monkeypatch) -> None:
     spec = importlib.util.spec_from_file_location(
         "redaction_check_judge_multimodal", SCRIPTS / "check_judge_multimodal.py"
@@ -162,22 +283,28 @@ def test_batch_logs_redact_model_and_judge_urls(tmp_path: Path, monkeypatch) -> 
         args,
         get_judge_config=lambda _cfg: {
             "api_key": "judge-key",
-            "base_url": "https://judge-user:judge-secret@judge.example/v1",
+            "base_url": "https://judge-user:judge-secret@judge.example/v1?api-key=judge-query&api-version=2024",
             "model": "judge-x",
         },
         get_model_config=lambda _cfg: {
             "api_key": "model-key",
-            "base_url": "https://model-user:model-secret@model.example/v1",
+            "base_url": "https://model-user:model-secret@model.example/v1?token=model-query&region=west",
             "model_id": "model-x",
         },
         get_user_agent_config=lambda _cfg: {},
         discover_tasks=lambda _dir, **kwargs: [str(task_dir)],
     )
     joined = "\n".join(messages)
-    assert "Model: model-x @ https://***@model.example/v1" in joined
-    assert "Judge: judge-x @ https://***@judge.example/v1" in joined
-    assert "model-secret" not in joined
-    assert "judge-secret" not in joined
+    assert (
+        "Model: model-x @ https://***@model.example/v1?token=***&region=west"
+        in joined
+    )
+    assert (
+        "Judge: judge-x @ https://***@judge.example/v1?api-key=***&api-version=2024"
+        in joined
+    )
+    for secret in ("model-secret", "judge-secret", "model-query", "judge-query"):
+        assert secret not in joined
 
 
 @pytest.fixture
@@ -259,10 +386,17 @@ def test_grader_logs_redact_judge_url(grader_env: SimpleNamespace, sample_trace:
         "task.yaml",
         judge_config={
             "model": "judge-x",
-            "base_url": "https://judge-user:judge-secret@judge.example/v1",
+            "base_url": (
+                "https://judge-user:judge-secret@judge.example/v1"
+                "?api-key=judge-query&api-version=2024"
+            ),
             "api_key": "judge-key",
         },
     )
     stderr = capsys.readouterr().err
-    assert "[grader]   judge: judge-x @ https://***@judge.example/v1" in stderr
-    assert "judge-secret" not in stderr
+    assert (
+        "[grader]   judge: judge-x @ https://***@judge.example/v1"
+        "?api-key=***&api-version=2024"
+    ) in stderr
+    for secret in ("judge-secret", "judge-query"):
+        assert secret not in stderr
