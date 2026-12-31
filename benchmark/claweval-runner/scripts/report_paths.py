@@ -51,6 +51,25 @@ def _platform_separators() -> tuple[str, ...]:
     return tuple(s for s in (os.sep, os.altsep) if s)
 
 
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{index}" for index in range(1, 10)),
+        *(f"LPT{index}" for index in range(1, 10)),
+    }
+)
+
+
+def _unsafe_windows_name(name: str) -> bool:
+    """Reject a final component Windows would retarget or rewrite."""
+    if not name or name in (".", ".."):
+        return False
+    return name.endswith(".") or name.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES
+
+
 def _valid_home(value: str) -> bool:
     path = Path(value)
     # Path.is_absolute() can accept a UNC prefix without a server or share.
@@ -104,6 +123,8 @@ def expand_report_path(
         raise ValueError(f"{flag} must not contain control characters")
     if not raw.strip():
         raise ValueError(f"{flag} must not be empty")
+    if _unsafe_windows_name(Path(raw).name):
+        raise ValueError(f"{flag} must not name a Windows device or end with a dot: {raw}")
     if raw.startswith("~"):
         tilde_prefixes = tuple(f"~{sep}" for sep in _platform_separators())
         is_current = raw == "~" or raw.startswith(tilde_prefixes)
@@ -121,9 +142,11 @@ def expand_report_path(
             if expanded.startswith("~") and os.name == "nt" and is_current:
                 home_env = os.environ.get("HOME", "")
                 if _valid_home(home_env):
-                    return Path(home_env) / raw[1:].lstrip("/\\")
+                    expanded = str(Path(home_env) / raw[1:].lstrip("/\\"))
             if not _valid_home(expanded):
                 raise ValueError(f"Cannot resolve {flag}: home directory is unavailable or blank")
+            if _unsafe_windows_name(Path(expanded).name):
+                raise ValueError(f"{flag} must not name a Windows device or end with a dot: {raw}")
             return Path(expanded)
     resolved = Path(raw)
     if anchor_relative_tilde and not resolved.is_absolute() and resolved.parts and resolved.parts[0].startswith("~"):
@@ -153,6 +176,8 @@ def validate_file_target(path: Path, *, flag: str, raw: str | os.PathLike[str] |
     """Reject directory targets, broken symlinks, non-regular files, and bad ancestors."""
     seps = _platform_separators()
     raw_text = os.fsdecode(os.fspath(raw)) if raw is not None else str(path)
+    if _unsafe_windows_name(Path(raw_text).name):
+        raise ValueError(f"{flag} must not name a Windows device or end with a dot: {raw_text}")
     bare_home = raw_text == "~" or (
         os.name != "nt" and raw_text.startswith("~") and not raw_text.startswith("~\\") and "/" not in raw_text
     )
