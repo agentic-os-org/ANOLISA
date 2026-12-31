@@ -2011,9 +2011,49 @@ def main(argv=None):
         return 1
     return 0
 
+
+def _report_stdout_failure(what, error):
+    """Report a failed stdout write and keep shutdown from raising again."""
+    sys.stderr.write("error: cannot write %s: %s\n" % (what, error))
+    # Python flushes sys.stdout at shutdown; point it at devnull so a closed
+    # pipe cannot raise again and change the exit status.
+    try:
+        target = sys.stdout.fileno()
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        if devnull != target:
+            try:
+                os.dup2(devnull, target)
+            finally:
+                os.close(devnull)
+    except (AttributeError, OSError, ValueError):
+        pass
+    return 1
+
+
+def _run_cli(argv=None):
+    """Run main() and report closed or failed stdout writes with status 1."""
+    code = 0
+    try:
+        code = main(argv) or 0
+    except BrokenPipeError as error:
+        return _report_stdout_failure("guide crawl progress", error)
+    except SystemExit as error:
+        if isinstance(error.code, str):
+            sys.stderr.write(error.code + "\n")
+            code = 1
+        elif error.code not in (None, 0):
+            code = error.code if isinstance(error.code, int) else 1
+    if sys.stdout is not None:
+        try:
+            sys.stdout.flush()
+        except OSError as error:
+            return _report_stdout_failure("guide crawl progress", error)
+    return code
+
+
 if __name__ == '__main__':
     # A redirected GBK stream cannot encode the progress icons. Escaping
     # those characters keeps the pipe readable by check_docs.py.
     if getattr(sys.stdout, "errors", None) == "strict" and hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="backslashreplace")
-    sys.exit(main())
+    sys.exit(_run_cli())
