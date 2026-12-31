@@ -74,6 +74,33 @@ from pathlib import Path
 from urllib.parse import unquote_plus, urlsplit, urlunsplit
 
 
+def _configure_stdio_safe() -> None:
+    """Keep Unicode status lines printable under legacy console encodings.
+
+    When the active stream encoding cannot represent arbitrary Unicode (for
+    example ascii, cp936 or cp1252), switch the stream to UTF-8. Otherwise
+    keep the caller-selected encoding and only relax encode errors.
+    """
+    probe = "邮件€😀"
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if not callable(reconfigure):
+            continue
+        encoding = getattr(stream, "encoding", None)
+        try:
+            if encoding:
+                try:
+                    probe.encode(encoding)
+                except (UnicodeEncodeError, LookupError):
+                    reconfigure(encoding="utf-8", errors="replace")
+                else:
+                    reconfigure(errors="replace")
+            else:
+                reconfigure(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            pass
+
+
 def _platform_separators() -> tuple[str, ...]:
     return tuple(sep for sep in (os.sep, os.altsep) if sep)
 
@@ -467,7 +494,10 @@ def run(
     log_verbose(f"$ {cmd_str}")
     t0 = time.time()
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=timeout, env=env,
+        )
     except subprocess.TimeoutExpired:
         elapsed = time.time() - t0
         log(f"TIMEOUT after {elapsed:.1f}s (limit {timeout}s): {cmd_str}")
@@ -564,6 +594,8 @@ def ensure_uv(*, check_timeout: float = _UV_CHECK_TIMEOUT):
             ["uv", "--version"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=check_timeout,
         )
         if result.returncode == 0:
@@ -601,6 +633,8 @@ def ensure_uv(*, check_timeout: float = _UV_CHECK_TIMEOUT):
             ["uv", "--version"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=check_timeout,
         )
     except subprocess.TimeoutExpired:
@@ -1128,7 +1162,8 @@ def _download_fixtures_archive() -> bool:
     try:
         result = subprocess.run(
             [str(venv_py), "-c", download_script],
-            text=True, timeout=7200, cwd=str(REPO_ROOT), env=env,
+            text=True, encoding="utf-8", errors="replace",
+            timeout=7200, cwd=str(REPO_ROOT), env=env,
         )
     except subprocess.TimeoutExpired:
         log("  ?? fixture download timed out after 7200s; partial file kept for resume")
@@ -1676,6 +1711,7 @@ def run_check_mode(config_path: str | Path | None = None):
     Checks every condition that would cause a batch run to fail, without
     modifying any state. Exit 0 on success, exit 1 with details on failure.
     """
+    _configure_stdio_safe()
     import importlib
     import socket
 
@@ -1879,7 +1915,8 @@ def run_check_mode(config_path: str | Path | None = None):
     try:
         result = subprocess.run(
             ["docker", "image", "inspect", sandbox_image],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=10,
         )
         if result.returncode != 0:
             errors.append(
@@ -2040,6 +2077,7 @@ def run_check_mode(config_path: str | Path | None = None):
 
 
 def main(config_path: str | Path | None = None):
+    _configure_stdio_safe()
     try:
         config_path = validate_openclaw_config_path(config_path)
     except ValueError as exc:
@@ -2174,6 +2212,7 @@ def main(config_path: str | Path | None = None):
 
 
 if __name__ == "__main__":
+    _configure_stdio_safe()
     cli = parse_cli_args(sys.argv[1:])
     if cli.help:
         print(__doc__)

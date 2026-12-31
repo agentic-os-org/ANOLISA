@@ -41,7 +41,6 @@ Usage:
 """
 
 import argparse
-import codecs
 import json
 import math
 import os
@@ -66,6 +65,33 @@ except ImportError:
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_DIR = SCRIPT_DIR.parent
+
+
+def _configure_stdio_safe() -> None:
+    """Keep Unicode status lines printable under legacy console encodings.
+
+    When the active stream encoding cannot represent arbitrary Unicode (for
+    example ascii, cp936 or cp1252), switch the stream to UTF-8. Otherwise
+    keep the caller-selected encoding and only relax encode errors.
+    """
+    probe = "邮件€😀"
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if not callable(reconfigure):
+            continue
+        encoding = getattr(stream, "encoding", None)
+        try:
+            if encoding:
+                try:
+                    probe.encode(encoding)
+                except (UnicodeEncodeError, LookupError):
+                    reconfigure(encoding="utf-8", errors="replace")
+                else:
+                    reconfigure(errors="replace")
+            else:
+                reconfigure(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            pass
 
 sys.path.insert(0, str(SCRIPT_DIR))
 from report_configuration import resolve_report_configuration  # noqa: E402
@@ -397,6 +423,7 @@ def write_report_atomically(report: dict, out_path: Path | str) -> None:
 
 
 def main():
+    _configure_stdio_safe()
     parser = argparse.ArgumentParser(
         description="Generate per-trial JSON reports from batch evaluation results.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -421,11 +448,6 @@ def main():
     parser.add_argument("--no-llm", action="store_true",
                         help="Generate local reports without LLM classification or judge credentials")
     args = parser.parse_args()
-    if (
-        hasattr(sys.stdout, "reconfigure")
-        and codecs.lookup(sys.stdout.encoding).name == "ascii"
-    ):
-        sys.stdout.reconfigure(encoding="utf-8")
 
     for attr, flag in (("trace_dir", "--trace-dir"), ("tasks_dir", "--tasks-dir"), ("output_dir", "--output-dir")):
         raw_dir = getattr(args, attr)

@@ -56,6 +56,15 @@ These must be installed **before** running `setup_env.py`:
 
 When `setup_env.py` prints a command in verbose or failure output, embedded URL userinfo and recognized credential query/fragment values are masked (for example, `https://***@api.example.com/v1?token=***`). The child process still receives the original arguments.
 
+Under legacy console encodings such as cp936, cp1252 or an ASCII locale,
+`scripts/setup_env.py`, `scripts/generate_trial_reports.py` and
+`scripts/debug_task.py` switch stdout/stderr to UTF-8 when the active encoding
+cannot represent Unicode, so status lines and report paths print without
+`UnicodeEncodeError`. Captured child-process output from tools such as `uv`,
+`docker` and `openclaw` is decoded as UTF-8 with replacement characters, so
+non-locale bytes no longer abort setup or MCP registration with
+`UnicodeDecodeError`.
+
 After setup, prefix every command with `uv run` (e.g. `uv run ce-runner --help`, `uv run pytest`, `uv run python scripts/list_tasks.py`). `ce-runner` and `claw-eval` are exposed as console scripts inside the venv and resolved automatically by `uv run`.
 
 `scripts/configure_openclaw.py` exits with an error and leaves `openclaw.json`
