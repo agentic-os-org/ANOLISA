@@ -23,7 +23,11 @@ SKIP_PREFIXES = ("http://", "https://", "mailto:", "#", "<")
 
 def repo_root() -> Path:
     out = subprocess.run(
-        ["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True
+        ["git", "rev-parse", "--show-toplevel"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
     )
     return Path(out.stdout.strip())
 
