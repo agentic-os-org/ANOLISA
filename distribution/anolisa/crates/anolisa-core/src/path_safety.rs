@@ -85,45 +85,132 @@ pub fn validate_owned_path(layout: &FsLayout, path: &Path) -> Result<(), PathBou
             path: path.to_path_buf(),
         });
     }
-    if let Some(canonical_dest) = canonicalize_nearest_existing(path) {
-        let canonical_roots: Vec<PathBuf> = lex_roots
+    let Some(canonical_dest) = canonicalize_nearest_existing(path) else {
+        return Err(PathBoundaryError::External {
+            path: path.to_path_buf(),
+        });
+    };
+    let canonical_roots: Vec<PathBuf> = lex_roots
+        .iter()
+        .filter_map(|r| canonicalize_nearest_existing(r))
+        .collect();
+    if canonical_roots.is_empty()
+        || !canonical_roots
             .iter()
-            .filter_map(|r| canonicalize_nearest_existing(r))
-            .collect();
-        if !canonical_roots.is_empty()
-            && !canonical_roots
-                .iter()
-                .any(|r| canonical_dest.starts_with(r))
-        {
-            return Err(PathBoundaryError::External {
-                path: path.to_path_buf(),
-            });
-        }
+            .any(|r| canonical_dest.starts_with(r))
+    {
+        return Err(PathBoundaryError::External {
+            path: path.to_path_buf(),
+        });
     }
     Ok(())
 }
 
-/// Walk up `p`'s ancestors until one exists, canonicalize that, and
-/// re-attach the missing tail. Returns `None` only if not even `/` (or
-/// the platform equivalent) can be canonicalized — effectively never on
-/// the platforms this CLI targets.
+/// Maximum number of symbolic link hops followed by [`canonicalize_nearest_existing`]
+/// before treating the path as a symlink cycle (matches POSIX `SYMLOOP_MAX`).
+const MAX_SYMLINK_HOPS: usize = 40;
+
+#[derive(Debug, Clone)]
+enum OwnedComponent {
+    Prefix(std::ffi::OsString),
+    RootDir,
+    CurDir,
+    ParentDir,
+    Normal(std::ffi::OsString),
+}
+
+fn collect_components(path: &Path) -> Vec<OwnedComponent> {
+    path.components()
+        .map(|component| match component {
+            Component::Prefix(prefix) => OwnedComponent::Prefix(prefix.as_os_str().to_os_string()),
+            Component::RootDir => OwnedComponent::RootDir,
+            Component::CurDir => OwnedComponent::CurDir,
+            Component::ParentDir => OwnedComponent::ParentDir,
+            Component::Normal(segment) => OwnedComponent::Normal(segment.to_os_string()),
+        })
+        .collect()
+}
+
+/// Resolve `p` component-by-component from the root, expanding every existing
+/// symbolic link (including dangling symlinks) and normalizing `.` / `..`
+/// segments while keeping non-existent tail components attached.
+///
+/// Returns `None` on symlink loops (exceeding `MAX_SYMLINK_HOPS`) or
+/// unreadable path components so boundary callers fail closed.
 pub fn canonicalize_nearest_existing(p: &Path) -> Option<PathBuf> {
-    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
-    let mut current = p.to_path_buf();
-    loop {
-        if let Ok(canonical) = current.canonicalize() {
-            let mut out = canonical;
-            for seg in suffix.iter().rev() {
-                out.push(seg);
+    let mut pending = std::collections::VecDeque::new();
+    if p.is_absolute() {
+        pending.extend(collect_components(p));
+    } else {
+        let cwd = std::env::current_dir().ok()?;
+        pending.extend(collect_components(&cwd));
+        pending.extend(collect_components(p));
+    }
+
+    let mut resolved = PathBuf::new();
+    let mut symlink_hops = 0usize;
+
+    while let Some(component) = pending.pop_front() {
+        match component {
+            OwnedComponent::Prefix(prefix) => {
+                resolved.clear();
+                resolved.push(prefix);
             }
-            return Some(out);
-        }
-        let name = current.file_name()?.to_os_string();
-        suffix.push(name);
-        if !current.pop() {
-            return None;
+            OwnedComponent::RootDir => {
+                resolved.push(Component::RootDir.as_os_str());
+            }
+            OwnedComponent::CurDir => {}
+            OwnedComponent::ParentDir => {
+                if matches!(
+                    resolved.components().next_back(),
+                    Some(Component::Normal(_))
+                ) {
+                    resolved.pop();
+                }
+            }
+            OwnedComponent::Normal(segment) => {
+                resolved.push(&segment);
+                match std::fs::symlink_metadata(&resolved) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        if pending.is_empty() {
+                            match std::fs::metadata(&resolved) {
+                                Ok(_) => {}
+                                // A dangling leaf symlink has no existing target to
+                                // escape to; keep the link path under its canonical
+                                // parent so install/uninstall can inspect or unlink
+                                // the link entry itself (e.g., reporting DestExists).
+                                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                                // Symlink loops (ELOOP) or unreadable targets fail closed.
+                                Err(_) => return None,
+                            }
+                        }
+                        symlink_hops += 1;
+                        if symlink_hops > MAX_SYMLINK_HOPS {
+                            return None;
+                        }
+                        let target = std::fs::read_link(&resolved).ok()?;
+                        if target.is_absolute() {
+                            resolved.clear();
+                        } else {
+                            resolved.pop();
+                        }
+                        for target_comp in collect_components(&target).into_iter().rev() {
+                            pending.push_front(target_comp);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) => {}
+                    Err(_) => return None,
+                }
+            }
         }
     }
+
+    (!resolved.as_os_str().is_empty()).then_some(resolved)
 }
 
 #[cfg(test)]
@@ -194,5 +281,78 @@ mod tests {
         let dest = escape_link.join("x");
         let err = validate_owned_path(&layout, &dest).expect_err("must reject");
         assert!(matches!(err, PathBoundaryError::External { .. }));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn rejects_live_symlink_at_leaf_pointing_outside() {
+        let tmp = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let outside_file = outside.path().join("target");
+        std::fs::write(&outside_file, b"secret").unwrap();
+        let layout = fixture(tmp.path());
+        std::fs::create_dir_all(&layout.bin_dir).unwrap();
+        let escape_link = layout.bin_dir.join("agentsight");
+        std::os::unix::fs::symlink(&outside_file, &escape_link).unwrap();
+        let err = validate_owned_path(&layout, &escape_link).expect_err("must reject");
+        assert!(matches!(err, PathBoundaryError::External { .. }));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn rejects_dangling_symlink_in_ancestor_pointing_outside() {
+        let tmp = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let layout = fixture(tmp.path());
+        std::fs::create_dir_all(&layout.bin_dir).unwrap();
+        let escape_link = layout.bin_dir.join("escape");
+        std::os::unix::fs::symlink(outside.path().join("missing_dir"), &escape_link).unwrap();
+        let dest = escape_link.join("payload");
+        let err = validate_owned_path(&layout, &dest).expect_err("must reject");
+        assert!(matches!(err, PathBoundaryError::External { .. }));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn rejects_relative_dangling_symlink_in_ancestor_escaping_root() {
+        let tmp = tempdir().unwrap();
+        let layout = fixture(tmp.path());
+        std::fs::create_dir_all(&layout.bin_dir).unwrap();
+        let escape_link = layout.bin_dir.join("escape");
+        // Missing intermediate segment followed by `..` segments that climb
+        // out of the owned root into a sibling outside directory.
+        std::os::unix::fs::symlink("missing_sub/../../../outside_dir", &escape_link).unwrap();
+        let dest = escape_link.join("payload");
+        let err = validate_owned_path(&layout, &dest).expect_err("must reject");
+        assert!(matches!(err, PathBoundaryError::External { .. }));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn rejects_symlink_cycle_at_leaf_and_in_ancestor() {
+        let tmp = tempdir().unwrap();
+        let layout = fixture(tmp.path());
+        std::fs::create_dir_all(&layout.bin_dir).unwrap();
+        let link_a = layout.bin_dir.join("loop_a");
+        let link_b = layout.bin_dir.join("loop_b");
+        std::os::unix::fs::symlink(&link_b, &link_a).unwrap();
+        std::os::unix::fs::symlink(&link_a, &link_b).unwrap();
+        let leaf_err = validate_owned_path(&layout, &link_a).expect_err("must reject leaf cycle");
+        assert!(matches!(leaf_err, PathBoundaryError::External { .. }));
+        let anc_err = validate_owned_path(&layout, &link_a.join("payload"))
+            .expect_err("must reject ancestor cycle");
+        assert!(matches!(anc_err, PathBoundaryError::External { .. }));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn accepts_dangling_symlink_in_ancestor_staying_inside_owned_roots() {
+        let tmp = tempdir().unwrap();
+        let layout = fixture(tmp.path());
+        std::fs::create_dir_all(&layout.bin_dir).unwrap();
+        let link = layout.bin_dir.join("sub");
+        std::os::unix::fs::symlink(layout.bin_dir.join("future_dir"), &link).unwrap();
+        validate_owned_path(&layout, &link.join("payload"))
+            .expect("in-root dangling ancestor link must accept");
     }
 }
