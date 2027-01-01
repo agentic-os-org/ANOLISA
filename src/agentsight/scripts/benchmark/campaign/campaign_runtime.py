@@ -76,9 +76,10 @@ def capture_runtime_log(
                 complete = False
             payload = handle.read()
             if complete:
+                end = handle.tell()
                 after = os.fstat(handle.fileno())
                 boundary = start.size if isinstance(start, LogPosition) else start
-                complete = after.st_size >= max(boundary, handle.tell())
+                complete = after.st_size >= max(boundary, end)
                 if complete and isinstance(start, LogPosition):
                     handle.seek(start.size - len(start.tail))
                     complete = handle.read(len(start.tail)) == start.tail
@@ -89,6 +90,28 @@ def capture_runtime_log(
                         payload += b"\n" + handle.read()
                     except OSError:
                         pass
+                elif after.st_size > end:
+                    if not isinstance(start, LogPosition):
+                        # An integer offset has no tail anchor, so growth
+                        # observed after the read cannot be told apart from a
+                        # replaced file; leave the interval incomplete.
+                        complete = False
+                    else:
+                        # The tracer can append while the snapshot is being
+                        # read. The log identity was just verified, so drain
+                        # the appended tail into the captured payload instead
+                        # of certifying an interval whose end was never
+                        # scanned. A log that keeps growing stays incomplete.
+                        handle.seek(end)
+                        drained = 0
+                        while after.st_size > handle.tell() and drained < 4:
+                            more = handle.read()
+                            if not more:
+                                break
+                            payload += more
+                            drained += 1
+                            after = os.fstat(handle.fileno())
+                        complete = after.st_size == handle.tell()
             try:
                 current = source.stat()
             except OSError:
