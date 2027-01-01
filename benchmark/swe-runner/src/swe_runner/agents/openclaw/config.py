@@ -20,6 +20,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from swe_runner.common.dataset_json import unique_fields
 from swe_runner.common.dataset_registry import expand_home_path
 from swe_runner.common.path_validation import (
     _is_directory_syntax,
@@ -199,7 +200,11 @@ def load_openclaw_config(config_path: Path | None = None) -> dict[str, Any]:
     import json5
 
     try:
-        data = json5.loads(raw_text)
+        data = json5.loads(
+            raw_text,
+            allow_duplicate_keys=False,
+            object_pairs_hook=lambda pairs: unique_fields(pairs, str(path)),
+        )
     except (ValueError, RecursionError) as exc:
         raise RuntimeError(f"Invalid OpenClaw config in {path}: {exc}") from exc
     if not isinstance(data, dict):

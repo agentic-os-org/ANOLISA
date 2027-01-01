@@ -37,6 +37,22 @@ def unique_fields(pairs: list[tuple[str, Any]], source: str = "predictions") -> 
     return fields
 
 
+def loads_unique_json(
+    raw: str | bytes,
+    *,
+    source: str = "JSON input",
+    decoder: Callable[..., Any] | None = None,
+) -> Any:
+    """Decode JSON while rejecting repeated keys.
+
+    ``decoder`` defaults to this module's ``json.loads``; callers may pass
+    their own module's loader so existing patch points and recursion errors
+    remain observable.
+    """
+    loads = decoder if decoder is not None else json.loads
+    return loads(raw, object_pairs_hook=lambda pairs: unique_fields(pairs, source))
+
+
 def iter_dataset_json(source: Path, *, update: Callable[[bytes], None] | None = None) -> Iterator[dict[str, Any]]:
     """Read one row at a time. Preserve the original UTF-8 bytes for evaluation digests."""
 
