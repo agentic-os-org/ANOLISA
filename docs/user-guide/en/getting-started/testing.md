@@ -19,7 +19,7 @@ guide before changing component internals.
 | [os-skills](../../../../src/os-skills/README.md) | No compilation target. Validate changed `SKILL.md` files and run changed scripts with their documented interpreter. |
 | [agent-sec-core](../../../../src/agent-sec-core/README.md) | `cd src/agent-sec-core && make test` runs Python, Rust sandbox, and OpenClaw plugin tests. Python uses uv with Python 3.11.6. |
 | [agentsight](../../../../src/agentsight/README.md) | Linux: `cd src/agentsight && make lint && make test`; macOS: run the tests relevant to the local viewer and trajectory collector. |
-| [tokenless](../../../../src/tokenless/README.md) | `cd src/tokenless && make lint && make test` |
+| [tokenless](../../../../src/tokenless/README.md) | Linux: `cd src/tokenless && make lint && make test`; Windows x64: [build and test on Windows](../../../developer-guide/en/tokenless/windows.md#build-and-test-on-windows). |
 | [agent-memory](../../../../src/agent-memory/README.md) | `cd src/agent-memory && make fmt-check && make lint && make test`; `cd src/agent-memory && make smoke` covers the MCP stdio path. Linux only. |
 | [ws-ckpt](../../../../src/ws-ckpt/README.md) | `cd src/ws-ckpt && make test`; install and service checks require Linux system mode. |
 | [cosh-ng](../../../../src/cosh-ng/README.md) | `cd src/cosh-ng && cargo fmt --all -- --check`, then select the closest targeted test from its [contribution guide](../../../../src/cosh-ng/CONTRIBUTING.md). Full local gates are reserved for explicitly requested large or cross-cutting validation. |
