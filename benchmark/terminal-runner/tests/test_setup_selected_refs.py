@@ -110,6 +110,37 @@ def clone_existing(root: Path, repositories: tuple[Path, Path]) -> None:
         )
 
 
+@pytest.mark.parametrize("link", ["harbor", "dataset"])
+def test_shared_worktree_fails_before_checkout(setup_environment, repositories, link):
+    root, environment = setup_environment
+    clone = root / ("dataset" if link == "harbor" else "harbor")
+    git(root, "clone", str(repositories[0]), str(clone))
+    (root / link).symlink_to(clone, target_is_directory=True)
+    environment["DATASET_REF"] = "main"
+    before = git(clone, "rev-parse", "HEAD")
+
+    result = run_setup(root, environment)
+
+    assert result.returncode != 0
+    assert "same Git worktree" in result.stderr
+    assert git(clone, "rev-parse", "HEAD") == before
+    assert not (root / "install.log").exists()
+
+
+def test_distinct_worktrees_of_one_repository_are_allowed(
+    setup_environment, repositories
+):
+    root, environment = setup_environment
+    harbor = root / "harbor"
+    git(root, "clone", str(repositories[0]), str(harbor))
+    git(harbor, "worktree", "add", "--detach", str(root / "dataset"), "HEAD")
+
+    result = run_setup(root, environment)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (root / "install.log").exists()
+
+
 @pytest.mark.parametrize("existing", [False, True])
 def test_setup_selects_both_requested_refs(setup_environment, repositories, existing):
     root, environment = setup_environment
