@@ -406,6 +406,13 @@ The primary performance table is:
 | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 500 | baseline/optimized | … | … | … | … | … | … | … |
 
+Captured runtime log slices are classified into `panic`, `oom`, and
+`database_write` errors. Healthy OOM-recovery notices (`OOM recovery: no OOM
+kill events found in dmesg`, `OOM recovery: scanning ...`) are not failures,
+while local-SQLite capture drops (`Failed to store completed local call`,
+`Failed to persist in-flight capture`, `SQLite retry wait stopped or timed
+out`, `[DrainCheck] FAIL enrich SSE`) count as `database_write`.
+
 Raw JSONL/CSV files are immutable inputs; Markdown and aggregate CSV are
 rebuildable outputs. Show every failed run and missing-metric reason instead of
 overwriting or silently excluding it.
