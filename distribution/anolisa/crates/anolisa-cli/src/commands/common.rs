@@ -1124,10 +1124,9 @@ fn redact_url_runs(text: &str, url: &str) -> String {
         out.push_str(&rest[..at]);
         out.push_str(REDACTED);
         let matched = &rest[at..];
-        let end = matched
+        let end = matched[url.len()..]
             .find(char::is_whitespace)
-            .unwrap_or(matched.len())
-            .max(url.len());
+            .map_or(matched.len(), |offset| url.len() + offset);
         rest = &matched[end..];
     }
     out.push_str(rest);
@@ -1137,8 +1136,18 @@ fn redact_url_runs(text: &str, url: &str) -> String {
 /// Keeps only scheme and authority because paths and queries may carry secrets.
 pub(crate) fn endpoint_without_credentials(url: &str) -> Option<String> {
     let sep = url.find("://")?;
+    let scheme = &url[..sep];
+    if scheme.is_empty()
+        || !scheme
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+    {
+        return None;
+    }
     let remainder = &url[sep + 3..];
-    let authority_end = remainder.find(['/', '?', '#']).unwrap_or(remainder.len());
+    let authority_end = remainder
+        .find(['/', '\\', '?', '#'])
+        .unwrap_or(remainder.len());
     let (authority, tail) = remainder.split_at(authority_end);
     if tail.contains('@') {
         return None;
@@ -1147,10 +1156,10 @@ pub(crate) fn endpoint_without_credentials(url: &str) -> Option<String> {
         Some(at) => &authority[at + 1..],
         None => authority,
     };
-    if host.is_empty() {
+    if host.is_empty() || host.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
         return None;
     }
-    Some(format!("{}{host}", &url[..sep + 3]))
+    Some(format!("{}://{host}", scheme.to_ascii_lowercase()))
 }
 
 /// Repository URL as it may appear in user-facing text: the scheme and
@@ -1160,7 +1169,10 @@ pub(crate) fn endpoint_without_credentials(url: &str) -> Option<String> {
 /// http(s) URL whose authority cannot be isolated is reported as an opaque
 /// `<repository>`.
 pub(crate) fn repository_url_label(url: &str) -> String {
-    if url.starts_with("http://") || url.starts_with("https://") {
+    let is_http = url.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    });
+    if is_http {
         endpoint_without_credentials(url).unwrap_or_else(|| "<repository>".to_string())
     } else {
         url.to_string()
@@ -1231,6 +1243,55 @@ mod tests {
         ] {
             assert_eq!(shell_quote_literal(arg), expected);
         }
+    }
+
+    #[test]
+    fn repository_url_label_strips_credentials_for_mixed_case_http_schemes() {
+        for (url, expected) in [
+            (
+                "HTTPS://ci:s3cr3t@mirror.invalid/private/index.toml",
+                "https://mirror.invalid",
+            ),
+            (
+                "Http://user:tok@mirror.invalid:8443/pkg?sig=abc",
+                "http://mirror.invalid:8443",
+            ),
+            ("HTTPS://ci:s3cr3t@/missing-host", "<repository>"),
+        ] {
+            let label = repository_url_label(url);
+            assert_eq!(label, expected, "url={url}");
+            assert!(!label.contains("s3cr3t"), "url={url}, label={label}");
+            assert!(!label.contains("tok"), "url={url}, label={label}");
+        }
+    }
+
+    #[test]
+    fn endpoint_without_credentials_rejects_backslash_and_whitespace_host_tricks() {
+        assert_eq!(
+            endpoint_without_credentials("https://ci:s3cr3t@mirror.invalid\\secret/index.toml"),
+            Some("https://mirror.invalid".to_string())
+        );
+        assert_eq!(
+            endpoint_without_credentials(
+                "https://ci:s3cr3t@evil.invalid\\@trusted.invalid/index.toml"
+            ),
+            None
+        );
+        assert_eq!(
+            endpoint_without_credentials("https://ci:s3cr3t@mirror.invalid /secret"),
+            None
+        );
+        assert_eq!(endpoint_without_credentials("://mirror.invalid"), None);
+    }
+
+    #[test]
+    fn redact_known_urls_swallows_suffix_after_whitespace_in_known_url() {
+        let known = "https://ci:s3cr3t tail@mirror.invalid/base";
+        let text = "fetch failed for https://ci:s3cr3t tail@mirror.invalid/base/pkg.rpm?token=LEAKED: timeout";
+        let out = redact_known_urls(text, &[known.to_string()]);
+        assert_eq!(out, "fetch failed for <redacted> timeout");
+        assert!(!out.contains("s3cr3t"));
+        assert!(!out.contains("LEAKED"));
     }
 
     fn test_component(name: &str) -> InstalledObject {
