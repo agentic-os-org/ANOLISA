@@ -150,6 +150,19 @@ clone_repo
                     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                     self.assertIn(f"{flag} requires a non-empty value", result.stderr.decode("utf-8"))
 
+    def test_branch_rejects_leading_dashes_before_setup(self) -> None:
+        # Stop at --help even if the parser accepts the invalid branch.
+        for branch in ("-f", "--detach", "-"):
+            with self.subTest(branch=branch):
+                result = subprocess.run(
+                    [BASH, str(SCRIPT), "--branch", branch, "--help"],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("--branch must not start with '-'", result.stderr)
+
     def _run_path_probe(self, root: Path, args: list, extra_env: dict, body: str) -> dict:
         source = SCRIPT.read_text(encoding="utf-8").rstrip()
         self.assertTrue(source.endswith("\nmain"))
