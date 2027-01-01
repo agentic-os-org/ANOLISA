@@ -210,6 +210,56 @@ def test_build_record_rejects_unsupported_and_model_events():
     assert observability_hook._build_record(_base("AfterModel")) is None
 
 
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        (
+            _base("Stop", last_assistant_message=""),
+            {"response": "", "output_kind": "empty", "assistant_texts_count": 0},
+        ),
+        (
+            _base("UserPromptSubmit", prompt=" \t\n"),
+            {"prompt": " \t\n", "user_input": " \t\n"},
+        ),
+        (
+            _base("PostToolUse", tool_use_id="tool-123", tool_response=None),
+            {"result": None},
+        ),
+    ],
+)
+def test_record_preserves_empty_metrics_without_a_scan(monkeypatch, payload, expected):
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs["input"]))
+        return SimpleNamespace(returncode=1 if "scan-pii" in cmd else 0)
+
+    monkeypatch.setattr(observability_hook.subprocess, "run", fake_run)
+    observability_hook._record_observability(_record(payload))
+
+    metrics = json.loads(calls[-1][1])["metrics"]
+    for key, value in expected.items():
+        assert metrics[key] == value
+    assert [cmd for cmd, _ in calls] == [observability_hook._OBSERVABILITY_COMMAND]
+
+
+@pytest.mark.parametrize("value", [False, 0, [], {}])
+def test_redaction_still_scans_falsy_json_values(monkeypatch, value):
+    calls = []
+
+    def fail_redaction(text, _security_trace_context):
+        calls.append(text)
+        return None
+
+    monkeypatch.setattr(observability_hook, "_redact_text", fail_redaction)
+    record = _record(_base("PostToolUse", tool_use_id="tool-123", tool_response=value))
+
+    safe_record = observability_hook._redact_observability_record(record)
+
+    assert calls == [json.dumps(value)]
+    assert "result" not in safe_record["metrics"]
+
+
 def test_redaction_caches_duplicate_sensitive_values(monkeypatch):
     calls = []
 
