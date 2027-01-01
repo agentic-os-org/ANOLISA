@@ -388,19 +388,30 @@ fn capitalize(s: &str) -> String {
 }
 
 /// Minimal Markdown escaping for free-form text (keys/values include tool
-/// names lifted straight from captured traffic): backslash-prefix every
-/// character that could open emphasis/links/headings and break the exported
+/// names lifted straight from captured traffic): collapse line breaks into
+/// single spaces so every preference stays on one bullet line, and
+/// backslash-prefix every character that could open emphasis, links, headings,
+/// raw HTML, blockquotes, strikethrough, or table cells and break the exported
 /// document structure.
 fn escape_markdown(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if matches!(
-            c,
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push(' ');
+            }
+            '\n' | '\u{2028}' | '\u{2029}' => out.push(' '),
             '\\' | '`' | '*' | '_' | '{' | '}' | '[' | ']' | '(' | ')' | '#' | '+' | '-' | '!'
-        ) {
-            out.push('\\');
+            | '<' | '>' | '~' | '|' => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
         }
-        out.push(c);
     }
     out
 }
@@ -583,6 +594,50 @@ mod tests {
         assert!(md.contains("- **preferred\\_tool**: evil\\*\\[tool\\]\\(x\\) \\#1 \\`rm\\`\\!"));
         // The raw link/emphasis syntax must not survive.
         assert!(!md.contains("[tool](x)"));
+    }
+
+    #[test]
+    fn markdown_keeps_multiline_values_single_line_and_escapes_html_and_gfm() {
+        let prefs = vec![pref(
+            PreferenceCategory::Communication,
+            "response\nstyle",
+            "concise\r\n> quoted\n<!-- hidden --> <script>x</script> ~~strike~~ a|b\u{2028}end",
+            0.9,
+            PreferenceStatus::Active,
+        )];
+        let md = render_markdown(&prefs);
+        let bullet_lines: Vec<&str> = md.lines().filter(|line| line.starts_with("- ")).collect();
+        assert_eq!(bullet_lines.len(), 1, "must stay one bullet line: {md:?}");
+        let line = bullet_lines[0];
+        assert!(
+            line.contains("- **response style**: ")
+                && line.ends_with("_(confidence 0.90, 5 observations)_"),
+            "confidence suffix must stay attached to the same bullet: {line:?}"
+        );
+        assert!(
+            !md.contains("\n> ") && !md.contains("<!--") && !md.contains("<script>"),
+            "raw HTML and blockquotes must be escaped: {md:?}"
+        );
+        assert!(
+            line.contains("\\> quoted")
+                && line.contains("\\<\\!\\-\\- hidden \\-\\-\\>")
+                && line.contains("\\<script\\>x\\</script\\>")
+                && line.contains("\\~\\~strike\\~\\~")
+                && line.contains("a\\|b end"),
+            "expected escaped HTML/GFM/newline output, got: {line:?}"
+        );
+    }
+
+    #[test]
+    fn markdown_collapses_crlf_and_paragraph_separators_without_doubling_spaces() {
+        assert_eq!(
+            escape_markdown("line1\r\nline2\rline3\u{2029}line4"),
+            "line1 line2 line3 line4"
+        );
+        assert_eq!(
+            escape_markdown("<https://example.invalid> | ~~old~~ > quote"),
+            "\\<https://example.invalid\\> \\| \\~\\~old\\~\\~ \\> quote"
+        );
     }
 
     #[test]
