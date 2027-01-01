@@ -95,11 +95,30 @@ function knownAlias(source, unresolvedPath) {
   return undefined;
 }
 
+function codeRanges(markdown) {
+  const ranges = [];
+  // Parse only for source positions. Re-serializing the tree would normalize
+  // code delimiters, whitespace and examples that must retain their source.
+  function visit(node) {
+    const start = node.position?.start.offset;
+    const end = node.position?.end.offset;
+    if (start !== undefined && end !== undefined) {
+      const fenced = node.type === 'code';
+      if (node.type === 'inlineCode' || fenced) ranges.push([start, end, fenced, node.value]);
+    }
+    for (const child of node.children || []) visit(child);
+  }
+  visit(fenceParser.parse(markdown));
+  return ranges;
+}
+
 async function rewriteLinks(markdown, source) {
   const sourceDirectory = path.posix.dirname(source);
   const replacements = [];
+  const protectedRanges = codeRanges(markdown);
   const linkPattern = /(!?)\[([^\]]*)\]\(([^)]+)\)/g;
   for (const match of markdown.matchAll(linkPattern)) {
+    if (protectedRanges.some(([start, end]) => match.index >= start && match.index < end)) continue;
     const rawTarget = match[3].trim();
     if (/^(?:[a-z]+:|#|\/)/i.test(rawTarget)) continue;
     const [targetWithoutHash, hash = ''] = rawTarget.split('#', 2);
@@ -186,12 +205,15 @@ function fencedCodeLines(markdown) {
 }
 
 function stripLocaleSwitchLinks(markdown) {
-  const fencedLines = fencedCodeLines(markdown);
+  const protectedRanges = codeRanges(markdown);
+  let position = 0;
   let dropFollowingBlank = false;
   return markdown
     .split('\n')
-    .filter((line, index) => {
-      if (fencedLines.has(index + 1)) {
+    .filter((line) => {
+      const start = position;
+      position += line.length + 1;
+      if (protectedRanges.some(([left, right]) => start < right && start + line.length >= left)) {
         dropFollowingBlank = false;
         return true;
       }
@@ -223,30 +245,27 @@ function stripGeneratedGridMarkers(markdown) {
 }
 
 function makeMdxSafe(markdown) {
-  const fencedLines = fencedCodeLines(markdown);
-  return markdown
-    .split('\n')
-    .map((line, index) => {
-      if (fencedLines.has(index + 1)) return line;
-      // Preserve explicit fragment targets used by published section links.
-      if (/^ {0,3}<a id="[\p{L}\p{M}\p{N}_-]+"><\/a>[ \t]*$/u.test(line)) return line;
-      return line
-        .replace(/\\`/g, '&#96;')
-        .split(/(`+[^`]*`+)/g)
-        .map((segment, index) => {
-          if (index % 2 === 1) {
-            const content = segment
-              .replace(/^`+|`+$/g, '')
-              .replace(/&#96;/g, '`')
-              .replace(/(?<!\\)\|/g, '\\|');
-            const delimiter = content.includes('`') ? '``' : '`';
-            return `${delimiter}${content}${delimiter}`;
-          }
-          return segment.replace(/</g, '&lt;').replace(/\{/g, '&#123;').replace(/\}/g, '&#125;');
-        })
-        .join('');
-    })
-    .join('\n');
+  const escapeProse = (text) => text.replace(
+    /^ {0,3}<a id="[\p{L}\p{M}\p{N}_-]+"><\/a>[ \t]*$|\\`|[<{}]/gmu,
+    (token) => ({'<': '&lt;', '{': '&#123;', '}': '&#125;', '\\`': '&#96;'}[token] ?? token),
+  );
+  const parts = [];
+  let position = 0;
+  for (const [start, end, fenced, value] of codeRanges(markdown)) {
+    parts.push(escapeProse(markdown.slice(position, start)));
+    let code = markdown.slice(start, end);
+    // At the start of a continuation line MDX can open a flow expression
+    // or JSX element before recognizing the surrounding Markdown code span.
+    // Render that span on one line using CommonMark's space for each break.
+    if (!fenced && /[\r\n][\t >]*[<{]/.test(code)) {
+      const delimiter = code.match(/^`+/)[0];
+      code = `${delimiter} ${value.replace(/\r\n?|\n/g, ' ')} ${delimiter}`;
+    }
+    parts.push(fenced ? code : code.replace(/(?<!\\)\|/g, '\\|'));
+    position = end;
+  }
+  parts.push(escapeProse(markdown.slice(position)));
+  return parts.join('');
 }
 
 function preserveLegacyQuickstartId(markdown, target) {
