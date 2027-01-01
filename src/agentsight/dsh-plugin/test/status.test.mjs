@@ -37,7 +37,7 @@ test('renderer returns text blocks using the value, not the arguments', () => {
   const value = { plugin: 'agentsight', version: '1.2.3', active: true, capabilities: ['status'] }
   const before = structuredClone(value)
   assert.deepEqual(tool.output.render({ version: 'wrong', active: false }, value), [
-    { type: 'text', text: 'AgentSight v1.2.3 — active' },
+    { type: 'text', text: 'AgentSight v1.2.3 — plugin loaded (collector health unchecked)' },
   ])
   assert.deepEqual(value, before)
 })
@@ -47,7 +47,7 @@ test('renderer preserves the inactive status from the canonical value', () => {
   assert.deepEqual(tool.output.render({ version: 'wrong', active: true }, {
     plugin: 'agentsight', version: '4.5.6', active: false, capabilities: ['status'],
   }), [
-    { type: 'text', text: 'AgentSight v4.5.6 — inactive' },
+    { type: 'text', text: 'AgentSight v4.5.6 — plugin inactive (collector health unchecked)' },
   ])
 })
 
@@ -65,6 +65,6 @@ test('real dsh tool runtime returns a successful model-facing status', { timeout
   })
   assert.equal(result.isError, false, JSON.stringify(result))
   assert.deepEqual(result.content, [
-    { type: 'text', text: `AgentSight v${version} — active` },
+    { type: 'text', text: `AgentSight v${version} — plugin loaded (collector health unchecked)` },
   ])
 })
