@@ -7,6 +7,7 @@ use cosh_types::audit::{Action, ActionSubsystem, Decision, Outcome};
 use crate::headless::public::stream::{Event as PublicEvent, Progress};
 
 use super::{tool_execution::IN_BAND_MARKER, CoshCore};
+use crate::provider::IncompleteReason;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PublicTerminalReason {
@@ -14,6 +15,7 @@ pub(crate) enum PublicTerminalReason {
     UserInputRequired,
     MaxToolCalls,
     CleanupFailed,
+    Incomplete(IncompleteReason),
     Other(&'static str),
 }
 
@@ -24,6 +26,7 @@ impl PublicTerminalReason {
             Self::UserInputRequired => "user_input_required",
             Self::MaxToolCalls => "max_tool_calls",
             Self::CleanupFailed => "cleanup_failed",
+            Self::Incomplete(reason) => reason.code(),
             Self::Other(code) => code,
         }
     }
