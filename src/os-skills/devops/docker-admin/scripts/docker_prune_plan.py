@@ -295,8 +295,19 @@ def render_plan(plan):
     return "\n".join(lines)
 
 
+class _PruneArgumentParser(argparse.ArgumentParser):
+    """Fail with OSError instead of diverting --help to stderr when stdout is None."""
+
+    def print_help(self, file=None):
+        if file is None:
+            if sys.stdout is None:
+                raise OSError("stdout is unavailable")
+            file = sys.stdout
+        super().print_help(file)
+
+
 def parse_args(argv):
-    parser = argparse.ArgumentParser(
+    parser = _PruneArgumentParser(
         prog="docker_prune_plan.py",
         allow_abbrev=False,
         description=(
@@ -358,11 +369,14 @@ def _run_cli(argv=None):
         if exc.code not in (None, 0):
             raise
         code = 0
-    if sys.stdout is not None:
-        try:
-            sys.stdout.flush()
-        except OSError as exc:
-            return _report_stdout_failure(exc)
+    if code != 0:
+        return code
+    if sys.stdout is None:
+        return _report_stdout_failure(OSError("stdout is unavailable"))
+    try:
+        sys.stdout.flush()
+    except OSError as exc:
+        return _report_stdout_failure(exc)
     return code
 
 
@@ -389,6 +403,8 @@ def main(argv=None):
     if codec not in ("utf-8", "utf-8-sig"):
         text = text.replace("µs", "us").replace("μs", "us")
     try:
+        if sys.stdout is None:
+            raise OSError("stdout is unavailable")
         print(text, flush=True)
     except OSError as error:
         return _report_stdout_failure(error)
