@@ -348,6 +348,8 @@ rollback must restore its matching state and configuration, never mix both write
 reuses the V2 capability for Python, shell and recognized suffixless shebangs. Static Scan embeds
 the existing ten rules and checks metadata, links, hidden/credential-like files, binary assets and
 undeclared networking. A symlink contributes a finding; its target bytes are never scanned.
+A text scan candidate with a NUL byte, including a suffixless file, yields a
+`file-decode-error` deny finding in a Ledger scan and incomplete coverage in `analyze`.
 Registered custom scanners remain import-only, as in V1; `cli`/`api` metadata never executes a
 caller-supplied command in the root daemon. Findings-array import retains unknown evidence fields
 and returns visible normalization warnings. Retired scanner names are rejected on new input.
