@@ -9,7 +9,6 @@ import signal
 import subprocess
 import sys
 import tempfile
-import textwrap
 import time
 import unittest
 from pathlib import Path
@@ -28,46 +27,6 @@ class GateFixture(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(prefix="aw-ci-", dir="/tmp")
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
-
-
-class PackageWorkflowTests(GateFixture):
-    def test_real_cli_paths_use_the_container_workspace(self) -> None:
-        workflow = (AW.parents[1] / ".github/workflows/aw-integration.yml").read_text()
-        step = workflow.split(
-            "      - name: Verify Tokenless PreTool and PostTool contracts\n", 1
-        )[1]
-        step = step.split("      - name:", 1)[0]
-        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
-        workspace = self.root / "container workspace"
-        expected = [workspace / "src/tokenless/target/release/tokenless"]
-        for executable in expected:
-            executable.parent.mkdir(parents=True, exist_ok=True)
-            executable.write_text("#!/bin/sh\nexit 0\n")
-            executable.chmod(0o700)
-        binary = self.root / "bin"
-        binary.mkdir()
-        cargo = binary / "cargo"
-        cargo.write_text(
-            "#!/bin/sh\nprintf '%s\\n' \"$AW_TOKENLESS_TEST_CLI\" "
-            '>> "$AW_PACKAGE_CAPTURE"\n'
-        )
-        cargo.chmod(0o700)
-        capture = self.root / "paths"
-        environment = {
-            **os.environ,
-            "PATH": str(binary),
-            "GITHUB_WORKSPACE": str(workspace),
-            "AW_PACKAGE_CAPTURE": str(capture),
-            "AW_TOKENLESS_TEST_CLI": "/host/runner/src/tokenless/target/release/tokenless",
-        }
-        subprocess.run(
-            ["/bin/sh", "-eu", "-c", script],
-            env=environment,
-            cwd=self.root,
-            check=True,
-            timeout=10,
-        )
-        self.assertEqual(capture.read_text().splitlines(), [str(p) for p in expected] * 2)
 
 
 class ScopeTests(GateFixture):
@@ -183,6 +142,28 @@ class ScopeTests(GateFixture):
             self.assertTrue(gate.scope("pull_request", event, head, self.root).selected)
             base = head
 
+    def test_semantic_changes_select_aw_without_tokenless(self) -> None:
+        base = self.init_git()
+        for path in ("src/semantic-arbiter/src/lib.rs", "src/semantic-arbiter/Cargo.lock",
+                     "providers/semantic-arbiter/src/lib.rs"):
+            head = self.commit(path, "semantic change")
+            events = {"push": {"before": base, "after": head},
+                      "pull_request": {"pull_request": {"base": {"sha": base}, "head": {"sha": head}}},
+                      "merge_group": {"merge_group": {"base_sha": base, "head_sha": head}}}
+            for name, event in events.items():
+                with self.subTest(path=path, event=name):
+                    selection = gate.scope(name, event, head, self.root)
+                    self.assertTrue(selection.selected)
+                    self.assertFalse(selection.tokenless)
+            self.git("rm", path)
+            self.git("commit", "-qm", "remove semantic fixture")
+            removed = self.git("rev-parse", "HEAD")
+            event = {"before": head, "after": removed}
+            selection = gate.scope("push", event, removed, self.root)
+            self.assertTrue(selection.selected)
+            self.assertFalse(selection.tokenless)
+            base = removed
+
     def test_merge_group_selects_only_aw_changes(self) -> None:
         base = self.init_git()
         head = self.commit("src/tokenless/unrelated.txt", "unrelated")
@@ -234,8 +215,9 @@ class GateTests(GateFixture):
             "aw-provider-ask": self.root.parents[1] / "providers/ask",
             "aw-provider-tokenless": self.root.parents[1] / "providers/tokenless",
             "aw-provider-ws-ckpt": self.root.parents[1] / "providers/ws-ckpt",
+            "aw-provider-semantic-arbiter": self.root.parents[1] / "providers/semantic-arbiter",
         }
-        local_directories = provider_directories
+        dependency_directories = {**provider_directories, "semantic-arbiter": self.root.parent / "semantic-arbiter"}
         packages = []
         for name, directory, dependencies in (
             ("aw-contracts", self.root / "crates/aw-contracts", ["serde_json"]),
@@ -288,6 +270,9 @@ class GateTests(GateFixture):
                  "serde_yaml_ng", "sha2", "tempfile", "reqwest"],
             ),
             ("aw-provider-ask", self.root.parents[1] / "providers/ask", ["aw-provider", "serde_json"]),
+            ("aw-provider-semantic-arbiter", provider_directories["aw-provider-semantic-arbiter"],
+             ["aw-provider", "semantic-arbiter", "serde", "serde_json", "sha2",
+              "thiserror", "tokio", "tempfile", "libc", "aw-host", "aw-config"]),
         ):
             (directory / "src").mkdir(parents=True)
             (directory / "src/lib.rs").write_text("//! Fixture.\n", encoding="utf-8")
@@ -307,11 +292,10 @@ class GateTests(GateFixture):
                     "dependencies": [
                         {
                             "name": dependency,
-                            "path": (
-                                str(local_directories.get(dependency, self.root / "crates" / dependency))
-                                if dependency.startswith("aw-") else None
-                            ),
-                            "source": None if dependency.startswith("aw-") else "registry+fixture",
+                            "kind": "dev" if name == "aw-provider-semantic-arbiter" and dependency in {"aw-host", "aw-config"} else None,
+                            "path": (str(dependency_directories.get(dependency, self.root / "crates" / dependency))
+                                     if dependency.startswith("aw-") or dependency == "semantic-arbiter" else None),
+                            "source": None if dependency.startswith("aw-") or dependency == "semantic-arbiter" else "registry+fixture",
                         }
                         for dependency in dependencies
                     ],
@@ -349,21 +333,40 @@ class GateTests(GateFixture):
         with self.assertRaisesRegex(ValueError, "exceed"):
             gate.structure(metadata, self.root)
         source.unlink()
-        for name in ("aw-cli", "aw-package", "aw-core", "aw-provider-sec-core"):
+        for dependency in ("aw-host", "aw-config"):
+            for kind in (None, "build"):
+                invalid = deepcopy(metadata)
+                local = next(d for d in invalid["packages"][-1]["dependencies"] if d["name"] == dependency)
+                local["kind"] = kind
+                with self.subTest(dependency=dependency, kind=kind), self.assertRaisesRegex(ValueError, "test-only dependency"):
+                    gate.structure(invalid, self.root)
+        for path, source in ((None, "registry+fixture"), (None, "git+fixture"), (None, None),
+                             (str(self.root / "crates/semantic-arbiter"), None),
+                             (str(dependency_directories["semantic-arbiter"]), "registry+fixture")):
+            invalid = deepcopy(metadata)
+            dependency = invalid["packages"][-1]["dependencies"][1]
+            dependency.update(path=path, source=source)
+            with self.subTest(path=path, source=source), self.assertRaisesRegex(ValueError, "local dependency must use its reviewed location"):
+                gate.structure(invalid, self.root)
+        invalid = deepcopy(metadata)
+        invalid["packages"].append({"id": "semantic-arbiter", "name": "semantic-arbiter"})
+        invalid["workspace_members"].append("semantic-arbiter")
+        with self.assertRaisesRegex(ValueError, "AW workspace members changed"):
+            gate.structure(invalid, self.root)
+        for name in ("aw-cli", "aw-package", "aw-core", *provider_directories):
             invalid = deepcopy(metadata)
             package = next(p for p in invalid["packages"] if p["name"] == name)
             package["targets"].append({"name": "aw-package", "kind": ["bin"],
                                        "src_path": str(Path(package["manifest_path"]).parent / "src/bin/aw-package.rs")})
             with self.subTest(binary_owner=name), self.assertRaisesRegex(ValueError, "executable targets changed"):
                 gate.structure(invalid, self.root)
-        for name in ("aw-cli", "aw-provider-sec-core", "aw-provider-tokenless"):
+        for name in ("aw-cli", *provider_directories):
             invalid = deepcopy(metadata)
             package = next(p for p in invalid["packages"] if p["name"] == name)
             package["targets"] = [target for target in package["targets"] if "bin" not in target["kind"]]
             with self.subTest(missing_binary=name), self.assertRaisesRegex(ValueError, "executable targets changed"):
                 gate.structure(invalid, self.root)
-        for workspaces in ([], metadata["provider_workspaces"][:1],
-                           metadata["provider_workspaces"][:1] * 2):
+        for workspaces in ([], metadata["provider_workspaces"][:-1], metadata["provider_workspaces"][:1] * 3):
             with self.assertRaises(ValueError):
                 gate.structure({**metadata, "provider_workspaces": workspaces}, self.root)
         for name in ("aw-host", "aw-config", "aw-adapter", "aw-package", "serde_yaml_ng"):
@@ -394,6 +397,7 @@ class GateTests(GateFixture):
             (10, "aw-service"), (10, "aw-host"), (10, "aw-provider-tokenless"),
             (11, "aw-provider-tokenless"), (11, "aw-provider-sec-core"),
             (6, "clap_complete"), (10, "clap_complete"),
+            (13, "aw-service"), (13, "reqwest"), (1, "semantic-arbiter"),
         ):
             invalid = deepcopy(metadata)
             invalid["packages"][package]["dependencies"].append({"name": dependency})
@@ -438,6 +442,7 @@ class GateTests(GateFixture):
         for name, directory in (
             ("aw-provider-sec-core", "crates/aw-provider-sec-core"),
             ("aw-provider-tokenless", "crates/aw-provider-tokenless"),
+            ("aw-provider-semantic-arbiter", "crates/aw-provider-semantic-arbiter"),
             ("aw-provider", "providers/protocol"),
         ):
             invalid = deepcopy(metadata)

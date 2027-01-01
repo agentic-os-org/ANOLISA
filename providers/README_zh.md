@@ -13,6 +13,10 @@ AW 框架和协议库留在 `../src/aw/crates/`。
 | [Tokenless](tokenless/README_zh.md) | 工具输出压缩与命令建议 | 单独安装的 Tokenless CLI |
 | [compress2file](compress2file/README_zh.md) | 记录压缩前的快照和元数据 | 独立 Python 3 示例 |
 | [ws-ckpt](ws-ckpt/README_zh.md) | 提交输入时创建工作区快照 | 单独安装的 ws-ckpt CLI 和守护进程 |
+| [Semantic Arbiter](semantic-arbiter/README_zh.md) | 仅观察的 `task_scope` shadow 评估 | 第一方 `src/semantic-arbiter` 库 |
+
+Semantic Arbiter 使用独立的 `aw-provider-semantic-arbiter` 包和同名程序。
+Shadow 评估不批准或阻断工具执行；该 Provider 不包含在 AW 安装器或发行包中。
 
 ## 选择托管与分发路径
 

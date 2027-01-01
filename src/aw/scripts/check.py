@@ -226,7 +226,7 @@ def scope(event_name: str, event: dict, actual: str, repo: Path = REPO) -> Scope
     ws_ckpt = any(map(ws_ckpt_input, changed))
     selected = any(
         path.startswith(("src/aw/", "providers/", "distribution/packaging/aw/",
-                         "src/ws-ckpt/src/skills/ws-ckpt/"))
+                         "src/ws-ckpt/src/skills/ws-ckpt/", "src/semantic-arbiter/"))
         or path == "distribution/Makefile"
         or path in {".github/workflows/aw-ci.yml", ".github/workflows/aw-integration.yml",
                     ".github/workflows/aw-release.yml"}
@@ -340,7 +340,8 @@ def check(*, daily: bool = False) -> None:
     """Run the existing contract checks and the gate's own behavior tests."""
     actual = candidate()
     all_providers = [
-        REPO / "providers" / name for name in ("agent-sec-core", "tokenless", "ask", "ws-ckpt")
+        REPO / "providers" / name
+        for name in ("agent-sec-core", "tokenless", "ask", "semantic-arbiter", "ws-ckpt")
     ]
     daily_pr = daily and os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
     skip_ckpt = daily_pr and os.environ.get("AW_CHECK_WS_CKPT") == "false"
