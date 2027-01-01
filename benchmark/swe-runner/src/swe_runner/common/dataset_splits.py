@@ -21,6 +21,7 @@ import json
 import unicodedata
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
+from swe_runner.common.dataset_json import unique_fields
 from swe_runner.common.dataset_registry import expand_home_path, resolve_dataset_source
 
 
@@ -59,7 +60,10 @@ def _path_stays_inside(selected: Path, target: Path) -> bool:
 
 
 def _load_split_manifest(state: Path) -> list[object]:
-    manifest = json.loads(state.read_text(encoding="utf-8"))
+    manifest = json.loads(
+        state.read_text(encoding="utf-8"),
+        object_pairs_hook=lambda pairs: unique_fields(pairs, "dataset state.json"),
+    )
     if not isinstance(manifest, dict):
         raise ValueError("state.json must be an object")
     data_files = manifest.get("_data_files")

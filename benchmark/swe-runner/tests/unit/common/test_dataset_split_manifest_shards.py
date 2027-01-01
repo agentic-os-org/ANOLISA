@@ -122,6 +122,17 @@ def test_manifest_allows_symlink_that_stays_inside_split(tmp_path: Path) -> None
         assert path.resolve().is_relative_to(selected.resolve())
 
 
+def test_manifest_rejects_duplicate_json_fields(tmp_path: Path) -> None:
+    selected, state = _saved_split(tmp_path, [{"filename": "first.arrow"}])
+    state.write_text(
+        '{"_data_files": [{"filename": "first.arrow"}], '
+        '"_data_files": [{"filename": "second.arrow"}]}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Duplicate JSON key '_data_files'"):
+        local_dataset_files(str(selected.parent), "test")
+
+
 def test_manifest_rejects_symlink_escaping_split(tmp_path: Path) -> None:
     selected, _ = _saved_split(tmp_path, [{"filename": "leak.arrow"}])
     outside = tmp_path / "outside.arrow"

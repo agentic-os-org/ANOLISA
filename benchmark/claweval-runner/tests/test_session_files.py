@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 from ce_runner import agent
-from ce_runner.session_files import SessionSnapshot, read_session_id
+from ce_runner.session_files import SessionSnapshot, _index_state, read_session_id
 
 
 def _write_header(path: Path, session_id: str) -> None:
@@ -541,3 +541,21 @@ def test_latest_accepts_changed_headerless_direct_for_fresh_index_entry(tmp_path
     _stamp(target, 2)
     assert snapshot.latest("agent:worker:openai:") == str(target)
     assert snapshot.latest_after("agent:worker:openai:", 42) == str(target)
+
+
+def test_read_session_id_rejects_duplicate_header_fields(tmp_path):
+    path = tmp_path / "dup.jsonl"
+    path.write_text(
+        '{"type": "session", "id": "first", "id": "second"}\n',
+        encoding="utf-8",
+    )
+    assert read_session_id(path) == ""
+
+
+def test_index_state_rejects_duplicate_session_keys(tmp_path):
+    (tmp_path / "sessions.json").write_text(
+        '{"agent:main:openai:1": {"sessionId": "first", "updatedAt": 1}, '
+        '"agent:main:openai:1": {"sessionId": "second", "updatedAt": 2}}',
+        encoding="utf-8",
+    )
+    assert _index_state(tmp_path) == {}

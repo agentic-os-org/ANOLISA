@@ -53,13 +53,22 @@ def _fingerprint(path: Path) -> tuple[int, ...] | None:
     )
 
 
+def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    fields: dict[str, object] = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError(f"duplicate JSON field: {key!r}")
+        fields[key] = value
+    return fields
+
+
 def read_session_id(path: Path) -> str:
     """Read only the OpenClaw header. Older transcripts start with messages."""
     try:
         with path.open(encoding="utf-8-sig") as stream:
             for line in stream:
                 if line.lstrip().startswith("{"):
-                    header = json.loads(line)
+                    header = json.loads(line, object_pairs_hook=_unique_fields)
                     if header.get("type") == "session":
                         value = header.get("id")
                         if isinstance(value, str):
@@ -100,7 +109,7 @@ def _index_state(directory: Path) -> dict[str, tuple[int | float, object]]:
     """Return usable sessions.json entries keyed by their index key."""
     try:
         with (directory / "sessions.json").open(encoding="utf-8-sig") as stream:
-            index = json.load(stream)
+            index = json.load(stream, object_pairs_hook=_unique_fields)
     except (OSError, ValueError, RecursionError):
         return {}
     if not isinstance(index, dict):

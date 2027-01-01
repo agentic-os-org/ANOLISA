@@ -67,6 +67,18 @@ def test_bom_json_preserves_escaped_supplementary_characters(tmp_path: Path) -> 
     assert records.redacted_json_file(config) == {"model": "\U0001f680"}
 
 
+def test_redacted_json_file_rejects_duplicate_json_fields(tmp_path: Path) -> None:
+    config = tmp_path / "openclaw.json"
+    config.write_text('{"model": "first", "model": "second"}', encoding="utf-8")
+    assert records.redacted_json_file(config) is None
+
+
+def test_redacted_json_file_rejects_duplicate_json5_fields(tmp_path: Path) -> None:
+    config = tmp_path / "openclaw.json5"
+    config.write_text("{model: 'first', model: 'second'}", encoding="utf-8")
+    assert records.redacted_json_file(config) is None
+
+
 def test_credential_suffixes_respect_word_boundaries() -> None:
     metadata = {
         "auth_mode": "basic",

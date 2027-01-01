@@ -32,6 +32,7 @@ from typing import Any, BinaryIO, cast
 
 import json5
 
+from swe_runner.common.dataset_json import unique_fields
 from swe_runner.common.path_validation import is_link_or_junction, resolve_io_path
 
 logger = logging.getLogger(__name__)
@@ -532,11 +533,25 @@ def redacted_json_file(path: Path | str | None) -> dict[str, Any] | None:
             max_bytes=_MAX_REDACTED_JSON_BYTES,
         )
         text = raw.decode("utf-8-sig")
+
+        def duplicate_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            return unique_fields(pairs, "manifest JSON input")
+
         try:
-            parsed = json.loads(text, parse_float=_finite_float, parse_constant=_finite_float)
+            parsed = json.loads(
+                text,
+                parse_float=_finite_float,
+                parse_constant=_finite_float,
+                object_pairs_hook=duplicate_fields,
+            )
         except json.JSONDecodeError:
             # OpenClaw also accepts JSON5 comments, unquoted keys and trailing commas.
-            parsed = json5.loads(text, parse_float=_finite_float, parse_constant=_finite_float)
+            parsed = json5.loads(
+                text,
+                parse_float=_finite_float,
+                parse_constant=_finite_float,
+                object_pairs_hook=duplicate_fields,
+            )
         redacted = _redact_sensitive(parsed)
     except (OSError, ValueError, RecursionError):
         logger.warning("INPUT_MANIFEST_JSON_REDACTION_FAILED file=%s", file_path)
