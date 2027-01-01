@@ -67,9 +67,8 @@ pub fn memory_about(svc: &MemoryService, topic: &str, limit: usize) -> Result<St
 
 /// Resolve `[memory].agent_scope` for destructive `memory_forget`.
 ///
-/// Unlike read-only `memory_search` (which warns and falls back to unscoped
-/// search when `MCP_CLIENT_NAME` is unset), `memory_forget` deletes files on
-/// disk and must fail closed whenever a scoped policy cannot be enforced.
+/// Mirrors `memory_search` by failing closed whenever a scoped policy cannot be
+/// enforced (unrecognised scope value or missing/blank `MCP_CLIENT_NAME`).
 fn resolve_forget_agent_scope(
     svc: &MemoryService,
     client_name: Option<&str>,
@@ -927,7 +926,8 @@ mod tests {
             assert!(svc_iso.read("notes/beta.md").is_ok());
         }
 
-        let svc_bad = indexed_service_in(tmp.path(), "strict");
+        let mut svc_bad = indexed_service_in(tmp.path(), "shared");
+        svc_bad.config.memory.agent_scope = "strict".to_string();
         let err = memory_forget_with_client(&svc_bad, "quasar", true, Some("alpha")).unwrap_err();
         assert!(matches!(err, MemoryError::InvalidArgument(_)));
         assert!(svc_iso.read("notes/beta.md").is_ok());
