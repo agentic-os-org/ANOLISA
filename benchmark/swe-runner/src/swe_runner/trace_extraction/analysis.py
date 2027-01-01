@@ -61,31 +61,68 @@ _TRACE_NUMERIC_FIELDS = (
 _TRACE_COUNTER_FIELDS = ("tool_call_counts", "tool_result_counts")
 
 
-def _extract_model_value(trace_data: dict[str, Any]) -> str:
-    """Extract a stable model display value from trace JSON."""
+def _escape_model_component(name: str) -> str:
+    """Escape combination delimiters inside one literal model name."""
+    escaped: list[str] = []
+    for character in name:
+        if character == "\\":
+            escaped.append("\\\\")
+        elif character == ";":
+            escaped.append("\\;")
+        else:
+            escaped.append(character)
+    return "".join(escaped)
+
+
+def _is_recorded_model(value: object) -> TypeGuard[str]:
+    """Return True for a non-blank recorded model string."""
+    if not isinstance(value, str):
+        return False
+    return bool(value.strip())
+
+
+def _raw_model_names(trace_data: dict[str, Any]) -> list[str]:
+    """Collect recorded model names in stable first-seen order."""
     models = trace_data.get("models") or []
-    if isinstance(models, str) and models.strip():
-        return models
-    if isinstance(models, list):
-        names = [name for name in models if isinstance(name, str) and name.strip()]
-        if names:
-            return ";".join(dict.fromkeys(names))
+    names: list[str] = []
+    if isinstance(models, str):
+        if _is_recorded_model(models):
+            names.append(models)
+    elif isinstance(models, list):
+        for name in models:
+            if _is_recorded_model(name) and name not in names:
+                names.append(name)
+    if names:
+        return names
 
     single_model = trace_data.get("model")
-    if isinstance(single_model, str) and single_model.strip():
-        return single_model
+    if _is_recorded_model(single_model):
+        return [single_model]
 
     steps = trace_data.get("steps")
     if not isinstance(steps, list):
-        return ""
-    step_models: list[str] = []
+        return []
     for step in steps:
         if not isinstance(step, dict):
             continue
         model = step.get("model")
-        if isinstance(model, str) and model.strip() and model not in step_models:
-            step_models.append(model)
-    return ";".join(step_models)
+        if _is_recorded_model(model) and model not in names:
+            names.append(model)
+    return names
+
+
+def _format_model_group(names: list[str]) -> str:
+    """Join escaped model names with the unescaped combination separator."""
+    parts: list[str] = []
+    for name in names:
+        if name:
+            parts.append(_escape_model_component(name))
+    return ";".join(parts)
+
+
+def _extract_model_value(trace_data: dict[str, Any]) -> str:
+    """Extract a stable, unambiguous model display value from trace JSON."""
+    return _format_model_group(_raw_model_names(trace_data))
 
 
 def _trace_identity(trace_file: Path) -> tuple[int, int] | Path:
