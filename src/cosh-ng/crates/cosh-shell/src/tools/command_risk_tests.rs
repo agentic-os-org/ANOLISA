@@ -53,6 +53,30 @@ library_tests! {
     }
 }
 
+// Lib-only so the exact lib/bin overlap ceiling stays unchanged.
+library_tests! {
+    #[test]
+    fn sensitive_target_peels_attached_and_clustered_option_values() {
+        for token in [
+            "--file=/etc/shadow",
+            "-f/etc/shadow",
+            "-nf/etc/shadow",
+            "-rnf/etc/./shadow",
+            "--arg-key=--file=/etc/shadow",
+        ] {
+            assert!(is_sensitive_target(token), "{token}");
+        }
+        for token in [
+            "/etc/hosts",
+            "--file=/etc/hosts",
+            "-f/etc/hosts",
+            "-nf/etc/hosts",
+        ] {
+            assert!(!is_sensitive_target(token), "{token}");
+        }
+    }
+}
+
 #[test]
 fn command_risk_assessment_direct_readonly_and_diagnostics() {
     for command in ["pwd", "df -h", "uptime", "ps -Ao pid,pcpu,pmem,comm -r"] {

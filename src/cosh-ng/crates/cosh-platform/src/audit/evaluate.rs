@@ -85,8 +85,34 @@ fn arg_match_finds(action: &Action, am: &ArgMatch) -> bool {
                 .as_ref()
                 .is_none_or(|vm| str_match_path_aware(vm, v))
     };
+    let matches_token = |token: &str| matches_pair(token, "");
 
-    if action.args.iter().any(|(k, v)| matches_pair(k, v)) {
+    let matches_attached = |token: &str| {
+        // Peel long `--opt=value` values and every split point of a GNU-style
+        // short-option cluster (`-nf/etc/shadow` can attach the value to `-f`
+        // after the leading `-n` flag), recursing through nested structured
+        // arg-key spellings such as `--arg-key=--file=/etc/shadow`.
+        fn inspect(token: &str, depth: usize, matches_token: &impl Fn(&str) -> bool) -> bool {
+            if depth == 0 {
+                return false;
+            }
+            attached_option_values(token)
+                .into_iter()
+                .any(|value| matches_token(value) || inspect(value, depth - 1, matches_token))
+        }
+        inspect(token, 4, &matches_token)
+    };
+
+    if action.args.iter().any(|(k, v)| {
+        // Match the literal `(key, value)` entry, then inspect any path-like
+        // value or attached option value as a standalone token. Shell
+        // tokenizers keep `--file=/etc/shadow` and `-f/etc/shadow` as one
+        // token, so without these candidates sensitive-path `arg` rules never
+        // see the path and attach-value spellings bypass the guard.
+        matches_pair(k, v)
+            || (!v.is_empty() && (matches_token(v) || matches_attached(v)))
+            || matches_attached(k)
+    }) {
         return true;
     }
 
@@ -100,7 +126,35 @@ fn arg_match_finds(action: &Action, am: &ArgMatch) -> bool {
         && action
             .target
             .as_deref()
-            .is_some_and(|target| matches_pair(target, ""))
+            .is_some_and(|target| matches_token(target) || matches_attached(target))
+}
+
+/// Candidate values attached to an option token without whitespace.
+///
+/// Long options have a single split (`--file=/etc/shadow` -> `/etc/shadow`).
+/// Short options may be clustered (`-nf/etc/shadow`): the value may begin after
+/// any option character, so every valid suffix after the leading `-` and one
+/// option byte is a candidate. Callers recurse through these candidates to
+/// handle values that themselves look like options.
+fn attached_option_values(token: &str) -> Vec<&str> {
+    let mut values = Vec::new();
+    if let Some(rest) = token.strip_prefix("--") {
+        if let Some(eq) = rest.find('=') {
+            let split = 2 + eq;
+            if split + 1 < token.len() {
+                values.push(&token[split + 1..]);
+            }
+        }
+        return values;
+    }
+    if token.starts_with('-') && !token.starts_with("--") {
+        for split in 2..token.len() {
+            if token.is_char_boundary(split) && split < token.len() {
+                values.push(&token[split..]);
+            }
+        }
+    }
+    values
 }
 
 fn subsystem_eq(a: &ActionSubsystem, b: &ActionSubsystem) -> bool {
@@ -1437,6 +1491,82 @@ mod tests {
                 d.matched_rule
             );
             assert_eq!(d.matched_rule.as_deref(), Some(expected_rule));
+        }
+    }
+
+    #[test]
+    fn attached_option_values_cannot_bypass_sensitive_path_rules() {
+        let balanced = builtin::balanced();
+        let strict = builtin::strict();
+        for cmd in [
+            "grep --file=/etc/shadow term",
+            "grep -f/etc/shadow term",
+            "grep -nf/etc/shadow term",
+            "grep -rnf/etc/./shadow term",
+            "cat --file=/etc/./passwd",
+        ] {
+            let action = parse_action_string(cmd).expect("test input must parse");
+            let d_bal = evaluate(&action, &balanced);
+            assert_eq!(
+                d_bal.outcome,
+                Outcome::RequireApproval,
+                "{cmd}: got {:?} (matched={:?})",
+                d_bal.outcome,
+                d_bal.matched_rule
+            );
+            assert_eq!(
+                d_bal.matched_rule.as_deref(),
+                Some("shell-sensitive-system-files"),
+                "{cmd}"
+            );
+            let d_strict = evaluate(&action, &strict);
+            assert_eq!(d_strict.outcome, Outcome::Deny, "{cmd}");
+            assert_eq!(
+                d_strict.matched_rule.as_deref(),
+                Some("shell-sensitive-system-files"),
+                "{cmd}"
+            );
+        }
+
+        for (operation, args, expected) in [
+            (
+                "grep",
+                vec![("--file=/etc/shadow", "")],
+                "shell-sensitive-system-files",
+            ),
+            (
+                "grep",
+                vec![("--file", "/etc/shadow")],
+                "shell-sensitive-system-files",
+            ),
+            (
+                "grep",
+                vec![("--arg-key=--file=/etc/shadow", "")],
+                "shell-sensitive-system-files",
+            ),
+            (
+                "grep",
+                vec![("-nf/etc/shadow", "")],
+                "shell-sensitive-system-files",
+            ),
+        ] {
+            let action = structured_shell_action(operation, None, &args);
+            let d_bal = evaluate(&action, &balanced);
+            assert_eq!(
+                d_bal.outcome,
+                Outcome::RequireApproval,
+                "structured {args:?}: got {:?} (matched={:?})",
+                d_bal.outcome,
+                d_bal.matched_rule
+            );
+            assert_eq!(d_bal.matched_rule.as_deref(), Some(expected), "{args:?}");
+            let d_strict = evaluate(&action, &strict);
+            assert_eq!(d_strict.outcome, Outcome::Deny, "{args:?}");
+            assert_eq!(
+                d_strict.matched_rule.as_deref(),
+                Some("shell-sensitive-system-files"),
+                "{args:?}"
+            );
         }
     }
 

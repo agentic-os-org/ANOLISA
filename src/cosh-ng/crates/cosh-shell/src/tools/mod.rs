@@ -80,11 +80,67 @@ fn lexically_normalize(path: &str) -> String {
 /// normalization would drop (for example `.ssh/..`) while still catching
 /// non-canonical spellings such as `//etc/shadow`.
 pub(crate) fn is_sensitive_target(token: &str) -> bool {
-    let token = token.trim_matches(|ch| ch == '"' || ch == '\'');
+    let trimmed = token.trim_matches(|ch| ch == '"' || ch == '\'');
+    if is_sensitive_spelling(trimmed) {
+        return true;
+    }
+    // A token such as `--file=/etc/shadow`, `-f/etc/shadow`, or the clustered
+    // GNU spelling `-nf/etc/shadow` carries its path as an attached option
+    // value. Check every peeled value segment (including nested options) so
+    // the sensitive-target guard sees the same path as a separately-spaced
+    // argument does.
+    let mut pending: Vec<(&str, usize)> = vec![(trimmed, 0)];
+    while let Some((current, depth)) = pending.pop() {
+        if depth >= 4 {
+            continue;
+        }
+        for value in attached_option_values(current) {
+            let value = value.trim_matches(|ch| ch == '"' || ch == '\'');
+            if value.is_empty() {
+                continue;
+            }
+            if is_sensitive_spelling(value) {
+                return true;
+            }
+            pending.push((value, depth + 1));
+        }
+    }
+    false
+}
+
+fn is_sensitive_spelling(token: &str) -> bool {
     let lower = token.to_ascii_lowercase();
     let normalized = lexically_normalize(&lower);
     matches_sensitive_spelling(&lower)
         || (normalized != lower && matches_sensitive_spelling(&normalized))
+}
+
+/// Candidate values attached to an option token without whitespace.
+///
+/// Long options have a single split (`--file=/etc/shadow` -> `/etc/shadow`).
+/// Short options may be clustered (`-nf/etc/shadow`): the value may begin after
+/// any option character, so every valid suffix after the leading `-` and one
+/// option byte is a candidate. Callers recurse through these candidates to
+/// handle values that themselves look like options.
+fn attached_option_values(token: &str) -> Vec<&str> {
+    let mut values = Vec::new();
+    if let Some(rest) = token.strip_prefix("--") {
+        if let Some(eq) = rest.find('=') {
+            let split = 2 + eq;
+            if split + 1 < token.len() {
+                values.push(&token[split + 1..]);
+            }
+        }
+        return values;
+    }
+    if token.starts_with('-') && !token.starts_with("--") {
+        for split in 2..token.len() {
+            if token.is_char_boundary(split) {
+                values.push(&token[split..]);
+            }
+        }
+    }
+    values
 }
 
 /// `/proc/<pid>/...` entries exposing a process's environment, command line,
