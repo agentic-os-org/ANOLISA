@@ -319,10 +319,51 @@ pub enum GenerateEvent {
         total_tokens: u32,
         cached_tokens: u32,
     },
+    /// The provider stopped before the reply was complete. `MessageEnd` follows.
+    Incomplete(IncompleteReason),
     MessageEnd,
     Cancelled,
     Error(String),
     ProviderFailure(ProviderFailure),
+}
+
+/// Why a provider ended a reply the model had not finished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IncompleteReason {
+    /// The output token limit cut the reply short.
+    OutputLimit,
+    /// A provider content filter withheld the rest.
+    ContentFilter,
+}
+
+impl IncompleteReason {
+    pub(crate) fn from_finish_reason(reason: &str) -> Option<Self> {
+        match reason {
+            "length" => Some(Self::OutputLimit),
+            "content_filter" => Some(Self::ContentFilter),
+            _ => None,
+        }
+    }
+
+    /// Stable error code for frontends, scripts and audit records.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::OutputLimit => "response_truncated",
+            Self::ContentFilter => "response_filtered",
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::OutputLimit => {
+                "the reply is incomplete: the model reached its output token limit; \
+                 ask it to continue or narrow the request"
+            }
+            Self::ContentFilter => {
+                "the reply is incomplete: the provider's content filter stopped it"
+            }
+        }
+    }
 }
 
 /// Highest tool-call index a provider may report within one message.

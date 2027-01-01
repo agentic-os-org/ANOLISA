@@ -199,3 +199,7 @@ If a configured OpenAI-compatible provider returns HTTP 401 or 403 when
 opening the model stream, the turn ends with the provider error and the
 question remains in the session. From the Shell prompt, use `/auth` to
 update credentials or switch providers before asking again.
+
+If such a provider stops a reply at the output token limit or through a content
+filter, Cosh shows the partial text and ends the turn with an error. The partial
+text stays in the session, so you can ask the model to continue.

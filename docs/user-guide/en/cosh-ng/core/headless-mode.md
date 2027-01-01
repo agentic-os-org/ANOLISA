@@ -236,6 +236,11 @@ remaining tool budget, Cosh skips the excess calls and ends the task with
 `max_tool_calls`. A task that needs another generation after reaching its
 generation limit ends with `max_turns`.
 
+When an OpenAI-compatible provider cuts the final reply short, the task fails
+with `response_truncated` (output token limit) or `response_filtered` (content
+filter). JSON output then carries the reason in `answer`. Use
+`--output jsonl` to also receive the partial text as `assistant_delta` records.
+
 Public mode does not load project runtime configuration, Hooks, or Extensions,
 and does not write a resumable transcript. It uses
 trusted user or system configuration without interactive login. Configured
