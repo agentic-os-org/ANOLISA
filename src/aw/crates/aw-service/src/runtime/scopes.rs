@@ -1,6 +1,11 @@
 //! Task bindings retain replay fences until close; the resident host retains no task history.
 
-use super::{process::Process, Instance, Runtime};
+use super::{
+    event_loop::{ReleasedScope, ShadowEvent},
+    lock_state,
+    process::Process,
+    Instance, Runtime,
+};
 use crate::{rejected, Binding, Error, Result};
 use aw_host::ProcessContext;
 use serde_json::{json, Value};
@@ -37,41 +42,54 @@ pub(super) struct Owner {
     validity: Option<validity::Validity>,
 }
 
+impl Owner {
+    pub(super) fn check(&self, reserved_shadow: bool) -> Result<()> {
+        if self.acknowledge_by.is_some() {
+            return Err(rejected("scope_unacknowledged"));
+        }
+        if !reserved_shadow && self.cancelled.load(Ordering::Acquire) {
+            return Err(rejected("scope_closing"));
+        }
+        self.process.check()
+    }
+
+    pub(super) fn check_validity(&self) -> Result<()> {
+        if let Some(validity) = &self.validity {
+            validity.check()?;
+        }
+        Ok(())
+    }
+}
+
 impl Runtime {
     pub(super) fn check_scope_owner(&self, id: &str) -> Result<()> {
-        self.scope_owner(id, true)
+        self.scope_owner(id, true, false)
     }
 
     pub(super) fn check_scope_cleanup(&self, id: &str) -> Result<()> {
-        self.scope_owner(id, false)
+        self.scope_owner(id, false, false)
     }
 
-    fn scope_owner(&self, id: &str, execution: bool) -> Result<()> {
+    pub(super) fn scope_owner(
+        &self,
+        id: &str,
+        execution: bool,
+        reserved_shadow: bool,
+    ) -> Result<()> {
         let owners = self.owners.lock().map_err(|_| rejected("state_poisoned"))?;
         if let Some(owner) = owners.get(id) {
             if execution && owner.independent && !owner.native && owner.parent.is_none() {
                 return Err(rejected("registration_requires_scope"));
             }
-            if owner.acknowledge_by.is_some() {
-                return Err(rejected("scope_unacknowledged"));
-            }
-            if owner.cancelled.load(Ordering::Acquire) {
-                return Err(rejected("scope_closing"));
-            }
-            owner.process.check()?;
+            owner.check(reserved_shadow)?;
             if execution {
-                if let Some(validity) = &owner.validity {
-                    validity.check()?;
-                }
+                owner.check_validity()?;
             }
             if let Some(parent) = &owner.parent {
                 let root = owners
                     .get(parent)
                     .ok_or_else(|| rejected("scope_parent_unavailable"))?;
-                if root.cancelled.load(Ordering::Acquire) {
-                    return Err(rejected("scope_closing"));
-                }
-                root.process.check()?;
+                root.check(reserved_shadow)?;
             }
         }
         Ok(())
@@ -395,6 +413,89 @@ impl Runtime {
         }
     }
 
+    // The caller holds the admission gate. Fence siblings and cancel all foreground
+    // work before allowing the one reserved shadow to finish on its original lease.
+    pub(super) fn close_scope_events(
+        &self,
+        id: &str,
+        instances: &mut std::collections::BTreeMap<String, Option<Instance>>,
+    ) -> Result<Option<ShadowEvent>> {
+        let owners = lock_state(&self.owners)?;
+        let events = lock_state(&self.events)?;
+        let mut shadow = lock_state(&self.shadow)?;
+        if let Some(event) = shadow.as_ref() {
+            if event
+                .released_scope
+                .as_ref()
+                .is_some_and(|released| released.id == id)
+                && owners
+                    .get(id)
+                    .is_some_and(|child| child.check_validity().is_err())
+            {
+                event.cancelled.store(true, Ordering::Release);
+            }
+        }
+        let applies = |scope: &str| {
+            scope == id || owners.get(scope).and_then(|owner| owner.parent.as_deref()) == Some(id)
+        };
+        let pending = shadow.as_mut().filter(|event| applies(&event.instance_id));
+        for (child, owner) in owners
+            .iter()
+            .filter(|(_, owner)| owner.parent.as_deref() == Some(id))
+        {
+            if let Some(Some(instance)) = instances.get_mut(child) {
+                instance.closing = true;
+            }
+            if pending
+                .as_ref()
+                .is_none_or(|event| event.instance_id != *child)
+            {
+                owner.cancelled.store(true, Ordering::Release);
+            }
+        }
+        // A manual event retains its foreground slot until CloseEvent.
+        for (key, entry) in events
+            .iter()
+            .filter(|(_, entry)| applies(&entry.instance_id))
+        {
+            if pending.as_ref().is_none_or(|event| event.key != *key) {
+                entry.cancelled.store(true, Ordering::Release);
+            }
+        }
+        let Some(event) = pending else {
+            return Ok(None);
+        };
+        // A task close is on the native reply path. Keep the reserved work
+        // on its existing worker and let the live parent own bounded cleanup.
+        let Some(child) = owners.get(id) else {
+            return Ok(Some(event.clone()));
+        };
+        let Some(parent) = &child.parent else {
+            return Ok(Some(event.clone()));
+        };
+        if !self.stopped.load(Ordering::Acquire)
+            && !event.cancelled.load(Ordering::Acquire)
+            && instances
+                .get(parent)
+                .and_then(Option::as_ref)
+                .is_some_and(|root| !root.closing)
+            && owners
+                .get(parent)
+                .is_some_and(|root| root.check(false).is_ok())
+            && child.check(false).is_ok()
+            && child.check_validity().is_ok()
+        {
+            let scope = std::mem::replace(&mut event.instance_id, parent.clone());
+            event.released_scope = Some(ReleasedScope {
+                id: scope,
+                process: child.process.clone(),
+                bridge_deadline: child.validity.as_ref().map(|validity| validity.deadline),
+            });
+            return Ok(None);
+        }
+        Ok(Some(event.clone()))
+    }
+
     pub(super) fn drain_scope_children(&self, id: &str, deadline: Instant) -> Result<()> {
         loop {
             let children = {
@@ -413,17 +514,6 @@ impl Runtime {
             };
             if children.is_empty() {
                 return Ok(());
-            }
-            // Cancel every sibling before waiting for any one Provider to terminate.
-            {
-                let events = self.events.lock().map_err(|_| rejected("state_poisoned"))?;
-                for entry in events
-                    .values()
-                    .filter(|entry| children.contains(&entry.instance_id))
-                {
-                    entry.cancelled.store(true, Ordering::Release);
-                }
-                self.cancel_shadow(|owner| children.iter().any(|id| id == owner))?;
             }
             for child in children {
                 let ready = self

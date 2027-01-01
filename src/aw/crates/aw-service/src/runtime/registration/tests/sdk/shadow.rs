@@ -271,7 +271,7 @@ fn slow_shadow_releases_the_event_slot_for_the_next_enforcing_callback() {
                     }),
                 );
         });
-        let (_, id) = task(&f, "shadow-event-capacity");
+        let (root, id) = task(&f, "shadow-event-capacity");
         let mut first = before(&f, "capacity-first");
         first["release"] = json!("capacity-first");
         let first_reply = invoke(
@@ -314,7 +314,22 @@ fn slow_shadow_releases_the_event_slot_for_the_next_enforcing_callback() {
                 skipped.then_some(())
             });
         }
+        let started = Instant::now();
         invoke(&f, Operation::ReleaseInstance { instance_id: id });
+        assert!(started.elapsed() < Duration::from_secs(1));
+        if mode == "shadow" {
+            assert!(f.runtime.shadow.lock().is_ok_and(|slot| {
+                slot.as_ref()
+                    .is_some_and(|event| event.instance_id == root.binding.instance_id)
+            }));
+            assert!(fs::write(f.directory.path().join("release-capacity-first"), "").is_ok());
+        }
+        invoke(
+            &f,
+            Operation::ReleaseInstance {
+                instance_id: root.binding.instance_id,
+            },
+        );
         assert!(f.runtime.shadow.lock().unwrap().is_none());
         responses.push(response);
     }
@@ -359,3 +374,5 @@ fn shadow_journal_write_failure_keeps_enforcing_admission_and_audit_healthy() {
     assert!(!f.runtime.stopped.load(Ordering::Acquire));
     invoke(&f, Operation::ReleaseInstance { instance_id: id });
 }
+
+mod release;

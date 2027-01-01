@@ -95,6 +95,9 @@ elif method == "describe":
         "name": "replace", "events": ["tool.after"], "effects": ["replace_result"]
     })
     if preparation_mode == "binding":
+        reply["operations"].append({
+            "name": "model", "events": ["model.before_request"], "effects": ["observe"]
+        })
         for operation in reply["operations"]:
             operation["binding"] = True
 elif method == "invoke":

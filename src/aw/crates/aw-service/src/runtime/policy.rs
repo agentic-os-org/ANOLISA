@@ -306,13 +306,12 @@ impl Runtime {
     }
 
     // The caller holds the instance gate shared with lifecycle and activation.
-    pub(super) fn execution_admission(
+    pub(super) fn native_execution_admission(
         &self,
         instance: &Instance,
         id: &str,
         session_hook: bool,
     ) -> Result<()> {
-        self.check_scope_owner(id)?;
         if self.native_root(id)? {
             let state = instance
                 .reload
@@ -330,7 +329,8 @@ impl Runtime {
         let mut instances = lock_state(&self.instances)?;
         let instance = instance(&mut instances, id)?;
         let session_hook = matches!(event, "session.start" | "session.end");
-        self.execution_admission(instance, id, session_hook)?;
+        self.check_scope_owner(id)?;
+        self.native_execution_admission(instance, id, session_hook)?;
         if !instance.hermes_gateway() || !self.gateway_scope(id)? {
             let state = instance
                 .reload

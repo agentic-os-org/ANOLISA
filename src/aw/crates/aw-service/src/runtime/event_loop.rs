@@ -17,8 +17,8 @@ use std::{
 use super::evidence;
 
 mod shadow;
-pub(super) use shadow::ShadowEvent;
 use shadow::ShadowReservation;
+pub(super) use shadow::{ReleasedScope, ShadowEvent};
 
 impl Runtime {
     #[allow(clippy::too_many_arguments)]
@@ -62,7 +62,7 @@ impl Runtime {
         let holding = || approval_timeout.is_some() && self.approvals.holding(key);
         let reserve_shadow = || {
             shadow_reserved.store(
-                self.reserve_shadow(key, automatic && !replays_stop),
+                self.reserve_shadow(key, automatic && !replays_stop, event.deadline()),
                 Ordering::Release,
             );
         };
@@ -443,7 +443,16 @@ impl Runtime {
                     }
                 }
             }
-            if !automatic || !shadow_reserved.load(Ordering::Acquire) {
+            // An early close must cancel callbacks before joining them. A settled
+            // manual event can still have a Provider running on the same lease.
+            let settled = completed_steps.load(Ordering::Acquire) == step_count
+                && shadow_reserved.load(Ordering::Acquire);
+            if !settled
+                || (!automatic
+                    && (close.is_none()
+                        || self.stopped.load(Ordering::Acquire)
+                        || Instant::now() >= event.deadline()))
+            {
                 cancelled.store(true, Ordering::Release);
             }
             for child in children {
@@ -480,6 +489,7 @@ impl Runtime {
             // the event. Disconnect its reply channel before any cleanup I/O.
             drop(receiver);
             if panicked {
+                cancelled.store(true, Ordering::Release);
                 self.stopped.store(true, Ordering::Release);
             }
             self.audit.release(key);
@@ -496,10 +506,11 @@ impl Runtime {
                     .send(completed.map(|evidence| json!({"closed": true, "evidence": evidence})));
             }
 
-            if automatic && callbacks_done && shadow_reserved.load(Ordering::Acquire) {
-                self.evaluate_shadows(key, instance_id, event, execution, cancelled);
-            } else if let Some(worker) = shadow_worker {
+            if let Some(worker) = shadow_worker {
                 let _ = worker.join();
+            } else if settled {
+                // Close can arrive while the final callback is publishing its reply.
+                self.evaluate_shadows(key, instance_id, event, execution, cancelled);
             } else if has_shadows {
                 drop(reservation);
                 let reason = if let Some(reason) = retirement.skip_reason() {

@@ -107,6 +107,7 @@ impl Runtime {
             }
             RegistrationCommand::Release { handle } => {
                 let record = self.registration_handle(&handle, peer)?;
+                // Close admission before publishing the state or waiting for the instance gate.
                 record.cancellation.store(true, Ordering::Release);
                 record
                     .snapshot

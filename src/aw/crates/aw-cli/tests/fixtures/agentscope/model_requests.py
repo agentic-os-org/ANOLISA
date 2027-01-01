@@ -28,8 +28,20 @@ def provider(root):
             {"name": op, "events": [EVENT], "effects": ["observe", "block"]}
             for op in ["check", "record"]
         ]
+        reply["operations"].append({
+            "name": "shadow", "events": [EVENT, "input.submit"], "effects": ["observe"],
+        })
     if request["method"] == "invoke":
         event = request["event"]
+        if request["operation"] == "shadow":
+            if event["session_id"] == "slow-shadow":
+                time.sleep(1.4)
+            with (root / "invocations.jsonl").open("a") as log:
+                print(json.dumps({"event": event["name"], "request_id": request["request_id"],
+                                  "status": reply["status"]}), file=log)
+            reply.update(input_digest=request["input_digest"], effects=[])
+            print(json.dumps(reply))
+            return
         assert event["name"] == EVENT and event["agent"]["adapter"] == "agentscope"
         assert event["native"] == {} and "tool" not in event and event["turn_id"]
         info = event["model_request"]
@@ -66,6 +78,8 @@ async def worker(root):
     bridge = AwBridge()
     loopback = ModelLoopback()
     received = loopback.received
+    caller = None
+    responses = []
 
     class Probe(ToolBase):
         name = "probe_tool"
@@ -104,6 +118,9 @@ async def worker(root):
             return web.Response(content_type="text/event-stream",
                                 text="data: " + json.dumps(response) + "\n\ndata: [DONE]\n\n")
         response.update(object="chat.completion", choices=[dict(choice, message=message)])
+        if caller is not None:
+            responses.append(time.monotonic())
+            caller.reschedule(asyncio.get_running_loop().time() + 0.8)
         return web.json_response(response)
 
     fallback_requests = []
@@ -236,9 +253,30 @@ async def worker(root):
                 await other.client.close()
             assert not fallback_requests, fallback_requests
             save(root / "fallback.json", fallback_requests)
+            save(root / "received.json", received)
+
+            # Each turn exercises the single shadow slot with one fast loopback reply.
+            for name in ("input.submit", EVENT):
+                document["spec"]["events"] = {name: {"enabled": True, "required": True, "steps": [
+                    {"id": "sh", "provider": "policy", "operation": "shadow", "mode": "shadow",
+                     "effects": ["observe"], "on_error": "report"},
+                ]}}
+                save(candidate, document)
+                checked([*update, candidate])
+                before = len(received)
+                async with asyncio.timeout(None) as caller:
+                    reply = await dispatch("slow-shadow" if name == EVENT else "shadow", "shadow")
+                elapsed = time.monotonic() - responses[-1]
+                print(f"{name} loopback to reply: {elapsed:.3f}s", flush=True)
+                assert elapsed < 0.8
+                assert reply.finished_reason == "completed" and len(received) == before + 1
+                if name == "input.submit":
+                    # Wait outside the caller deadline before reusing the single slot.
+                    async with asyncio.timeout(5):
+                        while not any((root / "state").rglob("shadow/*.jsonl")):
+                            await asyncio.sleep(0.01)
         finally:
             await base.client.close()
-    save(root / "received.json", received)
 
 
 def main():
@@ -283,6 +321,21 @@ def main():
             assert status["events"] == status["bindings"] == 0, status
         finally:
             processes.close()
+
+        log = root / "invocations.jsonl"
+        calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+        shadows = [json.loads(line)["record"] for path in (root / "state").rglob("shadow/*.jsonl")
+                   for line in path.read_text().splitlines()]
+        save(output / "shadow.json", {"invocations": calls, "journal": shadows})
+        assert [call["event"] for call in calls] == ["input.submit", EVENT], shadows
+        assert all(call["status"] == "ok" for call in calls)
+        completed = [row for row in shadows if row.get("kind") == "provider"]
+        assert Counter(row["call"]["request_id"] for row in completed) == Counter(
+            call["request_id"] for call in calls
+        )
+        assert any(row["call"]["request_id"] == calls[-1]["request_id"]
+                   and row["call"]["elapsed_ms"] >= 1400 for row in completed)
+        assert all(row["status"] == "ok" and row["step_trace"]["mode"] == "shadow" for row in completed)
 
         checks = [json.loads(line) for line in (root / "check.jsonl").read_text().splitlines()]
         recorded = [json.loads(line) for line in (root / "record.jsonl").read_text().splitlines()]

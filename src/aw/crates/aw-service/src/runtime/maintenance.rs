@@ -29,6 +29,19 @@ impl Runtime {
                 deadline = Some(deadline.map_or(next, |current: Instant| current.min(next)));
             }
         }
+        let shadow = self.shadow.lock().map_err(|_| rejected("state_poisoned"))?;
+        if let Some(event) = shadow
+            .as_ref()
+            .filter(|event| !event.cancelled.load(Ordering::Acquire))
+        {
+            if let Some(next) = event
+                .released_scope
+                .as_ref()
+                .and_then(|released| released.bridge_deadline)
+            {
+                deadline = Some(deadline.map_or(next, |current: Instant| current.min(next)));
+            }
+        }
         Ok(Maintenance { exits, deadline })
     }
 }
