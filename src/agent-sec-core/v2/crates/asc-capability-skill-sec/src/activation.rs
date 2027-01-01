@@ -95,6 +95,9 @@ fn choose(
             }
             break;
         }
+        if decision.action == DecisionAction::AlwaysAllow && newer_trusted {
+            break;
+        }
         if invalid {
             break;
         }
@@ -508,5 +511,112 @@ mod tests {
             }
             _ => panic!("expected fallback to newer Warn v000004 above Block"),
         }
+    }
+
+    #[test]
+    fn cleared_always_allow_does_not_resurrect_from_older_version() {
+        let (_temporary, service, root) = fixture();
+        // v000001: Pass version with explicit always_allow decision.
+        service
+            .certify(&root, "fixture", None, &json!([]), deadline())
+            .unwrap();
+        service
+            .decide(
+                &root,
+                DecisionAction::AlwaysAllow,
+                None,
+                Some("manual"),
+                deadline(),
+            )
+            .unwrap();
+
+        // v000002: drifted Pass version inherits always_allow, then user clears it.
+        std::fs::write(root.io_dir.join("SKILL.md"), "# v2 clean\n").unwrap();
+        service
+            .certify(&root, "fixture", None, &json!([]), deadline())
+            .unwrap();
+        let cleared = service.clear_decision(&root, deadline()).unwrap();
+        assert_eq!(cleared["versionId"], "v000002");
+        assert!(cleared["userDecision"].is_null());
+        assert_eq!(cleared["activation"]["activeVersionId"], "v000002");
+        assert!(cleared["activation"]["userDecision"].is_null());
+        assert_eq!(cleared["activation"]["reasonCode"], "normal");
+
+        let shown = service.show(&root, deadline()).unwrap();
+        assert_eq!(shown["activeVersionId"], "v000002");
+        assert_eq!(shown["latestVersionId"], "v000002");
+        assert!(shown["userDecision"].is_null());
+        assert_eq!(shown["reasonCode"], "normal");
+
+        let activated = service.activate(&root, deadline()).unwrap();
+        assert_eq!(activated["activeVersionId"], "v000002");
+        assert!(activated["userDecision"].is_null());
+        assert_eq!(activated["reasonCode"], "normal");
+    }
+
+    #[test]
+    fn cleared_always_allow_on_deny_chain_exposes_pending_stub() {
+        let (_temporary, service, root) = fixture();
+        let deny = json!([{"rule":"review","level":"deny","message":"review required"}]);
+        service
+            .certify(&root, "fixture", None, &deny, deadline())
+            .unwrap();
+        service
+            .decide(
+                &root,
+                DecisionAction::AlwaysAllow,
+                None,
+                Some("manual"),
+                deadline(),
+            )
+            .unwrap();
+
+        std::fs::write(root.io_dir.join("SKILL.md"), "# v2 deny\n").unwrap();
+        service
+            .certify(&root, "fixture", None, &deny, deadline())
+            .unwrap();
+        let cleared = service.clear_decision(&root, deadline()).unwrap();
+        assert_eq!(cleared["versionId"], "v000002");
+        assert!(cleared["userDecision"].is_null());
+        assert_eq!(cleared["activation"]["activeVersionId"], Value::Null);
+        assert_eq!(cleared["activation"]["target"], PENDING_TARGET);
+        assert!(cleared["activation"]["userDecision"].is_null());
+        assert_eq!(
+            cleared["activation"]["reasonCode"],
+            "latest_risk_pending_decision"
+        );
+
+        let shown = service.show(&root, deadline()).unwrap();
+        assert_eq!(shown["activeVersionId"], Value::Null);
+        assert_eq!(shown["target"], PENDING_TARGET);
+        assert!(shown["userDecision"].is_null());
+        assert_eq!(shown["reasonCode"], "latest_risk_pending_decision");
+    }
+
+    #[test]
+    fn allow_decision_still_pins_older_version_after_newer_unapproved_version() {
+        let (_temporary, service, root) = fixture();
+        let deny = json!([{"rule":"review","level":"deny","message":"review required"}]);
+        service
+            .certify(&root, "fixture", None, &deny, deadline())
+            .unwrap();
+        service
+            .decide(
+                &root,
+                DecisionAction::Allow,
+                None,
+                Some("pinned"),
+                deadline(),
+            )
+            .unwrap();
+
+        std::fs::write(root.io_dir.join("SKILL.md"), "# v2 deny\n").unwrap();
+        service
+            .certify(&root, "fixture", None, &deny, deadline())
+            .unwrap();
+        let shown = service.show(&root, deadline()).unwrap();
+        assert_eq!(shown["activeVersionId"], "v000001");
+        assert_eq!(shown["latestVersionId"], "v000002");
+        assert_eq!(shown["reasonCode"], "user_allow");
     }
 }
