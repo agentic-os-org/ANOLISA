@@ -126,6 +126,10 @@ while [[ $# -gt 0 ]]; do
                 exit 1
             fi
             validate_path_option "--branch" "$2"
+            if [[ "$2" == -* ]]; then
+                echo "Error: --branch must not start with '-'" >&2
+                exit 1
+            fi
             BRANCH="$2"
             shift 2
             ;;
