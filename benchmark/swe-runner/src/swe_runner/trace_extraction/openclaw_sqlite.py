@@ -32,7 +32,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sqlite3
+import stat
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -47,6 +49,7 @@ logger = logging.getLogger(__name__)
 #   <profile>/agents/<agent_id>/agent/openclaw-agent.sqlite
 _STORE_PATH = "agent/openclaw-agent.sqlite"
 AGENT_STORE_GLOB = f"agents/*/{_STORE_PATH}"
+_SQLITE_MAGIC = b"SQLite format 3\x00"
 
 # OpenClaw bounds both the stored frame and its original UTF-8 payload.
 _MAX_EVENT_BYTES = 4 * 1024 * 1024
@@ -390,25 +393,61 @@ def read_store_usage(store_path: Path | str) -> SessionUsage:
     return usage
 
 
-def find_agent_stores(profile_dir: Path | str) -> list[Path]:
-    """Return the agent SQLite stores inside one OpenClaw profile directory."""
-    resolved_profile_dir = _resolve_sqlite_path(profile_dir, label="profile_dir", expect_dir=True)
-    # glob can hide scan errors and make an ambiguous profile look unique.
+def _agent_dirs(profile_dir: Path) -> list[Path]:
+    """List agent directories while keeping scan failures visible."""
     try:
-        agents = sorted((resolved_profile_dir / "agents").iterdir())
+        return sorted((profile_dir / "agents").iterdir())
     except (FileNotFoundError, NotADirectoryError):
         return []
 
-    stores = []
-    for agent in agents:
-        store = agent / _STORE_PATH
+
+def _store_lstat(store: Path) -> os.stat_result | None:
+    """Return the store slot's own metadata, or None when the slot is absent."""
+    try:
+        return store.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def _read_store_magic(store: Path) -> bytes:
+    """Read the fixed SQLite header without modifying the candidate file."""
+    try:
+        with store.open("rb") as handle:
+            return handle.read(len(_SQLITE_MAGIC))
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+        return b""
+
+
+def _is_sqlite_store_candidate(store: Path) -> bool:
+    """Tell a real SQLite store apart from a report, link, or directory."""
+    info = _store_lstat(store)
+    if info is None:
+        return False
+    if stat.S_ISLNK(info.st_mode):
         try:
-            # Keep dangling store links visible for the existing identity check.
-            store.lstat()
+            info = store.stat()
         except (FileNotFoundError, NotADirectoryError):
-            continue
-        stores.append(store)
+            return False
+    if not stat.S_ISREG(info.st_mode):
+        return False
+    return _read_store_magic(store) == _SQLITE_MAGIC
+
+
+def find_agent_stores(profile_dir: Path | str) -> list[Path]:
+    """Return the agent SQLite stores inside one OpenClaw profile directory."""
+    resolved_profile_dir = _resolve_sqlite_path(profile_dir, label="profile_dir", expect_dir=True)
+    stores = []
+    for agent in _agent_dirs(resolved_profile_dir):
+        store = agent / _STORE_PATH
+        if _is_sqlite_store_candidate(store):
+            stores.append(store)
     return stores
+
+
+def _store_identity(store: Path) -> tuple[int, int] | Path:
+    """Identify a store across links without trusting its path name."""
+    info = store.stat()
+    return (info.st_dev, info.st_ino) if info.st_ino else store.resolve(strict=True)
 
 
 def read_profiles_usage(profiles_root: Path | str) -> dict[str, SessionUsage]:
@@ -443,8 +482,7 @@ def read_profiles_usage(profiles_root: Path | str) -> dict[str, SessionUsage]:
         # Distinct profile names need not mean distinct measurements. Follow
         # symlinks and catch hard links without comparing session IDs or usage.
         try:
-            info = store.stat()
-            identity = (info.st_dev, info.st_ino) if info.st_ino else store.resolve(strict=True)
+            identity = _store_identity(store)
         except OSError as exc:
             raise SqliteUsageError(f"cannot identify agent store {store}: {exc}") from exc
         owner = owners.setdefault(identity, instance_id)
