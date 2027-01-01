@@ -1237,6 +1237,7 @@ impl WorkspaceFs {
         let (mut files, truncated, _) = self.walk_matching_files(
             directory,
             max_files,
+            MAX_WALK_ENTRIES,
             respect_ignores,
             include,
             |workspace, relative_path| match workspace.open_relative_node_inner(relative_path)? {
@@ -1260,6 +1261,7 @@ impl WorkspaceFs {
         let (mut paths, truncated, _) = self.walk_matching_files(
             directory,
             max_files,
+            MAX_WALK_ENTRIES,
             false,
             include,
             |workspace, relative_path| match workspace.pin_relative_node_kind(relative_path)? {
@@ -1274,7 +1276,7 @@ impl WorkspaceFs {
     pub fn walk_relative_file_paths<F>(
         &self,
         directory: WorkspaceDirectory,
-        max_files: usize,
+        max_entries: usize,
         respect_ignores: bool,
         mut include: F,
     ) -> Result<WalkedRelativeFilePaths, String>
@@ -1284,7 +1286,8 @@ impl WorkspaceFs {
         let base_path = directory.relative_path.clone();
         let (mut paths, truncated, ignore_incomplete) = self.walk_matching_files(
             directory,
-            max_files,
+            usize::MAX,
+            max_entries,
             respect_ignores,
             |relative_to_base| include(&base_path.join(relative_to_base)),
             |workspace, relative_path| match workspace.pin_relative_node_kind(relative_path)? {
@@ -1304,6 +1307,7 @@ impl WorkspaceFs {
         &self,
         directory: WorkspaceDirectory,
         max_files: usize,
+        max_entries: usize,
         respect_ignores: bool,
         mut include: F,
         mut collect_file: C,
@@ -1428,7 +1432,7 @@ impl WorkspaceFs {
                     ));
                 }
             };
-            let remaining_entries = MAX_WALK_ENTRIES.saturating_sub(visited_entries);
+            let remaining_entries = max_entries.saturating_sub(visited_entries);
             let mut entries = Vec::new();
             let mut entries_overflow = false;
             for entry in reader {
@@ -2318,6 +2322,25 @@ mod tests {
         assert_eq!(walked.paths.len(), 100);
         assert!(!walked.truncated);
         assert!(workspace_descriptors <= 2, "{workspace_descriptors}");
+    }
+
+    #[test]
+    fn relative_file_discovery_reports_the_entry_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir(directory.path().join("nested")).unwrap();
+        std::fs::write(directory.path().join("a.txt"), "text").unwrap();
+        std::fs::write(directory.path().join("nested/b.txt"), "text").unwrap();
+        let workspace = WorkspaceFs::new(directory.path()).unwrap();
+        let walk = |max_entries| {
+            let root = workspace.open_directory(directory.path(), ".").unwrap();
+            let walked = workspace
+                .walk_relative_file_paths(root, max_entries, false, |_| true)
+                .unwrap();
+            (walked.paths.len(), walked.truncated)
+        };
+
+        assert_eq!(walk(2), (1, true));
+        assert_eq!(walk(3), (2, false));
     }
 
     #[test]

@@ -93,7 +93,10 @@ authority. Keep the list as narrow as the task requires.
 File-reading tools are rooted in the workspace captured when Core starts. A
 later shell `cd` does not change that boundary, and paths that escape it are
 rejected. Search results are bounded and report truncation when they are not
-complete. MCP output entering Agent context is limited to 64 KiB.
+complete. `grep` returns at most 100 matches, visits up to 100,000 directory
+entries and reads up to 1 GiB per call. If it stops before covering every file,
+it reports how many it searched. MCP output entering Agent context is limited
+to 64 KiB.
 
 For both forms of invocation failure (a tool result marked as an error or an
 error returned by the invocation itself), Core keeps at most 25,000 bytes and
