@@ -20,7 +20,7 @@ import logging
 import os
 import re
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
@@ -201,7 +201,8 @@ class OpenClawJsonlTraceRecorder:
         profile_dirs: Iterable[str | Path] | None = None,
     ) -> None:
         self._profiles_root = profiles_root
-        self._profile_dirs = profile_dirs
+        # A retry or a later window must be able to scan the same profiles.
+        self._profile_dirs = tuple(profile_dirs) if isinstance(profile_dirs, Iterator) else profile_dirs
 
     def record_window(
         self,

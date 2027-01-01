@@ -77,10 +77,27 @@ def test_live_analysis_sees_only_finished_sessions(session, monkeypatch: pytest.
     assert summary[0]["execution_count"] == 2
 
 
+def test_reused_recorder_finds_new_sessions_with_a_profile_iterator(session, tmp_path: Path) -> None:
+    root, _, _ = session
+    profile = tmp_path / "profile"
+    recorder = OpenClawJsonlTraceRecorder(profile_dirs=iter([profile]))
+    sessions = profile / "agents/case-a/sessions"
+
+    (first,) = recorder.record_window(start_ns=0, end_ns=10, trace_root=root, session_ids={"attempt"})
+    assert json.loads(first.read_bytes())["session_id"] == "attempt"
+
+    (sessions / "later.jsonl").write_bytes((sessions / "attempt.jsonl").read_bytes())
+    (second,) = recorder.record_window(start_ns=0, end_ns=10, trace_root=root, session_ids={"later"})
+    assert json.loads(second.read_bytes())["session_id"] == "later"
+
+
+@pytest.mark.parametrize("use_generator", [False, True])
 def test_interrupted_output_keeps_previous_analysis_usable_and_can_retry(
-    session, monkeypatch: pytest.MonkeyPatch
+    session, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, use_generator: bool
 ) -> None:
     root, previous, recorder = session
+    if use_generator:
+        recorder = OpenClawJsonlTraceRecorder(profile_dirs=tmp_path.glob("profile"))
     before = previous.read_bytes()
 
     def interrupted(value, handle, **kwargs):
