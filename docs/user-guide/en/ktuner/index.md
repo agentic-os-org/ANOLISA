@@ -116,7 +116,7 @@ nothing answers an empty list, and a write-only tunable reports a null
 `previous` because its write cannot be recorded.
 
 All output is JSON on stdout; errors are JSON on stderr. Exit codes: `0` success,
-`1` check found recommendations, diff found changes or rollback left values unrestored, `2` command error.
+`1` check found recommendations, diff found changes, bench-diff found a regression or rollback left values unrestored, `2` command error.
 Rollback returns `1` for failed writes or missing paths, including partial restoration;
 its JSON counts remain on stdout and the ledger is kept for retry. The body also names
 what it restored — `restored_params` lists the ledger keys that landed, which is not
@@ -285,6 +285,7 @@ listening sockets still come from the host. This option is exclusive to
 
 | Command | Root | Effect |
 |---------|------|--------|
+| `bench-diff` | No | Reads only saved benchmark reports |
 | `diff` | No | Reads only the two named reports |
 | `check`, `why`, `pressure` | No | Read-only diagnosis; never writes the kernel |
 | `tune --dry-run`, `fix <param> --dry-run` | No | Previews changes, writes nothing |
@@ -296,6 +297,40 @@ Safety guarantees:
 - **Concurrent operations**: tune, fix, library imports, and rollback serialize original-value reads, writes, ledger updates, and persistence using one lock. A stale diagnosis is never used as a new rollback original; an unreadable ledger blocks new writes. External sysctl writers and crash recovery are outside this guarantee.
 - **Rollback safety**: applied changes are recorded; a partial rollback failure never discards the remaining original values.
 - **No autonomous root**: applying or rolling back changes requires root. When invoked through cosh, the sandbox guard and permission prompt ensure a human approves before any `sudo ktuner tune` runs.
+
+---
+
+## Compare saved benchmarks
+
+Use `ktuner bench-diff --help` to check that your build includes this command.
+On Linux, collect the same metrics under comparable loads before and after
+a change. Use a writable directory and fresh file names for the two reports.
+
+```bash
+ktuner bench syscall memory-bandwidth > baseline.json
+ktuner bench memory-bandwidth syscall > candidate.json
+ktuner bench-diff baseline.json candidate.json
+```
+
+You can copy both files to another machine for the last command.
+It only reads the reports. It needs no root access, takes no measurements
+and never applies or rolls back settings.
+
+The JSON `comparisons` array follows the baseline order. Each row contains
+`metric`, `unit`, `before`, `after`, the signed `change_percent` relative to
+the baseline and a `degraded` flag. The output also gives `threshold_percent`.
+The comparison uses the decimal readings printed by `bench`. If a change
+just beyond the limit would round to exactly 10% in magnitude, the report
+uses the next representable magnitude so that the number and verdict agree.
+A rise from 100 to 120 ns/call and a drop from 50 to 40 GB/s are both
+regressions. A single pair of samples cannot establish the cause of a change.
+
+- Exit `0` means no regression exceeded 10%. Exactly 10% is allowed.
+- Exit `1` means at least one latency rose by more than 10% or memory
+  bandwidth or I/O throughput fell by more than 10%. Inspect the rows on stdout.
+- Exit `2` reports an error as JSON on stderr without a partial comparison.
+  Check that both files have the same nonempty set of known metrics,
+  each appearing once with its expected unit and a positive finite value.
 
 ---
 

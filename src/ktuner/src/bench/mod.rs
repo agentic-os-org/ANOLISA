@@ -108,6 +108,18 @@ pub enum Metric {
 type BenchFn = fn() -> Result<BenchResult>;
 
 impl Metric {
+    /// Unit emitted by this measurement and expected in a saved report.
+    pub fn unit(self) -> &'static str {
+        match self {
+            Self::Syscall => "ns/call",
+            Self::ContextSwitch | Self::NetworkLatency => "μs/RTT",
+            Self::MemoryBandwidth => "GB/s",
+            Self::MemoryLatency => "ns/access",
+            Self::IoLatency => "μs/write",
+            Self::IoThroughput => "MiB/s",
+        }
+    }
+
     fn measurement(self) -> (&'static str, BenchFn) {
         match self {
             Self::Syscall => ("syscall", bench_syscall_overhead),
@@ -171,7 +183,7 @@ fn bench_syscall_overhead() -> Result<BenchResult> {
     Ok(BenchResult {
         name: "syscall overhead".to_string(),
         value: ns_per_call,
-        unit: "ns/call".to_string(),
+        unit: Metric::Syscall.unit().to_owned(),
     })
 }
 
@@ -238,7 +250,7 @@ fn context_switch_result(elapsed: std::time::Duration, iterations: u64) -> Bench
     BenchResult {
         name: "context switch".to_string(),
         value: us_per_rtt,
-        unit: "μs/RTT".to_string(),
+        unit: Metric::ContextSwitch.unit().to_owned(),
     }
 }
 
@@ -268,7 +280,7 @@ fn bench_mem_bandwidth() -> Result<BenchResult> {
     Ok(BenchResult {
         name: "memory bandwidth".to_string(),
         value: gb_per_sec,
-        unit: "GB/s".to_string(),
+        unit: Metric::MemoryBandwidth.unit().to_owned(),
     })
 }
 
@@ -337,7 +349,7 @@ fn bench_mem_latency() -> Result<BenchResult> {
     Ok(BenchResult {
         name: "memory latency".to_string(),
         value: ns_per_access,
-        unit: "ns/access".to_string(),
+        unit: Metric::MemoryLatency.unit().to_owned(),
     })
 }
 
@@ -415,7 +427,7 @@ fn bench_io_latency() -> Result<BenchResult> {
     Ok(BenchResult {
         name: "IO latency (sync)".to_string(),
         value: us_per_write,
-        unit: "μs/write".to_string(),
+        unit: Metric::IoLatency.unit().to_owned(),
     })
 }
 
@@ -448,7 +460,7 @@ fn io_throughput_result(total_bytes: u64, elapsed: std::time::Duration) -> Bench
     BenchResult {
         name: "IO throughput (seq)".to_string(),
         value: mib_per_sec,
-        unit: "MiB/s".to_string(),
+        unit: Metric::IoThroughput.unit().to_owned(),
     }
 }
 
@@ -470,7 +482,7 @@ fn bench_net_latency() -> Result<BenchResult> {
     Ok(BenchResult {
         name: "net latency (TCP)".to_string(),
         value: us_per_rtt,
-        unit: "μs/RTT".to_string(),
+        unit: Metric::NetworkLatency.unit().to_owned(),
     })
 }
 

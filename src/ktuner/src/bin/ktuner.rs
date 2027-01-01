@@ -5,6 +5,9 @@ use ktuner_engine::{
 };
 use serde_json::json;
 
+#[path = "ktuner/bench_diff.rs"]
+mod bench_diff;
+
 #[path = "ktuner/diff.rs"]
 mod diff;
 
@@ -43,6 +46,11 @@ enum Commands {
         /// Report only this parameter; may be repeated
         #[arg(long)]
         only: Vec<String>,
+    },
+    /// Compare two saved bench reports without running measurements
+    BenchDiff {
+        before: std::path::PathBuf,
+        after: std::path::PathBuf,
     },
     /// Compare recommendations in two saved check reports without probing this host
     Diff {
@@ -150,6 +158,12 @@ fn main() {
         } => cmd_check(cats, conservative, exclude, only, workload),
         Commands::Diff { before, after } => {
             diff::compare(&before, &after).and_then(|(output, code)| {
+                print_json(&output)?;
+                Ok(code)
+            })
+        }
+        Commands::BenchDiff { before, after } => {
+            bench_diff::compare(&before, &after).and_then(|(output, code)| {
                 print_json(&output)?;
                 Ok(code)
             })

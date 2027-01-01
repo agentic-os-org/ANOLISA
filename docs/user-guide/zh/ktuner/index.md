@@ -107,7 +107,7 @@ sudo ktuner rollback --list --category net   # 预览同一集合
 原值读不到的只写参数报告 `previous: null`，因为这次写入无法记账。
 
 所有输出为 stdout 上的 JSON，错误为 stderr 上的 JSON。退出码：`0` 成功、
-`1` check 发现可改进项、diff 发现差异或 rollback 仍有值未恢复、`2` 命令错误。
+`1` check 发现可改进项、diff 发现差异、bench-diff 发现性能回退或 rollback 仍有值未恢复、`2` 命令错误。
 回滚遇到写入失败或路径缺失时返回 `1`（包括部分恢复），仍在 stdout 输出 JSON 计数，
 并保留记录以便重试。本体还会点名恢复了什么——`restored_params` 列出实际落地的账本 key，
 它不等于调用方点名的集合：互斥孪生会随清零它的条目一起恢复，`--exclude` / `--category`
@@ -244,6 +244,7 @@ ktuner check --workload io-latency --only vm.dirty_ratio
 
 | 命令 | Root | 作用 |
 |------|------|------|
+| `bench-diff` | 否 | 仅读取保存的基准测试报告 |
 | `diff` | 否 | 仅读取指定的两份报告 |
 | `check`、`why`、`pressure` | 否 | 只读诊断；绝不写内核 |
 | `tune --dry-run`、`fix <param> --dry-run` | 否 | 预览改动，不写入 |
@@ -255,6 +256,35 @@ ktuner check --workload io-latency --only vm.dirty_ratio
 - **并发操作**：tune、fix、库导入和 rollback 通过同一把锁串行执行原值读取、写入、账本更新和持久化。过期诊断值不会被用作新的回滚原值；无法读取账本时阻止新写入。此保证不覆盖外部 sysctl 写入者或崩溃恢复。
 - **回滚安全**：已应用的改动会被记录；部分回滚失败时绝不丢弃其余参数的原始值。
 - **无自主 root**：应用或回滚变更需要 root。通过 cosh 调用时，沙箱守卫与权限提示确保任何 `sudo ktuner tune` 都经人工批准才执行。
+
+---
+
+## 离线比较基准测试结果
+
+先用 `ktuner bench-diff --help` 确认所用版本包含此命令。在 Linux 上，变更前后应在相近负载下测量同一组指标。
+请在可写目录下使用两个新的文件名保存报告。
+
+```bash
+ktuner bench syscall memory-bandwidth > baseline.json
+ktuner bench memory-bandwidth syscall > candidate.json
+ktuner bench-diff baseline.json candidate.json
+```
+
+最后一条命令也可以在另一台机器上运行，只需复制两份报告。
+对比过程只读取报告，无需 root 权限，不会重新测量、应用或回滚设置。
+
+JSON 中的 `comparisons` 数组按基线报告的顺序排列。每行包含 `metric`、`unit`、`before`、`after`、
+相对基线的带符号变化百分比 `change_percent` 和回退标志 `degraded`。输出中还有阈值 `threshold_percent`。
+判定依据是 `bench` 报告中的十进制读数。如果超过阈值的幅度微小，
+以至于变化率的绝对值会舍入到 10%，报告会采用紧邻 10% 的下一个较大浮点值，
+让数值和判定保持一致。
+例如，系统调用耗时从 100 升至 120 ns/call、内存带宽从 50 降至 40 GB/s，均属于性能回退。
+仅凭两次测量无法确定变化原因。
+
+- 退出码 `0` 表示没有超过 10% 的性能回退，恰好 10% 也在允许范围内。
+- 退出码 `1` 表示至少有一项耗时上升超过 10%，或内存带宽、I/O 吞吐量下降超过 10%。请检查标准输出中的各项结果。
+- 退出码 `2` 表示标准错误流会给出 JSON 错误，标准输出不会出现部分对比结果。
+  请检查两份报告中是否包含相同且非空的已知指标集合，每项只出现一次，单位正确，且数值为有限正数。
 
 ---
 

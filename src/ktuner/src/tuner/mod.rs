@@ -3614,7 +3614,8 @@ fn rollback_inner(quiet: bool) -> Result<RollbackOutcome> {
     })
 }
 
-const DEGRADATION_THRESHOLD: f64 = 10.0;
+/// Percentage beyond which a measurement in the worse direction is degraded.
+pub const DEGRADATION_THRESHOLD: f64 = 10.0;
 const ROLLBACK_MIN_DEGRADED: usize = 2;
 
 pub struct VerifyResult {
