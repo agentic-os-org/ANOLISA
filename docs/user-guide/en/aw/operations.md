@@ -113,4 +113,4 @@ If the service deletes a chain before you finish, the next read with its cursor 
 - **QwenPaw version probe**: Inspects generated console scripts statically, falling back to `--version` (must print only `QwenPaw, version <version>` on stdout) within a shared 5-second deadline.
 - **Claude Python SDK and AgentScope probes**: `aw run` and `aw instance prepare` allow 15 seconds for version probing; bundled Claude CLI `--version` has a 4-second cap; enabling `security.violation` adds a 15-second fingerprint probe.
 
-Use `aw --help`, `aw commands`, and `aw completion bash` (or `zsh`, `fish`) for CLI discovery. See [CLI automation](../../../developer-guide/en/aw/reference/cli.md) for JSON reports and [lifecycle deployment](../../../developer-guide/en/aw/deployment/lifecycle.md) for persistence and capacity.
+Use `aw --help` to list public commands. Run `aw completion bash` to print a completion script. See [CLI automation](../../../developer-guide/en/aw/reference/cli.md) for command metadata and JSON reports and [lifecycle deployment](../../../developer-guide/en/aw/deployment/lifecycle.md) for persistence and capacity.

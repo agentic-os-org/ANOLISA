@@ -35,22 +35,23 @@ struct Cli {
 
 #[derive(Subcommand, Debug, PartialEq)]
 enum Command {
-    /// Print a shell completion script; does not install it
-    Completion {
-        /// Shell receiving the generated script
-        #[arg(value_enum)]
-        shell: clap_complete::Shell,
-    },
-    /// List implemented public commands, not runtime or Provider capabilities
-    Commands {
-        /// Emit versioned metadata from the same declaration as parsing and help
-        #[arg(long)]
-        json: bool,
-    },
     /// Launch a configured Agent; preserve its output, exit code and signals
     Run(Run),
-    /// Resolve declared Hook Sources and show their static coverage
-    Plan(plan::Options),
+    /// Connect native Hooks or a cooperative SDK application
+    Connect(connection::Connect),
+    /// Disconnect an idle native process or cooperative SDK application
+    Disconnect(connection::Disconnect),
+    /// Update a supported idle instance's runtime policy
+    Update(Update),
+    /// Run or query the local service; does not install a system service
+    #[command(
+        subcommand,
+        after_help = "No system service is installed. serve runs in the foreground."
+    )]
+    Service(Service),
+    /// Generate, inspect, validate or edit offline configuration
+    #[command(subcommand)]
+    Config(Config),
     /// Install a local Provider extension
     Install(Install),
     /// Remove selected packages or an entire installation, preserving unknown files
@@ -61,30 +62,32 @@ enum Command {
     Doctor(inventory::Query),
     /// Recover interrupted package operations from their durable local records
     Recover(management::Recover),
-    /// Connect native Hooks or a cooperative SDK application
-    Connect(connection::Connect),
-    /// Disconnect an idle native process or cooperative SDK application
-    Disconnect(connection::Disconnect),
-    /// Generate, inspect, validate or edit offline configuration
-    #[command(subcommand)]
-    Config(Config),
-    /// Run or query the local service; does not install a system service
-    #[command(
-        subcommand,
-        after_help = "No system service is installed. serve runs in the foreground."
-    )]
-    Service(Service),
-    /// Update a supported idle instance's runtime policy
-    Update(Update),
+    /// Resolve declared Hook Sources and show their static coverage
+    Plan(plan::Options),
     /// Query service and optional Provider views; may execute view commands
     Inspect(Inspect),
     /// Read one public audit page without connecting to the control socket
     AuditExport(AuditExport),
     /// Manage native startup assets or exchange application-owned instance JSON
     Instance(instance::Instance),
+    /// Print a shell completion script; does not install it
+    Completion {
+        /// Shell receiving the generated script
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
+    /// List implemented public commands, not runtime or Provider capabilities
+    #[command(hide = true)]
+    Commands {
+        /// Emit versioned metadata from the same declaration as parsing and help
+        #[arg(long)]
+        json: bool,
+    },
     /// Send one operation from stdin JSON to an existing service
+    #[command(hide = true)]
     Request(Request),
     /// Serve the command Provider stdin/stdout protocol
+    #[command(hide = true)]
     Policy,
     /// Internal native callback protocol
     #[command(hide = true)]
@@ -109,31 +112,39 @@ enum Service {
 
 #[derive(Subcommand, Debug, PartialEq)]
 enum Config {
+    /// Create an offline configuration with optional Provider templates
+    Init(Box<Configure>),
+    /// Check configuration; optionally compare a policy update's scope
+    Validate(Validate),
+    /// Print configuration JSON, including private Provider values
+    Show(Show),
     /// Generate a custom instrumentation profile for one trusted tool function
     Profile(Box<profile::Options>),
     /// Compile SDK wiring hints without starting an Agent, service or Provider
     Descriptor(descriptor::Options),
     /// Show redacted native source declarations; does not load or activate them
+    #[command(hide = true)]
     NativeSources(package::NativeSources),
     /// Record a native source reference without opening the native source
+    #[command(hide = true)]
     AddNativeSource(package::AddNativeSource),
     /// Remove a reference while retaining the original native source
+    #[command(hide = true)]
     RemoveNativeSource(package::RemoveNativeSource),
-    /// Create an offline configuration with optional Provider templates
-    Init(Box<Configure>),
-    /// Print configuration JSON, including private Provider values
-    Show(Show),
-    /// Check configuration; optionally compare a policy update's scope
-    Validate(Validate),
     /// Add a complete Provider definition without starting a service
+    #[command(hide = true)]
     AddProvider(Edit),
     /// Remove an unreferenced Provider definition
+    #[command(hide = true)]
     RemoveProvider(package::RemoveProvider),
     /// Add a complete event definition
+    #[command(hide = true)]
     AddEvent(package::Event),
     /// Append a complete Hook step to an existing event
+    #[command(hide = true)]
     AddHook(package::Event),
     /// Remove a Hook step; retain the event even when empty
+    #[command(hide = true)]
     RemoveHook(package::RemoveHook),
 }
 

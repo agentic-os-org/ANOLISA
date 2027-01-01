@@ -75,6 +75,28 @@ hooks:
 - AW 展开短策略时，只有事件含有强制步骤，且每个匹配到步骤的目标都匹配到至少一个强制步骤，才写入 **`required: true`**。例如，Pi 匹配到 `enforce` 步骤，OpenClaw 只匹配到 `best_effort` 步骤。此时共享标志为 `false`，该事件对 Pi 仍为必需。
 - **步骤 ID 与修订号**：默认步骤 ID 为 `<provider>.<capability>.<binding>`（歧义、超长或分组展开时使用摘要），可用 `aw config show --agent TARGET` 查询。存在绑定时，`aw config validate` 同时校验展开结果并报告 `policy_source_sha256`、`policy_mapping_sha256`、`provider_versions` 与 `config_revision`。
 
+## 完整 `aw/v1alpha1` 模板
+
+要生成显式步骤，请运行 `aw config init` 并省略 `--short`。使用 Provider 模板前，请将 `AW_TEMPLATE_DIR` 设为解压后的 Provider 归档中 `templates/` 目录的绝对路径。
+
+| 目标 | `aw config init` 参数 | 完整步骤 |
+| --- | --- | --- |
+| 启动 Agent（空策略） | 不加模板 | [安装](../../../user-guide/zh/aw/installation.md) |
+| 压缩工具输出 | `--template "$AW_TEMPLATE_DIR/tokenless.json"` | [Tokenless](../../../user-guide/zh/aw/tokenless.md) |
+| 检查工具命令 | `--template "$AW_TEMPLATE_DIR/sec-core.json"` | [安全检查](../../../user-guide/zh/aw/security.md) |
+| 同时启用两者 | `--template "$AW_TEMPLATE_DIR/sec-core-tokenless.json"` | [Tokenless](../../../user-guide/zh/aw/tokenless.md) · [安全检查](../../../user-guide/zh/aw/security.md) |
+
+### Qoder 与 OpenClaw 的模板行为
+
+- **仅 OpenClaw**：使用 `tokenless-openclaw.json` 或 `sec-core-tokenless-openclaw.json`。
+- **Qoder + OpenClaw（`tokenless.json`）**：在同次调用中改写 Qoder 命令，对 OpenClaw 返回阻断后重试建议。
+- **Qoder + OpenClaw（`sec-core-tokenless.json`）**：在执行前扫描两者的 Shell 工具，同时保留上述各自的 Tokenless 行为。
+- **Qoder + OpenClaw（`sec-core-tokenless-openclaw.json`）**：扫描两者的 Shell 工具，并对两者均使用阻断后重试建议。
+
+生成 Provider 配置时，`--prefix` 填写 Provider 的实际安装前缀，并通过 `--template-var` 传入后端路径、socket 与校验和。
+`PROVIDERS_DIR` 独立于 AW CLI 前缀，用于定位已安装的 Provider 程序。若 Provider 数据安装在命名空间或自定义目录，再传入 `--template-var "CAPABILITIES_DIR=/absolute/path/to/aw/providers"`。
+`--provider` 仅接受 `none` 或 `command`。生成器支持 Qoder 和 OpenClaw。SDK 应用与其他 Agent 见[接入指南](native-agents.md)。
+
 ## 配置字段
 
 `aw/v1alpha1` 外层固定为 `apiVersion: aw/v1alpha1`、`kind: AWConfiguration`、`metadata: {name: ...}` 和 `spec: {...}`；拒绝旧平铺草案键与 `status`。除注明外，下表字段均位于 `spec` 内。

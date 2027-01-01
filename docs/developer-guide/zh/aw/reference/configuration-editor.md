@@ -5,6 +5,8 @@
 使用 `aw config` 编辑命令在已有 YAML/JSON 文件中原子增删 Provider、事件、步骤与原生来源引用。
 编辑前先退出所有使用该文件的 Agent 并停止本地服务（或在受支持的空闲实例上通过[策略更新](../deployment/policy-updates.md)应用修改）。
 
+脚本仍可直接调用 `aw/v1alpha1` 编辑命令（`aw config add-*`、`aw config remove-*` 和 `aw config native-sources`）。上级命令帮助、Shell 补全和公开命令清单均省略这些入口。在具体命令后加 `--help` 可查看选项。输出格式和其他隐藏入口见 [CLI 自动化参考](cli.md)。
+
 ## 命令
 
 | 命令 | 动作 |
@@ -100,6 +102,28 @@ rm -r -- "$AW_DEMO"
 - 编辑器不打开原生文件，保持声明顺序、拒绝同 ID 冲突；移除最后一项时自动删去 `native_config` 段（降级到旧 AW 前须从所有目标移除该段）。
 - 来源引用属于启动设置，`aw config validate --against` 拒绝在策略热更新期间修改。
 - `aw config native-sources` 仅打印脱敏后的条目（`native: declared_not_loaded`、`aw: not_admitted`），不改变内置 `aw run` 的来源选择。
+
+以下示例要求 `AW_HOME` 指向私有目录，其中的 `aw.yaml` 为含 `qoder` 目标的 `aw/v1alpha1` 完整配置。请确认 `native-source.json` 文件名和来源 ID `project` 均未使用。
+
+1. 创建权限为 `600` 的来源定义文件，为 `qoder` 目标添加记录并查看结果。
+
+   ```bash
+   cat > "$AW_HOME/native-source.json" <<'JSON'
+   {"id":"project","kind":"file","scope":"project","reference":"./native.yaml"}
+   JSON
+   chmod 600 "$AW_HOME/native-source.json"
+   aw config add-native-source --config "$AW_HOME/aw.yaml" --agent qoder \
+     --definition "$AW_HOME/native-source.json"
+   aw config native-sources --config "$AW_HOME/aw.yaml" --agent qoder
+   ```
+
+2. 确认 `aw config native-sources` 输出 `declared_not_loaded` / `not_admitted` 及来源序号与类别（不输出原生内容或凭据）。
+
+3. 需要移除引用时执行以下命令（不删除原文件）。
+
+   ```bash
+   aw config remove-native-source --config "$AW_HOME/aw.yaml" --agent qoder --id project
+   ```
 
 ## 接入原生 loader
 
