@@ -36,7 +36,7 @@ def read_sidecar(path: Path, filename: str) -> str:
     """Read a strict sha256sum sidecar for one adjacent file."""
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError as error:
+    except (OSError, UnicodeDecodeError) as error:
         die(f"cannot read checksum sidecar {path}: {error}")
     if len(lines) != 1:
         die(f"checksum sidecar must contain exactly one line: {path}")
