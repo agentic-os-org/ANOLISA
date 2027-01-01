@@ -392,9 +392,17 @@ async fn run(
             Some(sinks::ShutdownPlan::full(durable_sinks)),
         );
     }
-    let principal_policy = Arc::new(RootManagedPrincipalPolicy::with_admin_uids(
-        cli.policy_admin_uids,
-    ));
+    let queries = if !cli.diagnostic_uids.is_empty()
+        && file_backend == asc_daemon::FilePolicyBackend::AgentSight
+    {
+        queries.with_violation_queries(file_diagnostic::lookup(repository))
+    } else {
+        queries
+    };
+    let principal_policy = Arc::new(
+        RootManagedPrincipalPolicy::with_admin_uids(cli.policy_admin_uids)
+            .with_diagnostic_uids(cli.diagnostic_uids),
+    );
     let policy_for_handler: Arc<dyn PrincipalPolicy> = principal_policy.clone();
     let mut dispatcher = DaemonDispatcher::new(pap, policy_for_handler, actions)
         .with_observability(asc_daemon_core::ObservabilityService::new(Arc::new(
@@ -432,11 +440,6 @@ async fn run(
     )
     .await;
     let receipt_task = tokio::spawn(reap_shell_receipts(authorization, shutdown.clone()));
-    let diagnostic = if admitted && file_backend == asc_daemon::FilePolicyBackend::AgentSight {
-        file_diagnostic::start(repository, &cli.bootstrap.socket_path, shutdown.clone())
-    } else {
-        None
-    };
     let result = if admitted {
         report_startup("transport", startup_started);
         Some(
@@ -455,9 +458,6 @@ async fn run(
         None
     };
     shutdown.request();
-    if let Some(task) = diagnostic {
-        let _ = task.await;
-    }
     signal_task.abort();
     health_task.abort();
     // Cancellation plus terminal join, concurrent with the worker drains

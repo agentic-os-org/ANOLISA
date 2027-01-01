@@ -583,7 +583,12 @@ async fn run_binary_scenario(configure_admin: bool) {
     command.env("AGENT_SEC_DATA_DIR", &data_dir);
     if configure_admin {
         let uid = std::fs::metadata(&directory).unwrap().uid();
-        command.args(["--policy-admin-uid", &uid.to_string()]);
+        command.args([
+            "--policy-admin-uid",
+            &uid.to_string(),
+            "--diagnostic-uid",
+            &uid.to_string(),
+        ]);
     }
     let child = command
         .args(["serve", "--socket"])
@@ -616,6 +621,15 @@ async fn run_binary_scenario(configure_admin: bool) {
     .await;
     assert_eq!(scan["result"]["verdict"], "pass");
     assert!(scan.get("error").is_none());
+    // DPROC-PID-001: the startup grant is independent of root's PAP access.
+    let query =
+        serde_json::json!({"method":"violations.query","params":{"pid":running.child.id()}});
+    let diagnostic = request(&running.socket_path, format!("{query}\n").as_bytes()).await;
+    if configure_admin {
+        assert_eq!(diagnostic["result"], serde_json::json!({"violations":[]}));
+    } else {
+        assert_eq!(diagnostic["error"]["code"], "permission_denied");
+    }
     // A read-only request exercises authorization without sending deployments
     // to the host's AgentSight. Binding delivery has separate component fixtures.
     let response = request(

@@ -54,6 +54,13 @@ fn handle(dispatcher: &DaemonDispatcher, request: &DispatchRequest) -> DaemonRes
     let Ok(decoded) = serde_json::from_slice::<V1Request>(&request.payload) else {
         return DaemonResponse::error(id, error_code::INVALID_REQUEST, "query envelope is invalid");
     };
+    if decoded.method == method::VIOLATIONS_QUERY {
+        return DaemonResponse::error(
+            id,
+            error_code::UNKNOWN_METHOD,
+            "no legacy process diagnostic method",
+        );
+    }
     if request.payload.len() >= asc_daemon_protocol::BUSINESS_FRAME_BYTES {
         return DaemonResponse::error(
             id,

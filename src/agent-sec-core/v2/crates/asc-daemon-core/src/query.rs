@@ -15,24 +15,25 @@ mod correlation;
 
 /// Read-only diagnostic request in the daemon's local PID and time view.
 pub struct ViolationQuery {
-    /// Live process to look up. The socket directory controls access.
+    /// Live process to look up in the daemon PID view.
     pub pid: u32,
     /// Fixed occurrence window in kernel monotonic nanoseconds.
     pub window: std::ops::RangeInclusive<u64>,
 }
 
 impl ViolationQuery {
+    /// Diagnostic work has its own short dispatch budget on the shared socket.
+    pub const BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
     /// Maximum summaries disclosed per response, newest first.
     pub const LIMIT: usize = 3;
 
     /// Accept a PID and an optional complete interval. Explicit nulls cannot
     /// silently broaden a lookup to the default five-second interval.
     #[must_use]
-    pub fn parse(request: &[u8], now_ns: u64) -> Option<Self> {
+    pub fn parse(params: Value, now_ns: u64) -> Option<Self> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Frame {
-            method: String,
             pid: u32,
             #[serde(default, deserialize_with = "timestamp")]
             start_ns: Option<u64>,
@@ -44,13 +45,12 @@ impl ViolationQuery {
             u64::deserialize(d).map(Some)
         }
 
-        // Serde also accepts positional arrays for structs. Require the named
-        // object here and let the derived visitor reject duplicate fields.
-        if request.len() > 512 || !request.trim_ascii_start().starts_with(b"{") {
+        // The daemon envelope rejects duplicate keys before constructing params.
+        if !params.is_object() {
             return None;
         }
-        let frame: Frame = serde_json::from_slice(request).ok()?;
-        if frame.method != "violations.query" || !(1..=i32::MAX as u32).contains(&frame.pid) {
+        let frame: Frame = serde_json::from_value(params).ok()?;
+        if !(1..=i32::MAX as u32).contains(&frame.pid) {
             return None;
         }
         let (start, end) = match (frame.start_ns, frame.end_ns) {

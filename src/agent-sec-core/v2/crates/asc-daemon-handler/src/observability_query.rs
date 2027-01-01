@@ -25,6 +25,13 @@ impl crate::QueryHandler {
         raw: Value,
     ) -> DaemonResponse {
         let result = execute(peer, control, self.observability.as_ref(), method, raw);
+        Self::query_response(id, result)
+    }
+
+    pub(super) fn query_response(
+        id: RequestId,
+        result: Result<Value, QueryError>,
+    ) -> DaemonResponse {
         match result {
             Ok(value) => DaemonResponse::success(id, value),
             Err(error) => {

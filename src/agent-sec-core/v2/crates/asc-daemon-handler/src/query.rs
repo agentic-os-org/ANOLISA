@@ -20,7 +20,9 @@
 //! composition root. That layering keeps this crate storage-free, which the
 //! architecture gate in `tests/v2/test_action_architecture.py` enforces.
 
+use asc_daemon_core::query::{QueryError as CoreQueryError, ViolationQuery};
 use std::path::Path;
+use std::time::Instant;
 
 use asc_daemon_core::{Principal, PrincipalRole};
 use asc_daemon_protocol::{
@@ -44,14 +46,52 @@ const MAX_LATEST_LIMIT: u64 = 50;
 /// v1's accepted `result` values.
 const EVENT_RESULTS: [&str; 2] = ["failed", "succeeded"];
 
-/// Protocol adapters for security-event and observability queries.
+type ViolationLookup = dyn Fn(Value, Instant) -> Result<Value, CoreQueryError> + Send + Sync;
+
+/// Protocol adapters for security-event, process and observability queries.
 #[derive(Default)]
 pub struct QueryHandler {
+    violations: Option<Box<ViolationLookup>>,
     source: Option<Box<dyn SecurityEventQueries>>,
     pub(super) observability: Option<asc_daemon_core::query::ObservabilityQueryService>,
 }
 
 impl QueryHandler {
+    /// Binds the optional process diagnostic lookup. The dispatcher separately
+    /// checks the caller's grant before passing any parameters to this lookup.
+    #[must_use]
+    pub fn with_violation_queries(
+        mut self,
+        lookup: impl Fn(Value, Instant) -> Result<Value, CoreQueryError> + Send + Sync + 'static,
+    ) -> Self {
+        self.violations = Some(Box::new(lookup));
+        self
+    }
+
+    pub(super) fn handle_violations(
+        &self,
+        id: RequestId,
+        control: &asc_daemon_service::DispatchControl,
+        params: Value,
+    ) -> DaemonResponse {
+        let deadline = control
+            .deadline()
+            .min(Instant::now() + ViolationQuery::BUDGET);
+        let expired = || control.is_cancelled() || Instant::now() >= deadline;
+        if expired() {
+            return Self::query_response(id, Err(CoreQueryError::DeadlineExceeded));
+        }
+        let mut result = self
+            .violations
+            .as_ref()
+            .ok_or(CoreQueryError::Unavailable)
+            .and_then(|lookup| lookup(params, deadline));
+        if expired() {
+            result = Err(CoreQueryError::DeadlineExceeded);
+        }
+        Self::query_response(id, result)
+    }
+
     /// Binds the `sec.*` query family to its configured store.
     #[must_use]
     pub fn with_security_queries(mut self, source: impl SecurityEventQueries + 'static) -> Self {

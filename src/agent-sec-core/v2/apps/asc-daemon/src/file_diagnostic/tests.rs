@@ -2,6 +2,9 @@
 
 use super::*;
 use asc_agentsight_client::{ProcProcessIdentityResolver, UreqAgentSightTransport};
+use asc_daemon_core::RootManagedPrincipalPolicy;
+use asc_daemon_handler::{DaemonDispatcher, JsonRejectionEncoder, QueryHandler};
+use asc_daemon_service::{BoundUnixSocket, ShutdownToken, UnixService};
 use asc_foundation_types::Revision;
 use asc_policy_repository::{BindingStateSnapshot, Deployment};
 use asc_policy_translator_agentsight::AgentSightTranslator;
@@ -14,7 +17,9 @@ use asc_policy_types::scope::ScopeSelector;
 use asc_policy_types::target::{Presence, TranslationOutcome};
 use serde_json::{Value, json};
 use std::process::{Command, Stdio};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, UnixListener, UnixStream};
+use tokio::task::JoinHandle;
 
 const PUBLIC_OBJECT: &str = "/data/report.csv";
 const EVENT_ID: &str = "8745b87b-ecac-4c19-a698-010eb39642a8";
@@ -24,7 +29,7 @@ const OLDER_ID: &str = "d525d62c-2a3d-570b-9c25-d29c336c1d87";
 
 fn request_frame(agent: &ProcessIdentity) -> Value {
     let now = monotonic_ns().unwrap();
-    json!({"method":"violations.query","pid":agent.pid,
+    json!({"pid":agent.pid,
         "start_ns":now.saturating_sub(30_000_000_000).max(1),"end_ns":now})
 }
 
@@ -168,6 +173,7 @@ async fn send_query(
     events: &Value,
     case: &str,
 ) -> (Vec<Value>, usize, usize) {
+    let input = json!({"method":"violations.query","params":input});
     let mut stream = UnixStream::connect(path).await.unwrap();
     stream
         .write_all(format!("{input}\n").as_bytes())
@@ -196,7 +202,22 @@ async fn send_query(
         }
     }
     assert_eq!(line.lines().count(), 1);
-    let body: Value = serde_json::from_str(&line).unwrap();
+    let response: Value = serde_json::from_str(&line).unwrap();
+    assert!(!response["requestId"].as_str().unwrap().is_empty());
+    if matches!(
+        case,
+        "challenge" | "redirect" | "ambiguous" | "replaced" | "invalid revision"
+    ) {
+        assert_eq!(
+            response["error"]["code"], "unavailable",
+            "{case}: {response}"
+        );
+        assert!(response.get("result").is_none());
+        assert!(!line.contains("/data/"));
+        return (vec![], reads, polls);
+    }
+    let body = &response["result"];
+    assert!(response.get("error").is_none(), "{case}: {response}");
     // Only the upstream reason may contain private text or the original path.
     for mut hit in body["violations"].as_array().unwrap().iter().cloned() {
         hit.as_object_mut().unwrap().remove("reason");
@@ -300,23 +321,18 @@ struct Fixture {
 }
 
 async fn diagnostic_fixture(tmp: &Path, phase: BindingStatus) -> Fixture {
-    let directory = tmp.join("private");
-    fs::create_dir(&directory).unwrap();
-    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
     let socket = tmp.join("sight.sock");
     let enforcer = UnixListener::bind(&socket).unwrap();
-    let endpoint = bind(&directory, &tmp.join("admin"), &socket).unwrap();
-    let path = endpoint.path.clone();
+    let path = tmp.join("daemon.sock");
     let api = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/api", api.local_addr().unwrap());
     let client = Arc::new(AgentSightClient::new_local_diagnostics(&base).unwrap());
     let root = client.current_process(std::process::id()).unwrap();
     let (db, binding) = installed(&client, root, phase);
-    let stop = ShutdownToken::new();
     let lookup = client.clone();
-    let server = tokio::spawn(serve(endpoint, stop.clone(), move |query, deadline| {
+    let (stop, server) = run_daemon(&path, true, move |query, deadline| {
         lookup_process(&db, &lookup, &socket, &query, Some(PUBLIC_OBJECT), deadline)
-    }));
+    });
     Fixture {
         path,
         enforcer,
@@ -347,7 +363,7 @@ async fn dproc_pid_001_withdrawal_still_requires_a_live_deployment() {
         } = diagnostic_fixture(tmp.path(), phase).await;
         let root = client.current_process(std::process::id()).unwrap();
         let events = json!([violation(&binding, &root)]);
-        let request = json!({"method":"violations.query","pid":root.pid});
+        let request = json!({"pid":root.pid});
         let query = async |active: &Value| {
             send_query(
                 &path, active, &enforcer, &api, &request, &events, "withdraw",
@@ -393,7 +409,7 @@ async fn dproc_pid_001_rechecks_exits_before_truncating() {
         }
         // Events sort newest first. Retire exactly one child after initial selection.
         tokio::time::sleep(Duration::from_millis(5)).await;
-        let input = request_frame(&root);
+        let input = json!({"method":"violations.query", "params":request_frame(&root)});
         let mut stream = UnixStream::connect(&path).await.unwrap();
         stream
             .write_all(format!("{input}\n").as_bytes())
@@ -408,7 +424,7 @@ async fn dproc_pid_001_rechecks_exits_before_truncating() {
             .await;
             let mut line = String::new();
             stream.read_to_string(&mut line).await.unwrap();
-            serde_json::from_str::<Value>(&line).unwrap()
+            serde_json::from_str::<Value>(&line).unwrap()["result"].take()
         };
         let reply = tokio::time::timeout(Duration::from_secs(2), run)
             .await
@@ -461,7 +477,7 @@ async fn exercise_matches() {
     // Keep both ends of the occurrence interval clear of sampling skew.
     tokio::time::sleep(Duration::from_millis(5)).await;
     let input = request_frame(&agent);
-    let minimal = json!({"method":"violations.query","pid":agent.pid});
+    let minimal = json!({"pid":agent.pid});
     verify(&path, &binding, &enforcer, &api, &event, &agent).await;
     let probe = async |active: &Value, query: &Value, source: &Value| {
         send_query(
@@ -572,7 +588,22 @@ async fn verify(
             expected
         );
     }
-    let minimal = json!({"method":"violations.query","pid":agent.pid});
+    let minimal = json!({"pid":agent.pid});
+    let mut invalid = binding.clone();
+    invalid["request"]["policy_revision"] = json!("bad");
+    assert_eq!(
+        send_query(
+            path,
+            &invalid,
+            enforcer,
+            api,
+            &minimal,
+            &json!([event]),
+            "invalid revision"
+        )
+        .await,
+        (vec![], 1, 0)
+    );
     assert_eq!(run(minimal.clone(), json!([event]), "recent").await.0, hits);
     let mut alias = event.clone();
     alias["target"] = json!("alias.csv");
@@ -753,23 +784,16 @@ fn dproc_pid_001_accepts_only_a_verified_host_clock() {
 #[test]
 fn dproc_pid_001_accepts_only_pid_and_an_optional_complete_interval() {
     let now = 20_000_000_000;
-    let parse = |request: &Value| ViolationQuery::parse(request.to_string().as_bytes(), now);
-    let input = json!({"method":"violations.query","pid":30});
+    let parse = |request: &Value| ViolationQuery::parse(request.clone(), now);
+    let input = json!({"pid":30});
     let defaults = parse(&input).unwrap();
     assert_eq!(defaults.window, 15_000_000_000..=now);
     assert_eq!(ViolationQuery::LIMIT, 3);
     assert_eq!(defaults.pid, 30);
     assert!(parse(&json!(["violations.query", 30])).is_none());
     assert!(parse(&json!(["violations.query", 30, 100, now])).is_none());
-    assert!(
-        ViolationQuery::parse(br#"{"method":"violations.query","pid":30,"pid":31}"#, now).is_none()
-    );
-    assert!(ViolationQuery::parse(br#"  {"method":"violations.query","pid":30}"#, now).is_some());
-    assert!(parse(&json!({"method":"violations.query"})).is_none());
-    assert!(
-        parse(&json!({"method":"violations.query","target":{"kind":"linux_process","pid":30}}))
-            .is_none()
-    );
+    assert!(parse(&json!({})).is_none());
+    assert!(parse(&json!({"target":{"kind":"linux_process","pid":30}})).is_none());
     for (key, bad) in [
         ("method", json!("policy.list")),
         ("pid", json!(0)),
@@ -795,56 +819,103 @@ fn dproc_pid_001_accepts_only_pid_and_an_optional_complete_interval() {
 
 #[test]
 fn dproc_pid_001_does_not_clip_the_start_of_long_calls() {
-    let input =
-        json!({"method":"violations.query","pid":30,"start_ns":1,"end_ns":30_000_000_000_u64});
-    let parse = |now| ViolationQuery::parse(input.to_string().as_bytes(), now);
+    let input = json!({"pid":30,"start_ns":1,"end_ns":30_000_000_000_u64});
+    let parse = |now| ViolationQuery::parse(input.clone(), now);
     assert_eq!(parse(31_000_000_000).unwrap().window, 1..=30_000_000_000);
     assert!(parse(41_000_000_000).is_none());
     assert!(parse(29_000_000_000).is_none());
     for (start, end) in [(0, 5), (10, 9)] {
-        let invalid = json!({"method":"violations.query","pid":30,"start_ns":start,"end_ns":end});
-        assert!(ViolationQuery::parse(invalid.to_string().as_bytes(), 12).is_none());
+        let invalid = json!({"pid":30,"start_ns":start,"end_ns":end});
+        assert!(ViolationQuery::parse(invalid, 12).is_none());
     }
 }
 
-#[tokio::test]
-async fn dproc_pid_001_separates_control_sockets_and_rejects_management_requests() {
-    let tmp = tempfile::tempdir().unwrap();
-    let directory = tmp.path().join("diag");
-    fs::create_dir(&directory).unwrap();
-    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
-    let management = tmp.path().join("admin");
-    let enforcer = tmp.path().join("enforcer");
-    let alias = tmp.path().join("symlink");
-    std::os::unix::fs::symlink(&directory, &alias).unwrap();
-    assert!(bind(&alias, &management, &enforcer).is_err());
-    assert!(bind(&directory, &directory.join("admin"), &enforcer).is_err());
-    assert!(bind(&directory, &management, &directory.join("enforcer")).is_err());
-    fs::set_permissions(&directory, fs::Permissions::from_mode(0o777)).unwrap();
-    assert!(bind(&directory, &management, &enforcer).is_err());
-    fs::set_permissions(&directory, fs::Permissions::from_mode(0o750)).unwrap();
-    let endpoint = bind(&directory, &management, &enforcer).unwrap();
-    let path = endpoint.path.clone();
-    assert!(bind(&directory, &management, &enforcer).is_err());
+fn run_daemon(
+    path: &Path,
+    authorized: bool,
+    lookup: impl Fn(ViolationQuery, Instant) -> Option<Vec<FileDenial>> + Send + Sync + 'static,
+) -> (ShutdownToken, JoinHandle<()>) {
+    let uid = rustix::process::geteuid().as_raw();
+    let policy = RootManagedPrincipalPolicy::with_admin_uids([uid])
+        .with_diagnostic_uids(authorized.then_some(uid).into_iter().collect());
+    let dispatcher = DaemonDispatcher::new(
+        asc_pap::PapService::new(Arc::new(SqlitePolicyRepository::temporary().unwrap())),
+        Arc::new(policy),
+        asc_daemon::scan_application(
+            asc_action_runtime::testing::discarding_finalizer(),
+            Arc::new(asc_capability_pii_scan::PiiRuleSet::builtin().unwrap()),
+        ),
+    )
+    .with_queries(QueryHandler::default().with_violation_queries(bounded_lookup(lookup)));
+    let service = UnixService::new(
+        BoundUnixSocket::bind(path, 0o666).unwrap(),
+        asc_daemon::default_service_config(),
+        Arc::new(dispatcher),
+        Arc::new(JsonRejectionEncoder),
+    )
+    .unwrap();
     let stop = ShutdownToken::new();
-    let server = tokio::spawn(serve(endpoint, stop.clone(), |_, _| {
-        panic!("invalid query reached the lookup")
-    }));
+    let token = stop.clone();
+    let server = tokio::spawn(async move {
+        service.serve(token).await.unwrap();
+    });
+    (stop, server)
+}
+
+async fn rpc(path: &Path, frame: &str) -> Value {
+    let mut stream = UnixStream::connect(path).await.unwrap();
+    stream
+        .write_all(format!("{frame}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut result = String::new();
+    stream.read_to_string(&mut result).await.unwrap();
+    serde_json::from_str(&result).unwrap()
+}
+
+#[tokio::test]
+async fn dproc_pid_001_only_explicit_grants_reach_the_v2_lookup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("daemon.sock");
+    let query =
+        json!({"method":"violations.query","params":{"pid":std::process::id()}}).to_string();
+    let (stop, server) = run_daemon(&path, false, |_, _| panic!("unexpected query"));
+    assert_eq!(
+        rpc(&path, &query).await["error"]["code"],
+        "permission_denied"
+    );
+    stop.request();
+    server.await.unwrap();
+    let (stop, server) = run_daemon(&path, true, |_, _| Some(vec![]));
     for frame in [
-        json!(["violations.query", std::process::id()]),
-        json!({"method":"policy.list","pid":30}),
-        json!({"method":"violations.query","target":{"kind":"configured"}}),
-        json!({"method":"violations.query","pid":30,"uid":0}),
+        "{",
+        r#"["violations.query",{"pid":30}]"#,
+        r#"{"method":"violations.query","pid":30}"#,
+        r#"{"method":"violations.query","params":{"pid":30,"pid":31}}"#,
+        &format!("{query}{}", " ".repeat(513 - query.len())),
     ] {
-        let mut socket = UnixStream::connect(&path).await.unwrap();
-        socket
-            .write_all(format!("{frame}\n").as_bytes())
-            .await
-            .unwrap();
-        let mut output = Vec::new();
-        socket.read_to_end(&mut output).await.unwrap();
-        assert!(output.is_empty());
+        assert_eq!(
+            rpc(&path, frame).await["error"]["code"],
+            "invalid_request",
+            "{frame}"
+        );
     }
+    for params in [
+        json!({"target":{"kind":"configured"}}),
+        json!({"pid":30,"uid":0}),
+    ] {
+        let frame = json!({"method":"violations.query","params":params}).to_string();
+        assert_eq!(
+            rpc(&path, &frame).await["error"]["code"],
+            "invalid_argument"
+        );
+    }
+    let legacy = json!({"method":"violations.query","caller":"agentsight","params":{"pid":30}});
+    assert_eq!(
+        rpc(&path, &legacy.to_string()).await["error"]["code"],
+        "unknown_method"
+    );
+    assert_eq!(rpc(&path, &query).await["result"], json!({"violations":[]}));
     stop.request();
     server.await.unwrap();
     assert!(!path.exists());
@@ -853,45 +924,45 @@ async fn dproc_pid_001_separates_control_sockets_and_rejects_management_requests
 #[tokio::test]
 async fn dproc_pid_001_times_out_stalled_lookup_and_resumes() {
     let tmp = tempfile::tempdir().unwrap();
-    let directory = tmp.path().join("diag");
-    fs::create_dir(&directory).unwrap();
-    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
-    let endpoint = bind(
-        &directory,
-        &tmp.path().join("admin"),
-        &tmp.path().join("sight"),
-    )
-    .unwrap();
-    let path = endpoint.path.clone();
-    let stop = ShutdownToken::new();
+    let path = tmp.path().join("daemon.sock");
     let (release, blocked) = std::sync::mpsc::channel::<()>();
-    let blocked = std::sync::Mutex::new(Some(blocked));
-    let server = tokio::spawn(serve(endpoint, stop.clone(), move |_, _| {
+    let blocked = Mutex::new(Some(blocked));
+    let (stop, server) = run_daemon(&path, true, move |_, _| {
         if let Some(first) = blocked.lock().unwrap().take() {
             let _ = first.recv_timeout(Duration::from_secs(3));
         }
-        None
-    }));
-    let query = async || {
-        let pid = std::process::id();
-        let mut stream = UnixStream::connect(&path).await.unwrap();
-        let frame = json!({"method":"violations.query","pid":pid});
-        stream
-            .write_all(format!("{frame}\n").as_bytes())
-            .await
-            .unwrap();
-        let mut result = String::new();
-        stream.read_to_string(&mut result).await.unwrap();
-        result
-    };
+        Some(vec![])
+    });
+    let query =
+        json!({"method":"violations.query","params":{"pid":std::process::id()}}).to_string();
+    let reply = tokio::time::timeout(Duration::from_secs(2), rpc(&path, &query))
+        .await
+        .unwrap();
+    assert_eq!(reply["error"]["code"], "deadline_exceeded", "{reply}");
+    // The timed-out job still holds the only lookup slot. Health remains usable.
+    assert_eq!(
+        rpc(&path, &query).await["error"]["code"],
+        "resource_exhausted"
+    );
     assert!(
-        tokio::time::timeout(Duration::from_secs(2), query())
+        rpc(&path, r#"{"method":"daemon.health"}"#)
             .await
-            .unwrap()
-            .is_empty()
+            .get("result")
+            .is_some()
     );
     release.send(()).unwrap();
-    assert_eq!(query().await, "{\"violations\":[]}\n");
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let reply = rpc(&path, &query).await;
+            if reply["error"]["code"] != "resource_exhausted" {
+                assert_eq!(reply["result"], json!({"violations":[]}));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
     stop.request();
     server.await.unwrap();
 }

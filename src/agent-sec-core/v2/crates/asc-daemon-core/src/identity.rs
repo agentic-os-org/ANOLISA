@@ -51,6 +51,12 @@ pub trait PrincipalPolicy: Send + Sync {
     /// Selects the role for one kernel-authenticated peer.
     fn role_for(&self, peer: PeerCredentials) -> PrincipalRole;
 
+    /// Raw file denial reasons cross UID boundaries. Neither a local user
+    /// nor a Policy administrator receives this grant implicitly.
+    fn can_query_violations(&self, _peer: PeerCredentials) -> bool {
+        false
+    }
+
     /// Grants reserved ingress capacity using bounded, in-memory policy only.
     /// Called before request dispatch; must not invoke blocking authorization or I/O.
     /// Policies without an ingress classifier retain ordinary connection limits.
@@ -67,6 +73,7 @@ pub trait PrincipalPolicy: Send + Sync {
 #[derive(Debug, Default)]
 pub struct RootManagedPrincipalPolicy {
     allowed_uids: RwLock<BTreeSet<u32>>,
+    diagnostic_uids: BTreeSet<u32>,
 }
 
 impl RootManagedPrincipalPolicy {
@@ -78,7 +85,15 @@ impl RootManagedPrincipalPolicy {
     pub fn with_admin_uids(uids: impl IntoIterator<Item = u32>) -> Self {
         Self {
             allowed_uids: RwLock::new(uids.into_iter().collect()),
+            diagnostic_uids: BTreeSet::new(),
         }
+    }
+
+    /// Grants only process diagnostics to these deployment-selected callers.
+    #[must_use]
+    pub fn with_diagnostic_uids(mut self, uids: BTreeSet<u32>) -> Self {
+        self.diagnostic_uids = uids;
+        self
     }
 
     /// Adds one UID to the Policy-administrator allowlist.
@@ -106,6 +121,10 @@ impl RootManagedPrincipalPolicy {
 }
 
 impl PrincipalPolicy for RootManagedPrincipalPolicy {
+    fn can_query_violations(&self, peer: PeerCredentials) -> bool {
+        self.diagnostic_uids.contains(&peer.uid())
+    }
+
     fn is_administrator_for_admission(&self, peer: PeerCredentials) -> bool {
         peer.uid() == 0
             || self
@@ -204,7 +223,12 @@ mod tests {
         let configured = PeerCredentials::new(1000, 100, 2);
         let other = PeerCredentials::new(2000, 100, 3);
         let root = PeerCredentials::new(0, 0, 1);
-        let policy = RootManagedPrincipalPolicy::with_admin_uids([1000, 1000]);
+        let policy = RootManagedPrincipalPolicy::with_admin_uids([1000, 1000])
+            .with_diagnostic_uids(BTreeSet::from([2000]));
+        assert!(policy.can_query_violations(other));
+        assert!(!policy.can_query_violations(root));
+        assert!(!policy.can_query_violations(configured));
+        assert!(!policy.is_administrator_for_admission(other));
         assert_eq!(
             policy.role_for(configured),
             PrincipalRole::PolicyAdministrator

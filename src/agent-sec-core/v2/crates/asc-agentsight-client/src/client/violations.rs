@@ -260,6 +260,8 @@ impl<T: AgentSightTransport, R: ProcessIdentityResolver> AgentSightClient<T, R> 
     /// Read the newest 100 events without consuming them, using one page across
     /// all eligible ancestor deployments. The caller must truncate the extra
     /// entry and mark the result incomplete before disclosing summaries.
+    /// A verified miss is an empty page. An unavailable or inconsistent
+    /// backend returns no page so callers can report a failed lookup.
     pub fn process_file_denials<'a>(
         &self,
         query: &ProcessFileQuery<'_>,
@@ -295,7 +297,7 @@ impl<T: AgentSightTransport, R: ProcessIdentityResolver> AgentSightClient<T, R> 
             }
         }
         if candidates.is_empty() {
-            return None;
+            return Some(Vec::new());
         }
         for attempt in 0..=4 {
             if Instant::now() >= query.deadline {
@@ -364,6 +366,6 @@ impl<T: AgentSightTransport, R: ProcessIdentityResolver> AgentSightClient<T, R> 
                 break;
             }
         }
-        None
+        (Instant::now() < query.deadline).then(Vec::new)
     }
 }

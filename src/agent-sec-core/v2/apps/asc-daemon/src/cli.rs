@@ -7,13 +7,15 @@ use asc_foundation_types::{DAEMON_SOCKET_ENV, daemon_socket_path_from_env};
 
 use crate::BootstrapConfig;
 
-const HELP: &str = "Usage: agent-sec-daemon [serve] [--socket <ABSOLUTE_PATH>] [--policy-admin-uid <UID>]...\n\
+const HELP: &str = "Usage: agent-sec-daemon [serve] [--socket <ABSOLUTE_PATH>] [--policy-admin-uid <UID>]... [--diagnostic-uid <UID>]...\n\
 \n\
 Runs the AgentSecCore V2 UDS service with PAP administration, action\n\
 capability and owner-scoped security-event query methods.\n\
 Without --socket, uses nonempty $AGENT_SEC_DAEMON_SOCKET or /run/agent-sec-core/daemon.sock.\n\
-Root is always authorized. --policy-admin-uid adds an administrator at startup.\n\
+Root is always a Policy administrator. --policy-admin-uid adds an administrator at startup.\n\
 Repeat this option for multiple UIDs; omitted means root only.\n\
+--diagnostic-uid grants one caller cross-UID file denial queries with raw reasons.\n\
+Repeat for additional callers. No caller has this permission by default.\n\
 --skillsec-config selects a root-owned JSON configuration file.\n\
 New PAP state defaults to /var/lib/agent-sec/policy/policy-state.db.\n\
 An existing /var/log/agent-sec/policy-state.db stays in use if safe.\n\
@@ -38,6 +40,8 @@ pub struct Cli {
     pub bootstrap: BootstrapConfig,
     /// Additional administrator UIDs selected by the daemon deployment operator.
     pub policy_admin_uids: BTreeSet<u32>,
+    /// Callers trusted to receive cross-UID denial reasons.
+    pub diagnostic_uids: BTreeSet<u32>,
     /// Administrator-owned PII rules file; absence selects the centralized default.
     pub pii_rules: Option<PathBuf>,
     /// Optional root-owned `SkillSec` settings file.
@@ -64,7 +68,7 @@ impl Cli {
     ///
     /// # Errors
     /// Returns a stable parse error for a missing value, unknown option, repeated
-    /// socket, invalid administrator UID, non-Unicode option, or invalid runtime path.
+    /// socket, invalid UID, non-Unicode option, or invalid runtime path.
     pub fn parse_from<I, T>(arguments: I) -> Result<ParseOutcome, CliError>
     where
         I: IntoIterator<Item = T>,
@@ -87,6 +91,7 @@ impl Cli {
         let mut socket_path = None;
         let mut command_seen = false;
         let mut policy_admin_uids = BTreeSet::new();
+        let mut diagnostic_uids = BTreeSet::new();
         let mut pii_rules = None;
         let mut skillsec_config = None;
         let mut disable_gateway = true;
@@ -147,16 +152,18 @@ impl Cli {
                 skillsec_config = Some(path);
                 continue;
             }
-            let inline_uid = argument
-                .to_str()
-                .and_then(|value| value.strip_prefix("--policy-admin-uid="));
-            if argument == OsStr::new("--policy-admin-uid") || inline_uid.is_some() {
-                let value = if let Some(value) = inline_uid {
-                    OsString::from(value)
+            if let Some((flag, inline)) = uid_option(&argument) {
+                let value = inline.or_else(|| arguments.next());
+                if flag == "--diagnostic-uid" {
+                    let uid = value
+                        .as_deref()
+                        .and_then(parse_uid)
+                        .ok_or(CliError::InvalidDiagnosticUid)?;
+                    diagnostic_uids.insert(uid);
                 } else {
-                    arguments.next().ok_or(CliError::MissingAdminUid)?
-                };
-                policy_admin_uids.insert(parse_admin_uid(&value)?);
+                    let value = value.ok_or(CliError::MissingAdminUid)?;
+                    policy_admin_uids.insert(parse_uid(&value).ok_or(CliError::InvalidAdminUid)?);
+                }
                 continue;
             }
 
@@ -173,6 +180,7 @@ impl Cli {
         Ok(ParseOutcome::Serve(Box::new(Self {
             bootstrap,
             policy_admin_uids,
+            diagnostic_uids,
             pii_rules,
             skillsec_config,
             disable_gateway,
@@ -200,12 +208,19 @@ fn resolve_socket_path(
     Ok(path)
 }
 
-fn parse_admin_uid(value: &OsStr) -> Result<u32, CliError> {
-    let value = value.to_str().ok_or(CliError::InvalidAdminUid)?;
+fn uid_option(argument: &OsStr) -> Option<(&str, Option<OsString>)> {
+    let mut parts = argument.to_str()?.splitn(2, '=');
+    let flag = parts.next()?;
+    matches!(flag, "--policy-admin-uid" | "--diagnostic-uid")
+        .then(|| (flag, parts.next().map(OsString::from)))
+}
+
+fn parse_uid(value: &OsStr) -> Option<u32> {
+    let value = value.to_str()?;
     if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(CliError::InvalidAdminUid);
+        return None;
     }
-    value.parse::<u32>().map_err(|_| CliError::InvalidAdminUid)
+    value.parse().ok()
 }
 
 /// Invalid daemon command-line input.
@@ -223,6 +238,9 @@ pub enum CliError {
     /// Settings must be an explicit absolute path and supplied at most once.
     #[error("--skillsec-config requires one absolute path")]
     InvalidSkillSecConfig,
+    /// Diagnostics require an explicit authenticated UID.
+    #[error("--diagnostic-uid requires a decimal UID")]
+    InvalidDiagnosticUid,
     /// A startup administrator option was not followed by a UID.
     #[error("--policy-admin-uid requires a UID")]
     MissingAdminUid,
@@ -403,6 +421,7 @@ mod tests {
             panic!("expected daemon invocation");
         };
         assert!(default.policy_admin_uids.is_empty());
+        assert!(default.diagnostic_uids.is_empty());
         let ParseOutcome::Serve(configured) = Cli::parse_from([
             "agent-sec-daemon",
             "serve",
@@ -414,6 +433,9 @@ mod tests {
             "--policy-admin-uid",
             "1000",
             "--policy-admin-uid=0",
+            "--diagnostic-uid=3000",
+            "--diagnostic-uid",
+            "4000",
         ])
         .unwrap() else {
             panic!("expected daemon invocation");
@@ -422,7 +444,12 @@ mod tests {
             configured.policy_admin_uids,
             BTreeSet::from([0, 1000, 2000])
         );
+        assert_eq!(configured.diagnostic_uids, BTreeSet::from([3000, 4000]));
         for value in ["", "-1", "+1", "4294967296", "root", "1,2", "--help"] {
+            assert_eq!(
+                Cli::parse_from(["agent-sec-daemon", "--diagnostic-uid", value]),
+                Err(CliError::InvalidDiagnosticUid)
+            );
             assert_eq!(
                 Cli::parse_from([
                     "agent-sec-daemon",
