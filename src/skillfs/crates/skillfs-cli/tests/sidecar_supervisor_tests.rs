@@ -16,12 +16,17 @@ printf 'start\n' >> "$TEST_STATE/starts"
 date +%s%N >> "$TEST_STATE/start_times"
 start_count="$(wc -l < "$TEST_STATE/starts")"
 trap 'printf "term\n" >> "$TEST_STATE/terms"; exit 0' TERM INT
+if [[ "$TEST_SCENARIO" == "exit-after-liveness-probe" ]]; then
+    printf '%s\n' "$start_count" > "$TEST_STATE/worker-ready"
+    while [[ ! -f "$TEST_STATE/exit-worker-$start_count" ]]; do sleep 0.01; done
+    exit 42
+fi
 printf 'ready\n' > "$TEST_STATE/worker-ready"
 if [[ "$TEST_SCENARIO" == "exit-once" && "$start_count" == "1" ]]; then
     sleep 0.15
     exit 42
 fi
-if [[ "$TEST_SCENARIO" == "exit-always" || "$TEST_SCENARIO" == "exit-always-healthy-probe" ]]; then
+if [[ "$TEST_SCENARIO" == "exit-always" ]]; then
     sleep 0.08
     exit 42
 fi
@@ -31,6 +36,9 @@ while :; do sleep 0.05; done
 const PREFLIGHT: &str = r#"#!/usr/bin/env bash
 set -uo pipefail
 printf '%s\n' "${1:-full}" >> "$TEST_STATE/preflights"
+if [[ "$TEST_SCENARIO" == "exit-after-liveness-probe" && $# == 0 ]]; then
+    : > "$TEST_STATE/worker-ready"
+fi
 [[ "$TEST_SCENARIO" == "preflight-failure" ]] && exit 1
 exit 0
 "#;
@@ -65,6 +73,15 @@ never-healthy)
     ;;
 exit-always)
     exit 2
+    ;;
+exit-after-liveness-probe)
+    read -r attempt < "$TEST_STATE/worker-ready" || exit 2
+    if [[ "${1:-}" == "--liveness" ]]; then
+        # Return precisely one successful liveness probe before exiting.
+        marker="$TEST_STATE/exit-worker-$attempt"
+        [[ ! -f "$marker" ]] || exit 2
+        : > "$marker"
+    fi
     ;;
 esac
 exit 0
@@ -444,14 +461,37 @@ fn repeated_failed_starts_exhaust_with_bounded_backoff() {
 
 #[test]
 fn rapid_post_start_flapping_exhausts_recovery_budget() {
-    let harness = Harness::new();
-    let started = Instant::now();
-    let mut supervisor = harness.spawn("exit-always-healthy-probe");
-    let status = supervisor.wait(Duration::from_secs(5));
+    for probe_interval in ["0.05", "0.01"] {
+        let harness = Harness::new();
+        let started = Instant::now();
+        let mut supervisor = SupervisorProcess {
+            child: Some(
+                harness
+                    .command("exit-after-liveness-probe")
+                    .env("SKILLFS_SUPERVISOR_PROBE_INTERVAL_SECONDS", probe_interval)
+                    .spawn()
+                    .expect("spawn supervisor"),
+            ),
+        };
+        let status = supervisor.wait(Duration::from_secs(5));
 
-    assert!(!status.success());
-    assert_eq!(harness.line_count("starts"), 3);
-    assert!(started.elapsed() >= Duration::from_millis(120));
+        assert!(!status.success(), "probe interval {probe_interval}");
+        assert_eq!(
+            harness.line_count("starts"),
+            3,
+            "probe interval {probe_interval}"
+        );
+        for attempt in 1..=3 {
+            assert!(
+                harness
+                    .state
+                    .join(format!("exit-worker-{attempt}"))
+                    .is_file(),
+                "worker {attempt} must reach a liveness probe"
+            );
+        }
+        assert!(started.elapsed() >= Duration::from_millis(120));
+    }
 }
 
 #[test]
