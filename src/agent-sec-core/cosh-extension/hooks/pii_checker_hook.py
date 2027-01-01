@@ -63,24 +63,45 @@ def _finding_risk(finding: Any, verdict: str) -> str:
     return "high" if verdict == "deny" else "general"
 
 
-def _risk_summary(verdict: str, findings: list[Any], summary: Any = None) -> str:
+def _validated_truncated_summary(summary: Any) -> tuple[int, int, int] | None:
+    """Validate truncated scanner summary and return (total, high, general).
+
+    Only ``deny`` and ``warn`` severities are tracked in ``summary.by_severity``;
+    if an unrecognized severity causes ``total != high + general`` (or ``total == 0``),
+    validation returns ``None``.
+    """
+    if not isinstance(summary, dict) or summary.get("findings_truncated") is not True:
+        return None
+    counts = summary.get("by_severity")
+    if not isinstance(counts, dict):
+        return None
+    high = counts.get("deny", 0)
+    general = counts.get("warn", 0)
+    total = summary.get("total")
+    if (
+        all(type(value) is int and value >= 0 for value in (high, general, total))
+        and total > 0
+        and total == high + general
+    ):
+        return total, high, general
+    return None
+
+
+def _risk_summary(
+    verdict: str,
+    findings: list[Any],
+    summary: Any = None,
+    truncated_summary: tuple[int, int, int] | None = None,
+) -> str:
     """Summarize finding counts without exposing scanner-internal fields."""
-    if isinstance(summary, dict) and summary.get("findings_truncated") is True:
-        counts = summary.get("by_severity")
-        if isinstance(counts, dict):
-            high, general = counts.get("deny", 0), counts.get("warn", 0)
-            total = summary.get("total")
-            if (
-                all(
-                    type(value) is int and value >= 0
-                    for value in (high, general, total)
-                )
-                and total == high + general
-            ):
-                return (
-                    f"检测到 {total} 项敏感信息"
-                    f"（高风险 {high}、一般风险 {general}；明细已省略）"
-                )
+    if truncated_summary is None and summary is not None:
+        truncated_summary = _validated_truncated_summary(summary)
+    if truncated_summary is not None:
+        total, high, general = truncated_summary
+        return (
+            f"检测到 {total} 项敏感信息"
+            f"（高风险 {high}、一般风险 {general}；明细已省略）"
+        )
     typed_findings = [finding for finding in findings if isinstance(finding, dict)]
     high_count = sum(
         1 for finding in typed_findings if _finding_risk(finding, verdict) == "high"
@@ -102,10 +123,17 @@ def _format_pii_warning(
     findings: list[Any],
     action_message: str = "本次仅提醒，未触发确认或阻断。",
     summary: Any = None,
+    truncated_summary: tuple[int, int, int] | None = None,
 ) -> str:
     """Build a concise warning without exposing internal labels or evidence."""
     # Cosh strips this exact hook-name prefix from permissive notifications.
-    return f"[pii-checker] {_risk_summary(verdict, findings, summary=summary)}；{action_message}"
+    risk_summary = _risk_summary(
+        verdict,
+        findings,
+        summary=summary,
+        truncated_summary=truncated_summary,
+    )
+    return f"[pii-checker] {risk_summary}；{action_message}"
 
 
 def _scan_text(
@@ -239,8 +267,9 @@ def _format_cosh(
         for finding in _as_list(scan_result.get("findings"))
         if isinstance(finding, dict)
     ]
+    truncated_summary = _validated_truncated_summary(scan_result.get("summary"))
 
-    if verdict == "pass" or not findings:
+    if verdict == "pass" or (not findings and truncated_summary is None):
         return _allow()
 
     if policy == "observe" or verdict not in {"warn", "deny"}:
@@ -294,7 +323,10 @@ def _format_cosh(
         {
             "decision": decision,
             "reason": _format_pii_warning(
-                verdict, findings, action_message, summary=scan_result.get("summary")
+                verdict,
+                findings,
+                action_message,
+                truncated_summary=truncated_summary,
             ),
         },
         ensure_ascii=False,
