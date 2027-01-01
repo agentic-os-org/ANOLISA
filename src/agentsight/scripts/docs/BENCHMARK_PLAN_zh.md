@@ -365,6 +365,12 @@ CPU、RSS、延迟、错误和丢弃越低越好，负 delta 表示改善；吞�
 | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 500 | baseline/optimized | … | … | … | … | … | … | … |
 
+捕获的运行日志按 `panic`、`oom`、`database_write` 三类错误分类。正常的 OOM 恢复
+提示（`OOM recovery: no OOM kill events found in dmesg`、`OOM recovery: scanning ...`）
+不算失败，而本地 SQLite 捕获丢失（`Failed to store completed local call`、
+`Failed to persist in-flight capture`、`SQLite retry wait stopped or timed out`、
+`[DrainCheck] FAIL enrich SSE`）计为 `database_write`。
+
 原始 JSONL/CSV 是不可变输入，Markdown/汇总 CSV 是可重建输出。失败运行和缺失
 指标必须显示原因，不能覆盖或静默排除。
 

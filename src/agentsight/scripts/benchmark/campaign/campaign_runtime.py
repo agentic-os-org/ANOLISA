@@ -15,13 +15,40 @@ RUNTIME_ERROR_PATTERNS = {
         r"\bdatabase\b.*\b(?:write|insert|commit)\b.*\b(?:error|failed)\b"
         r"|\bFailed to (?:store|insert|persist|complete) "
         r"(?:GenAI event in batch flush|analysis result|(?:deferred )?pending call|"
+        r"completed local call|drained pending call|in-flight capture|"
         r"(?:tool_failure )?interruption(?: event)?|Agent resource samples)\b"
         r"|\bFailed to (?:record (?:exit status|(?:OOM )?agent_crash)|"
         r"clear stale exit status|mark pending(?: calls as)? interrupted)\b"
-        r"|\[DrainCheck\] FAIL (?:persist|update session_id)\b",
+        r"|\bCompleted local call cannot be retried in SQLite\b"
+        r"|\bSQLite retry wait stopped or timed out\b"
+        r"|\[DrainCheck\] FAIL (?:persist|update session_id|enrich SSE)\b",
         re.IGNORECASE,
     ),
 }
+
+BENIGN_OOM_RECOVERY = (
+    "no OOM kill events found",
+    "OOM recovery: scanning",
+)
+
+
+def runtime_log_errors(text: str) -> list[str]:
+    """Report which runtime failure classes appear in a captured log slice.
+
+    The healthy startup and rotation messages from the OOM recovery probe quote
+    "OOM kill" without a kill having happened; plot_metrics already excludes
+    them, so the campaign capture reports must not turn them into a failure.
+    """
+    errors = []
+    for name, pattern in RUNTIME_ERROR_PATTERNS.items():
+        for line in text.splitlines():
+            if not pattern.search(line):
+                continue
+            if name == "oom" and any(marker in line for marker in BENIGN_OOM_RECOVERY):
+                continue
+            errors.append(name)
+            break
+    return errors
 
 
 @dataclass(frozen=True)
@@ -106,9 +133,7 @@ def capture_runtime_log(
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_bytes(payload)
     text = payload.decode("utf-8", errors="replace")
-    errors = [
-        name for name, pattern in RUNTIME_ERROR_PATTERNS.items() if pattern.search(text)
-    ]
+    errors = runtime_log_errors(text)
     return (False if errors else True if complete else None), errors
 
 
