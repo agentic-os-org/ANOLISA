@@ -201,15 +201,21 @@ export function initialRound(rounds: Round[], sections: Set<string>): number | n
  *  message (the user step's user-authored message, else the first step carrying one). */
 export function roundStats(round: Round): RoundStats {
   let toolCallCount = 0, promptSum = 0, completionSum = 0;
+  let previewSource = round.userStep ? stripSystemContext(round.userStep.message) : '';
   for (const s of round.steps) {
     toolCallCount += toolCallsOf(s).length;
     promptSum += s.metrics?.prompt_tokens ?? 0;
     completionSum += s.metrics?.completion_tokens ?? 0;
+    if (previewSource) continue;
+
+    // Only the opening user step can carry authored text. Keep attachments
+    // without reintroducing injected text from any user step in the round.
+    if (s.source !== 'user') {
+      previewSource = formatStepMessage(s.message).trim();
+    } else if (isTypedContentParts(s.message)) {
+      previewSource = formatStepMessage(s.message.filter(part => part.type !== 'text'));
+    }
   }
-  const userPreview = round.userStep ? stripSystemContext(round.userStep.message) : '';
-  const previewSource = userPreview
-    ? userPreview
-    : round.steps.map(s => formatStepMessage(s.message)).find(text => text.trim()) ?? '';
   const preview = previewSource
     .replace(/\s+/g, ' ')
     .trim();

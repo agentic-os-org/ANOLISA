@@ -198,6 +198,28 @@ test('roundStats: an empty user message falls back to visible agent content', ()
   assert.equal(roundStats(rounds[0]).preview, 'agent detail');
 });
 
+test('roundStats: fallback skips injected user messages in the preamble', () => {
+  const injected = deepFreeze([
+    step(1, 'user', { message: '<system-reminder>IDE context</system-reminder>' }),
+    step(2, 'user', { message: [{ type: 'text', text: '<command-name>clear</command-name>' }] }),
+  ]);
+  assert.equal(roundStats(groupIntoRounds(injected, t)[0]).preview, '');
+  const [preamble] = groupIntoRounds([...injected, step(3, 'agent', { message: 'agent detail' })], t);
+  assert.equal(roundStats(preamble).preview, 'agent detail');
+});
+
+test('roundStats: an image keeps its preview when the only text is injected', () => {
+  const reminder = '<system-reminder>IDE context</system-reminder>';
+  const image = { type: 'image', source: { path: 'diagram.png' } };
+  const message = deepFreeze([{ type: 'text', text: reminder }, image]);
+  const [round] = groupIntoRounds([
+    step(1, 'user', { message }),
+    step(2, 'agent', { message: 'agent detail' }),
+  ], t);
+  assert.equal(roundStats(round).preview, JSON.stringify(image));
+  assert.equal(formatStepMessage(message), reminder + '\n' + JSON.stringify(image));
+});
+
 test('groupIntoRounds: ignores mid-round, trailing, and structured injected user steps to match backend round_index', () => {
   const steps = deepFreeze([
     step(1, 'user', { message: '<system-reminder>long ide ctx</system-reminder>\nfirst request' }),
@@ -598,6 +620,12 @@ test('integration: the viewer loader accepts and renders ATIF v1.7 content-part 
       step(3, 'user', {
         message: [{ type: 'text', text: '<system-reminder>trailing</system-reminder>' }],
       }),
+      step(4, 'user', {
+        message: [
+          { type: 'text', text: '<system-reminder>IDE context</system-reminder>' },
+          { type: 'image', source: { path: 'diagram.png' } },
+        ],
+      }),
     ],
   };
   const driver = createHooksDriver();
@@ -617,9 +645,12 @@ test('integration: the viewer loader accepts and renders ATIF v1.7 content-part 
     rendered,
     (el) => el.props && el.props.onSelect && el.props.round && Array.isArray(el.props.round.steps),
   );
-  assert.equal(listItems.length, 1, 'trailing injected content-part array stays in Round 1');
+  assert.equal(listItems.length, 2, 'only the image starts a second round');
   assert.equal(listItems[0].props.round.label, 'Round 1');
   const itemText = collectText(listItems[0].type(listItems[0].props)).join(' ');
   assert.ok(itemText.includes('fix the bug'), `expected stripped preview, got: ${itemText}`);
   assert.ok(!itemText.includes('<system-reminder>'));
+  const imageText = collectText(listItems[1].type(listItems[1].props)).join(' ');
+  assert.ok(imageText.includes('diagram.png'));
+  assert.ok(!imageText.includes('IDE context'));
 });
