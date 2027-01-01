@@ -610,12 +610,11 @@ fn skip_reason<'a>(
 /// whose /proc/sys is read-only every entry is skipped and `check` reported
 /// the tuned score while the plan answered "blocked, applied 0".
 fn predicted_score(eval: &rules::EvalResult, view: &[Recommendation]) -> usize {
-    let applicable: Vec<Recommendation> = view
-        .iter()
-        .filter(|rec| skip_reason(rec, &[]).is_none())
-        .cloned()
-        .collect();
-    eval.score_after_applying(&applicable)
+    eval.score_after_applying_params(
+        view.iter()
+            .filter(|rec| skip_reason(rec, &[]).is_none())
+            .map(|rec| rec.param.as_str()),
+    )
 }
 
 /// The `would_skip` payload: every in-scope recommendation a real run would

@@ -86,19 +86,31 @@ impl EvalResult {
         100usize.saturating_sub(self.penalty()).max(30)
     }
 
-    /// Score the system would report once every recommendation in `applied` has
-    /// been applied: the penalty of what is *not* applied, floored exactly like
-    /// `score`. `score() + applied weight` is not the same number — `score` is
-    /// already floored at 30, so that sum counts the floor as a gain and
-    /// overstates the result whenever the penalty exceeds 70.
-    pub fn score_after_applying(&self, applied: &[Recommendation]) -> usize {
+    /// Score the system would report once the parameter names in `applied`
+    /// have been applied: the penalty of what is *not* applied, floored
+    /// exactly like `score`. `score() + applied weight` is not the same
+    /// number — `score` is already floored at 30, so that sum counts the
+    /// floor as a gain and overstates the result whenever the penalty
+    /// exceeds 70.
+    pub fn score_after_applying_params<'a>(
+        &self,
+        applied: impl IntoIterator<Item = &'a str>,
+    ) -> usize {
+        let applied: std::collections::HashSet<&str> = applied.into_iter().collect();
         let remaining: usize = self
             .recommendations
             .iter()
-            .filter(|rec| !applied.iter().any(|a| a.param == rec.param))
+            .filter(|rec| !applied.contains(rec.param.as_str()))
             .map(|rec| rec.confidence.weight())
             .sum();
         100usize.saturating_sub(remaining).max(30)
+    }
+
+    /// Score the system would report once every recommendation in `applied` has
+    /// been applied. Wrapper around [`Self::score_after_applying_params`] for
+    /// callers holding recommendations rather than parameter names.
+    pub fn score_after_applying(&self, applied: &[Recommendation]) -> usize {
+        self.score_after_applying_params(applied.iter().map(|a| a.param.as_str()))
     }
 }
 
@@ -16229,6 +16241,54 @@ mod tests {
         };
         assert_eq!(light.score(), 70);
         assert_eq!(light.score_after_applying(&recs[..5]), 85);
+    }
+
+    #[test]
+    fn score_after_applying_params_preserves_membership_semantics() {
+        let recs = vec![
+            rec("test.a", Confidence::High),
+            rec("test.a", Confidence::Medium),
+            rec("test.b", Confidence::High),
+            rec("test.c", Confidence::Medium),
+        ];
+        let eval = EvalResult {
+            recommendations: recs.clone(),
+            total_checked: recs.len(),
+        };
+        assert_eq!(eval.score(), 90);
+
+        // Reversed order, a duplicate parameter, and unrelated names must all
+        // behave like exact membership against the recommendation's param.
+        let applied = vec![
+            rec("test.c", Confidence::Medium),
+            rec("test.a", Confidence::Medium),
+            rec("unrelated", Confidence::High),
+            rec("test.ab", Confidence::High),
+        ];
+        assert_eq!(eval.score_after_applying(&applied), 97);
+        assert_eq!(
+            eval.score_after_applying_params(applied.iter().map(|r| r.param.as_str())),
+            97
+        );
+
+        assert_eq!(eval.score_after_applying_params([]), 90);
+        assert_eq!(eval.score_after_applying_params(["test.ab"]), 90);
+        assert_eq!(
+            eval.score_after_applying_params(["test.a", "test.b", "test.c"]),
+            100
+        );
+
+        let floored = EvalResult {
+            recommendations: (0..30)
+                .map(|i| rec(&format!("test.floored{i}"), Confidence::High))
+                .collect(),
+            total_checked: 30,
+        };
+        let applied_names: Vec<String> = (0..5).map(|i| format!("test.floored{i}")).collect();
+        assert_eq!(
+            floored.score_after_applying_params(applied_names.iter().map(String::as_str)),
+            30
+        );
     }
 
     #[test]
