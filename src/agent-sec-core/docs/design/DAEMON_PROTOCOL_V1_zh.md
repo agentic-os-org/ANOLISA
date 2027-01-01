@@ -93,7 +93,14 @@ V1 默认 request 和 response frame 上限均为 4194304 bytes（4 MiB），wir
 | `params` | object | 否 | 默认 `{}`；由 method 做进一步校验 |
 | `trace_context` | object | 否 | 默认 `{}`；只保留已知 string correlation 字段 |
 | `caller` | string | 否 | 非空 string 会 trim；其它值或空白值归一为缺失 |
-| `timeout_ms` | integer/null | 否 | 正整数，boolean 不算 integer，最大 300000 |
+| `timeout_ms` | integer/null | 否 | 正整数，boolean 不算 integer，最大 300000；该上限仅约束 V1 兼容请求信封 |
+
+该 `timeout_ms` 上限只约束 `caller: "agentsight"` 的 V1 兼容请求信封（`V1Request`）：
+越界值返回 `bad_request`，message 为 `timeout_ms must be between 1 and 300000`。
+V2 Rust CLI 的全局 `--timeout-ms` 是调用方本机连接、写入和读取的总等待时间，不属于
+此信封，不受 300000 上限约束；其默认值随命令而异（LLM 代码扫描为 901 秒），服务端
+仍按协议和具体方法另行限制执行时间（例如 SkillSec 的 `timeoutMs` 服务端上限为
+120 秒）。
 
 调用方提供的 `id` 或 `request_id` 被忽略。daemon 必须为每个已解析请求生成新的 UUID
 request ID；在 request 尚未解析时发生错误，也必须为错误响应生成 fallback request ID。

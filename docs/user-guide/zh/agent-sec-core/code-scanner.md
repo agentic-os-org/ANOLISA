@@ -74,10 +74,12 @@ cat ./large.py | agent-sec-cli scan-code --stdin --language python
 
 Daemon 读取 `AGENT_SEC_OLLAMA_MODEL`（默认 `warden`）及共享的
 `AGENT_SEC_MODEL_SERVICE_BACKEND`、`AGENT_SEC_MODEL_SERVICE_BASE_URL` 和
-`AGENT_SEC_MODEL_SERVICE_TIMEOUT` 配置。base URL 必须解析为 loopback host。单请求
- timeout 接受 1–300 秒；daemon 为模型可用性、chat 和一次 retry 预留
-`3 * timeout + 1` 秒。CLI 默认等待合法 daemon 预算的最大值；显式
-`--timeout-ms` 可以主动缩短 client deadline。
+`AGENT_SEC_MODEL_SERVICE_TIMEOUT` 配置。base URL 必须解析为 loopback host。模型单请求
+timeout 接受 1–300 秒；daemon 为模型可用性、chat 和一次 retry 预留
+`3 * timeout + 1` 秒。LLM 模式 CLI 默认等待 901 秒，覆盖最大 daemon 预算和余量。
+全局 `--timeout-ms` 是 CLI 本机连接、写入和读取的总等待时间，不按 V1 请求信封的
+300000 毫秒上限封顶；显式值可以缩短或延长本地等待，但不会改变服务端的模型或
+方法执行预算。
 
 模型缺失、推理失败或输出不可解析时，会返回可解析的 `error` 结果并使 CLI 以非零状态退出。
 200 响应解析后的 JSON body 不是 chat 回复（数组、标量或缺少 `message.content` 的对象）时
