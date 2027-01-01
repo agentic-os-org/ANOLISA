@@ -8,7 +8,7 @@
 
 1. 配置含 `https: [{"rule": ["*.dashscope.aliyuncs.com"]}]` 时，UDP DNS BPF 探针应被加载并 attach（判定依据：启动日志无 "UDP DNS probe disabled"）
 2. Hermes 进程发起 DNS 查询 `dashscope.aliyuncs.com` 时，DNS 事件触发 SSL 探针 attach（判定依据：SQLite `genai_events` 表含 hermes pid 的记录；且**不含** cmdline 发现 hermes 的记录，证明 attach 仅由 DNS 触发）
-3. SSL 探针 attach 后，能捕获 hermes 对 `dashscope.aliyuncs.com/compatible-mode/v1` 的 LLM API 调用（判定依据：SQLite `http_records` 表含 path 为 `/compatible-mode/v1` 的记录）
+3. SSL 探针 attach 后，`http_records` 表中应有该 Hermes PID 向 `dashscope.aliyuncs.com` 发出的 POST，请求路径以 `/compatible-mode/v1/` 开头。
 4. 不匹配 `https` 规则的域名不触发 attach（判定依据：日志中出现 DNS 事件但无 `Attaching via domain rule` 行）
 5. 被 cmdline deny 规则匹配的进程（如 `curl`），即使域名匹配也不 attach（判定依据：DNS 事件被捕获但无 `Attaching via domain rule` 行）
 
@@ -21,7 +21,7 @@
 | `sqlite3 <db_path> "SELECT ..."` | 验证数据是否落库（主要判定） |
 | 日志 grep 关键行 | 辅助定位问题、确认过程 |
 
-数据库默认路径：`/var/log/sysak/.agentsight/agentsight.db`
+默认目录为 `/var/log/sysak/.agentsight/`。`genai_events` 表位于 `genai_events.db`，`http_records` 表位于 `agentsight.db`。
 
 ## 测试配置
 
@@ -57,7 +57,7 @@
 3. 等待 hermes 完成至少一次 LLM API 调用
 4. 查询 SQLite 验证 DNS attach 生效（hermes pid 的数据已落库）：
    ```bash
-   sqlite3 /var/log/sysak/.agentsight/agentsight.db \
+   sqlite3 /var/log/sysak/.agentsight/genai_events.db \
      "SELECT * FROM genai_events WHERE pid=<hermes_pid> LIMIT 5"
    ```
    预期：返回至少 1 条记录
@@ -68,9 +68,14 @@
 1. 查询 SQLite http_records 表，确认请求路径：
    ```bash
    sqlite3 /var/log/sysak/.agentsight/agentsight.db \
-     "SELECT method, path, host FROM http_records WHERE path LIKE '%compatible-mode%' LIMIT 5"
+     "SELECT method, path, COALESCE(json_extract(request_headers, '$.host'), \
+                                    json_extract(request_headers, '$.Host'), \
+                                    json_extract(request_headers, '$.:authority')) AS host \
+      FROM http_records WHERE pid=<hermes_pid> AND method='POST' \
+        AND path LIKE '/compatible-mode/v1/%' AND json_valid(request_headers) \
+      ORDER BY timestamp_ns DESC LIMIT 5"
    ```
-   预期：返回含 `POST /compatible-mode/v1` 和 `dashscope.aliyuncs.com` 的记录
+   预期：同一行显示 `POST`、以 `/compatible-mode/v1/` 开头的请求路径及主机 `dashscope.aliyuncs.com`。
 
 ### 步骤 4：验证不匹配域名不触发 attach
 
