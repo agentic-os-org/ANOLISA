@@ -288,6 +288,9 @@ macOS builds contain no eBPF. The following commands are available.
 | `agentsight serve` | Dashboard and trajectory viewer over that database |
 | `agentsight check-writes` | Checks one local file for repeated truncation and refill |
 
+For [Qwen Code](integrations.md), the default trace and local preview both use
+`~/.qwen/projects` unless `QWEN_RUNTIME_DIR` or `QWEN_HOME` selects another location.
+
 ```bash
 cd src/agentsight && make build-mac
 ./target/release/agentsight trace     # terminal 1

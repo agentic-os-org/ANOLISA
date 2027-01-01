@@ -263,6 +263,9 @@ macOS 构建不含 eBPF，支持以下命令。
 | `agentsight serve` | 基于该数据库提供 Dashboard 与轨迹查看 |
 | `agentsight check-writes` | 检查本地文件是否重复清零并回填 |
 
+[Qwen Code](integrations.md) 的默认轨迹采集和本地预览都使用 `~/.qwen/projects`。
+可以通过 `QWEN_RUNTIME_DIR` 或 `QWEN_HOME` 指定其他位置。
+
 ```bash
 cd src/agentsight && make build-mac
 ./target/release/agentsight trace     # 终端 1

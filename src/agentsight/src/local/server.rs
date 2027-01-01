@@ -437,6 +437,7 @@ pub fn local_trajectory_scan_dirs() -> Option<Vec<std::path::PathBuf>> {
         home.join(".codex/archived_sessions"),
         home.join(".cursor/projects"),
         home.join(".gemini/tmp"),
+        agentsight_trajectory_collector::discovery::local_qwen_projects(&home),
     ];
     dirs.extend(
         agentsight_trajectory_collector::cline::TASKS_ROOTS
@@ -788,7 +789,9 @@ mod tests {
         let dirs = local_trajectory_scan_dirs();
         assert!(dirs.is_some());
         let dirs = dirs.unwrap();
-        assert_eq!(dirs.len(), 9);
+        assert_eq!(dirs.len(), 10);
+        let qwen = agentsight_trajectory_collector::discovery::local_qwen_projects(&home);
+        assert!(dirs.contains(&qwen));
         assert!(
             dirs.contains(&home.join(".gemini/tmp")),
             "default scan dirs must include ~/.gemini/tmp: {dirs:?}"
