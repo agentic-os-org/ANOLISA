@@ -225,12 +225,24 @@ fn pending_brokered_fixture(
     let run_id = RunId::new();
     let task_id = create_task(store, &actor_id, &run_id);
     let lease = acquire_lease(store, &actor_id, &task_id, &run_id, "fixture", 2, 200);
-    let binding = runtime_binding(&task_id, &run_id, lease.generation);
+    let (approval, brokered) = bind_and_request(store, &actor_id, &lease, 0);
+    (actor_id, task_id, run_id, approval, lease, brokered)
+}
+
+fn bind_and_request(
+    store: &mut SqliteTaskStore,
+    actor_id: &ActorId,
+    lease: &LeaseClaim,
+    offset: u64,
+) -> (ApprovalRecord, BrokeredExecutionRef) {
+    let task_id = &lease.task_id;
+    let run_id = &lease.run_id;
+    let binding = runtime_binding(task_id, run_id, lease.generation);
     store
         .bind_runtime(
-            &command(&actor_id, "fixture-bind", '3', 3),
+            &command(actor_id, &format!("fixture-bind-{offset}"), '3', offset + 3),
             &binding,
-            &lease,
+            lease,
         )
         .unwrap();
     store
@@ -239,11 +251,11 @@ fn pending_brokered_fixture(
             &binding.runtime_instance_id,
             binding.runtime_generation,
             1,
-            4,
-            &lease,
+            offset + 4,
+            lease,
         )
         .unwrap();
-    let mut approval = approval(&actor_id, &task_id, &run_id);
+    let mut approval = approval(actor_id, task_id, run_id);
     approval.target_identity_digest = Some(digest('8'));
     approval.runtime_fence = Some(RuntimeExecutionFence {
         binding_id: binding.binding_id.clone(),
@@ -251,8 +263,9 @@ fn pending_brokered_fixture(
         lease_generation: lease.generation,
         lease_revision: lease.revision,
     });
-    approval.created_at_ms = 13;
-    approval.updated_at_ms = 13;
+    approval.expires_at_ms += offset;
+    approval.created_at_ms = offset + 13;
+    approval.updated_at_ms = approval.created_at_ms;
     let request = CapabilityRequest {
         request_id: approval.request_id.clone(),
         task_id: task_id.clone(),
@@ -290,7 +303,12 @@ fn pending_brokered_fixture(
     });
     store
         .create_brokered_approval(
-            &command(&actor_id, "create-approval", '4', 13),
+            &command(
+                actor_id,
+                &format!("create-approval-{offset}"),
+                '4',
+                approval.created_at_ms,
+            ),
             &request,
             &approval_request,
             &operation,
@@ -308,7 +326,7 @@ fn pending_brokered_fixture(
         request_id: approval.request_id.clone(),
         operation,
     };
-    (actor_id, task_id, run_id, approval, lease, brokered)
+    (approval, brokered)
 }
 
 fn permit(approval: &ApprovalRecord) -> ExecutionPermit {
@@ -1032,6 +1050,177 @@ fn live_audit_failure_concludes_claim_with_exact_lease_and_idempotent_receipt() 
         )
         .unwrap();
     assert_eq!(result_events, 1);
+}
+
+#[test]
+fn expired_unclaimed_permit_releases_only_its_task_plan() {
+    use cosh_gateway_contracts::task::{CancelReason, CancellationStage};
+
+    let mut store = SqliteTaskStore::open_in_memory().unwrap();
+    let (actor, task, run, approval, _) = approved_fixture(&mut store);
+    let permit = permit(&approval);
+    store
+        .issue_permit(&command(&actor, "issue", '1', 30), &permit)
+        .unwrap();
+    let planned = store.load_task(&task).unwrap().revision();
+    let deadline = permit.valid_until_ms;
+
+    assert_eq!(
+        store.recover_gateway(deadline - 1).unwrap().permits_expired,
+        0
+    );
+    assert!(!store
+        .load_task(&task)
+        .unwrap()
+        .active_run_can_be_cancelled(&run));
+
+    let report = store.recover_gateway(deadline).unwrap();
+    assert_eq!(report.permits_expired, 1);
+    assert_eq!(report.executions_known_no_effect, 0);
+    let expired = store.load_permit_record(&permit.permit_id).unwrap();
+    assert_eq!(expired.state, PermitState::Expired);
+    assert_eq!(expired.consumed_at_ms, None);
+    let execution = store.load_execution_record(&permit.execution_id).unwrap();
+    assert_eq!(execution.claimed_at_ms, None);
+    assert_eq!(
+        execution.broker_state,
+        Some(BrokerExecutionState::KnownNoEffect)
+    );
+    assert_eq!(execution.started_at_ms, None);
+    let (events, revision) = store
+        .load_task_events_for_owner(&task, &actor, Some(planned), 2)
+        .unwrap();
+    assert!(matches!(
+        events.as_slice(),
+        [TaskEventEnvelope {
+            event: TaskEvent::ExecutionResultRecorded {
+                execution_id,
+                outcome: ExecutionOutcome::Failed { .. },
+            },
+            ..
+        }] if execution_id == &permit.execution_id
+    ));
+    store.recover_gateway(deadline + 1).unwrap();
+    assert_eq!(store.recover_task(&task).unwrap().revision(), revision);
+
+    for (offset, key, event) in [
+        (
+            1,
+            "request",
+            TaskEvent::CancellationRequested {
+                run_id: run.clone(),
+                cause: CancelReason::UserRequested,
+            },
+        ),
+        (
+            2,
+            "cancel-run",
+            TaskEvent::RunCancelled {
+                run_id: run,
+                stage: CancellationStage::Runtime,
+            },
+        ),
+        (3, "cancel-task", TaskEvent::TaskCancelled),
+    ] {
+        append_task_event(
+            &mut store,
+            &actor,
+            &task,
+            revision + offset,
+            key,
+            deadline + 2,
+            event,
+        );
+    }
+    assert_eq!(
+        store.recover_task(&task).unwrap().state(),
+        TaskState::Cancelled
+    );
+}
+
+#[test]
+fn expired_plan_allows_a_fresh_permit_on_the_same_run() {
+    let mut store = SqliteTaskStore::open_in_memory().unwrap();
+    let (actor, task, run, first, _) = approved_fixture(&mut store);
+    let original = permit(&first);
+    store
+        .issue_permit(&command(&actor, "issue", '1', 30), &original)
+        .unwrap();
+    store.recover_gateway(original.valid_until_ms).unwrap();
+
+    // Replace the lost runtime after the first lease expires.
+    let lease = acquire_lease(&mut store, &actor, &task, &run, "takeover", 200, 400);
+    let (pending, _) = bind_and_request(&mut store, &actor, &lease, 200);
+    let LedgerOutcome::Applied(approved) = store
+        .resolve_approval(
+            &command(&actor, "approve-again", '5', 220),
+            &pending.approval_id,
+            1,
+            ApprovalResolution::Decide(ApprovalDecision::Approve),
+        )
+        .unwrap()
+    else {
+        panic!("fresh approval must apply")
+    };
+    let mut fresh = permit(&approved);
+    fresh.valid_until_ms = 290;
+    assert!(matches!(
+        store
+            .issue_permit(&command(&actor, "issue-again", '2', 230), &fresh)
+            .unwrap(),
+        LedgerOutcome::Applied(_)
+    ));
+    assert!(!store
+        .load_task(&task)
+        .unwrap()
+        .active_run_can_be_cancelled(&run));
+}
+
+#[test]
+fn unclaimed_no_effect_requires_an_expired_permit() {
+    let mut store = SqliteTaskStore::open_in_memory().unwrap();
+    let (actor, _, _, approval, _) = approved_fixture(&mut store);
+    let permit = permit(&approval);
+    store
+        .issue_permit(&command(&actor, "issue", '1', 30), &permit)
+        .unwrap();
+    store.recover_gateway(permit.valid_until_ms).unwrap();
+    store
+        .connection()
+        .execute(
+            "UPDATE permits SET state='revoked' WHERE permit_id=?1",
+            params![permit.permit_id.as_str()],
+        )
+        .unwrap();
+    assert!(matches!(
+        store.load_execution_record(&permit.execution_id),
+        Err(StoreError::Corrupt { .. })
+    ));
+}
+
+#[test]
+fn recovery_settles_plans_left_by_an_earlier_permit_expiry() {
+    let mut store = SqliteTaskStore::open_in_memory().unwrap();
+    let (actor, task, run, approval, _) = approved_fixture(&mut store);
+    let permit = permit(&approval);
+    store
+        .issue_permit(&command(&actor, "issue", '1', 30), &permit)
+        .unwrap();
+    // Older recoveries expired the permit without recording a Task outcome.
+    store
+        .connection()
+        .execute(
+            "UPDATE permits SET state='expired' WHERE permit_id=?1",
+            params![permit.permit_id.as_str()],
+        )
+        .unwrap();
+
+    let report = store.recover_gateway(permit.valid_until_ms + 1).unwrap();
+    assert_eq!(report.permits_expired, 0);
+    assert!(store
+        .recover_task(&task)
+        .unwrap()
+        .active_run_can_be_cancelled(&run));
 }
 
 #[test]

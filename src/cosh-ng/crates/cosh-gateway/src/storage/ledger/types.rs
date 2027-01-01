@@ -279,7 +279,7 @@ pub enum BrokerExecutionState {
     Claimed,
     /// Security audit proof committed and the external effect may have started.
     Started,
-    /// Recovery conclusively established that a claimed effect never started.
+    /// The permit expired unclaimed or a claim ended before any external effect.
     KnownNoEffect,
 }
 

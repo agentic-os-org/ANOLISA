@@ -1,4 +1,3 @@
-
 fn load_brokered_execution_result(
     connection: &rusqlite::Connection,
     execution_id: &ExecutionId,
@@ -272,11 +271,32 @@ fn validate_execution_receipt(
         }
         Some(BrokerExecutionState::KnownNoEffect) => {
             if execution.state != ExecutionState::Planned
-                || execution.claimed_at_ms.is_none()
+                || execution.started_at_ms.is_some()
+                || execution.completed_at_ms.is_some()
                 || execution.start_audit_proof_digest.is_some()
                 || audit_proof.is_some()
             {
                 return Err(corrupt("known-no-effect execution has effect evidence"));
+            }
+            if execution.claimed_at_ms.is_none() {
+                let expired: bool = transaction.query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM permits
+                         WHERE execution_id=?1 AND task_id=?2 AND run_id=?3 AND actor_id=?4
+                           AND state='expired' AND consumed_at_ms IS NULL AND valid_until_ms<=?5
+                     )",
+                    params![
+                        execution.execution_id.as_str(),
+                        execution.task_id.as_str(),
+                        execution.run_id.as_str(),
+                        execution.actor_id.as_str(),
+                        integer(execution.updated_at_ms, "recovery timestamp")?,
+                    ],
+                    |row| row.get(0),
+                )?;
+                if !expired {
+                    return Err(corrupt("unclaimed recovery lacks an expired permit"));
+                }
             }
         }
     }

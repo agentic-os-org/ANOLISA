@@ -112,6 +112,12 @@ impl SqliteTaskStore {
         let transaction = immediate(self)?;
         let now = integer(now_ms, "recovery timestamp")?;
         validate_all_execution_receipts(&transaction)?;
+        let permits_expired = transaction.execute(
+            "UPDATE permits SET state='expired' WHERE state='issued' AND valid_until_ms <= ?1",
+            params![now],
+        )?;
+        // Settle unclaimed plans before started effects can suspend the Run.
+        settle_expired_plans(&transaction, now_ms)?;
         let claimed =
             load_brokered_recovery_candidates(&transaction, "claimed", ExecutionState::Planned)?;
         let started =
@@ -162,10 +168,6 @@ impl SqliteTaskStore {
              WHERE state='started'",
             params![now],
         )?;
-        let permits_expired = transaction.execute(
-            "UPDATE permits SET state='expired' WHERE state='issued' AND valid_until_ms <= ?1",
-            params![now],
-        )?;
         let legacy_executions_uncertain = transaction.execute(
             "UPDATE executions SET state='uncertain', revision=revision+1, completed_at_ms=?1,
              updated_at_ms=?1 WHERE state='started' AND broker_state IS NULL",
@@ -191,4 +193,68 @@ impl SqliteTaskStore {
             runtime_bindings_lost: runtime_bindings_lost as u64,
         })
     }
+}
+
+// The permit is the authority to claim the execution. Expiry leaves it
+// unconsumed, but the Task also needs an outcome for its ExecutionPlanned event.
+fn settle_expired_plans(transaction: &Transaction<'_>, now_ms: u64) -> Result<(), StoreError> {
+    // Include permits expired by older versions, not just this recovery.
+    let ids = {
+        let mut statement = transaction.prepare(
+            "SELECT e.execution_id FROM executions e
+             JOIN permits p ON p.execution_id=e.execution_id
+                 AND p.task_id=e.task_id AND p.run_id=e.run_id AND p.actor_id=e.actor_id
+             JOIN tasks t ON t.task_id=e.task_id
+             WHERE t.state='running' AND p.state='expired' AND p.valid_until_ms<=?1
+                 AND p.consumed_at_ms IS NULL AND e.state='planned' AND e.broker_state='planned'
+             ORDER BY e.created_at_ms, e.execution_id",
+        )?;
+        let rows = statement
+            .query_map(params![integer(now_ms, "recovery timestamp")?], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+    for value in ids {
+        let id =
+            ExecutionId::parse(value).map_err(|_| corrupt("invalid expired execution identity"))?;
+        let execution = load_execution(transaction, &id)?;
+        let task = load_verified_projection(transaction, &execution.task_id)?
+            .ok_or(StoreError::TaskNotFound)?;
+        if !task.active_run_is_running(&execution.run_id) || !task.has_planned_execution(&id) {
+            continue;
+        }
+        // Retire the plan for permit admission without inventing a claim or a start.
+        let changed = transaction.execute(
+            "UPDATE executions SET broker_state='known_no_effect', revision=revision+1,
+                 updated_at_ms=?2
+             WHERE execution_id=?1 AND state='planned' AND broker_state='planned'
+                 AND claimed_at_ms IS NULL AND started_at_ms IS NULL AND completed_at_ms IS NULL",
+            params![id.as_str(), integer(now_ms, "recovery timestamp")?],
+        )?;
+        if changed != 1 {
+            return Err(corrupt("expired plan has inconsistent execution evidence"));
+        }
+        append_internal_task_event(
+            transaction,
+            &execution.task_id,
+            &execution.actor_id,
+            now_ms,
+            TaskEvent::ExecutionResultRecorded {
+                execution_id: id,
+                outcome: ExecutionOutcome::Failed {
+                    error: ContractError::new(
+                        "permit_expired_before_claim",
+                        ErrorCategory::Conflict,
+                        false,
+                        "Execution permit expired before it was claimed",
+                    )
+                    .map_err(|_| corrupt("static recovery error is invalid"))?,
+                },
+            },
+            None,
+        )?;
+    }
+    Ok(())
 }
