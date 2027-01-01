@@ -204,6 +204,7 @@ pub(super) async fn generate_summary(
             }
             GenerateEvent::RequestAccepted
             | GenerateEvent::ThinkingDelta(_)
+            | GenerateEvent::Incomplete(_)
             | GenerateEvent::Usage { .. } => {}
             GenerateEvent::MessageEnd => {
                 completed = true;

@@ -9,7 +9,8 @@ use serde_json::Value;
 
 use super::profile::{self, ProviderProfile};
 use super::{
-    ContentGenerator, GenerateConfig, GenerateEvent, GenerateStream, Message, ToolDeclaration,
+    ContentGenerator, GenerateConfig, GenerateEvent, GenerateStream, IncompleteReason, Message,
+    ToolDeclaration,
 };
 
 pub struct OpenAICompatProvider {
@@ -1144,6 +1145,9 @@ fn parse_sse_chunk_with_state(
 
             if let Some(finish) = choice.get("finish_reason").and_then(|f| f.as_str()) {
                 stream_state.saw_finish_reason = true;
+                if let Some(reason) = IncompleteReason::from_finish_reason(finish) {
+                    events.push(GenerateEvent::Incomplete(reason));
+                }
                 if (finish == "stop" || finish == "tool_calls") && !defer_message_end {
                     events.push(GenerateEvent::MessageEnd);
                 }
@@ -2490,6 +2494,41 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn finish_reason_marks_an_incomplete_reply() {
+        for (finish, expected) in [
+            ("stop", None),
+            ("length", Some(IncompleteReason::OutputLimit)),
+            ("content_filter", Some(IncompleteReason::ContentFilter)),
+        ] {
+            let body = format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                text_chunk("partial", Some(finish))
+            );
+            for include_usage in [false, true] {
+                let events = terminal_events_from_sse(
+                    &body,
+                    include_usage,
+                    Box::new(profile::GenericProfile),
+                )
+                .await;
+                let reasons: Vec<_> = events
+                    .iter()
+                    .filter_map(|event| match event {
+                        GenerateEvent::Incomplete(reason) => Some(*reason),
+                        _ => None,
+                    })
+                    .collect();
+
+                assert_eq!(reasons, Vec::from_iter(expected), "{finish}: {events:?}");
+                assert!(
+                    matches!(events.last(), Some(GenerateEvent::MessageEnd)),
+                    "{finish}: {events:?}"
+                );
+            }
+        }
     }
 
     // EOF before [DONE] and before any finish_reason is a truncated stream;

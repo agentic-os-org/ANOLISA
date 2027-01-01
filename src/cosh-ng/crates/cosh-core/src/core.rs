@@ -984,6 +984,7 @@ impl CoshCore {
             let mut suppress_stream_text = false;
             let mut tool_call_seen = false;
             let mut message_end_seen = false;
+            let mut incomplete = None;
             // Only the in-band question route may hide assistant text. With the
             // question tool disabled the marker can never become a question, so
             // suppressing the text would drop the reply with nothing to replace it.
@@ -1137,6 +1138,7 @@ impl CoshCore {
                         self.metrics.tokens_total += total_tokens as u64;
                         self.metrics.tokens_cached += cached_tokens as u64;
                     }
+                    GenerateEvent::Incomplete(reason) => incomplete = Some(reason),
                     GenerateEvent::MessageEnd => {
                         if let Err(code) = self
                             .emit_public_text(
@@ -1387,6 +1389,24 @@ impl CoshCore {
                         }
                         InBandQuestion::Absent => {}
                     }
+                }
+
+                // A cut-off reply must not end the turn as a finished answer.
+                // Keep what arrived so the user can ask the model to continue.
+                if let Some(reason) = incomplete {
+                    if !text_buf.is_empty() {
+                        self.messages
+                            .push(Message::assistant(&text_buf).with_reasoning(&thinking_buf));
+                    }
+                    self.audit.record_turn_terminal(
+                        turn_scope,
+                        AuditOutcomeStatus::Failed,
+                        Some(reason.code()),
+                    );
+                    if let Some(public) = &mut self.public {
+                        public.terminal = Some(PublicTerminalReason::Other(reason.code()));
+                    }
+                    return Err(reason.message().to_string());
                 }
 
                 // ─── Hook: Stop ───

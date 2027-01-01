@@ -145,3 +145,5 @@ model = "qwen3.7-plus"
 缺少 key 时，交互式 Core 会请求认证。独立 `cosh-core` headless client 必须回复该 control request，或在启动前通过配置或环境变量提供凭据。配置层规则见[配置](../configuration.md)，control protocol 见 [Headless 模式](headless-mode.md)。
 
 已配置的 OpenAI-compatible Provider 在建立模型流时返回 HTTP 401 或 403，本轮以 Provider 错误结束，问题保留在会话中。回到 Shell 提示符后，可用 `/auth` 更新凭据或切换 Provider，再重新提问。
+
+如果这类 Provider 因达到输出 token 上限或内容过滤而中断回答，Cosh 会显示已生成的部分，并以错误结束本轮。部分回答保留在会话中，可以直接要求模型继续。

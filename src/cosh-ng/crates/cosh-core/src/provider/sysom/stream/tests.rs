@@ -75,6 +75,7 @@ fn summarize(events: &[GenerateEvent]) -> Vec<String> {
                 cached_tokens: _,
             } => format!("usage:{prompt_tokens}:{completion_tokens}:{total_tokens}"),
             GenerateEvent::RequestAccepted => "request_accepted".to_string(),
+            GenerateEvent::Incomplete(_) => "incomplete".to_string(),
             GenerateEvent::MessageEnd => "message_end".to_string(),
             GenerateEvent::Cancelled => "cancelled".to_string(),
             GenerateEvent::Error(message) => format!("error:{message}"),

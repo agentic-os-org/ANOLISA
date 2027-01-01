@@ -201,6 +201,10 @@ SIGKILL 和主动脱离受监督组的进程不在此保证内。
 工具批次超过剩余调用预算时，Cosh 跳过超额调用并以 `max_tool_calls` 结束任务。
 任务用完生成轮次预算后仍需继续生成时，以 `max_turns` 结束。
 
+OpenAI-compatible Provider 提前截断最终回答时，任务以 `response_truncated`
+（达到输出 token 上限）或 `response_filtered`（内容过滤）失败，JSON 输出的
+`answer` 为失败原因。使用 `--output jsonl` 还可从 `assistant_delta` 记录取得已生成的部分文本。
+
 公开模式不加载项目运行配置、Hooks 和 Extensions，
 也不写可恢复 transcript。它使用受信用户／系统配置，无需进入交互登录。
 已配置的 Provider 可从配置或环境变量获取凭据。非交互脚本不会自动加载 `.zshrc`
