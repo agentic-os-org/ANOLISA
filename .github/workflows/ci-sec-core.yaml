@@ -115,6 +115,7 @@ jobs:
           observer=$(printf '%064d' 0)
           printf '' | sudo -n timeout --signal=TERM 30s \
             "$install_dir/kubernetes-memory-cgroup" "$pod_uid" "$observer"
+          sudo -n bash src/agent-sec-core/tests/e2e/kubernetes-cgroup-probe/test.sh
 
   test-agent-sec-core:
     name: Test sec-core components

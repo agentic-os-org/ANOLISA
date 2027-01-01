@@ -3,12 +3,14 @@
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
 #include <errno.h>
+#include <limits.h>
 #include <linux/capability.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include "snapshot.h"
@@ -56,6 +58,32 @@ static int add_owners(int fd, const char *uid, const char *observer)
     return 0;
 }
 
+static int init_requester(struct observation *out)
+{
+    struct stat ns;
+    long tid = syscall(SYS_gettid);
+    if (stat("/proc/thread-self/ns/pid", &ns) || !ns.st_ino ||
+        tid <= 0 || (unsigned long)tid > UINT_MAX)
+        return -1;
+    memset(out, 0, sizeof(*out));
+    out->ns_dev = (unsigned long long)ns.st_dev;
+    out->ns_ino = (unsigned long long)ns.st_ino;
+    out->tid = (unsigned int)tid;
+    out->state = SNAPSHOT_INCOMPLETE;
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    return 0;
+}
+
+static void prepare_query(struct observation *out, const char *line)
+{
+    reset_query(out);
+    memcpy(out->target, line, CGROUP_ID_LEN);
+    snprintf(out->scope, sizeof(out->scope), SCOPE_PREFIX "%.*s" SCOPE_SUFFIX, CGROUP_ID_LEN, line);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    out->state = SNAPSHOT_UNOBSERVED;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 3 || strlen(argv[1]) != 36 || !valid_id(argv[2]))
@@ -74,7 +102,7 @@ int main(int argc, char **argv)
     size_t page = (size_t)sysconf(_SC_PAGESIZE);
     struct observation *out = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED,
         bpf_object__find_map_fd_by_name(object, "observation"), 0);
-    if (out == MAP_FAILED)
+    if (out == MAP_FAILED || init_requester(out))
         return 7;
     struct bpf_link *link = bpf_program__attach_raw_tracepoint(bpf_object__find_program_by_name(object, "snapshot"), "sys_enter");
     if (libbpf_get_error(link) || !link || restrict_caps(0))
@@ -84,10 +112,9 @@ int main(int argc, char **argv)
         line[strcspn(line, "\n")] = '\0';
         if (!valid_id(line))
             break;
-        memset(out, 0, sizeof(*out));
-        memcpy(out->target, line, CGROUP_ID_LEN);
-        snprintf(out->scope, sizeof(out->scope), SCOPE_PREFIX "%.*s" SCOPE_SUFFIX, CGROUP_ID_LEN, line);
+        prepare_query(out, line);
         syscall(SYS_getpgid, 0);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (out->state == SNAPSHOT_COMPLETE && out->id > 1 &&
             (out->hierarchy == V1_MEMORY || out->hierarchy == V2_UNIFIED))
             printf("%s %llu %u\n", out->hierarchy == V1_MEMORY ? "v1_memory" : "v2_unified",
