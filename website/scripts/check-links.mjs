@@ -50,8 +50,8 @@ for (const htmlFile of htmlFiles) {
       errors.push(`${path.relative(buildDir, htmlFile)}: deprecated Copilot Shell link ${href}`);
       continue;
     }
-    if (/^(?:https?:|mailto:|tel:|javascript:)/.test(href)) continue;
     const parsed = new URL(href, `${siteUrl}${currentPath}`);
+    if (parsed.origin !== new URL(siteUrl).origin) continue;
     const target = parsed.pathname === currentPath
       ? htmlFile
       : await targetFile(parsed.pathname);
