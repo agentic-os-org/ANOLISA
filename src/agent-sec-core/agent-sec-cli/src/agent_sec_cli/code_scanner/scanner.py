@@ -2,7 +2,8 @@ import time
 from typing import List, Optional
 
 from agent_sec_cli.code_scanner.engine.code_extractor import (
-    extract_inline_code,
+    extract_all_inline_code,
+    mask_inline_payloads,
 )
 from agent_sec_cli.code_scanner.engine.llm_engine import scan_with_llm
 from agent_sec_cli.code_scanner.engine.regex_engine import run_regex_rules
@@ -14,6 +15,7 @@ from agent_sec_cli.code_scanner.errors import (
 from agent_sec_cli.code_scanner.models import (
     Finding,
     Language,
+    RuleDefinition,
     ScanResult,
     Severity,
     Verdict,
@@ -44,6 +46,38 @@ def _build_summary(findings: List[Finding], language: Language) -> str:
         return f"No issues found in {language.value} code"
     rule_ids = [f.rule_id for f in findings]
     return f"Detected {len(findings)} issue(s) in {language.value} code: {', '.join(rule_ids)}"
+
+
+def _merge_findings(target: List[Finding], source: List[Finding]) -> None:
+    """Merge findings by rule id, appending unique evidence in order."""
+    for finding in source:
+        existing = next(
+            (item for item in target if item.rule_id == finding.rule_id), None
+        )
+        if existing is None:
+            target.append(
+                Finding(
+                    rule_id=finding.rule_id,
+                    severity=finding.severity,
+                    desc_zh=finding.desc_zh,
+                    desc_en=finding.desc_en,
+                    evidence=list(finding.evidence),
+                )
+            )
+            continue
+        for evidence in finding.evidence:
+            if evidence not in existing.evidence:
+                existing.evidence.append(evidence)
+
+
+def _load_enabled_rules(
+    language: Language, rules: Optional[List[str]]
+) -> List[RuleDefinition]:
+    all_rules = load_rules(language)
+    if rules is None:
+        return all_rules
+    enabled = set(rules)
+    return [rule for rule in all_rules if rule.rule_id in enabled]
 
 
 def _error_result(
@@ -90,20 +124,31 @@ def scan(
         return scan_with_llm(code, language)
 
     try:
-        # For bash code, attempt inline extraction to detect nested python etc.
+        # For bash code, scan every inline interpreter payload and the outer
+        # command, masking payloads the outer shell does not expand.
         if language == Language.BASH:
-            # NOTE: nested Python-in-Bash-in-Python is not handled for now.
-            # Also not handled: multi-command strings where only one part
-            # is an interpreter call (e.g. "cd /tmp && python3 -c 'code'").
-            inline = extract_inline_code(code)
-            if inline is not None:
-                code, language = inline
-
-        all_rules = load_rules(language)
-        if rules is not None:
-            enabled = set(rules)
-            all_rules = [r for r in all_rules if r.rule_id in enabled]
-        findings = run_regex_rules(code, all_rules, language)
+            inline_targets = extract_all_inline_code(code)
+            if inline_targets:
+                findings: List[Finding] = []
+                for snippet, target_language in inline_targets:
+                    target_rules = _load_enabled_rules(target_language, rules)
+                    _merge_findings(
+                        findings,
+                        run_regex_rules(snippet, target_rules, target_language),
+                    )
+                outer_code = mask_inline_payloads(code)
+                outer_rules = _load_enabled_rules(Language.BASH, rules)
+                _merge_findings(
+                    findings,
+                    run_regex_rules(outer_code, outer_rules, Language.BASH),
+                )
+                language = inline_targets[0][1]
+            else:
+                all_rules = _load_enabled_rules(language, rules)
+                findings = run_regex_rules(code, all_rules, language)
+        else:
+            all_rules = _load_enabled_rules(language, rules)
+            findings = run_regex_rules(code, all_rules, language)
         verdict = _compute_verdict(findings)
         summary = _build_summary(findings, language)
         elapsed = (time.monotonic_ns() - start) // 1_000_000
