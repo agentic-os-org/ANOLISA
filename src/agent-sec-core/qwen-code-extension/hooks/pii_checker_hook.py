@@ -193,6 +193,7 @@ def _scan_pii(
             capture_output=True,
             text=True,
             encoding="utf-8",
+            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
             timeout=_timeout_seconds(),
             check=False,
         )
