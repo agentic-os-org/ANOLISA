@@ -8,11 +8,11 @@ Use Omarchy Linux x86_64 with Python 3.11+. Obtain the verified archive and its
 adjacent `.sha256` file from the same Preview run or review handoff. In their directory:
 
 ```bash
-sha256sum -c anolisa-omarchy-0.1.3-linux-x86_64.tar.gz.sha256
-tar -xzf anolisa-omarchy-0.1.3-linux-x86_64.tar.gz
-cd anolisa-omarchy-0.1.3
-bash ./install
-~/.local/bin/anolisa-omarchy status
+sha256sum -c anolisa-omarchy-0.1.3-linux-x86_64.tar.gz.sha256 &&
+  tar -xzf anolisa-omarchy-0.1.3-linux-x86_64.tar.gz &&
+  cd anolisa-omarchy-0.1.3 &&
+  bash ./install &&
+  ~/.local/bin/anolisa-omarchy status
 ```
 
 Run as the desktop user in a graphical terminal, not as root. Keep the installer
