@@ -139,11 +139,12 @@ fn event_tool_name(event: &GovernedEvent) -> Option<&str> {
 }
 
 /// Only the irrecoverable verdicts stall the auto-approval paths: a
-/// confirmed SystemControl assessment, or an unresolvable launcher chain
-/// that may hide one. Neither Trust mode nor a session trust key may
-/// approve those (#2064). Other High verdicts (shell-syntax risk,
-/// ordinary privilege escalation) keep each mode's existing contract, so
-/// Trust mode still auto-runs its supported flows.
+/// confirmed SystemControl assessment, or an unresolvable launcher chain or
+/// a command the parser failed on, either of which may hide one. Neither
+/// Trust mode nor a session trust key may approve those (#2064). Other High
+/// verdicts (shell-syntax risk, ordinary privilege escalation) keep each
+/// mode's existing contract, so Trust mode still auto-runs its supported
+/// flows.
 fn assessment_requires_interactive_approval(assessment: &CommandAssessment) -> bool {
     if assessment.execution == ExecutionDecision::Block {
         return true;
@@ -154,7 +155,9 @@ fn assessment_requires_interactive_approval(assessment: &CommandAssessment) -> b
     assessment
         .side_effects
         .contains(&SideEffectClass::SystemControl)
-        || assessment.reasons.contains(&"unresolvable-launcher-chain")
+        || ["unresolvable-launcher-chain", "parse-failed"]
+            .iter()
+            .any(|reason| assessment.reasons.contains(reason))
 }
 
 /// M3 is scoped to the cosh-core driver: claude/qwen also report

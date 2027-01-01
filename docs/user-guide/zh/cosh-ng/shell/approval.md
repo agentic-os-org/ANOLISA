@@ -85,7 +85,7 @@ cosh 评估被包裹的只读命令，并执行包裹后的形态，
 /mode approval trust confirm
 ```
 
-Trust模式不是无条件绕过。`reboot`、`shutdown`、`halt`等无法恢复的系统控制命令仍需审批卡片，高风险请求也不能创建持久trust key。
+Trust模式不是无条件绕过。`reboot`、`shutdown`、`halt`等无法恢复的系统控制命令仍需审批卡片，高风险请求也不能创建持久trust key。无法排除这类程序时，命令同样需要审批卡片，例如`$(...)`里有控制流，或引号不配对（包括注释里的引号，如`ls # don't`）。
 
 ### auto 模式下的 Kubernetes 命令
 

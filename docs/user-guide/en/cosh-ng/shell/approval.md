@@ -114,7 +114,7 @@ Enable trust mode with a second confirmation:
 /mode approval trust confirm
 ```
 
-Trust mode is not a blanket bypass. Irrecoverable system-control commands such as `reboot`, `shutdown`, and `halt` still require an approval card, and high-risk requests cannot create a persistent trust key.
+Trust mode is not a blanket bypass. Irrecoverable system-control commands such as `reboot`, `shutdown`, and `halt` still require an approval card, and high-risk requests cannot create a persistent trust key. A command also requires a card when such a program cannot be ruled out: for example, control flow inside `$(...)`, or an unpaired quote, even in a comment (`ls # don't`).
 
 ## Read and answer a card
 
