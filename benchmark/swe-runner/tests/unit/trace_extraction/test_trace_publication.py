@@ -16,6 +16,7 @@
 
 import errno
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
@@ -118,3 +119,105 @@ def test_concurrent_publication_without_hard_links_skips_stranded_reservation(se
     assert previous.read_bytes() == before
     assert stranded.is_dir()
     assert analyze_trace_files(root)[1][0]["execution_count"] == 6
+
+
+@pytest.fixture
+def window(session, tmp_path: Path):
+    source = tmp_path / "profile/agents/case-a/sessions/attempt.jsonl"
+    for name in ("second.jsonl", "third.jsonl"):
+        source.with_name(name).write_bytes(source.read_bytes())
+    return session
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_late_publication_failure_allows_retry(window, monkeypatch: pytest.MonkeyPatch, fallback: bool) -> None:
+    root, previous, recorder = window
+    before = previous.read_bytes()
+    link = os.link
+
+    def fail_third(source: Path, target: Path) -> None:
+        if target.name == "trace4.json":
+            raise OSError(errno.ENOSPC, "volume full")
+        if fallback:
+            raise OSError(errno.EOPNOTSUPP, "hard links unavailable")
+        link(source, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "link", fail_third)
+        with pytest.raises(OSError, match="volume full"):
+            recorder.record_window(start_ns=0, end_ns=10, trace_root=root)
+
+    assert list(previous.parent.iterdir()) == [previous]
+    assert previous.read_bytes() == before
+    recorder.record_window(start_ns=0, end_ns=10, trace_root=root)
+    details, summary = analyze_trace_files(root)
+    assert summary[0]["execution_count"] == 4
+    assert sum(row["total_input_tokens"] for row in details) == 11 + 3 * 17
+
+
+@pytest.mark.parametrize("change", ["replace", "deny"])
+def test_rollback_keeps_foreign_traces_and_reports_leftovers(
+    window, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, change: str
+) -> None:
+    root, previous, recorder = window
+    first = previous.with_name("trace2.json")
+    other = previous.with_name("trace3.json")
+    second = previous.with_name("trace4.json")
+    link, unlink = os.link, Path.unlink
+
+    def race(source: Path, target: Path) -> None:
+        if target == other:
+            other.write_text("concurrent", encoding="utf-8")
+        if target.name == "trace5.json":
+            if change == "replace":
+                replacement = second.with_suffix(".tmp")
+                replacement.write_text("replacement", encoding="utf-8")
+                replacement.replace(second)
+            raise OSError(errno.ENOSPC, "volume full")
+        link(source, target)
+
+    def guarded_unlink(path: Path, missing_ok: bool = False) -> None:
+        if path == second and change == "deny":
+            raise PermissionError("busy")
+        unlink(path, missing_ok=missing_ok)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "link", race)
+        patch.setattr(Path, "unlink", guarded_unlink)
+        with pytest.raises(OSError, match="volume full") as failure:
+            recorder.record_window(start_ns=0, end_ns=10, trace_root=root)
+
+    assert failure.value.errno == errno.ENOSPC
+    assert not first.exists()
+    assert set(previous.parent.iterdir()) == {previous, other, second}
+    assert other.read_text(encoding="utf-8") == "concurrent"
+    assert str(second) in caplog.text
+    if change == "replace":
+        assert second.read_text(encoding="utf-8") == "replacement"
+
+
+def test_stranded_reservation_does_not_hide_a_published_trace(
+    window, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    root, previous, recorder = window
+    reservation = previous.with_name(".trace2.json.pending")
+    rmdir = Path.rmdir
+
+    def fail_later(source: Path, target: Path) -> None:
+        if target.name == "trace3.json":
+            raise OSError(errno.ENOSPC, "volume full")
+        raise OSError(errno.EOPNOTSUPP, "hard links unavailable")
+
+    def strand(path: Path) -> None:
+        if path == reservation:
+            raise PermissionError("busy")
+        rmdir(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "link", fail_later)
+        patch.setattr(Path, "rmdir", strand)
+        with pytest.raises(OSError, match="volume full"):
+            recorder.record_window(start_ns=0, end_ns=10, trace_root=root)
+
+    assert str(reservation) in caplog.text
+    assert set(previous.parent.iterdir()) == {previous, reservation}
