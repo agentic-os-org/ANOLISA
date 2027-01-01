@@ -36,6 +36,7 @@ from typing import Any, Literal
 
 from swe_runner.agents.openclaw.identifiers import safe_session_component
 from swe_runner.common.dataset_json import loads_unique_json
+from swe_runner.common.link_ancestors import find_linked_ancestor
 from swe_runner.common.path_validation import has_control_chars, is_link_or_junction, resolve_io_path
 
 logger = logging.getLogger(__name__)
@@ -399,6 +400,10 @@ def write_evidence_json(
     evidence_dir = resolved_output_dir / validated_subdir
     if is_link_or_junction(evidence_dir):
         logger.warning("Refusing to write evidence into linked evidence directory: %s", evidence_dir)
+        return None
+    linked_ancestor = find_linked_ancestor(evidence_dir)
+    if linked_ancestor is not None:
+        logger.warning("Refusing to write evidence through linked ancestor: %s", linked_ancestor)
         return None
 
     tmp_path: Path | None = None

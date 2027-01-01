@@ -23,6 +23,7 @@ import os
 import stat
 from pathlib import Path
 
+from swe_runner.common.link_ancestors import reject_linked_ancestors
 from swe_runner.common.path_validation import has_control_chars, resolve_directory_path, resolve_file_path
 
 
@@ -108,6 +109,7 @@ def setup_logging(output_dir: Path | str, verbose: bool = False, suffix: str | N
     """
     resolved_dir = resolve_directory_path(output_dir, label="output_dir")
     log_file = resolve_file_path(resolved_dir / log_filename(suffix), label="log_file")
+    reject_linked_ancestors(log_file, label="log_file")
     _validate_log_destination(log_file)
     resolved_dir.mkdir(parents=True, exist_ok=True)
     _install_handler(log_file, verbose)

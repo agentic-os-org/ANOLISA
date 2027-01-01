@@ -25,7 +25,8 @@ from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
-from swe_runner.common.path_validation import has_control_chars
+from swe_runner.common.link_ancestors import reject_linked_ancestors
+from swe_runner.common.path_validation import has_control_chars, is_link_or_junction
 from swe_runner.trace_extraction.helpers import ExtractionError, resolve_trace_io_path, trace_directory_name
 from swe_runner.trace_extraction.openclaw_jsonl import (
     DEFAULT_OPENCLAW_PROFILES_DIR,
@@ -178,10 +179,18 @@ def _publish_numbered_trace(issue_dir: Path, staged: Path, next_indices: dict[Pa
         return trace_file
 
 
+def _trace_issue_directory(resolved_root: Path, instance_id: str) -> Path:
+    issue_dir = resolved_root / trace_directory_name(instance_id)
+    reject_linked_ancestors(issue_dir, label="trace directory")
+    if is_link_or_junction(issue_dir):
+        raise ValueError(f"trace directory must not be a symlink or junction: {str(issue_dir)!r}")
+    return issue_dir
+
+
 def _write_trace_file(instance_id: str, trace_root: str | Path, session_data: dict[str, Any]) -> Path:
     """Write one session trace under the instance trace directory."""
     resolved_root = resolve_trace_io_path(trace_root, label="trace_root", expect_dir=True)
-    issue_dir = resolved_root / trace_directory_name(instance_id)
+    issue_dir = _trace_issue_directory(resolved_root, instance_id)
     with ExitStack() as stack:
         return _publish_numbered_trace(issue_dir, _stage_trace(stack, issue_dir, session_data))
 
@@ -279,7 +288,7 @@ class OpenClawJsonlTraceRecorder:
                     continue
                 if len(traces) == 1:
                     return [_write_trace_file(instance_id, resolved_trace_root, data)]
-                issue_dir = resolved_trace_root / trace_directory_name(instance_id)
+                issue_dir = _trace_issue_directory(resolved_trace_root, instance_id)
                 pending.append((issue_dir, _stage_trace(stack, issue_dir, data)))
             # Scan each directory once per window. A hint is not a reservation:
             # concurrent writers can still take a number before publication.

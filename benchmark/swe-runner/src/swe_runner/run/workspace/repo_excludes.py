@@ -21,7 +21,13 @@ import os
 import stat
 from pathlib import Path
 
-from swe_runner.common.path_validation import has_control_chars, resolve_directory_path, resolve_file_path
+from swe_runner.common.link_ancestors import reject_linked_ancestors
+from swe_runner.common.path_validation import (
+    has_control_chars,
+    is_link_or_junction,
+    resolve_directory_path,
+    resolve_file_path,
+)
 from swe_runner.run.workspace.patch_policy import REPO_EXCLUDE_RULES
 
 logger = logging.getLogger(__name__)
@@ -65,12 +71,14 @@ def _lstat_or_none(path: Path) -> os.stat_result | None:
 
 def _git_directory(repo_dir: Path, *, instance_id: str) -> Path | None:
     git_dir = repo_dir / ".git"
+    if is_link_or_junction(git_dir):
+        raise ValueError(f"repo .git directory must not be a symlink or junction: {str(git_dir)!r}")
     entry = _lstat_or_none(git_dir)
     if entry is None:
         logger.debug("REPO_EXCLUDE_SKIP_NON_REPO instance=%s work_dir=%s", instance_id, repo_dir)
         return None
     if stat.S_ISLNK(entry.st_mode):
-        raise ValueError(f"repo .git directory must not be a symlink: {str(git_dir)!r}")
+        raise ValueError(f"repo .git directory must not be a symlink or junction: {str(git_dir)!r}")
     if not stat.S_ISDIR(entry.st_mode):
         # A linked worktree or submodule has a regular .git file and no
         # info/exclude in this checkout; leave that pointer untouched.
@@ -81,10 +89,12 @@ def _git_directory(repo_dir: Path, *, instance_id: str) -> Path | None:
 
 def _git_info_directory(git_dir: Path) -> Path:
     info_dir = git_dir / "info"
+    if is_link_or_junction(info_dir):
+        raise ValueError(f"git info directory must not be a symlink or junction: {str(info_dir)!r}")
     entry = _lstat_or_none(info_dir)
     if entry is not None:
         if stat.S_ISLNK(entry.st_mode):
-            raise ValueError(f"git info directory must not be a symlink: {str(info_dir)!r}")
+            raise ValueError(f"git info directory must not be a symlink or junction: {str(info_dir)!r}")
         if not stat.S_ISDIR(entry.st_mode):
             raise ValueError(f"git info path must be a directory: {str(info_dir)!r}")
     return resolve_directory_path(info_dir, label="git info directory")
@@ -115,6 +125,7 @@ def install_repo_exclude_rules(repo_dir: Path | str, *, instance_id: str) -> Non
     if not isinstance(instance_id, str) or not instance_id.strip() or has_control_chars(instance_id):
         raise ValueError("instance_id must be a non-empty string without control characters")
     resolved_repo_dir = resolve_directory_path(repo_dir, label="repo_dir")
+    reject_linked_ancestors(resolved_repo_dir, label="repo_dir")
 
     # ``.git`` is a directory in a normal checkout and a file in a linked
     # worktree or a submodule. Only the directory form has ``info/exclude``;
@@ -126,6 +137,7 @@ def install_repo_exclude_rules(repo_dir: Path | str, *, instance_id: str) -> Non
 
     info_dir = _git_info_directory(git_dir)
     exclude_path = info_dir / "exclude"
+    reject_linked_ancestors(exclude_path, label="git exclude file")
     exclude_st = _existing_exclude_entry(exclude_path)
     if exclude_st is not None:
         exclude_path = resolve_file_path(exclude_path, label="git exclude file")

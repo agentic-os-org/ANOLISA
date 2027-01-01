@@ -40,6 +40,7 @@ from swe_runner.agents.openclaw.config import (
 from swe_runner.common.commands import CommandResult, run_command
 from swe_runner.common.dataset_json import loads_unique_json, unique_fields
 from swe_runner.common.dataset_registry import expand_home_path
+from swe_runner.common.link_ancestors import reject_linked_ancestors
 from swe_runner.common.path_validation import (
     has_control_chars,
     is_link_or_junction,
@@ -211,6 +212,7 @@ def _atomic_write_text(
     default_mode: int = 0o644,
 ) -> None:
     """Atomically write UTF-8 text without following an existing symlink at *path*."""
+    reject_linked_ancestors(path, label="output path")
     path.parent.mkdir(parents=True, exist_ok=True)
     target_mode = default_mode
     if preserve_mode and os.name != "nt":
@@ -238,6 +240,7 @@ def _atomic_write_text(
 
 def _copy_binary_atomically(source: Path, target: Path) -> None:
     """Copy *source* into *target* via a staged temp file without following target symlinks."""
+    reject_linked_ancestors(target, label="output path")
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
     tmp_path = Path(tmp_name)
@@ -387,6 +390,7 @@ def _expose_plugin_extension(profile_dir: Path, plugin_id: str, cli_flag: str) -
     if source is None:
         raise RuntimeError(f"OpenClaw {plugin_id} extension path could not be resolved")
     target = profile_dir / "extensions" / plugin_id
+    reject_linked_ancestors(target, label="OpenClaw extension path")
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -495,6 +499,7 @@ def _inject_tokenless_binaries(workspace: Path) -> None:
     sources = {name: _resolve_host_tokenless_binary(name) for name in _TOKENLESS_BINARY_NAMES}
     tokenless_root = workspace / ".runner" / "tokenless"
     tokenless_target = tokenless_root / "bin"
+    reject_linked_ancestors(tokenless_target, label="OpenClaw tokenless target")
     tokenless_target.mkdir(parents=True, exist_ok=True)
     records: list[dict[str, object]] = []
 
@@ -1008,6 +1013,9 @@ class OpenClawSandboxManager:
         if self._headroom:
             _resolve_host_plugin_extension(_HEADROOM_PLUGIN_ID, "--headroom")
 
+        reject_linked_ancestors(workspace_root, label="OpenClaw workspace")
+        if is_link_or_junction(workspace_root):
+            raise ValueError(f"OpenClaw workspace must not be a symlink or junction: {str(workspace_root)!r}")
         workspace_root.mkdir(parents=True, exist_ok=True)
         _write_agents(workspace_root, resolved_spec.agents_text)
         if self._tokenless:
