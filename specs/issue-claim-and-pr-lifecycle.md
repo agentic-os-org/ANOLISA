@@ -1,6 +1,6 @@
 # ANOLISA Issue Claim and Pull Request Lifecycle Standard
 
-[中文版（评审参考）](issue-claim-and-pr-lifecycle_zh.md)
+[中文版（评审参考）](issue-claim-and-pr-lifecycle_zh.md) · [Governance history](governance-history.md)
 
 > Canonical specification for issue claiming (`/claim`), Draft Pull Requests
 > (`isDraft=true`), ready-for-review Pull Requests (`isDraft=false`), competing
@@ -30,7 +30,7 @@ This specification distinguishes **implemented repository automation** from
 **community, maintainer, and agent policy**. Workflow behaviors described below
 reflect `.github/workflows/issue-claim.yml`, `.github/scripts/issue-claim.js`,
 `.github/workflows/prelint.yml`, `.github/workflows/pr-opened.yml`, and
-`.github/workflows/qoder-review.yml`.
+`.github/workflows/qoder-review.yml`, plus the [Draft PR workflow](../.github/workflows/pr-ready.yml).
 
 ---
 
@@ -69,28 +69,75 @@ work or treats unsubmitted drafts as permanent locks:
 
 ## 2. Draft PR Semantics (`isDraft=true` vs. `isDraft=false`)
 
-- **Definition**: A GitHub Draft PR (`isDraft=true`) is the author's personal
-  work-in-progress (WIP) or early design exploration. It is **not** a formal
-  submission for merge-gate review or a delivery commitment.
-- **Formal submission boundary**: A PR enters formal code review, merge-gate
-  accountability, and delivery tracking only when the author marks it **Ready
-  for review** (`isDraft=false`).
-- **Automated workflows vs. formal review**:
-  - Repository workflows triggered on `pull_request` / `pull_request_target`
-    `opened` (such as auto-labeling in `.github/workflows/pr-opened.yml` and
-    commitlint/metadata checks in `.github/workflows/prelint.yml`) still run on
-    Draft PRs under their current triggers.
-  - Formal human review, CODEOWNERS merge gating, and automated or AI review
-    agents MUST NOT treat a Draft PR as ready for formal review or press the
-    author for merge-readiness fixes, **unless** the author explicitly asks for
-    early feedback in a PR comment (or a maintainer with write access manually
-    invokes `@qoder review`).
-- **Guidance for contributors**:
-  - If you want to reserve an accepted issue while iterating in a Draft PR,
-    comment `/claim` on the issue first.
-  - If you want to share an early experiment without reserving the issue, keep
-    the PR in Draft without `/claim`, and expect other contributors to remain
-    free to claim and resolve the issue.
+Contributors and maintainers may open, convert and reopen Draft PRs for
+collaboration, design feedback or early validation. Drafts and Ready PRs
+share the applicable GitHub open PR limit. An active draft may stay open
+throughout development. For larger projects, link the design RFC, tracking
+issue and any related fork or incubation repository.
+
+- **Draft.** Apply component labels and allow discussion. Pause formal
+  review, its response target and maintainer takeover. Independent CI
+  checks still run. Drafts neither create nor extend a claim (§4).
+- **Ready.** Complete the change, self-review and report check results
+  and gaps before requesting review. Announce a new PR on its first Ready
+  entry, including when a draft first becomes Ready. Resume on the same
+  thread after later conversions. The separate silence rules in §6 apply.
+
+<a id="draft-revision-window"></a>
+
+### Draft inactivity
+
+Keep one progress record per PR. The clock follows the latest progress
+across state changes. Only open drafts are eligible for inactivity action.
+
+| Time since progress | Action |
+| --- | --- |
+| Under 7 days | Keep the draft open. |
+| At least 7 days (168 hours) | Post one reminder for this period of inactivity. |
+| At least 14 days (336 hours) **and** at least 7 days after that reminder | Check the review response window below, explain the decision and close only a still-idle draft. Authors can reopen it. |
+
+- Start with creation. On first observation or after lost history, grant
+  time from the scan to avoid backdating inactivity. A changed contribution
+  restarts the clock at detection. Compare file paths, status, changed lines,
+  hunk section names and surrounding context. Ignore hunk line numbers so
+  a pure offset shift keeps the clock. Moving an edit to another function
+  with distinct context restarts it. Use the blob identifier for files
+  without a text patch.
+- The first two nonempty, human PR-author comments or inline replies since
+  a changed patch or confirmed milestone can each restart the clock once.
+  Count original posting times. For further substantive replies, design
+  changes, validation results or work in another repository, ask a different
+  maintainer to confirm the evidence with `/draft-progress <reason or link>`
+  at the start of a new comment. Confirmation starts a new period with
+  two available updates. The reminder reports remaining author updates
+  and explains how to record progress after both are used.
+- Ready/Draft toggles, closing and reopening, metadata edits, labels,
+  automation and CI reruns never refresh progress. Time continues while
+  Ready or closed, but the workflow takes no action in either state.
+  For example, a day 7 reminder followed by Ready on day 12 and Draft on
+  day 13 still allows closure on day 14. New work invalidates the reminder.
+- **Review response window.** After this period's reminder, the first
+  `CHANGES_REQUESTED` review from a human other than the author with
+  repository write access gives the author at least seven days from
+  review submission. The latest of the three deadlines controls closure.
+  A request on day 25 protects a PR returned to Draft on day 26 until
+  day 32. Later reviews do not extend this window. Progress time, used
+  updates and the separate §6 takeover rules stay unchanged.
+- Before closing, link the reminder and state the last recorded progress,
+  reopening steps and how to request reconsideration. When reopening,
+  push a changed patch, use a remaining author update, or ask a different
+  maintainer to confirm progress. Reopening alone keeps the old deadlines.
+  Closure preserves the branch, discussion, claims and assignments.
+
+### Transition and activation
+
+The same checks apply to new and existing drafts. The first observation
+starts a fresh record for previously untracked work. Every closure requires
+an actual reminder for that period. The default `shadow` mode simulates
+reminders and counts eligible drafts without posting or closing. When
+switching to `apply`, only a real bot reminder starts the seven-day wait.
+See the
+[operator procedure](../.github/TRIAGE.md#draft-prs-competing-prs-and-issue-closure).
 
 ---
 
@@ -103,8 +150,8 @@ across every combination of claim lock and PR state:
 | --- | :---: | :---: | --- |
 | **1a. Marker-backed `/claim` lock** (trusted `github-actions[bot]` claim marker) within the activity window, no PR yet | **Yes** — do not start duplicate implementation; coordinate in the issue | No (no PR yet) | If inactive past the release window (§4), check in and release with `/unclaim` before reassigning or implementing |
 | **1b. Direct non-bot GitHub `assignee`** (no bot claim marker), no PR yet | **Yes** — do not start duplicate implementation; coordinate in the issue | No (no PR yet) | `/unclaim` does not clear marker-free assignments (§4); a maintainer clears the lock by removing the native GitHub assignee and updating `status:*` labels (removing `status:in-progress` and restoring `status:accepted` when ready) |
-| **2. `Draft PR` (`isDraft=true`) only, no active `/claim` lock** | **No** — personal draft does not reserve the issue; others may `/claim` and submit a formal PR | **No** — skip unsolicited formal review | Treated as a naturally superseded draft; **does not block issue closure or completion tracking**. A brief courtesy note is optional; do not require force-closing the author's draft |
-| **3. Active `/claim` lock + `Draft PR` (`isDraft=true`)** | **Yes**, while the claim remains active — staying in Draft does not extend the claim past the inactivity window | **No** — waits for **Ready for review** (unless author requests early feedback) | Once the lock is released after inactivity (§4) and another formal PR resolves the issue, the remaining unconverted Draft PR follows Row 2 (does not block closure) |
+| **2. Draft without independent ownership** | No | No | Apply the inactivity checks in §2. Issue closure can proceed independently. |
+| **3. Draft with an active claim or assignment** | Yes, through the independent lock only | No | Apply §2. The lock still follows §4. |
 | **4. Ready-for-review open PR (`isDraft=false`) linking `closes/fixes/resolves #<n>`** | **Yes** — active delivery in flight; coordinate on the PR instead of opening duplicate work | **Yes** — enters formal review and merge gates | **Competing formal PR MUST be explicitly resolved**: after the winning PR merges (or the issue closes as not planned), a maintainer or component owner MUST thank the author, link the merged PR or decision, and close the superseded PR |
 
 ---
@@ -159,13 +206,8 @@ code changes (`not_planned` / `status:declined` / `status:duplicate`):
      the merged PR or closure decision.
    - An open superseded **non-draft** PR linking a closed issue represents
      incomplete closure hygiene and MUST NOT be left dangling silently.
-2. **Lingering unconverted Draft PRs (`isDraft=true`)**:
-   - Do **not** block closing the linked issue or marking the issue's delivery
-     complete.
-   - Maintainers or component owners MAY leave a single brief courtesy comment
-     (for example: *"This issue has been resolved by #<pr>. Feel free to close
-     this draft or repurpose it if you have follow-up changes."*), without
-     requiring force-closure of the contributor's personal draft.
+2. **Draft PRs** follow §2 independently. They never block issue closure or
+   count as completed deliveries.
 
 ---
 
@@ -188,11 +230,10 @@ close the pull request at any time.
   from that activity's timestamp.
 - **Activity by the author that restarts the window**: pull request comments
   or review replies posted by the author, subject to the status-only reply
-  limit below; any new commit pushed by the author; and the author converting
-  the PR back to Draft. A Draft PR carries no delivery commitment (§2), so
-  Draft suspends the window and converting back to Ready restarts it.
-  Converting to Draft also returns the PR to §2, so it is no longer an
-  ownership signal for the linked issue (§1). A reply that explicitly
+  limit below, and any new commit pushed by the author. Changing draft
+  status neither pauses nor restarts this silence clock. Suspend reviews
+  and takeover while the PR is a draft. Resume on Ready under §2 and
+  stop on closure. A reply that explicitly
   states the author cannot continue and agrees to hand over is the exception:
   it moves the PR directly to the relay.
 - **Status-only reply limit**: while review findings remain outstanding and
@@ -275,13 +316,12 @@ accepts maintainer writes:
 When a PR does not link a tracking issue (for example, a proactive fix,
 refactor, or `no-issue` documentation update):
 
-- While `isDraft=true`, it is open work in progress and does not trigger formal
-  review unless the author asks for early feedback.
+- Drafts follow §2 even without a linked issue.
 - As long as the PR remains **open** on GitHub (whether `isDraft=true` or
   `isDraft=false`), tracking systems and agents MUST NOT mark it as completed
   or cancelled. Resolution requires either merging or explicitly closing the PR
   on GitHub.
-- Maintainers may close clearly abandoned standalone PRs after pinging the
+- Maintainers may close clearly abandoned standalone Ready PRs after pinging the
   author in the PR thread and allowing a reasonable response window (default:
   14 calendar days).
 
@@ -306,9 +346,8 @@ consistently:
 2. **During code review**:
    - Check `isDraft` / `draft` before starting automated or agent-assisted
      reviews.
-   - Do NOT post unsolicited formal reviews, change requests, or review
-     scorecards on a `Draft PR` unless the author explicitly requests early
-     feedback or a maintainer with write access explicitly invokes review.
+   - Allow draft collaboration and defer formal review until Ready. Apply
+     §2 before recommending closure for inactivity.
 3. **During issue closure and auditing**:
    - Preserve and inspect `isDraft` on every open PR linked to a closed issue.
    - Require explicit closure with a polite explanation for superseded

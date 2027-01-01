@@ -213,6 +213,8 @@ Three invariants repeated here:
 > competing PR resolution, unaddressed review feedback takeover, and
 > standalone PR handling are defined in
 > [`specs/issue-claim-and-pr-lifecycle.md`](specs/issue-claim-and-pr-lifecycle.md).
+> Track changes to these rules in the bilingual
+> [governance history](specs/governance-history.md).
 > GitHub workflow mechanics for `/claim` and `/unclaim` are documented in
 > [`.github/TRIAGE.md`](.github/TRIAGE.md).
 
@@ -224,9 +226,10 @@ authors:
   `status:in-progress`, direct non-bot `assignees`, and open **non-draft** PRs
   (`isDraft=false`). Do not duplicate active claimed work, and do not treat an
   unclaimed `Draft PR` as a blocking lock.
-- **Do not auto-review Draft PRs**: skip unsolicited formal reviews on
-  `isDraft=true` PRs unless the author explicitly asks for early feedback or a
-  maintainer with write access manually invokes review.
+- **Allow draft collaboration**. Self-review and test before requesting
+  formal review. Follow the [draft inactivity rules](specs/issue-claim-and-pr-lifecycle.md#draft-inactivity)
+  for reminders, closure and reopening. State changes preserve progress
+  and claims. Formal review waits for Ready.
 - **Distinguish Draft vs. formal PRs at closure**: when a linked issue is
   resolved or closed as not planned, superseded **non-draft** competing PRs
   must be closed with a polite note linking the resolution; lingering
