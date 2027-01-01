@@ -225,6 +225,10 @@ impl TaskAggregate {
             && self.run_outcome == RunOutcome::Active
     }
 
+    pub(crate) fn has_planned_execution(&self, execution_id: &ExecutionId) -> bool {
+        self.planned_executions.contains(execution_id)
+    }
+
     pub(crate) fn active_run_can_be_cancelled(&self, run_id: &RunId) -> bool {
         self.active_run_id.as_ref() == Some(run_id)
             && self.planned_executions.is_empty()
