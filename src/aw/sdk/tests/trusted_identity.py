@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 
-from direct_contract import exchange, FIXTURE
+from contract_harness import FIXTURE, exchange, owner, serve
 
 VERSION = "aw-provider/v1alpha2"
 PROVIDER = Path(__file__).parent / "fixtures" / "identity-provider.py"
@@ -58,40 +58,20 @@ def document(directory):
 @contextmanager
 def service(binary, directory, config):
     path = directory / "config.json"
-    path.write_text(json.dumps(config))
     state = directory / "state"
     control, semantic = state / "aw.sock", state / "io.sock"
-    with (directory / "service.log").open("w+b") as log:
-        child = subprocess.Popen(
-            [binary, "service", "serve", "--config", str(path), "--state-dir", str(state)],
-            stdout=log, stderr=log,
-        )
-        try:
-            limit = time.monotonic() + 8
-            while not semantic.exists():
-                if child.poll() is not None or time.monotonic() >= limit:
-                    raise RuntimeError((directory / "service.log").read_text())
-                time.sleep(0.01)
-            identity = exchange(control, None, {"method": "status"})["identity"]
-            yield control, semantic, identity
-            call(control, identity, "stop")
-            assert child.wait(timeout=8) == 0
-            assert not semantic.exists() and not control.exists()
-        finally:
-            if child.poll() is None:
-                child.terminate()
-                try:
-                    child.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    child.kill()
-                    child.wait(timeout=5)
+    with serve(binary, path, config, semantic, directory / "service.log", startup_timeout=8) as child:
+        identity = exchange(control, None, {"method": "status"})["identity"]
+        yield control, semantic, identity
+        call(control, identity, "stop")
+        assert child.wait(timeout=8) == 0
+        assert not semantic.exists() and not control.exists()
 
 
 def registration(directory):
-    ticks = Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19]
     return {
         "action": "register_sdk", "sdk_version": FIXTURE["sdk_protocol"], "availability": "required",
-        "key": {"request_id": "same-request", "owner": {"pid": os.getpid(), "start_ticks": ticks}},
+        "key": {"request_id": "same-request", "owner": owner()},
         "target": "app",
         "capabilities": {"adapter": "qoder-sdk", "version": "public-hooks/v1",
                          "entrypoint": "sdk-worker", "events": {"tool.before": ["observe"]}},
@@ -230,6 +210,9 @@ def invoke(socket, identity, directory, multiple_peers, ready=lambda _: None):
         }
         rejection(socket, identity, "sdk_input_invalid", "sdk_callback", **forged)
         forged["native_input"].pop("identity")
+        forged["native_input"]["managed_target"] = {"kind": "linux_process", "reference": {"pid": 1}}
+        rejection(socket, identity, "sdk_input_invalid", "sdk_callback", **forged)
+        forged["native_input"].pop("managed_target")
         forged["native_input"]["instance_id"] = instance
         rejection(socket, identity, "sdk_input_invalid", "sdk_callback", **forged)
         assert call(socket, identity, "sdk_callback", **callback(directory, scope)) == FIXTURE["neutral_callback"]
@@ -293,7 +276,18 @@ def check_calls(directory, selected, instance, count, revision):
         assert configuration == {"config_revision": revision, "deployment_id": None,
                                  "provenance": "platform_confirmed"}
         assert agent["target"] == "app" and agent["provenance"] == "peer_verified"
-        assert agent["managed_target"] is None
+        if selected == "provider-b":
+            assert agent["managed_target"] == {
+                "kind": "linux_process", "provenance": "peer_verified",
+                "reference": {
+                    "pid": os.getpid(),
+                    "start_ticks": int(registration(directory)["key"]["owner"]["start_ticks"]),
+                    "pid_namespace": os.readlink("/proc/self/ns/pid"),
+                    "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+                },
+            }
+        else:
+            assert agent["managed_target"] is None
         assert session["native_session_id"] == "shared-session" and session["provenance"] == "application_reported"
         assert session["instance_id"] == agent["instance_id"]
         assert invocation["call_id"] == "same-call" and invocation["tool_name"] == "bash"
@@ -319,6 +313,9 @@ def run(binary):
     with tempfile.TemporaryDirectory(prefix="aw-trusted-identity-") as temporary:
         directory = Path(temporary)
         config = document(directory)
+        providers = config["spec"]["providers"]
+        providers["provider-a"]["config"]["include_process_identity"] = True
+        providers["provider-b"]["include_process_identity"] = True
         step = config["spec"]["events"]["tool.before"]["steps"][0]
         for provider, count in (("provider-a", 2), ("provider-b", 1), ("legacy-reply", 0), ("legacy-exit", 0)):
             step["provider"] = provider

@@ -1,6 +1,7 @@
 """Install V2 products from a standalone component source tree without compiling."""
 
 import ast
+import json
 import os
 import shlex
 import shutil
@@ -77,6 +78,95 @@ class DeliveryTests(unittest.TestCase):
             shutil.copy2(
                 ROOT / "packaging/gateway" / name, self.build / "gateway" / name
             )
+
+    def test_skillsec_reinstall_preserves_settings_and_does_not_opt_in_on_loss(self):
+        stage = self.base / "stage"
+        args = ("install-core", f"DESTDIR={stage}", "CONFIGDIR=/srv/config")
+        config = stage / "srv/config/skillsec.json"
+        result = self.make(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(json.loads(config.read_text())["enableDefaultSkillDirs"])
+        for original in (
+            '{"enableDefaultSkillDirs":true}',
+            '{"enableDefaultSkillDirs":false}',
+            '{"managedSkillDirs":["/srv/skills/*"]}',
+        ):
+            config.write_text(original)
+            result = self.make(*args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(config.read_text(), original)
+        config.unlink()
+        result = self.make(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(json.loads(config.read_text())["enableDefaultSkillDirs"])
+        self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+
+    def test_skillsec_preserves_implicit_discovery_from_legacy_source_unit(self):
+        for kind in ("file", "dangling-link", "mask"):
+            with self.subTest(kind=kind):
+                stage = self.base / kind
+                legacy = stage / "etc/systemd/system/agent-sec-core.service"
+                legacy_config = stage / "etc/agent-sec/skillsec.json"
+                config = stage / "usr/local/etc/agent-sec/skillsec.json"
+                if kind == "file":
+                    result = self.make(
+                        "install-systemd-system-source", f"DESTDIR={stage}"
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    original = legacy.read_bytes()
+                else:
+                    legacy.parent.mkdir(parents=True)
+                    link = "/dev/null" if kind == "mask" else "missing.service"
+                    legacy.symlink_to(link)
+                self.assertFalse(legacy_config.exists())
+                result = self.make(
+                    "install-core", f"DESTDIR={stage}", "PREFIX=/usr/local"
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse(legacy_config.exists())
+                self.assertEqual(
+                    json.loads(config.read_text())["enableDefaultSkillDirs"],
+                    kind == "file",
+                )
+                self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+                if kind == "file":
+                    self.assertEqual(legacy.read_bytes(), original)
+                else:
+                    self.assertEqual(os.readlink(legacy), link)
+
+    def test_skillsec_keeps_native_config_across_prefix_change(self):
+        stage = self.base / "native"
+        config = stage / "etc/agent-sec/skillsec.json"
+        result = self.make("install-core-v2", f"DESTDIR={stage}")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        original = (
+            '{"enableDefaultSkillDirs":true,"managedSkillDirs":["/srv/skills/*"]}'
+        )
+        config.write_text(original)
+        args = (
+            "install-core",
+            f"DESTDIR={stage}",
+            "PREFIX=/usr/local",
+            "CONFIGDIR=/etc/agent-sec",
+        )
+        result = self.make(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        unit = stage / "usr/local/lib/systemd/system/agent-sec-core.service"
+        self.assertIn(
+            '--skillsec-config "/etc/agent-sec/skillsec.json"', unit.read_text()
+        )
+        self.assertEqual(config.read_text(), original)
+        self.assertFalse((stage / "usr/local/etc/agent-sec/skillsec.json").exists())
+        # Both units remain after migration. The explicit unit takes precedence.
+        config.unlink()
+        result = self.make(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(json.loads(config.read_text())["enableDefaultSkillDirs"])
+        unit.unlink()
+        config.unlink()
+        result = self.make(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(json.loads(config.read_text())["enableDefaultSkillDirs"])
 
     def test_sandbox_template_install_preserves_edits_and_matches_hook_layout(self):
         template_path = "srv/config/sandbox/permissions.json.template"
@@ -301,7 +391,8 @@ class DeliveryTests(unittest.TestCase):
             unit,
         )
         self.assertNotIn(str(stage), unit)
-        self.assertTrue((stage / "etc/agent-sec/skillsec.json").is_file())
+        config = stage / "etc/agent-sec/skillsec.json"
+        self.assertFalse(json.loads(config.read_text())["enableDefaultSkillDirs"])
         self.assertTrue(
             (stage / "usr/share/agent-sec-core/adapters/codex/install.sh").is_file()
         )

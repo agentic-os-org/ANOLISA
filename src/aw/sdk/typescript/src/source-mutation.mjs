@@ -1,11 +1,16 @@
 /** Errors, input/result rewrites and strict stream helpers for sources.mjs. */
+import { randomUUID } from "node:crypto";
+import { types } from "node:util";
+import { admittedTaskId, runToolExecution } from "./execution-context.mjs";
 import {
   UNCLONEABLE,
+  captureToolArgs,
   cloneStrictPlainJson,
   defaultExtractInput,
   isAsyncGeneratorFunction,
   isPlainObject,
   jsonEqual,
+  nativeAwaitable,
   normalizeJson,
   readStream,
   snapshotInputArg,
@@ -30,18 +35,6 @@ export class SourceResultWithheld extends AwError {
   }
 }
 
-export function routeHasStrictAfter(routes) {
-  const hooks = routes?.hooks;
-  if (!Array.isArray(hooks)) return false;
-  return hooks.some(
-    (hook) =>
-      hook &&
-      hook.event === "tool.after" &&
-      (hook.on_error === "withhold_result" ||
-        (hook.replace_result && hook.assurance !== "best_effort")),
-  );
-}
-
 export function isSyncGeneratorFunction(fn) {
   return fn?.constructor?.name === "GeneratorFunction";
 }
@@ -50,16 +43,14 @@ export function isLazyResult(value) {
   if (!value || typeof value !== "object") return false;
   if (typeof value[Symbol.asyncIterator] === "function") return true;
   if (typeof value.next === "function") return true;
-  if (
+  return (
     !Array.isArray(value) &&
     !ArrayBuffer.isView(value) &&
     !(value instanceof Map) &&
     !(value instanceof Set) &&
     !(value instanceof String) &&
     typeof value[Symbol.iterator] === "function"
-  )
-    return true;
-  return false;
+  );
 }
 
 function closeLazyResult(value) {
@@ -104,23 +95,23 @@ export function prepareAuditedResult(
   return projected;
 }
 
+function rejectLazyResult(value) {
+  if (!isLazyResult(value)) return;
+  closeLazyResult(value);
+  throw new AwError("source_stream_withhold_requires_buffering");
+}
+
 export function isolateStrictValue(
   value,
   { snapshotResult, requirePlainJson = false, customExtract = false } = {},
 ) {
-  if (isLazyResult(value)) {
-    closeLazyResult(value);
-    throw new AwError("source_stream_withhold_requires_buffering");
-  }
+  rejectLazyResult(value);
   if (value === undefined && !requirePlainJson) return undefined;
   const plainCopy = cloneStrictPlainJson(value);
   if (plainCopy !== UNCLONEABLE) return plainCopy;
   if (snapshotResult) {
     const copied = snapshotResult(value);
-    if (isLazyResult(copied)) {
-      closeLazyResult(copied);
-      throw new AwError("source_stream_withhold_requires_buffering");
-    }
+    rejectLazyResult(copied);
     if (typeof value === "object" && value !== null && copied === value)
       throw new AwError("source_result_isolation_required");
     const copiedPlain = cloneStrictPlainJson(copied);
@@ -132,38 +123,20 @@ export function isolateStrictValue(
   throw new AwError("source_result_isolation_required");
 }
 
-function bufferSyncIterable(
-  iterable,
-  { maxStreamItems, maxStreamBytes, snapshotResult, customExtract },
-) {
-  const checked = [];
-  let bufferedBytes = 2;
-  const iterator =
-    typeof iterable.next === "function"
-      ? iterable
-      : iterable[Symbol.iterator]();
+function bufferSyncIterable(iterable, options) {
+  const collector = streamCollector({ ...options, observeAfter: true, bufferStream: true });
+  const iterator = typeof iterable.next === "function" ? iterable : iterable[Symbol.iterator]();
   try {
     while (true) {
       const step = iterator.next();
       if (step.done) break;
-      if (checked.length >= maxStreamItems)
-        throw new AwError("source_stream_result_too_large");
-      const isolated = isolateStrictValue(step.value, {
-        snapshotResult,
-        requirePlainJson: true,
-        customExtract,
-      });
-      bufferedBytes += jsonEncodedBytes(isolated) + (checked.length ? 1 : 0);
-      if (bufferedBytes > maxStreamBytes)
-        throw new AwError("source_stream_result_too_large");
-      checked.push(isolated);
+      collector.collectStep(step);
     }
-    if (bufferedBytes > maxStreamBytes)
-      throw new AwError("source_stream_result_too_large");
+    collector.finish();
+    return collector.items;
   } finally {
     closeLazyResult(iterator);
   }
-  return checked;
 }
 
 export function applyToolInput(
@@ -237,6 +210,12 @@ export function validateStreamLimits(maxStreamItems, maxStreamBytes) {
     throw new AwError("source_invalid_stream_limit");
 }
 
+function bufferedOutput(items, decision, applyResult, customExtract) {
+  return Object.hasOwn(decision, "replaced_result")
+    ? applyStreamResult(items, decision.replaced_result, { applyResult, customExtract })
+    : cloneBufferedChunks(items);
+}
+
 function* replayBufferedSync(deliver, signal, session) {
   try {
     for (const out of deliver) {
@@ -249,28 +228,20 @@ function* replayBufferedSync(deliver, signal, session) {
   }
 }
 
-async function deliverBufferedSync(
-  result,
-  {
-    session,
-    observeResult,
-    callId,
-    snapshot,
-    signal,
-    extractResult,
-    applyResult,
-    snapshotResult,
-    maxStreamItems,
-    maxStreamBytes = DEFAULT_MAX_STREAM_BYTES,
-  },
-) {
+async function deliverBufferedSync(result, options) {
+  const {
+    session, runNative, observeResult, callId, snapshot, signal, extractResult, applyResult,
+    snapshotResult, maxStreamItems, maxStreamBytes = DEFAULT_MAX_STREAM_BYTES,
+  } = options;
   const customExtract = Boolean(extractResult);
-  const checkedItems = bufferSyncIterable(result, {
-    maxStreamItems,
-    maxStreamBytes,
-    snapshotResult,
-    customExtract,
-  });
+  const checkedItems = runNative(() =>
+    bufferSyncIterable(result, {
+      maxStreamItems,
+      maxStreamBytes,
+      snapshotResult,
+      customExtract,
+    }),
+  );
   const decision = await observeResult(
     checkedItems,
     callId,
@@ -278,21 +249,17 @@ async function deliverBufferedSync(
     signal,
     { maxBytes: maxStreamBytes, isolateForExtract: true, isStream: true },
   );
-  const deliver = Object.hasOwn(decision, "replaced_result")
-    ? applyStreamResult(checkedItems, decision.replaced_result, {
-        applyResult,
-        customExtract,
-      })
-    : cloneBufferedChunks(checkedItems);
+  const deliver = bufferedOutput(checkedItems, decision, applyResult, customExtract);
   session?._requireOpen();
   signal?.throwIfAborted();
   return replayBufferedSync(deliver, signal, session);
 }
 
 export async function deliverToolResult(session, result, opts) {
-  if (session._strictAfter())
+  const { toolName } = opts;
+  if (session._strictAfter(toolName))
     return deliverStrictToolResult(result, { ...opts, session });
-  if (!session._observeAfter()) return result;
+  if (!session._observeAfter(toolName)) return result;
   if (
     opts.bufferStream &&
     isLazyResult(result) &&
@@ -321,22 +288,11 @@ export async function deliverToolResult(session, result, opts) {
   }
 }
 
-export async function deliverStrictToolResult(
-  result,
-  {
-    session,
-    observeResult,
-    callId,
-    snapshot,
-    signal,
-    extractResult,
-    applyResult,
-    snapshotResult,
-    bufferStream,
-    maxStreamItems,
-    maxStreamBytes = DEFAULT_MAX_STREAM_BYTES,
-  },
-) {
+export async function deliverStrictToolResult(result, options) {
+  const {
+    runNative, observeResult, callId, snapshot, signal, extractResult, applyResult,
+    snapshotResult, bufferStream,
+  } = options;
   const customExtract = Boolean(extractResult);
   try {
     if (isLazyResult(result)) {
@@ -344,25 +300,17 @@ export async function deliverStrictToolResult(
         typeof result[Symbol.asyncIterator] === "function" ||
         !bufferStream
       ) {
-        closeLazyResult(result);
+        try {
+          await runNative(() => nativeAwaitable(result.return?.()));
+        } catch {
+          // Preserve the required rejection even if native cleanup fails.
+        }
         throw new AwError("source_stream_withhold_requires_buffering");
       }
-      return await deliverBufferedSync(result, {
-        session,
-        observeResult,
-        callId,
-        snapshot,
-        signal,
-        extractResult,
-        applyResult,
-        snapshotResult,
-        maxStreamItems,
-        maxStreamBytes,
-      });
+      return await deliverBufferedSync(result, options);
     }
     const isolated = isolateStrictValue(result, {
       snapshotResult,
-      requirePlainJson: false,
       customExtract,
     });
     const decision = await observeResult(isolated, callId, snapshot, signal, {
@@ -400,36 +348,44 @@ export function streamCollector({
     if (bytes > maxStreamBytes)
       throw new AwError("source_stream_result_too_large");
   }
+  function atLimit() {
+    return items.length >= maxStreamItems;
+  }
+  function collect(value) {
+    const copy = buffered
+      ? isolateStrictValue(value, {
+          snapshotResult,
+          requirePlainJson: true,
+          customExtract,
+        })
+      : customExtract
+        ? snapshotStreamChunk(value)
+        : normalizeJson(value);
+    if (maxStreamBytes !== undefined) {
+      bytes += jsonEncodedBytes(copy) + (items.length ? 1 : 0);
+      checkBytes();
+    }
+    items.push(copy);
+  }
   return {
     buffered,
     items,
+    atLimit,
     finish() {
       if (items && maxStreamBytes !== undefined) checkBytes();
     },
-    collect(value) {
+    collect,
+    collectStep(step) {
       if (!items) return;
-      if (items.length >= maxStreamItems)
-        throw new AwError("source_stream_result_too_large");
-      const copy = buffered
-        ? isolateStrictValue(value, {
-            snapshotResult,
-            requirePlainJson: true,
-            customExtract,
-          })
-        : customExtract
-          ? snapshotStreamChunk(value)
-          : normalizeJson(value);
-      if (maxStreamBytes !== undefined) {
-        bytes += jsonEncodedBytes(copy) + (items.length ? 1 : 0);
-        checkBytes();
-      }
-      items.push(copy);
+      if (atLimit()) throw new AwError("source_stream_result_too_large");
+      collect(step.value);
     },
   };
 }
 
 export async function* runToolStream({
   session,
+  toolName,
   receiver,
   fn,
   callArgs,
@@ -437,6 +393,7 @@ export async function* runToolStream({
   callId,
   signal,
   requireCheckedInput,
+  runNative,
   observeResult,
   extractResult,
   applyResult,
@@ -446,8 +403,8 @@ export async function* runToolStream({
   bufferStream,
 }) {
   const collector = streamCollector({
-    observeAfter: session._observeAfter(),
-    strictAfter: session._strictAfter(),
+    observeAfter: session._observeAfter(toolName),
+    strictAfter: session._strictAfter(toolName),
     bufferStream,
     maxStreamItems,
     maxStreamBytes: bufferStream ? maxStreamBytes : undefined,
@@ -461,7 +418,7 @@ export async function* runToolStream({
     return session._runAdmittedCall(async () => {
       await close();
       collector.finish();
-      if (session._observeAfter()) {
+      if (session._observeAfter(toolName)) {
         afterDecision = await observeResult(
           items,
           callId,
@@ -482,30 +439,33 @@ export async function* runToolStream({
     () => {
       requireCheckedInput(callArgs, snapshot);
       dispatched = true;
-      return fn.apply(receiver, callArgs);
+      return runNative(() => nativeAwaitable(fn.apply(receiver, callArgs)));
     },
     session.signal,
     signal,
     session._activeStreams,
     items ? finish : undefined,
+    runNative,
+    true,
   );
   try {
-    for await (const item of stream) {
-      if (buffered || (items && session._observeAfter()))
-        collector.collect(item);
+    for await (const step of stream) {
+      const collect = buffered || (items && session._observeAfter(toolName));
+      if (collect && collector.atLimit()) {
+        // Preserve an existing rejection without invoking a getter or waiting
+        // for a pending chunk. The race also handles a later rejection.
+        const value = !types.isProxy(step) && Object.getOwnPropertyDescriptor(step, "value")?.value;
+        if (types.isPromise(value)) await Promise.race([value, undefined]);
+        throw new AwError("source_stream_result_too_large");
+      }
+      const item = await step.value;
+      if (collect) collector.collect(item);
       if (!buffered) yield item;
     }
     if (buffered) {
-      const deliver =
-        afterDecision && Object.hasOwn(afterDecision, "replaced_result")
-          ? applyStreamResult(items, afterDecision.replaced_result, {
-              applyResult,
-              customExtract: Boolean(extractResult),
-            })
-          : cloneBufferedChunks(items);
+      const deliver = bufferedOutput(items, afterDecision || {}, applyResult, Boolean(extractResult));
       for (const out of deliver) {
-        session._requireOpen();
-        signal?.throwIfAborted();
+        session._requireOpen(signal);
         yield out;
       }
     }
@@ -537,28 +497,58 @@ export function buildToolWrapper(
   if (typeof fn !== "function") throw new AwError("source_callable_required");
   validateStreamLimits(maxStreamItems, maxStreamBytes);
   const toolName = validateIdentity(name ?? fn.name);
+  const { sessionId } = session;
   const inputOf = extractInput ?? defaultExtractInput;
   const streaming = asStream === true || isAsyncGeneratorFunction(fn);
   const syncGen = isSyncGeneratorFunction(fn);
+  const resultOptions = {
+    toolName, observeResult, extractResult, applyResult, snapshotResult,
+    bufferStream, maxStreamItems, maxStreamBytes,
+  };
 
   function requireCheckedInput(callArgs, snapshot) {
-    if (!jsonEqual(snapshotToolInput(inputOf(...callArgs)), snapshot))
+    if (snapshot !== undefined && !jsonEqual(snapshotToolInput(inputOf(...callArgs)), snapshot))
       throw new AwError("source_input_mutated");
+  }
+
+  function unselected() {
+    const tools = session._tools;
+    return tools && !tools.before(toolName) && !tools.after(toolName);
   }
 
   async function admitCall(args) {
     const signal = extractSignal?.(...args);
-    let callArgs = args.map((arg) => snapshotInputArg(arg, snapshotArg));
-    const rawInput = inputOf(...callArgs);
-    const originalSnapshot = snapshotToolInput(rawInput);
-    const callId = extractCallId?.(...callArgs);
+    let { callArgs, failure } = captureToolArgs(args, snapshotArg);
+    let rawInput, originalSnapshot, callId, idFailure;
+    const skipAtEntry = unselected();
+    if (!skipAtEntry && !failure) {
+      try {
+        rawInput = inputOf(...callArgs);
+        originalSnapshot = snapshotToolInput(rawInput);
+      } catch (error) {
+        failure = { error };
+      }
+    }
+    if (failure && session._tools && !skipAtEntry) throw failure.error;
+    try {
+      callId = extractCallId?.(...callArgs);
+    } catch (error) {
+      idFailure = { error };
+    }
+    await session.prepare(signal);
+    const skip = unselected();
+    if (!skip && failure) throw failure.error;
+    if (idFailure) throw idFailure.error;
+    if (skip) {
+      const resolvedCall = validateIdentity(callId ?? randomUUID());
+      return { resolvedCall, signal, callArgs, runNative: nativeStep(resolvedCall) };
+    }
     const {
       callId: resolvedCall,
       input: snapshot,
       decision,
-    } = await session.beforeTool(toolName, rawInput, { callId, signal });
-    session._requireOpen();
-    signal?.throwIfAborted();
+    } = await session.beforeTool(toolName, rawInput, { callId, sessionId, signal });
+    session._requireOpen(signal);
     requireCheckedInput(callArgs, originalSnapshot);
     if (Object.hasOwn(decision, "updated_input")) {
       callArgs = applyToolInput(decision.updated_input, callArgs, {
@@ -569,7 +559,17 @@ export function buildToolWrapper(
       if (!jsonEqual(snapshotToolInput(inputOf(...callArgs)), snapshot))
         throw new AwError("source_input_replace_mismatch");
     }
-    return { resolvedCall, snapshot, signal, callArgs };
+    return { resolvedCall, snapshot, signal, callArgs, runNative: nativeStep(resolvedCall) };
+  }
+
+  function nativeStep(resolvedCall) {
+    const identity = {
+      taskId: admittedTaskId(session.task),
+      sessionId,
+      callId: resolvedCall,
+      toolName,
+    };
+    return (action) => runToolExecution(identity, action);
   }
 
   async function observeResult(
@@ -587,6 +587,7 @@ export function buildToolWrapper(
         isStream,
       });
       return await session._afterAdmittedTool(toolName, snapshot, projected, {
+        sessionId,
         callId,
         signal,
         normalized: true,
@@ -598,49 +599,27 @@ export function buildToolWrapper(
 
   if (streaming) {
     async function* wrappedStream(...args) {
-      const { resolvedCall, snapshot, signal, callArgs } =
+      const { resolvedCall, snapshot, signal, callArgs, runNative } =
         await admitCall(args);
       yield* runToolStream({
-        session,
-        receiver: this,
-        fn,
-        callArgs,
-        snapshot,
-        callId: resolvedCall,
-        signal,
-        requireCheckedInput,
-        observeResult,
-        extractResult,
-        applyResult,
-        snapshotResult,
-        maxStreamItems,
-        maxStreamBytes,
-        bufferStream,
+        ...resultOptions,
+        session, receiver: this, fn, callArgs, snapshot, callId: resolvedCall, signal,
+        requireCheckedInput, runNative,
       });
     }
     wrappedStream[wrappedSymbol] = true;
     return wrappedStream;
   }
   async function wrapped(...args) {
-    const { resolvedCall, snapshot, signal, callArgs } = await admitCall(args);
-    session._requireOpen();
-    signal?.throwIfAborted();
+    const { resolvedCall, snapshot, signal, callArgs, runNative } = await admitCall(args);
+    session._requireOpen(signal);
     requireCheckedInput(callArgs, snapshot);
-    if (syncGen && session._strictAfter() && !bufferStream)
+    if (syncGen && session._strictAfter(toolName) && !bufferStream)
       throw new AwError("source_stream_withhold_requires_buffering");
     return session._runAdmittedCall(async () => {
-      const result = await fn.apply(this, callArgs);
+      const result = await runNative(() => nativeAwaitable(fn.apply(this, callArgs)));
       return deliverToolResult(session, result, {
-        observeResult,
-        callId: resolvedCall,
-        snapshot,
-        signal,
-        extractResult,
-        applyResult,
-        snapshotResult,
-        bufferStream,
-        maxStreamItems,
-        maxStreamBytes,
+        ...resultOptions, runNative, callId: resolvedCall, snapshot, signal,
       });
     });
   }

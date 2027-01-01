@@ -182,10 +182,12 @@ for case, extra in cases.items():
             assert result["modelToolResults"][-1]["content"][0]["text"] == "Tokenless: retry the suggested command"
         if case == "native-block-reason-model":
             assert result["modelToolResults"][-1]["content"][0]["text"] == "Native policy denied this call"
-        if extra.get("PI_NATIVE_AFTER") in {"native-invalid", "native-forged"}:
+        rejected = extra.get("PI_NATIVE_AFTER") in {"native-invalid", "native-forged"}
+        if rejected:
             assert tool_results[0]["content"][0]["text"] == "tool okay"
             assert tool_results[0]["isError"] is False
-            assert "aw hook failed" in err
+            diagnostic = "AW step failed; query instance audit for metadata"
+            assert err.splitlines().count(diagnostic) == 1 and "aw hook failed" not in err, err
         if extra.get("PI_PARALLEL"):
             expected_order = [f"call-{round}-{suffix}" for round in range(2 if extra.get("PI_TWO_SESSIONS") else 1) for suffix in ["fast", "slow"]]
             assert [event["native"]["tool_call"]["id"] for event in after] == expected_order
@@ -214,6 +216,15 @@ for case, extra in cases.items():
             assert audit["terminal"] is True
             audits.append(audit)
         assert audits, "Missing durable journal"
+        if rejected:
+            # The Adapter rejects the reply after the Service records the command exit.
+            commands = [entry["record"] for audit in audits for entry in audit["records"]
+                        if entry["record"].get("kind") == "native"]
+            assert len(commands) == 1, commands
+            command = commands[0]
+            assert command["phase"] == "completed" and command["status"] == "ok", command
+            assert command["call"]["method"] == "native_hook" and command["call"]["step_id"] == "after", command
+            assert command["call"]["process"]["exit_code"] == 0, command
         (state / "verified-audits.json").write_text(json.dumps(audits, indent=2))
         results.append({"case": case, "artifacts": str(state), "passed": True, "before": len(before), "after": len(after), "sessions": result["sessions"]})
     finally:

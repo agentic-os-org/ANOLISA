@@ -126,29 +126,72 @@ def recovery_events(
         return None
     since = datetime.datetime.fromtimestamp(
         since_ns / 1_000_000_000, datetime.timezone.utc
-    ).isoformat()
+    )
+    # Recorder backfill stores malformed/overflowing legacy timestamps under
+    # this sentinel. Fall back to the text timestamp for that value so a
+    # malformed legacy row is skipped both before and after backfill.
+    unparseable_instant_ns = 2**63 - 1
     try:
-        records = connection.execute(
-            "SELECT hash, outcome, tool_use_id FROM retrieve_events WHERE session_id = ? AND timestamp >= ?",
-            (session, since),
-        ).fetchall()
+        columns = {
+            row[1] for row in connection.execute("PRAGMA table_info(retrieve_events)")
+        }
+        if "timestamp_ns" in columns:
+            records = connection.execute(
+                "SELECT hash, outcome, tool_use_id, timestamp, timestamp_ns "
+                "FROM retrieve_events WHERE session_id = ? "
+                "AND (timestamp_ns >= ? OR timestamp_ns IS NULL)",
+                (session, since_ns),
+            ).fetchall()
+        else:
+            records = connection.execute(
+                "SELECT hash, outcome, tool_use_id, timestamp, NULL "
+                "FROM retrieve_events WHERE session_id = ?",
+                (session,),
+            ).fetchall()
     except sqlite3.Error:
         return None
-    return [
-        {"key": key, "outcome": outcome, "call_id": call_id}
-        for key, outcome, call_id in records
-    ]
-
+    events = []
+    for key, outcome, call_id, timestamp, event_ns in records:
+        instant_ns = None
+        if event_ns is not None:
+            try:
+                instant_ns = int(event_ns)
+            except (TypeError, ValueError):
+                instant_ns = None
+        if instant_ns is not None and instant_ns != unparseable_instant_ns:
+            if instant_ns < since_ns:
+                continue
+            events.append({"key": key, "outcome": outcome, "call_id": call_id})
+            continue
+        if not isinstance(timestamp, str):
+            continue
+        try:
+            when = datetime.datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=datetime.timezone.utc)
+        if when < since:
+            continue
+        events.append({"key": key, "outcome": outcome, "call_id": call_id})
+    return events
 
 def from_stats(
     db: Path, since_ns: int, arm: str, attribution: Attribution
 ) -> list[dict]:
     connection = sqlite3.connect(_readonly_uri(db), uri=True)
+    # Match CompressionMode::from_db: a missing or NULL mode means active.
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(stats)")}
+    mode_filter = (
+        "AND COALESCE(mode, 'active') NOT IN ('dry-run', 'dryrun') "
+        if "mode" in columns
+        else ""
+    )
     rows = connection.execute(
         "SELECT id, session_id, tool_use_id, before_text, after_text, content_type, recoverability, "
         "applied_operations, before_tokens, after_tokens FROM stats "
         "WHERE operation IN ('compress-response', 'compress-toon') AND before_text IS NOT NULL AND after_text IS NOT NULL "
-        "AND COALESCE(timestamp_ns, 0) >= ? ORDER BY id",
+        f"AND COALESCE(timestamp_ns, 0) >= ? {mode_filter}ORDER BY id",
         (since_ns,),
     ).fetchall()
     out = []
@@ -173,6 +216,7 @@ def from_stats(
                 "instance": instance,
                 "arm": arm,
                 "call_id": tool_use or f"stats-{rid}",
+                "_session_id": session,
                 "tool_name": None,
                 "original": before,
                 "compressed": after,
@@ -229,28 +273,40 @@ def pair_tool_results(
     return changed, len(original) - len(pairs)
 
 
+def _decode_proxy_entry(line: str) -> dict | None:
+    """Decode one proxy log line, skipping malformed or oversized JSON."""
+    try:
+        entry = json.loads(line)
+    except (ValueError, RecursionError):
+        return None
+    return entry if isinstance(entry, dict) else None
+
+
+def _proxy_entry_time(entry: dict) -> datetime.datetime | None:
+    """Return a timezone-aware timestamp for proxy entries, if valid."""
+    stamp = entry.get("timestamp")
+    if not isinstance(stamp, str):
+        return None
+    try:
+        when = datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        return when.replace(tzinfo=datetime.timezone.utc)
+    return when
+
+
 def from_proxy_log(
     path: Path, since: datetime.datetime, arm: str, attribution: Attribution
 ) -> tuple[list[dict], int]:
     out = []
     unpaired = 0
     for line in path.read_text(errors="replace").splitlines():
-        try:
-            entry = json.loads(line)
-        except ValueError:
+        entry = _decode_proxy_entry(line)
+        if entry is None:
             continue
-        if not isinstance(entry, dict):
-            continue
-        stamp = entry.get("timestamp")
-        if not isinstance(stamp, str):
-            continue
-        try:
-            when = datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-        except ValueError:
-            continue
-        if when.tzinfo is None:
-            when = when.replace(tzinfo=datetime.timezone.utc)
-        if when < since:
+        when = _proxy_entry_time(entry)
+        if when is None or when < since:
             continue
         before = entry.get("request_messages") or []
         after = entry.get("compressed_messages") or []
@@ -288,12 +344,20 @@ def thin(rows: list[dict], maximum: int, min_chars: int) -> list[dict]:
     for row in rows:
         if row["original"] == row["compressed"] or len(row["original"]) < min_chars:
             continue
-        key = hashlib.sha256(
-            (row["original"] + "\0" + row["compressed"]).encode()
-        ).hexdigest()
+        key = (
+            row.get("instance"),
+            row.get("session_id", row.get("_session_id")),
+            row.get("call_id"),
+            row["original"],
+            row["compressed"],
+        )
         if key not in seen:
             seen.add(key)
-            unique.append(row)
+            unique.append(
+                {k: v for k, v in row.items() if k != "_session_id"}
+                if "_session_id" in row
+                else row
+            )
     if len(unique) <= maximum:
         return unique
     if maximum == 1:
@@ -321,7 +385,10 @@ def main() -> int:
     args = parser.parse_args()
     if args.max_rows < 1 or args.min_chars < 0:
         parser.error("max-rows must be positive and min-chars must be non-negative")
-    since = datetime.datetime.fromisoformat(args.since.replace("Z", "+00:00"))
+    try:
+        since = datetime.datetime.fromisoformat(args.since.replace("Z", "+00:00"))
+    except ValueError:
+        parser.error(f"invalid --since value: {args.since!r}; expected a UTC ISO-8601 timestamp")
     if since.tzinfo is None:
         since = since.replace(tzinfo=datetime.timezone.utc)
     known = []

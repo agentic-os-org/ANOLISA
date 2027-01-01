@@ -36,6 +36,24 @@ await host['tool.execute.after']({ ...input, callID: 'host-json' }, jsonResult);
 assert.equal(jsonResult.hookEffects?.replacementPresent, true);
 assert.equal(typeof jsonResult.hookEffects.replacement, 'string');
 assert.ok(jsonResult.hookEffects.replacement.length < records.length);
+const nullSignalResult = {
+  args: { command: 'Write-Output $records' },
+  output: records,
+  hookFacts: {
+    kind: 'shell',
+    stdout: records,
+    stderr: '',
+    exitCode: 0,
+    signal: null,
+    interrupted: false,
+    telemetryExecutionId: 'host-telemetry-1',
+    noOutputExpected: false,
+  },
+};
+await host['tool.execute.after']({ ...input, callID: 'host-json-null-signal' }, nullSignalResult);
+assert.equal(nullSignalResult.hookEffects?.replacementPresent, true);
+assert.equal(typeof nullSignalResult.hookEffects.replacement, 'string');
+assert.ok(nullSignalResult.hookEffects.replacement.length < records.length);
 const filePath = path.join(workspace, 'records.json');
 const readResult = { output: records, hookFacts: { filePath, content: records, numLines: 1, startLine: 1, totalLines: 1 } };
 await host['tool.execute.after']({ ...input, tool: 'read', callID: 'host-read', args: { filePath } }, readResult);

@@ -4,7 +4,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use super::language::apply_language_value;
-use super::parse::{parse_bool_value, parse_simple_config, parse_toml_config};
+use super::parse::{parse_ai_env_value, parse_bool_value, parse_simple_config, parse_toml_config};
 use super::trust::{load_project_trust_store, project_trust_store_path};
 use super::CoshConfig;
 use crate::types::CoshApprovalMode;
@@ -58,20 +58,65 @@ library_tests! {
             let config = guidance_config_at(Some(&path));
             assert_eq!(config.log_level, "info");
             assert_eq!(config.recommendations.enabled, CoshConfig::default().recommendations.enabled);
+            let mut startup_config = CoshConfig::default();
+            load_config_file_into(&path, &mut startup_config);
+            assert_eq!(startup_config.log_level, "info");
+            assert_eq!(
+                startup_config.recommendations.enabled,
+                CoshConfig::default().recommendations.enabled
+            );
             std::fs::remove_file(&path).unwrap();
             nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR).unwrap();
             assert_eq!(guidance_config_at(Some(&path)).log_level, "info");
+            let mut startup_config = CoshConfig::default();
+            load_config_file_into(&path, &mut startup_config);
+            assert_eq!(startup_config.log_level, "info");
             std::fs::remove_file(&path).unwrap();
             std::os::unix::fs::symlink("/dev/zero", &path).unwrap();
             assert_eq!(guidance_config_at(Some(&path)).log_level, "info");
+            let mut startup_config = CoshConfig::default();
+            load_config_file_into(&path, &mut startup_config);
+            assert_eq!(startup_config.log_level, "info");
+        }
+
+        #[test]
+        fn analysis_mode_env_follows_status_rules() {
+            let _guard = crate::diagnostics::test_env::env_guard();
+            let previous = std::env::var_os("COSH_SHELL_ANALYSIS_MODE");
+            let mut config = CoshConfig {
+                analysis_mode: "manual".into(),
+                ..CoshConfig::default()
+            };
+            std::env::set_var("COSH_SHELL_ANALYSIS_MODE", "bogus");
+            apply_env_overrides(&mut config);
+            let invalid = config.analysis_mode.clone();
+            std::env::set_var("COSH_SHELL_ANALYSIS_MODE", " Auto ");
+            apply_env_overrides(&mut config);
+            match previous {
+                Some(value) => std::env::set_var("COSH_SHELL_ANALYSIS_MODE", value),
+                None => std::env::remove_var("COSH_SHELL_ANALYSIS_MODE"),
+            }
+            assert_eq!(invalid, "manual", "an invalid env value must not mask config");
+            assert_eq!(config.analysis_mode, "auto");
         }
     }
 }
 
 pub(super) fn load_config_file_into(path: &Path, config: &mut CoshConfig) {
-    if let Ok(content) = std::fs::read_to_string(path) {
-        parse_simple_config(&content, config);
-        parse_toml_config(&content, config);
+    match read_config_text(path) {
+        Ok(content) => {
+            parse_simple_config(&content, config);
+            parse_toml_config(&content, config);
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            tracing::warn!(
+                target: "cosh_config",
+                path = %path.display(),
+                error = ?error,
+                "read shell config failed"
+            );
+        }
     }
 }
 
@@ -106,8 +151,25 @@ pub(super) fn config_read_file_path_for_home(home: &Path) -> PathBuf {
     home.join(".copilot-shell/config.toml")
 }
 
+/// User state root, `<COSH_HOME>/cosh` or `~/.copilot-shell/cosh`. `COSH_HOME`
+/// relocates the root the same way `cosh-core::state::states_dir` does, so one
+/// state root never shares guide, trust or hook-feedback state with another.
+/// An empty value falls back to HOME.
 pub(super) fn copilot_shell_cosh_dir() -> Option<PathBuf> {
-    dirs_next_or_home().map(|d| d.join(".copilot-shell/cosh"))
+    copilot_shell_cosh_dir_at(
+        std::env::var_os("COSH_HOME").as_deref(),
+        dirs_next_or_home(),
+    )
+}
+
+fn copilot_shell_cosh_dir_at(
+    cosh_home: Option<&std::ffi::OsStr>,
+    home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    match cosh_home.filter(|value| !value.is_empty()) {
+        Some(value) => Some(PathBuf::from(value).join("cosh")),
+        None => home.map(|d| d.join(".copilot-shell/cosh")),
+    }
 }
 
 pub(super) fn dirs_next_or_home() -> Option<PathBuf> {
@@ -124,8 +186,11 @@ fn apply_env_overrides(config: &mut CoshConfig) {
     if let Ok(v) = std::env::var("COSH_SHELL_LOGIN_IDENTITY") {
         config.login_identity = parse_bool_value(&v);
     }
-    if let Ok(v) = std::env::var("COSH_SHELL_ANALYSIS_MODE") {
-        config.analysis_mode = v;
+    if let Some(mode) = std::env::var("COSH_SHELL_ANALYSIS_MODE")
+        .ok()
+        .and_then(|v| super::shell_prefs::parse_analysis_mode(&v))
+    {
+        config.analysis_mode = mode.to_string();
     }
     if let Ok(v) = std::env::var("COSH_SHELL_APPROVAL_MODE") {
         config.approval_mode = CoshApprovalMode::from_config(&v);
@@ -144,7 +209,7 @@ fn apply_env_overrides(config: &mut CoshConfig) {
         config.adapter_default = v;
     }
     if let Ok(v) = std::env::var("COSH_SHELL_AI") {
-        config.ai_enabled = v != "off";
+        config.ai_enabled = parse_ai_env_value(&v);
     }
     if let Ok(v) = std::env::var("COSH_SHELL_DEBUG") {
         config.debug = parse_bool_value(&v);

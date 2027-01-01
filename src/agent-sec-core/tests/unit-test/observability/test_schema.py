@@ -139,6 +139,7 @@ def test_before_agent_run_accepts_input_context_metrics():
         "system_prompt": "You are a concise assistant.",
         "user_input": "Summarize ./README.md",
         "pii_scan_input_sha256": "b" * 64,
+        "prompt_scan_input_sha256": "c" * 64,
         "history_messages_count": 3,
         "images_count": 1,
         "context_window_utilization": 0.25,

@@ -7,6 +7,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -145,14 +146,10 @@ pub fn load_state(state_dir: &Path) -> Result<Option<DaemonStateFile>> {
 /// leave the file durably on disk while memory rejects the update, causing
 /// memory-vs-disk drift. We log it at `warn!` instead.
 ///
-/// Any stale `<name>.tmp` entry is removed first and reopened with
-/// `create_new(true)` (`O_EXCL`) so pre-existing symlinks or stale permissions
-/// are never reused. `mode` is passed via `OpenOptions::mode()` at create time
-/// AND enforced afterward with `fchmod` so the process `umask` cannot narrow
-/// the requested permissions. Ignored on non-Unix. Errors during write, sync,
-/// or rename leave `<name>.tmp` in place rather than unlinking by path (so a
-/// failing writer can never delete another concurrent writer's `.tmp`); the
-/// next call's unlink-first step reclaims it cleanly.
+/// Writers use a unique temp name opened with exclusive creation, so concurrent
+/// saves cannot unlink or reuse one another's temp files. Existing entries at
+/// the legacy fixed temp name are left untouched.
+/// Requested permissions are enforced after creation so umask cannot narrow them.
 pub fn atomic_write(
     dir: &Path,
     name: &str,
@@ -199,21 +196,11 @@ where
 }
 
 fn write_and_sync_tmp(
+    mut file: fs::File,
     tmp: &Path,
     bytes: &[u8],
     #[cfg_attr(not(unix), allow(unused_variables))] mode: Option<u32>,
 ) -> Result<()> {
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    if let Some(m) = mode {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(m);
-    }
-    let mut file = opts
-        .open(tmp)
-        .with_context(|| format!("Failed to create temp file: {}", tmp.display()))?;
-    // Apply fchmod after create_new so the process umask cannot narrow `mode`.
     #[cfg(unix)]
     if let Some(m) = mode {
         use std::os::unix::fs::PermissionsExt;
@@ -226,14 +213,60 @@ fn write_and_sync_tmp(
         .with_context(|| format!("Failed to fsync temp file: {}", tmp.display()))?;
     Ok(())
 }
-
 fn atomic_write_and_rename(
     dir: &Path,
     name: &str,
     bytes: &[u8],
     mode: Option<u32>,
 ) -> Result<PathBuf> {
-    atomic_write_and_rename_with(dir, name, bytes, mode, |src, dst| fs::rename(src, dst))
+    atomic_write_and_rename_with(dir, name, bytes, mode, rename_temp_file)
+}
+
+fn rename_temp_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(feature = "test-support")]
+    if test_support::consume_rename_failure(dst) {
+        return Err(std::io::Error::other("injected atomic rename failure"));
+    }
+    fs::rename(src, dst)
+}
+
+/// Test-only failure injection for callers in other workspace crates.
+#[cfg(feature = "test-support")]
+pub mod test_support {
+    use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static RENAME_FAILURE_TARGETS: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+    /// Fail the next atomic rename whose destination exactly matches `target`.
+    pub fn fail_next_atomic_rename(target: impl Into<PathBuf>) {
+        RENAME_FAILURE_TARGETS
+            .lock()
+            .expect("atomic rename test hook lock poisoned")
+            .insert(target.into());
+    }
+
+    pub(super) fn consume_rename_failure(target: &Path) -> bool {
+        RENAME_FAILURE_TARGETS
+            .lock()
+            .expect("atomic rename test hook lock poisoned")
+            .remove(target)
+    }
+
+    #[test]
+    fn rename_failures_are_one_shot_per_path() {
+        let first = Path::new("first/index.json");
+        let second = Path::new("second/index.json");
+        fail_next_atomic_rename(first);
+        fail_next_atomic_rename(second);
+
+        assert!(!consume_rename_failure(Path::new("other/index.json")));
+        for target in [first, second] {
+            assert!(consume_rename_failure(target));
+            assert!(!consume_rename_failure(target));
+        }
+    }
 }
 
 fn atomic_write_and_rename_with<R>(
@@ -250,27 +283,32 @@ where
         .with_context(|| format!("Failed to create directory: {}", dir.display()))?;
 
     let target = dir.join(name);
-    let tmp = dir.join(format!("{}.tmp", name));
-
-    // Unlink any pre-existing `.tmp` before opening with `O_EXCL`
-    // (`create_new`), so a stale symlink cannot redirect writes or chmods to
-    // its target and stale permissions are never reused. Only `NotFound` is
-    // benign here: non-unlinkable entries such as a pre-existing `.tmp`
-    // directory (`EISDIR` on Linux / `EPERM` on macOS) surface cleanly, while
-    // `create_new(true)` independently guards against concurrent `AlreadyExists`.
-    match fs::remove_file(&tmp) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(e)
-                .with_context(|| format!("Failed to clear stale temp file: {}", tmp.display()));
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let (tmp, file) = loop {
+        let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        // A short unique basename fits even when the destination reaches NAME_MAX.
+        let candidate = dir.join(format!(".ws-ckpt.{}.{:}.tmp", std::process::id(), sequence));
+        if candidate.file_name() == target.file_name() {
+            continue;
         }
-    }
-    write_and_sync_tmp(&tmp, bytes, mode)?;
-
-    // Leave `.tmp` untouched if rename fails (reclaimed by the next call's
-    // unlink-first pass) so a failing writer never deletes a concurrent
-    // writer's freshly `create_new`'d `.tmp` entry by path.
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if let Some(mode) = mode {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(mode);
+        }
+        match options.open(&candidate) {
+            Ok(file) => break (candidate, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("Failed to create temp file in {}", dir.display()))
+            }
+        }
+    };
+    let mut temp = TempFileGuard(tmp.clone());
+    write_and_sync_tmp(file, &tmp, bytes, mode)?;
     rename_fn(&tmp, &target).with_context(|| {
         format!(
             "Failed to atomically rename: {} -> {}",
@@ -278,7 +316,31 @@ where
             target.display()
         )
     })?;
+    temp.disarm();
     Ok(target)
+}
+
+struct TempFileGuard(PathBuf);
+
+impl TempFileGuard {
+    fn disarm(&mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            if let Err(error) = fs::remove_file(&self.0) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(
+                        "failed to remove own atomic-write temp {}: {error}",
+                        self.0.display()
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// fsync a directory so a `rename` / `unlink` inside it is durable across a
@@ -390,6 +452,30 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_atomic_writes_keep_each_others_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        atomic_write_and_rename_with(dir.path(), "concurrent.json", b"first", None, |src, dst| {
+            // Force a second save after the first has synced but before rename.
+            atomic_write_and_rename_with(
+                dir.path(),
+                "concurrent.json",
+                b"second",
+                None,
+                |src, dst| fs::rename(src, dst),
+            )
+            .unwrap();
+            assert_eq!(fs::read(src).unwrap(), b"first");
+            fs::rename(src, dst)
+        })
+        .unwrap();
+        assert_eq!(
+            fs::read(dir.path().join("concurrent.json")).unwrap(),
+            b"first"
+        );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn atomic_write_no_tmp_residue() {
         let dir = tempfile::tempdir().unwrap();
         let state = sample_state();
@@ -450,7 +536,7 @@ mod tests {
             & 0o777;
         assert_eq!(
             final_mode, 0o600,
-            "stale .tmp must be replaced with the requested mode"
+            "the target must receive the requested mode"
         );
     }
 
@@ -476,17 +562,19 @@ mod tests {
         let target = dir.path().join(STATE_FILE);
         assert!(fs::symlink_metadata(&target).unwrap().file_type().is_file());
         assert_eq!(fs::read(&target).unwrap(), b"new");
-        assert!(fs::symlink_metadata(&tmp).is_err(), "no tmp residue");
+        assert!(fs::symlink_metadata(&tmp).unwrap().file_type().is_symlink());
+        fs::remove_file(&tmp).unwrap();
 
-        // Also ensure a dangling `.tmp` symlink is unlinked rather than
+        // Also ensure a dangling `.tmp` symlink is ignored rather than
         // creating its target file via O_CREAT.
         let dangling_target = dir.path().join("missing-victim");
         std::os::unix::fs::symlink(&dangling_target, &tmp).unwrap();
         atomic_write(dir.path(), STATE_FILE, b"fresh", Some(0o600)).unwrap();
         assert!(!dangling_target.exists());
         assert_eq!(fs::read(&target).unwrap(), b"fresh");
+        fs::remove_file(&tmp).unwrap();
 
-        // A `.tmp` symlink pointing at a directory must also be unlinked
+        // A `.tmp` symlink pointing at a directory must also remain untouched
         // without touching the target directory.
         let dir_victim = dir.path().join("dir-victim");
         fs::create_dir(&dir_victim).unwrap();
@@ -496,26 +584,28 @@ mod tests {
         assert!(fs::symlink_metadata(&target).unwrap().file_type().is_file());
         assert_eq!(fs::read(&target).unwrap(), b"strict");
         assert_eq!(fs::read(dir_victim.join("inside")).unwrap(), b"untouched");
-        assert!(fs::symlink_metadata(&tmp).is_err());
+        assert!(fs::symlink_metadata(&tmp).is_ok());
+        fs::remove_file(&tmp).unwrap();
 
         // Also cover `atomic_write_strict` against a live `.tmp` symlink.
         std::os::unix::fs::symlink(&victim, &tmp).unwrap();
         atomic_write_strict(dir.path(), STATE_FILE, b"strict2", Some(0o600)).unwrap();
         assert_eq!(fs::read(&victim).unwrap(), b"keep");
         assert_eq!(fs::read(&target).unwrap(), b"strict2");
-        assert!(fs::symlink_metadata(&tmp).is_err());
+        assert!(fs::symlink_metadata(&tmp).is_ok());
+        fs::remove_file(&tmp).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
-    fn atomic_write_replaces_readonly_tmp_and_rejects_tmp_directory() {
+    fn atomic_write_ignores_legacy_readonly_tmp_and_directory() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let name = "policy.toml";
         let target = dir.path().join(name);
         let tmp = dir.path().join(format!("{}.tmp", name));
 
-        // Pre-existing read-only `.tmp` file is unlinked and replaced with requested mode.
+        // Pre-existing read-only temp file must not affect target permissions.
         fs::write(&tmp, b"readonly-stale").unwrap();
         fs::set_permissions(&tmp, fs::Permissions::from_mode(0o444)).unwrap();
         atomic_write(dir.path(), name, b"fresh-policy", Some(0o600)).unwrap();
@@ -524,23 +614,19 @@ mod tests {
             fs::metadata(&target).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        assert!(fs::symlink_metadata(&tmp).is_err());
+        assert!(fs::symlink_metadata(&tmp).is_ok());
+        fs::remove_file(&tmp).unwrap();
 
-        // Pre-existing directory at `.tmp` must fail cleanly without touching target.
+        // A legacy temp directory cannot block a unique-name write.
         fs::create_dir(&tmp).unwrap();
-        let err = atomic_write(dir.path(), name, b"overwrite", Some(0o600)).unwrap_err();
-        assert!(err.to_string().contains("Failed to clear stale temp file"));
-        let strict_err =
-            atomic_write_strict(dir.path(), name, b"overwrite", Some(0o600)).unwrap_err();
-        assert!(strict_err
-            .to_string()
-            .contains("Failed to clear stale temp file"));
+        atomic_write(dir.path(), name, b"overwrite", Some(0o600)).unwrap();
+        atomic_write_strict(dir.path(), name, b"strict", Some(0o600)).unwrap();
         assert!(tmp.is_dir());
-        assert_eq!(fs::read(&target).unwrap(), b"fresh-policy");
+        assert_eq!(fs::read(&target).unwrap(), b"strict");
     }
 
     #[test]
-    fn rename_failure_preserves_tmp_until_next_unlink_first_write() {
+    fn rename_failure_cleans_temp_before_retry() {
         let dir = tempfile::tempdir().unwrap();
         let target_dir = dir.path().join("occupied-dir");
         fs::create_dir(&target_dir).unwrap();
@@ -548,8 +634,9 @@ mod tests {
         let err = atomic_write(dir.path(), "occupied-dir", b"bytes", None).unwrap_err();
         assert!(err.to_string().contains("Failed to atomically rename"));
         assert!(target_dir.is_dir());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 
-        // Once the obstruction is removed, the next write reclaims `.tmp` cleanly.
+        // Once the obstruction is removed, a fresh unique temp permits retry.
         fs::remove_dir(&target_dir).unwrap();
         atomic_write(dir.path(), "occupied-dir", b"recovered", None).unwrap();
         assert_eq!(fs::read(&target_dir).unwrap(), b"recovered");
@@ -557,27 +644,18 @@ mod tests {
     }
 
     #[test]
-    fn rename_failure_does_not_unlink_concurrent_writers_tmp() {
+    fn rename_failure_cleans_only_its_own_temp_file() {
         let dir = tempfile::tempdir().unwrap();
-        let name = "state.json";
-        let tmp_path = dir.path().join(format!("{}.tmp", name));
-
-        // Simulate writer B replacing `.tmp` via `create_new` right as writer A's
-        // rename fails: writer A must never unlink writer B's live `.tmp`.
-        let err = atomic_write_and_rename_with(dir.path(), name, b"writer-a", None, |tmp, _| {
-            assert_eq!(fs::read(tmp).unwrap(), b"writer-a");
-            fs::remove_file(tmp).unwrap();
-            let mut file_b = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(tmp)
-                .unwrap();
-            file_b.write_all(b"writer-b-live").unwrap();
-            Err(std::io::Error::other("simulated rename failure"))
-        })
-        .unwrap_err();
-
+        let unrelated = dir.path().join("other-writer.tmp");
+        fs::write(&unrelated, b"other writer").unwrap();
+        let err =
+            atomic_write_and_rename_with(dir.path(), "state.json", b"writer-a", None, |tmp, _| {
+                assert_eq!(fs::read(tmp).unwrap(), b"writer-a");
+                Err(std::io::Error::other("simulated rename failure"))
+            })
+            .unwrap_err();
         assert!(err.to_string().contains("Failed to atomically rename"));
-        assert_eq!(fs::read(&tmp_path).unwrap(), b"writer-b-live");
+        assert_eq!(fs::read(&unrelated).unwrap(), b"other writer");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

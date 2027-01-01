@@ -2,31 +2,65 @@
 
 [English](README.md)
 
-这是一个可复制到仓外的 Linux 标准输入输出 Provider。它只依赖 Python 3.11 及以上的标准库，每次收到 `compact.before` 时向文件追加一行 JSON。示例由 AW 维护者维护，采用 Apache-2.0 许可，需单独部署。
+`compress2file` 是 Linux 上可复制到仓外运行的 Python 3.11+ stdio Provider 示例，每次收到 `compact.before` 回调时向文件追加一行 JSON。
+它只依赖 Python 标准库，不需要模型、Tokenless 或 sec-core 后端。
+AW 发行包不会安装本目录；开发自定义压缩前观察者时可直接复制使用。
 
 ## 运行示例
 
-使用同一检出构建的 AW CLI 和支持压缩回调的 Python SDK。在仓库根目录运行以下命令，使用默认 Cargo 产物目录。
+前提条件：Linux 主机、仓库指定的 Rust 工具链，以及 Python 3.11+。
 
-```bash
-cargo build --locked --manifest-path src/aw/Cargo.toml -p aw-cli
-export PYTHONPATH="$PWD/src/aw/sdk/python/src"
-out=$(mktemp -d)
-python3 providers/compress2file/demo.py "$out/attempts.jsonl" \
-  --aw "$PWD/src/aw/target/debug/aw" --include-context
-cat "$out/attempts.jsonl"
-```
+> [!WARNING]
+> 传入 `--include-context` 时，输出文件包含私密对话历史。请写入可信私有目录中的新建文件，或当前用户拥有、权限为 `0600` 且无其他硬链接的普通文件，验证后及时删除。
 
-示例启动临时 AW 服务，在应用替换本地示例历史之前通过 SDK 投递原文，随后停止服务。无需模型、Tokenless 或 sec-core。文件应包含 `Keep the blue notebook.`，范围为 `history`。去掉 `--include-context` 后仅记录元数据，`context` 为 null。原生框架可能只提供选段（`selected`）或仅有元数据。
+在仓库根目录依次执行以下步骤（使用默认 Cargo 目标目录）：
 
-历史可能包含私密内容。使用可信私有目录中新建的文件，或当前用户拥有、权限为 0600 且无其他硬链接的普通文件。使用完毕后删除输出文件。
+1. 从当前检出构建 `aw`。
 
-## 定制自己的策略
+   ```bash
+   cargo build --locked --manifest-path src/aw/Cargo.toml -p aw-cli
+   ```
 
-[aw.yaml](aw.yaml) 选择 `save_context: best_effort`，[capabilities.json](capabilities.json) 将能力绑定到观察操作。在部署文件中为 `compress2file` 设置 `aw-provider/v1alpha2`、Python 和脚本的绝对路径，以及私有配置 `config.path` 的绝对路径。仅在允许该 Provider 接收正文时，在部署绑定上设置 `include_compaction_context: true`。完整配置见 [demo.py](demo.py)。删除短策略中的能力并重启应用即可停用。
+2. 开启上下文记录运行示例，并查看输出内容。
 
-修改 [provider.py](provider.py) 的 `append_event` 可以定制存储逻辑。示例未查到本次新增记录时会报错退出。通过根实例、会话、绑定代次和压缩 ID 关联重复投递。同一会话新开任务时，任务 ID 可能变化。写入可能失败或晚于摘要完成，观察者无法否决压缩，也无法确认历史已提交。独立测试命令如下。
+   ```bash
+   export PYTHONPATH="$PWD/src/aw/sdk/python/src"
+   out=$(mktemp -d)
+   python3 providers/compress2file/demo.py "$out/attempts.jsonl" \
+     --aw "$PWD/src/aw/target/debug/aw" --include-context
+   cat "$out/attempts.jsonl"
+   ```
 
-```bash
-python3 -m unittest discover -s providers/compress2file/tests
-```
+3. 确认输出的 JSON 行包含 `Keep the blue notebook.` 且 `"scope"` 为 `"history"`。
+
+示例会自动启动临时 AW 服务，在本地替换历史前投递示例对话、校验写入记录并停止服务。
+去掉 `--include-context` 则只记录元数据（`"context": null`）。原生框架可能只提供选段（`"scope": "selected"`）或仅提供元数据。
+
+4. 验证完成后删除临时目录。
+
+   ```bash
+   rm -rf "$out"
+   ```
+
+## 定制与部署
+
+1. 参考 [aw.yaml](aw.yaml)（`save_context: best_effort`）与 [capabilities.json](capabilities.json)。
+2. 在部署文件中（完整写法见 [demo.py](demo.py)）通过 `aw-provider/v1alpha2` 绑定 `compress2file`，为 Python、`provider.py` 和私有 `config.path` 均填写绝对路径。
+3. 仅在明确允许该 Provider 读取正文时，在该 Provider 绑定上设置 `include_compaction_context: true`。
+4. 修改 [provider.py](provider.py) 中的 `append_event` 以替换存储实现。
+5. 修改后运行独立单元测试。
+
+   ```bash
+   python3 -m unittest discover -s providers/compress2file/tests
+   ```
+
+   确认 `unittest` 输出 `OK`。
+
+6. 需要停用时，从策略文件移除 `save_context` 并重启应用。
+
+### 投递语义
+
+- 通过根实例、会话、绑定代次和压缩 ID 关联重复投递；同一会话新开作用域时，任务 ID 可能变化。
+- 写入可能失败或晚于原生摘要完成；观察者无法否决压缩，也不能确认历史已提交。
+
+本目录由 AW 维护者按 [Apache-2.0](../../LICENSE) 许可证维护。

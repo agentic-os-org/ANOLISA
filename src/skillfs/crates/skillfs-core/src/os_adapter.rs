@@ -39,7 +39,7 @@
 //! The rule artifact is parsed, validated, and compiled into an ordered
 //! substitution table exactly once, when the mount starts. Validation rejects
 //! unknown fields, invalid `direction`/`auto_apply`/`match` values, empty
-//! patterns, and duplicate or ambiguous source patterns for the resolved target.
+//! patterns, and duplicate or ambiguous active mappings for either target.
 //! The per-read hot path performs a single left-to-right pass over the original
 //! bytes, choosing the longest matching source pattern at each position (most
 //! specific wins) and skipping past it — so overlapping patterns never cascade

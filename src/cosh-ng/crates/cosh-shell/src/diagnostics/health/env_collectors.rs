@@ -10,7 +10,9 @@ use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::config::{project_hook_trust, CoshConfig, ProjectHookTrust};
+use crate::config::{
+    project_hook_trust, simple_config_content_consumable, CoshConfig, ProjectHookTrust,
+};
 
 use super::builder::HealthReportBuilder;
 use super::model::{
@@ -349,7 +351,7 @@ impl EnvironmentConfigSample {
             },
             Some(Ok(content)) => {
                 let value = content.parse::<toml::Value>().ok();
-                let parseable = value.is_some() || config_content_consumable(&content);
+                let parseable = value.is_some() || simple_config_content_consumable(&content);
                 Self {
                     value,
                     status: ConfigFileStatus {
@@ -365,47 +367,6 @@ impl EnvironmentConfigSample {
 #[cfg(test)]
 fn config_file_status() -> ConfigFileStatus {
     EnvironmentConfigSample::read().status
-}
-
-/// Recognized keys of the legacy simple `key = value` config parser
-/// (`config/parse.rs::parse_simple_config`). Kept in sync so the doctor does
-/// not flag legacy configs the shell still loads.
-const SIMPLE_CONFIG_KEYS: &[&str] = &[
-    "shell.default",
-    "shell.analysis_mode",
-    "shell.approval_mode",
-    "shell.adapter_default",
-    "shell.trusted_command",
-    "shell.trusted_project_root",
-    "ui.language",
-    "ui.startup_banner",
-    "ui.startup_hooks",
-    "ui.debug",
-    "ui.log_level",
-    "logging.level",
-    "health.enabled",
-    "health.role",
-    "health.memory_sensitive",
-    "health.verbose",
-];
-
-fn config_content_consumable(content: &str) -> bool {
-    let mut has_meaningful_line = false;
-    for line in content.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        has_meaningful_line = true;
-        if let Some((key, _)) = line.split_once('=') {
-            if SIMPLE_CONFIG_KEYS.contains(&key.trim()) {
-                // The legacy simple parser recognizes at least one key.
-                return true;
-            }
-        }
-    }
-    // Only comments/blank lines is fine; genuinely unusable content is not.
-    !has_meaningful_line
 }
 
 fn collect_config(

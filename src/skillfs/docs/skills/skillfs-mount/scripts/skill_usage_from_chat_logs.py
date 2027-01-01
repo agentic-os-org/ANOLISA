@@ -14,6 +14,7 @@ default is ~/.copilot-shell, matching cosh's out-of-the-box location.
 
 import argparse
 import glob
+import heapq
 import json
 import os
 import sys
@@ -31,12 +32,15 @@ def parse_function_calls(file_path):
     # Decode each physical line separately so corrupt bytes cannot abort the file.
     with open(file_path, "rb") as f:
         for line in f:
-            line = line.strip()
-            if not line:
+            # A JSON key can spell functionCall literally or with Unicode
+            # escapes. Let the decoder and the checks below decide all matches.
+            if b'"functionCall"' not in line and b"\\u" not in line:
                 continue
             try:
                 obj = json.loads(line.decode("utf-8").strip())
-            except (UnicodeDecodeError, json.JSONDecodeError):
+            except (ValueError, RecursionError):
+                # ValueError covers invalid UTF-8, JSON syntax and oversized
+                # integers. Excessive nesting can raise RecursionError.
                 continue
 
             # A non-object line (array/scalar) has no message/parts; skip it
@@ -66,10 +70,19 @@ def parse_function_calls(file_path):
                     continue
 
                 args = fc.get("args", {})
-                skill_name = args.get("skill") if isinstance(args, dict) else None
+                skill_name = None
+                if (tool_name == "skill" and isinstance(args, dict)
+                        and args.get("action", "invoke") == "invoke"):
+                    # Cosh SkillTool uses name. Older chat exports use skill.
+                    skill_name = args.get("name", args.get("skill"))
                 if not isinstance(skill_name, str) or not skill_name:
                     skill_name = None
                 yield tool_name, skill_name, ts
+
+
+def top_counts(counts: Counter, limit: int) -> list:
+    """Break ties before the cutoff so glob order cannot decide which names appear."""
+    return heapq.nsmallest(max(0, limit), counts.items(), key=lambda x: (-x[1], x[0]))
 
 
 def main():
@@ -86,13 +99,13 @@ def main():
     parser.add_argument(
         "--all-tools",
         action="store_true",
-        help="Print every tool call, not only skill invocations",
+        help="Also show a separate top N list of tool call counts",
     )
     parser.add_argument(
         "--top",
         type=int,
         default=50,
-        help="Show only the top N entries (default: 50)",
+        help="Show the top N entries per list, breaking ties by name (default: 50)",
     )
     args = parser.parse_args()
 
@@ -103,23 +116,35 @@ def main():
 
     skill_counter = Counter()
     tool_counter = Counter()
-    total_calls = 0
     file_count = 0
 
     for fp in files:
+        # A chat may disappear after discovery or fail partway through a read.
+        # Publish its counts only when the entire file has been read.
+        tools = Counter()
+        skills = Counter()
+        try:
+            for tool_name, skill_name, _ in parse_function_calls(fp):
+                tools[tool_name] += 1
+                if tool_name == "skill" and skill_name:
+                    skills[skill_name] += 1
+        except OSError as exc:
+            print(f"Skipping chat log {fp}: {exc}", file=sys.stderr)
+            continue
+        tool_counter.update(tools)
+        skill_counter.update(skills)
         file_count += 1
-        for tool_name, skill_name, _ in parse_function_calls(fp):
-            total_calls += 1
-            tool_counter[tool_name] += 1
-            if tool_name == "skill" and skill_name:
-                skill_counter[skill_name] += 1
 
+    if not file_count:
+        sys.exit(1)
+
+    total_calls = sum(tool_counter.values())
     print(f"Analyzed {file_count} chat sessions under {args.logs_dir}, "
           f"{total_calls} tool calls total\n")
 
     if args.all_tools:
         print("=== All Tool Call Statistics ===")
-        for name, count in tool_counter.most_common(args.top):
+        for name, count in top_counts(tool_counter, args.top):
             print(f"  {name}: {count}")
         print()
 
@@ -127,10 +152,12 @@ def main():
     if not skill_counter:
         print("  (no skill invocations found)")
     else:
-        for name, count in skill_counter.most_common(args.top):
+        for name, count in top_counts(skill_counter, args.top):
             print(f"  {name}: {count}")
 
     print(f"\nTotal skill invocations: {sum(skill_counter.values())}")
+    if file_count < len(files):
+        sys.exit(1)
 
 
 if __name__ == "__main__":

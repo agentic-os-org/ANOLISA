@@ -146,6 +146,39 @@ class TestCheckPrerequisites:
             errors, _ = setup_env.check_prerequisites()
         assert any("openclaw not installed" in e for e in errors)
 
+    def test_openclaw_nonzero_exit_rejected_even_with_version_stdout(self):
+        setup_env = _import_setup_env()
+
+        def fake_run(cmd, **kwargs):
+            if cmd == ["openclaw", "--version"]:
+                return subprocess.CompletedProcess(
+                    cmd, 1, stdout="OpenClaw 2026.4.22 (00bd2cf)", stderr="broken wrapper"
+                )
+            if cmd == ["node", "--version"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="v20.0.0", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+        with patch.object(setup_env, "run", side_effect=fake_run):
+            errors, _ = setup_env.check_prerequisites()
+        assert any("openclaw installed but not working" in e for e in errors)
+
+    @pytest.mark.parametrize("bad_output", ["", "   ", "node-wrapper-error"])
+    def test_node_unparseable_version_rejected(self, bad_output: str):
+        setup_env = _import_setup_env()
+
+        def fake_run(cmd, **kwargs):
+            if cmd == ["node", "--version"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=bad_output, stderr="")
+            if cmd == ["openclaw", "--version"]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout="OpenClaw 2026.4.22 (00bd2cf)", stderr=""
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+        with patch.object(setup_env, "run", side_effect=fake_run):
+            errors, _ = setup_env.check_prerequisites()
+        assert any("node: cannot parse version" in e for e in errors)
+
 
 class TestRunCheckModeExitCodes:
     """Test that run_check_mode exits with correct codes."""

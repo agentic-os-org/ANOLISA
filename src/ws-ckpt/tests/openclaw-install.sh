@@ -51,6 +51,10 @@ set -euo pipefail
 
 printf '%s\n' "$*" >>"$ARGV_LOG"
 
+if [ "${EMIT_STDERR_WARNING:-0}" = "1" ] && [ "${1:-}" = "config" ] && [ "${2:-}" = "get" ]; then
+    echo 'openclaw: SECURITY WARNING: Node.js 24.22.3 is below the recommended security patch level' >&2
+fi
+
 if [ "$*" = "--version" ]; then
     if [ "${VERSION_EXIT:-0}" != "0" ]; then
         exit "$VERSION_EXIT"
@@ -343,6 +347,7 @@ run_case() {
         HOME="$case_home"
         OPENCLAW_BIN="$FAKE_OPENCLAW"
         OPENCLAW_STATE_DIR="$STATE_DIR"
+        EMIT_STDERR_WARNING="${CASE_EMIT_STDERR_WARNING:-0}"
         ANOLISA_PROJECT_ROOT="$FIXTURE_PROJECT_ROOT"
     )
     if [ -n "$config_path" ]; then
@@ -894,5 +899,30 @@ if [ "$resolved_skill" != "$COMPLETE_SKILL" ]; then
     echo "FAIL (skill discovery): expected $COMPLETE_SKILL, got $resolved_skill" >&2
     exit 1
 fi
+
+# Regression for #14621: CLI warnings written to stderr must not corrupt
+# JSON payloads on config get (including re-install over an existing allowlist
+# and allowConversationAccess), while genuinely invalid payloads still fail loudly
+# with diagnostic output.
+setup_config simple
+CASE_EMIT_STDERR_WARNING=1 CASE_ACCESS_MODE=true \
+    run_case modern value "$ALL_TOOLS_JSON"
+assert_hook_calls "re-install tolerates stderr security warning on config get" \
+    "config get $ACCESS_KEY --json" "config set --help" \
+    "config set $ACCESS_KEY true --expect-current-json true" \
+    "gateway status --json --no-probe" "gateway restart"
+grep -Fq "installed and enabled successfully" "$STDOUT_LOG"
+
+# Malformed non-JSON prefix on stdout must still be rejected loudly.
+setup_config simple
+CASE_EXPECTED_RC=1 run_case modern value $'garbage\n'"$ALL_TOOLS_JSON"
+grep -Fq "invalid tools allowlist value" "$STDERR_LOG"
+grep -Fq "garbage" "$STDERR_LOG"
+
+# Truly malformed allowlist JSON must still fail and print offending payload.
+setup_config simple
+CASE_EXPECTED_RC=1 run_case modern value '{not-json'
+grep -Fq "invalid tools allowlist value" "$STDERR_LOG"
+grep -Fq "{not-json" "$STDERR_LOG"
 
 echo "OpenClaw install script tests passed"

@@ -29,7 +29,10 @@ impl Budget {
     }
 }
 
+pub(super) type ProviderOrder = Vec<(String, Vec<String>)>;
+
 struct Checked<'a> {
+    order: Option<&'a mut ProviderOrder>,
     budget: &'a mut Budget,
     depth: usize,
     key: bool,
@@ -103,6 +106,7 @@ impl<'de> Visitor<'de> for Checked<'_> {
         let mut values = Vec::new();
         while let Some(value) = seq.next_element_seed(Checked {
             budget: self.budget,
+            order: None,
             depth: self.depth + 1,
             key: false,
         })? {
@@ -116,6 +120,7 @@ impl<'de> Visitor<'de> for Checked<'_> {
         let mut values = Map::new();
         while let Some(key) = map.next_key_seed(Checked {
             budget: self.budget,
+            order: None,
             depth: self.depth + 1,
             key: true,
         })? {
@@ -128,7 +133,23 @@ impl<'de> Visitor<'de> for Checked<'_> {
             if values.contains_key(&key) {
                 return Err(self.budget.fail("duplicate mapping key"));
             }
+            // Capture just the two ordered policy maps before JSON sorts their keys.
+            let order = match (self.depth, self.order.as_deref_mut()) {
+                (0, order) if key == "providers" => order,
+                (1, Some(order)) => {
+                    order.push((key.clone(), Vec::new()));
+                    Some(order)
+                }
+                (2, Some(order)) => {
+                    if let Some((_, capabilities)) = order.last_mut() {
+                        capabilities.push(key.clone());
+                    }
+                    None
+                }
+                _ => None,
+            };
             let value = map.next_value_seed(Checked {
+                order,
                 budget: self.budget,
                 depth: self.depth + 1,
                 key: false,
@@ -144,6 +165,13 @@ impl<'de> Visitor<'de> for Checked<'_> {
 }
 
 pub(super) fn parse(input: &[u8]) -> Result<Value, Error> {
+    parse_ordered(input, None)
+}
+
+pub(super) fn parse_ordered(
+    input: &[u8],
+    order: Option<&mut ProviderOrder>,
+) -> Result<Value, Error> {
     let invalid = |reason| Error::Document {
         reason,
         line: None,
@@ -159,6 +187,7 @@ pub(super) fn parse(input: &[u8]) -> Result<Value, Error> {
         .next()
         .ok_or_else(|| invalid("expected one document"))?;
     let value = Checked {
+        order,
         budget: &mut budget,
         depth: 0,
         key: false,
@@ -186,4 +215,58 @@ pub(super) fn parse(input: &[u8]) -> Result<Value, Error> {
         return Err(invalid("expanded document exceeds size limit"));
     }
     Ok(value)
+}
+
+// serde_json reports large integers as floats. Check their original spelling
+// in the validated JSON, keeping quoted text out of the numeric tokens.
+fn integers_in_range(input: &str) -> bool {
+    let (mut quoted, mut escaped) = (false, false);
+    let mut tokens = input.split(|c: char| {
+        if c == '"' && !escaped {
+            quoted = !quoted;
+        }
+        escaped = c == '\\' && !escaped;
+        !quoted && (c.is_ascii_whitespace() || "{}[],:".contains(c))
+    });
+    tokens.all(scalar::integer_in_range)
+}
+
+pub(super) fn checked_json(bytes: &[u8]) -> Result<Value, Error> {
+    let invalid = || Error::Document {
+        reason: "invalid JSON document",
+        line: None,
+        column: None,
+    };
+    if bytes.len() > MAX_DOCUMENT_BYTES {
+        return Err(invalid());
+    }
+    let input = std::str::from_utf8(bytes).map_err(|_| invalid())?;
+    let mut json = serde_json::Deserializer::from_str(input);
+    let mut budget = Budget::default();
+    let value = Checked {
+        order: None,
+        budget: &mut budget,
+        depth: 0,
+        key: false,
+    }
+    .deserialize(&mut json)
+    .map_err(|_| invalid())?;
+    json.end().map_err(|_| invalid())?;
+    if serde_json::to_vec(&value)?.len() > MAX_DOCUMENT_BYTES
+        || (budget.has_float && !integers_in_range(input))
+    {
+        return Err(invalid());
+    }
+    Ok(value)
+}
+
+#[test]
+fn equivalent_json_strings_decode_identically() {
+    for c in "\x7f\u{80}\u{85}\u{2028}\u{2029}\u{feff}".chars() {
+        let literal = format!(r#""{c}\ud83d\ude00""#);
+        let escaped = format!(r#""\u{:04x}😀""#, c as u32);
+        for input in [literal, escaped] {
+            assert_eq!(checked_json(input.as_bytes()).unwrap(), format!("{c}😀"));
+        }
+    }
 }

@@ -16,6 +16,7 @@ Usage: python3 src/os-skills/devops/kernel-dev/scripts/test_check_env_missing_hi
 """
 
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -55,10 +56,13 @@ class CheckEnvMissingHintTests(unittest.TestCase):
             path.write_text(body, encoding="utf-8")
             path.chmod(0o755)
 
+        for tool in ("bash", "dirname", "grep", "cut", "head"):
+            (self.stubs / tool).symlink_to(shutil.which(tool))
+
     def run_check(self, missing=""):
         env = dict(os.environ)
         env["RPM_MISSING"] = missing
-        env["PATH"] = f"{self.stubs}:{env['PATH']}"
+        env["PATH"] = str(self.stubs)
         result = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True)
         return result, result.stdout + result.stderr
 
@@ -101,6 +105,70 @@ class CheckEnvMissingHintTests(unittest.TestCase):
         # should have created is absent, so the directory needs its own line.
         self.assertIn(f"sudo yum install -y kernel-devel-{FAKE_KERNEL}", lines)
         self.assertNotIn("kernel-build-dir", output)
+
+    def test_missing_kernel_devel_and_directory_are_not_repeated(self):
+        result, output = self.run_check(missing=f"kernel-devel-{FAKE_KERNEL}")
+        self.assertEqual(result.returncode, 1)
+
+        lines = self.install_lines(output)
+        self.assertEqual(
+            lines.count(f"sudo yum install -y kernel-devel-{FAKE_KERNEL}"), 1
+        )
+        self.assertIn("the build directory", output)
+
+    def test_invalid_kernel_build_dir_skips_package_install_hint(self):
+        env = dict(os.environ)
+        env["RPM_MISSING"] = ""
+        env["PATH"] = str(self.stubs)
+        env["KERNEL_BUILD_DIR"] = "/tmp/bad\rdir"
+        result = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True)
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("contains control characters", output)
+        self.assertNotIn("To install missing packages", output)
+        self.assertEqual(self.install_lines(output), [])
+
+    def write_gcc_stub(self, body):
+        path = self.stubs / "gcc"
+        path.write_text(body, encoding="utf-8")
+        path.chmod(0o755)
+
+    @staticmethod
+    def compiler_section(output):
+        return output.split("Compiler Information:", 1)[1].split("  Summary", 1)[0]
+
+    def test_old_gcc_prints_failure_under_compiler_information(self):
+        self.write_gcc_stub(
+            "#!/bin/sh\n"
+            "echo 'gcc (Ubuntu 9.5.0-1ubuntu1~22.04) 9.5.0'\n"
+        )
+        result, output = self.run_check()
+        self.assertEqual(result.returncode, 1)
+        section = self.compiler_section(output)
+        self.assertIn("✗", section)
+        self.assertIn(
+            "GCC >= 10.0 required: gcc (Ubuntu 9.5.0-1ubuntu1~22.04) 9.5.0",
+            section,
+        )
+
+    def test_old_gcc_banner_with_backslash_escape_is_printed_literally(self):
+        self.write_gcc_stub(
+            "#!/bin/sh\n"
+            "printf '%s\\n' 'gcc (stub) 9.5.0 \\033[31mred'\n"
+        )
+        result, output = self.run_check()
+        self.assertEqual(result.returncode, 1)
+        section = self.compiler_section(output)
+        self.assertIn(r"\033[31m", section)
+        self.assertNotIn("\x1b[31m", section)
+
+    def test_failed_gcc_probe_prints_failure_under_compiler_information(self):
+        self.write_gcc_stub("#!/bin/sh\nexit 1\n")
+        result, output = self.run_check()
+        self.assertEqual(result.returncode, 1)
+        section = self.compiler_section(output)
+        self.assertIn("✗", section)
+        self.assertIn("gcc --version failed", section)
 
 
 if __name__ == "__main__":

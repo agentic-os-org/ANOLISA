@@ -493,6 +493,26 @@ fn forget_exact_system_identity_does_not_mutate_user_alias_target() {
 }
 
 #[test]
+fn forget_legacy_record_hint_keeps_the_system_prefix() {
+    let fixture = ScopeFixture::new();
+    let layout = FsLayout::system(Some(fixture.system_prefix.clone()));
+    let mut legacy = quarantined_component("legacy-name");
+    legacy.kind = ObjectKind::Osbase;
+    write_state(&layout, StateInstallMode::System, vec![legacy]);
+
+    let output = fixture.run("forget");
+    let envelope = json(&output);
+    assert_eq!(envelope["error"]["code"], "PERMISSION_DENIED");
+    assert_eq!(
+        envelope["error"]["hint"],
+        format!(
+            "run `sudo anolisa --install-mode system forget legacy-name --prefix '{}'` to mutate system state",
+            fixture.system_prefix.display()
+        )
+    );
+}
+
+#[test]
 fn forget_system_package_identity_does_not_mutate_user_repo_alias_target() {
     let fixture = ScopeFixture::new();
     fixture.replace_system_with_package_alias();
@@ -504,6 +524,13 @@ fn forget_system_package_identity_does_not_mutate_user_repo_alias_target() {
 
     assert!(!output.status.success(), "forget must refuse: {envelope}");
     assert_eq!(envelope["error"]["code"], "PERMISSION_DENIED");
+    assert_eq!(
+        envelope["error"]["hint"],
+        format!(
+            "run `sudo anolisa --install-mode system forget legacy-name --prefix '{}'` to mutate system state",
+            fixture.system_prefix.display()
+        )
+    );
     assert_eq!(fixture.user_artifacts(), user_before);
     assert_eq!(
         std::fs::read(&fixture.system_state_path).expect("system state"),

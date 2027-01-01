@@ -17,14 +17,15 @@ ROOT = Path(__file__).resolve().parents[1]
 ACTION = ROOT / ".github/actions/package-source/action.yaml"
 
 
-def action_script(name: str) -> str:
+def action_script(name: str, path: Path = ACTION) -> str:
     """Read the actual Bash block so fixtures exercise the publishing action."""
-    lines = ACTION.read_text().splitlines()
-    start = lines.index(f"    - name: {name}")
-    run = next(i for i in range(start, len(lines)) if lines[i] == "      run: |")
+    lines = path.read_text().splitlines()
+    start = next(i for i, line in enumerate(lines) if line.strip() == f"- name: {name}")
+    run = next(i for i in range(start, len(lines)) if lines[i].strip() == "run: |")
+    indent = " " * (len(lines[run]) - len(lines[run].lstrip()) + 2)
     body = []
     for line in lines[run + 1 :]:
-        if line and not line.startswith("        "):
+        if line and not line.startswith(indent):
             break
         body.append(line)
     return textwrap.dedent("\n".join(body))
@@ -222,6 +223,125 @@ class ContractSourcePublishing(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue((source / "adapters/agent-memory/openclaw/dist/index.js").is_file())
         self.assertFalse((source / "packaging/anolisa/rpm/component.toml").exists())
+
+    def test_sec_core_nightly_uses_only_the_release_checkout(self) -> None:
+        release = self.work / "release"
+        source = release / "src/agent-sec-core"
+        source.mkdir(parents=True)
+        (release / "LICENSE").write_text("release license")
+        (source / "LICENSE").symlink_to("../../LICENSE")
+        (source / "agent-sec-core.spec.in").touch()
+        (source / "agent-sec-core.spec.v2.in").write_text("Source1: vendor.tar.gz")
+        subprocess.run(["git", "init", "-q", str(release)], check=True)
+        git = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.org"]
+        workflow = ROOT / ".github/workflows/docker-nightly.yaml"
+        select = action_script("Select the release RPM template and version", workflow)
+        v2 = "packaging/rpm/agent-sec-core.spec.v2.in"
+        for version, spec, suffix in (
+            ("1.0.1", "agent-sec-core.spec.in", ""),
+            ("1.5.0", v2, "~nightly.2.abcdef0"),
+        ):
+            with self.subTest(version=version):
+                if spec == v2:
+                    (source / v2).parent.mkdir(parents=True)
+                    (source / v2).write_text("%bcond_with nightly_online\n")
+                    (source / "packaging/skill-score").mkdir()
+                    (source / "packaging/skill-score/package-optional.py").touch()
+                subprocess.run(git + ["add", "."], cwd=release, check=True)
+                subprocess.run(
+                    git + ["commit", "-qm", version], cwd=release, check=True
+                )
+                commit = subprocess.check_output(
+                    git + ["rev-parse", "HEAD"], cwd=release, text=True
+                )
+                output = self.work / version
+                self.environment.update(
+                    VERSION=version + suffix,
+                    GITHUB_OUTPUT=str(output),
+                    GITHUB_ENV=str(self.work / "env"),
+                    GITHUB_WORKSPACE=str(ROOT),
+                    SEC_CORE_SOURCE_ROOT=str(release),
+                    GPG_PUBLIC_KEY="",
+                )
+                result = self.run_script(
+                    'cd "$SEC_CORE_SOURCE_ROOT/src/agent-sec-core"\n' + select
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                values = dict(
+                    line.split("=", 1) for line in output.read_text().splitlines()
+                )
+                self.assertEqual(
+                    values, {"spec": spec, "version": version, "release-suffix": suffix}
+                )
+                self.environment["SEC_CORE_SPEC"] = values["spec"]
+                for step in (
+                    "Resolve source directory",
+                    "Resolve LICENSE",
+                    "Create source archive",
+                ):
+                    script = action_script(step).replace(
+                        "${{ inputs.component }}", "agent-sec-core"
+                    )
+                    script = script.replace("${{ inputs.version }}", version)
+                    script = script.replace(
+                        "${{ inputs.artifact-suffix }}", suffix + ".nightly"
+                    )
+                    result = self.run_script("set -e\n" + script)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    for line in (self.work / "env").read_text().splitlines():
+                        key, value = line.split("=", 1)
+                        self.environment[key] = value
+                staged = self.work / "build" / f"agent-sec-core-{version}"
+                self.assertEqual((staged / "LICENSE").read_text(), "release license")
+                self.assertFalse((staged / "LICENSE").is_symlink())
+                self.assertTrue((staged / spec).is_file())
+                score = staged / "packaging/skill-score"
+                if spec == v2:
+                    self.assertEqual((score / "rpm-source-commit").read_text(), commit)
+                else:
+                    self.assertFalse(score.exists())
+                    self.assertFalse((staged / "agent-sec-core.spec.v2.in").exists())
+
+    def test_sec_core_rpm_requires_the_explicit_template(self) -> None:
+        spec = "packaging/rpm/agent-sec-core.spec.v2.in"
+        release = self.work / "agent-sec-core-1.5.0"
+        release.mkdir()
+        (release / "agent-sec-core.spec.in").touch()
+        (release / "agent-sec-core.spec.v2.in").touch()
+        (self.work / "rpmbuild/SOURCES").mkdir(parents=True)
+        specs = self.work / "rpmbuild/SPECS"
+        specs.mkdir()
+        self.environment.update(
+            HOME=str(self.work),
+            TMPDIR=str(self.work),
+            GITHUB_ENV=str(self.work / "env"),
+            SEC_CORE_SPEC=spec,
+            SEC_CORE_RELEASE_SUFFIX="~nightly.2.abcdef0",
+        )
+        workflow = ROOT / ".github/workflows/_rpm-build.yaml"
+        prepare = action_script("Prepare source and spec", workflow)
+        prepare = prepare.replace("${{ inputs.component }}", "agent-sec-core")
+        prepare = prepare.replace("${{ inputs.version }}", "1.5.0")
+        prepare = prepare.replace("/tmp/sources/", str(self.archives))
+        prepare = prepare.replace("/tmp/vendor/", str(self.work / "vendor"))
+        for present in (False, True):
+            if present:
+                (release / spec).parent.mkdir(parents=True)
+                (release / spec).write_text(
+                    "Version: @VERSION@\nRelease: %{anolis_release}%{?dist}\n"
+                )
+            with tarfile.open(self.archives / "source.tar.gz", "w:gz") as archive:
+                archive.add(release, arcname=release.name)
+            result = self.run_script(prepare)
+            if present:
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    (specs / "agent-sec-core.spec.v2").read_text(),
+                    "Version: 1.5.0\nRelease: %{anolis_release}~nightly.2.abcdef0%{?dist}\n",
+                )
+            else:
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Missing sec-core spec", result.stderr)
 
     def test_v1_sec_core_archive_keeps_sandbox_path_dependencies(self) -> None:
         source = self.work / "src/agent-sec-core"

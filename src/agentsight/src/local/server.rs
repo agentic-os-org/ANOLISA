@@ -7,6 +7,9 @@ mod agents;
 mod local_sessions;
 mod optimize;
 mod preferences;
+#[cfg(target_os = "macos")]
+#[path = "../server/resource_anomalies.rs"]
+mod resource_anomalies;
 mod reuse;
 mod trajectories;
 
@@ -32,6 +35,8 @@ use crate::database::{
 /// `trajectory_store` is wrapped in `RwLock` so handlers can lazily open
 /// the DB when `trace` starts writing after `serve` has already started.
 pub struct LocalState {
+    #[cfg(target_os = "macos")]
+    resource: std::sync::OnceLock<Arc<super::resources::GenAISqliteStore>>,
     pub trajectory_store: Arc<RwLock<Option<Arc<TrajectoryStore>>>>,
     pub db_path: PathBuf,
     storage_config: StorageConfig,
@@ -50,6 +55,20 @@ pub struct LocalState {
 }
 
 impl LocalState {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn resource_store(&self) -> Option<Arc<super::resources::GenAISqliteStore>> {
+        if let Some(store) = self.resource.get() {
+            return Some(Arc::clone(store));
+        }
+        let store = self
+            .database_manager
+            .open_read_write(DatabaseId::GenAi, |p| {
+                super::resources::GenAISqliteStore::open(p, false)
+            })
+            .ok()?;
+        Some(Arc::clone(self.resource.get_or_init(|| Arc::new(store))))
+    }
+
     /// Return a trajectory store, lazily opening the DB if needed.
     pub fn trajectory_store(&self) -> Option<Arc<TrajectoryStore>> {
         // Fast path: already opened
@@ -112,7 +131,7 @@ async fn auth_status() -> impl Responder {
     HttpResponse::Ok().json(serde_json::json!({
         "auth_enabled": false,
         "mode": "local",
-        "capabilities": ["sessions", "optimization", "reuse_labels", "atif", "settings", "agent_health"]
+        "capabilities": ["sessions", "optimization", "reuse_labels", "atif", "settings", "agent_health", "resource_anomalies"]
     }))
 }
 
@@ -417,6 +436,7 @@ pub fn local_trajectory_scan_dirs() -> Option<Vec<std::path::PathBuf>> {
         home.join(".codex/sessions"),
         home.join(".codex/archived_sessions"),
         home.join(".cursor/projects"),
+        home.join(".gemini/tmp"),
     ];
     dirs.extend(
         agentsight_trajectory_collector::cline::TASKS_ROOTS
@@ -433,6 +453,12 @@ fn local_database_specs(storage_config: &StorageConfig) -> Vec<DatabaseSpec> {
         .join(".tokenless")
         .join("stats.db");
     vec![
+        DatabaseSpec::new(
+            DatabaseId::GenAi,
+            storage_config.genai_path(),
+            DatabaseAccess::ReadWrite,
+            DatabaseCoverage::Partial,
+        ),
         DatabaseSpec::new(
             DatabaseId::Trajectories,
             storage_config.base_path.join(TRAJECTORY_DB_NAME),
@@ -610,6 +636,8 @@ pub async fn run_server(
     ));
 
     let local_state = web::Data::new(LocalState {
+        #[cfg(target_os = "macos")]
+        resource: Default::default(),
         trajectory_store: Arc::new(RwLock::new(initial_store)),
         db_path,
         storage_config: storage_config.clone(),
@@ -695,6 +723,16 @@ pub async fn run_server(
             .service(export_atif_unavailable)
             .service(storage_status)
             .service(update_storage_config)
+            .configure(|_cfg| {
+                #[cfg(target_os = "macos")]
+                {
+                    use self::resource_anomalies as api;
+                    _cfg.service(api::list)
+                        .service(api::targets)
+                        .service(api::trend)
+                        .service(api::diagnose);
+                }
+            })
             // Catch-all for unregistered API endpoints (returns empty array)
             .service(api_fallback)
             // Frontend static files (catch-all, must be last)
@@ -746,10 +784,15 @@ mod tests {
 
     #[test]
     fn test_local_trajectory_scan_dirs_returns_some() {
+        let home = dirs::home_dir().expect("home_dir must resolve for local scan dirs");
         let dirs = local_trajectory_scan_dirs();
         assert!(dirs.is_some());
         let dirs = dirs.unwrap();
-        assert_eq!(dirs.len(), 8);
+        assert_eq!(dirs.len(), 9);
+        assert!(
+            dirs.contains(&home.join(".gemini/tmp")),
+            "default scan dirs must include ~/.gemini/tmp: {dirs:?}"
+        );
     }
 
     #[test]
@@ -866,6 +909,8 @@ mod tests {
         );
         let storage_config = StorageConfig::default();
         let local_state = web::Data::new(LocalState {
+            #[cfg(target_os = "macos")]
+            resource: Default::default(),
             trajectory_store: Arc::new(RwLock::new(None)),
             db_path,
             storage_budget: Arc::new(crate::storage_budget::StorageBudget::new(
@@ -1008,6 +1053,8 @@ mod tests {
             &storage_config,
         ));
         let local_state = web::Data::new(LocalState {
+            #[cfg(target_os = "macos")]
+            resource: Default::default(),
             trajectory_store: Arc::new(RwLock::new(None)),
             db_path,
             storage_config,

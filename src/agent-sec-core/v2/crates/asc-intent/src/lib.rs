@@ -12,10 +12,15 @@ mod intent_extraction;
 mod policy_generator;
 mod policy_summary;
 mod policy_validation;
+/// Structured requirements shared by terminal input and model prefill.
+pub mod requirements;
 mod spec;
 mod task_normalization;
 mod task_render;
+/// Independent checks for unapproved policies.
+pub mod verify;
 
+pub use command_files::required_outputs;
 pub use intent_extraction::{
     CommandInput, DRAFT_VERSION, INTENT_BUDGET, IntentError, MAX_COMMAND_BYTES, MAX_CWD_BYTES,
     PROMPT_VERSION, PolicyDraft, PolicyResponse, TaskInput, generate_policy_draft, reasons_valid,

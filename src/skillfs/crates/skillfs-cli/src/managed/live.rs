@@ -1,5 +1,5 @@
-//! Read-only diagnosis for supervised, read-only multi-source mounts. Only the
-//! worker that loaded the sources and serves the FUSE session publishes facts.
+//! Startup selections for managed mounts with multiple sources or packages.
+//! Only the worker that serves the FUSE session publishes its observations.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -10,6 +10,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use skillfs_core::plugin::PackageStore;
 use skillfs_core::store::{LoadError, SkillStore};
 use skillfs_core::{ParseConfig, SkillEntry};
 use skillfs_fuse::MountedListingObserver;
@@ -27,6 +28,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[derive(Serialize, Deserialize)]
 struct CopyLocation {
     source: PathBuf,
+    #[serde(flatten)]
+    origin: Option<mount_file::PackageOrigin>,
     path: PathBuf,
 }
 
@@ -34,6 +37,7 @@ impl CopyLocation {
     fn new(source: &Path, path: &Path) -> Self {
         Self {
             source: source.into(),
+            origin: None,
             path: path.into(),
         }
     }
@@ -50,9 +54,18 @@ struct Skill {
 struct Selections(BTreeMap<String, Skill>);
 
 impl mount_file::Observer for Selections {
-    fn selected(&mut self, source: &Path, name: &str, entry: &SkillEntry) {
-        self.0.entry(name.to_owned()).or_default().selected =
-            Some(CopyLocation::new(source, &entry.source_path));
+    fn selected(
+        &mut self,
+        source: &Path,
+        entry: &SkillEntry,
+        origin: Option<mount_file::PackageOrigin>,
+    ) {
+        let mut copy = CopyLocation::new(source, &entry.source_path);
+        copy.origin = origin;
+        self.0
+            .entry(entry.metadata.name.clone())
+            .or_default()
+            .selected = Some(copy);
     }
 
     fn shadowed(&mut self, source: &Path, name: &str, entry: &SkillEntry) {
@@ -142,24 +155,40 @@ fn pinned_paths(directory: &fs::File, instance: &str) -> ManagedPaths {
     ManagedPaths::in_directory(&dir, instance)
 }
 
-/// Observe the same merge used to construct the read-only store. Other mount
+fn supports_snapshot(sources: &[PathBuf], packages: &[mount_file::PackageConfig]) -> bool {
+    sources.len() > 1 || !packages.is_empty()
+}
+
+/// Observe the same merge used to construct the mounted store. Other mount
 /// modes retain the ordinary loader and allocate no diagnostic catalogue.
 pub(crate) fn load_sources(
     mountpoint: &Path,
-    roots: &[PathBuf],
+    file: &mount_file::MountFile,
     config: &ParseConfig,
-) -> Result<(SkillStore, Option<MountedListingObserver>)> {
+) -> Result<(SkillStore, PackageStore, Option<MountedListingObserver>)> {
+    let roots = &file.sources;
+    let mut packages = PackageStore::new();
     let instance = instance_id_for(mountpoint);
-    if roots.len() < 2 || std::env::var(INSTANCE_ENV).as_deref() != Ok(instance.as_str()) {
-        return Ok((mount_file::load_sources(roots, config)?, None));
+    if !supports_snapshot(roots, &file.packages)
+        || std::env::var(INSTANCE_ENV).as_deref() != Ok(instance.as_str())
+    {
+        let mut store = mount_file::load_sources(roots, config)?;
+        mount_file::load_packages(
+            &file.packages,
+            &mut store,
+            &mut mount_file::IgnoreObservations,
+            &mut packages,
+        )?;
+        return Ok((store, packages, None));
     }
     let mut skills = Selections::default();
-    let store = mount_file::load_sources_observed(roots, config, &mut skills)?;
+    let mut store = mount_file::load_sources_observed(roots, config, &mut skills)?;
+    mount_file::load_packages(&file.packages, &mut store, &mut skills, &mut packages)?;
     let directory = match private_directory() {
         Ok(directory) => directory,
         Err(error) => {
             tracing::warn!(%error, "managed runtime diagnosis unavailable");
-            return Ok((store, None));
+            return Ok((store, packages, None));
         }
     };
     let observer = Box::new(move |mount_id, listed: Vec<String>| {
@@ -168,7 +197,7 @@ pub(crate) fn load_sources(
             tracing::warn!(%error, "could not publish managed runtime diagnosis");
         }
     });
-    Ok((store, Some(observer)))
+    Ok((store, packages, Some(observer)))
 }
 
 // Resolving a managed mount for diagnosis must not require the worker to
@@ -198,9 +227,11 @@ fn current_snapshot(mountpoint: &Path, instance: &str, root: &fs::File) -> Resul
     if state
         .mount_config
         .as_ref()
-        .is_none_or(|cfg| cfg.sources.len() <= 1)
+        .is_none_or(|cfg| !supports_snapshot(&cfg.sources, &cfg.packages))
     {
-        return Err("runtime diagnosis requires a managed multi-source configuration mount".into());
+        return Err(
+            "runtime diagnosis requires a managed mount with multiple sources or a package".into(),
+        );
     }
     let file = fs::OpenOptions::new()
         .read(true)
@@ -326,11 +357,23 @@ pub(crate) fn explain(path: &Path, name: &str, format: OutputFormat) -> Result<b
                     )?;
                     writeln!(out, "Selection: {selection_status}")?;
                     if let Some(copy) = &skill.selected {
-                        writeln!(
-                            out,
-                            "Selected (first source providing this skill): {}",
-                            escape_for_diagnostics(&copy.path.to_string_lossy())
-                        )?;
+                        if let Some(origin) = &copy.origin {
+                            writeln!(
+                                out,
+                                "Selected package: {} ({})",
+                                escape_for_diagnostics(&origin.package_id),
+                                escape_for_diagnostics(&copy.source.to_string_lossy())
+                            )?;
+                            if let Some(version) = &origin.version {
+                                writeln!(out, "Version: {}", escape_for_diagnostics(version))?;
+                            }
+                        } else {
+                            writeln!(
+                                out,
+                                "Selected (first source providing this skill): {}",
+                                escape_for_diagnostics(&copy.path.to_string_lossy())
+                            )?;
+                        }
                     }
                     for copy in &skill.shadowed {
                         writeln!(

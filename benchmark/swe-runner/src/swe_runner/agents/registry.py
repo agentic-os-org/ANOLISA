@@ -46,6 +46,19 @@ class AgentDescriptor:
     metadata_collectors: tuple[MetadataCollectorFunc, ...] = field(default_factory=tuple)
     input_manifest_collectors: tuple[InputManifestCollectorFunc, ...] = field(default_factory=tuple)
 
+    def __post_init__(self) -> None:
+        normalized_module = (
+            self.adapter_module.strip()
+            if isinstance(self.adapter_module, str) and self.adapter_module.strip()
+            else None
+        )
+        object.__setattr__(self, "adapter_module", normalized_module)
+        object.__setattr__(self, "required_binaries", _dedupe(self.required_binaries))
+        object.__setattr__(self, "environment_checks", _dedupe(self.environment_checks))
+        object.__setattr__(self, "supported_run_options", _dedupe(self.supported_run_options))
+        object.__setattr__(self, "metadata_collectors", _dedupe(self.metadata_collectors))
+        object.__setattr__(self, "input_manifest_collectors", _dedupe(self.input_manifest_collectors))
+
     def merged_with(self, other: AgentDescriptor) -> AgentDescriptor:
         """Merge another descriptor for the same agent name."""
         if self.name != other.name:
@@ -81,6 +94,20 @@ _ADAPTER_MODULES: dict[str, str] = {
 
 _LOADED_AGENT_MODULES: set[str] = set()
 
+TOKENLESS_RUN_OPTION = "tokenless"
+HEADROOM_RUN_OPTION = "headroom"
+BASE_CONFIG_RUN_OPTION = "base_config"
+TEMPERATURE_RUN_OPTION = "temperature"
+SEED_RUN_OPTION = "seed"
+
+AGENT_RUN_OPTION_FLAGS: dict[str, str] = {
+    TOKENLESS_RUN_OPTION: "--tokenless",
+    HEADROOM_RUN_OPTION: "--headroom",
+    BASE_CONFIG_RUN_OPTION: "--base-config",
+    TEMPERATURE_RUN_OPTION: "--temperature",
+    SEED_RUN_OPTION: "--seed",
+}
+
 
 def register_agent_descriptor(descriptor: AgentDescriptor) -> None:
     """Register all declared capabilities for one agent."""
@@ -88,7 +115,7 @@ def register_agent_descriptor(descriptor: AgentDescriptor) -> None:
     merged = existing.merged_with(descriptor) if existing is not None else descriptor
     AGENT_DESCRIPTOR_REGISTRY[descriptor.name] = merged
 
-    if merged.adapter_module is not None:
+    if merged.adapter_module:
         _ADAPTER_MODULES[merged.name] = merged.adapter_module
     if merged.adapter_cls is not None:
         ADAPTER_REGISTRY[merged.name] = merged.adapter_cls
@@ -105,6 +132,26 @@ def register_agent(name: str, adapter_cls: type[AgentAdapter]) -> None:
     )
 
 
+def _runnable_agent_names() -> set[str]:
+    """Return agent names that get_agent() can resolve to an adapter."""
+    names = {*_ADAPTER_MODULES, *_AGENT_MODULES, *ADAPTER_REGISTRY}
+    for name, descriptor in AGENT_DESCRIPTOR_REGISTRY.items():
+        if descriptor.adapter_cls is not None or descriptor.adapter_module:
+            names.add(name)
+    return names
+
+
+def is_known_agent(name: str) -> bool:
+    """Return whether *name* identifies a built-in or registered runnable agent."""
+    return name in _runnable_agent_names()
+
+
+def format_unknown_agent_error(name: str) -> str:
+    """Format a consistent error message for an unrecognized agent name."""
+    available = ", ".join(sorted(_runnable_agent_names())) or "(none)"
+    return f"Unknown agent '{name}'. Available agents: {available}"
+
+
 def get_agent(name: str, **kwargs: Any) -> AgentAdapter:
     """Get an external agent adapter instance by CLI name."""
     if name not in ADAPTER_REGISTRY:
@@ -116,8 +163,9 @@ def get_agent(name: str, **kwargs: Any) -> AgentAdapter:
         _sync_adapter_registry_from_descriptor(name)
 
     if name not in ADAPTER_REGISTRY:
-        available = ", ".join(sorted({*_ADAPTER_MODULES.keys(), *ADAPTER_REGISTRY.keys()})) or "(none)"
-        raise KeyError(f"Unknown agent '{name}'. Available agents: {available}")
+        if name in _runnable_agent_names():
+            raise KeyError(f"Agent {name!r} did not register an adapter")
+        raise KeyError(format_unknown_agent_error(name))
     return ADAPTER_REGISTRY[name](**kwargs)
 
 
@@ -128,14 +176,61 @@ def get_agent_descriptor(name: str) -> AgentDescriptor | None:
 
 
 def list_available_agent_names() -> tuple[str, ...]:
-    """Return known agent names without importing heavyweight adapter modules."""
-    return tuple(sorted({*_AGENT_MODULES.keys(), *AGENT_DESCRIPTOR_REGISTRY.keys(), *ADAPTER_REGISTRY.keys()}))
+    """Return runnable agent names without importing heavyweight adapter modules."""
+    return tuple(sorted(_runnable_agent_names()))
 
 
 def agent_supports_run_option(agent_name: str, option_name: str) -> bool:
     """Return whether an agent declares support for a named run option."""
     descriptor = get_agent_descriptor(agent_name)
     return descriptor is not None and option_name in descriptor.supported_run_options
+
+
+def requested_agent_run_options(
+    *,
+    tokenless: bool = False,
+    headroom: bool = False,
+    base_config: object | None = None,
+    temperature: object | None = None,
+    seed: object | None = None,
+) -> tuple[str, ...]:
+    """Return agent-specific run option names explicitly requested by a caller."""
+    requested: list[str] = []
+    if tokenless:
+        requested.append(TOKENLESS_RUN_OPTION)
+    if headroom:
+        requested.append(HEADROOM_RUN_OPTION)
+    if base_config is not None:
+        requested.append(BASE_CONFIG_RUN_OPTION)
+    if temperature is not None:
+        requested.append(TEMPERATURE_RUN_OPTION)
+    if seed is not None:
+        requested.append(SEED_RUN_OPTION)
+    return tuple(requested)
+
+
+def format_unsupported_run_option_error(agent_name: str, option_name: str) -> str:
+    """Format a consistent error message for an unsupported agent run option."""
+    flag = AGENT_RUN_OPTION_FLAGS.get(option_name, f"--{option_name.replace('_', '-')}")
+    return f"{flag} is not supported by agent '{agent_name}'"
+
+
+def validate_agent_run_options(agent_name: str, requested_options: Iterable[str]) -> None:
+    """Validate that *agent_name* is known and declares support for every requested run option.
+
+    Raises:
+        KeyError: if *agent_name* is not a known runnable agent.
+        ValueError: if *agent_name* does not declare support for a requested run option.
+    """
+    descriptor = get_agent_descriptor(agent_name)
+    _sync_adapter_registry_from_descriptor(agent_name)
+    if not is_known_agent(agent_name):
+        raise KeyError(format_unknown_agent_error(agent_name))
+
+    supported_options = descriptor.supported_run_options if descriptor is not None else ()
+    for option_name in _dedupe(requested_options):
+        if option_name not in supported_options:
+            raise ValueError(format_unsupported_run_option_error(agent_name, option_name))
 
 
 def iter_required_binaries(agent_name: str) -> tuple[str, ...]:
@@ -160,7 +255,7 @@ def iter_metadata_collectors() -> tuple[MetadataCollectorFunc, ...]:
     collectors: list[MetadataCollectorFunc] = []
     for descriptor in AGENT_DESCRIPTOR_REGISTRY.values():
         collectors.extend(descriptor.metadata_collectors)
-    return tuple(collectors)
+    return _dedupe(collectors)
 
 
 def iter_input_manifest_collectors() -> tuple[InputManifestCollectorFunc, ...]:
@@ -169,7 +264,7 @@ def iter_input_manifest_collectors() -> tuple[InputManifestCollectorFunc, ...]:
     collectors: list[InputManifestCollectorFunc] = []
     for descriptor in AGENT_DESCRIPTOR_REGISTRY.values():
         collectors.extend(descriptor.input_manifest_collectors)
-    return tuple(collectors)
+    return _dedupe(collectors)
 
 
 def _load_all_agent_descriptors() -> None:
@@ -192,12 +287,20 @@ def _sync_adapter_registry_from_descriptor(name: str) -> None:
 
 
 def _dedupe[T](items: Iterable[T]) -> tuple[T, ...]:
-    seen: set[int] = set()
+    seen_hashable: set[Any] = set()
+    seen_unhashable: list[T] = []
     result: list[T] = []
     for item in items:
-        marker = id(item)
-        if marker in seen:
-            continue
-        seen.add(marker)
-        result.append(item)
+        try:
+            hash(item)
+        except TypeError:
+            if any(existing == item for existing in seen_unhashable):
+                continue
+            seen_unhashable.append(item)
+            result.append(item)
+        else:
+            if item in seen_hashable:
+                continue
+            seen_hashable.add(item)
+            result.append(item)
     return tuple(result)

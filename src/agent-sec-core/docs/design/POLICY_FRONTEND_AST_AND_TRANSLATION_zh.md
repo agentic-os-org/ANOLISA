@@ -2,7 +2,7 @@
 
 [English](POLICY_FRONTEND_AST_AND_TRANSLATION.md)
 
-下文的 revision 1 和 2 约定记录了早期前端集成。统一后的前端接受 `seccore.system` revision 3，请求授权和进程部署共用同一份 schema。见[统一 revision 后的部署约定](CEDAR_PRINCIPAL_POLICY_DEPLOYMENT_zh.md#统一-revision-后的部署约定)。
+下文的 revision 1 和 2 约定记录了早期前端集成。请求授权、进程部署和 cgroup 部署共用 `seccore.system` revision 3。`SecCore::Cgroup` 主体仅用于文件防护部署。见[统一 revision 后的部署约定](CEDAR_PRINCIPAL_POLICY_DEPLOYMENT_zh.md#统一-revision-后的部署约定)。
 
 本文整理 AgentSecCore V2 的现有策略链路与 Cedar 集成设计。第 1–4 节说明现有实现，
 第 5–7 节保留早期 Cedar/Dogwood 导入评估，第 8 节记录当前选定的架构、数据结构、
@@ -607,7 +607,8 @@ when {
 若要求完整参数列表相等，还需限制 `context.input.arg_count`。
 旧 `where.file` 可用 `resource.path` 表达，`cwd` 保留在 `context.input`。
 
-前端接受非空静态策略集、主体条件、非空 `@id` 和 permit 上经过校验的 `@advice`。
+前端接受非空静态策略集、主体条件、非空 `@id`、permit 上经过校验的 `@advice`
+以及 forbid 上可选的静态 `@message`。仅 Sandbox PDP 使用该文案解释拒绝原因。
 未知 schema 版本、模板 slot 和不支持的注解会被拒绝。各后端分别检查可执行的规则。
 
 系统操作分别使用 `FileReadContext`、`FileWriteContext`、`FileExecContext`。

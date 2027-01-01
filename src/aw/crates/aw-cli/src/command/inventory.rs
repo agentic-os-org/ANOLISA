@@ -9,8 +9,14 @@ pub(super) struct List {
     /// Read installed records; remote package discovery is not supported
     #[arg(long, required = true)]
     installed: bool,
+    /// Read public installed manifest declarations offline, without runtime checks
+    #[arg(long)]
+    capabilities: bool,
+    /// Select one exact Provider name from the capability manifests
+    #[arg(long, value_name = "NAME", requires = "capabilities")]
+    provider: Option<String>,
     #[command(flatten)]
-    pub query: Query,
+    query: Query,
 }
 
 #[derive(Args, Debug, PartialEq)]
@@ -42,17 +48,34 @@ fn read(
     Inventory::read(&resolved, prefix)
 }
 
-pub(super) fn run(command: &'static str, query: Query) -> crate::cli::Result<crate::cli::Exit> {
-    let result = read(query.prefix.as_deref(), query.scope).and_then(|inventory| {
-        if command == "doctor" {
-            Ok(crate::output::Outcome::PackageFilesChecked {
-                report: inventory.doctor()?,
-            })
-        } else {
-            Ok(crate::output::Outcome::PackagesListed { inventory })
+pub(super) fn list(list: List) -> crate::cli::Result<crate::cli::Exit> {
+    let query = list.query;
+    let inventory = read(query.prefix.as_deref(), query.scope);
+    let result = if list.capabilities {
+        // Record errors may contain arbitrary keys or executable paths.
+        if matches!(inventory, Err(aw_package::Error::NeedsRecovery(_))) {
+            return crate::output::capability_recovery(query.output);
         }
-    });
-    crate::output::complete(command, query.output, result)
+        inventory
+            .map_err(|_| {
+                aw_package::Error::Invalid(
+                    "cannot read Provider records. Check --prefix and --scope with aw list --installed"
+                        .into(),
+                )
+            })
+            .and_then(|inventory| inventory.capabilities(list.provider.as_deref()))
+            .map(|providers| crate::output::Outcome::InstalledCapabilityDeclarations { providers })
+    } else {
+        inventory.map(|inventory| crate::output::Outcome::PackagesListed { inventory })
+    };
+    crate::output::complete("list", query.output, result)
+}
+
+pub(super) fn doctor(query: Query) -> crate::cli::Result<crate::cli::Exit> {
+    let result = read(query.prefix.as_deref(), query.scope)
+        .and_then(|inventory| inventory.doctor())
+        .map(|report| crate::output::Outcome::PackageFilesChecked { report });
+    crate::output::complete("doctor", query.output, result)
 }
 
 #[cfg(test)]

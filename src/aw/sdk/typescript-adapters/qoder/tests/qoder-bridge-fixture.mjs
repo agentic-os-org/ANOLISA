@@ -1,17 +1,13 @@
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
-import { existsSync } from "node:fs";
-import { spawn, execFile } from "node:child_process";
+import { binary, configuration as makeConfiguration, serviceFixture, writeDescriptor } from "../../../typescript/tests/service-fixture.mjs";
+import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { createQoderBridge } from "../src/index.mjs";
 
 const execute = promisify(execFile);
-const binary =
-  process.env.AW_TEST_BINARY ??
-  fileURLToPath(new URL("../../../../target/debug/aw", import.meta.url));
-export const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+export { setTimeout as delay } from "node:timers/promises";
 export const before = {
   hook_event_name: "PreToolUse",
   session_id: "session",
@@ -29,82 +25,39 @@ export async function fixture(required = true, input = false) {
   const root = await mkdtemp("/tmp/aw-sdk-bridge-");
   await mkdir(root + "/state", { mode: 0o700 });
   await mkdir(root + "/work");
-  const configuration = {
-    apiVersion: "aw/v1alpha1",
-    kind: "AWConfiguration",
-    metadata: { name: "bridge" },
-    spec: {
-      daemon: {
-        startup: "external",
-        endpoint: "auto",
-        state_dir: root + "/state",
-      },
-      execution: { guarantee: "native_hook", default_event_budget_ms: 1000 },
-      audit: { enabled: true, payload: "metadata_only" },
-      agents: { app: { adapter: "qoder-sdk", argv: ["/bin/true"] } },
-      providers: {
-        policy: {
-          protocol: "aw-provider/v1alpha2",
-          config: { deny_file: root + "/deny" },
-          transport: {
-            type: "stdio",
-            location: "agent",
-            argv: [
-              "/usr/bin/python3",
-              fileURLToPath(
-                new URL("../../../tests/fixtures/sdk-deny.py", import.meta.url),
-              ),
-            ],
-          },
-          timeout_ms: 1000,
-          max_output_bytes: 4096,
-        },
-      },
-      events: {
-        "tool.before": {
-          enabled: true,
-          required,
-          steps: [
-            {
-              id: "before",
-              provider: "policy",
-              operation: "check",
-              effects: ["observe", "block"],
-              on_error: "block",
-            },
+  const check = (id) => ({
+    enabled: true,
+    required,
+    steps: [{ id, provider: "policy", operation: "check", effects: ["observe", "block"], on_error: "block" }],
+  });
+  const events = { "tool.before": check("before") };
+  if (input) events["input.submit"] = check("input");
+  const state = root + "/state";
+  const configuration = makeConfiguration("bridge", events, {
+    state,
+    providers: {
+      policy: {
+        protocol: "aw-provider/v1alpha2",
+        config: { deny_file: root + "/deny" },
+        transport: {
+          type: "stdio",
+          location: "agent",
+          argv: [
+            "/usr/bin/python3",
+            fileURLToPath(
+              new URL("../../../tests/fixtures/sdk-deny.py", import.meta.url),
+            ),
           ],
         },
-        ...(input
-          ? {
-              "input.submit": {
-                enabled: true,
-                required,
-                steps: [
-                  {
-                    id: "input",
-                    provider: "policy",
-                    operation: "check",
-                    effects: ["observe", "block"],
-                    on_error: "block",
-                  },
-                ],
-              },
-            }
-          : {}),
+        timeout_ms: 1000,
+        max_output_bytes: 4096,
       },
     },
-  };
+  });
   const configFile = root + "/aw.json";
   await writeFile(configFile, JSON.stringify(configuration), { mode: 0o600 });
-  let service, bridge;
-  const stopService = async () => {
-    if (service?.exitCode === null && service.signalCode === null) {
-      const done = once(service, "exit");
-      service.kill("SIGTERM");
-      await done;
-    }
-    service = undefined;
-  };
+  let bridge;
+  const { endpoint, start, stop: stopService } = serviceFixture(configFile, state);
   const calls = [],
     options = [],
     postOutputs = [];
@@ -159,13 +112,14 @@ export async function fixture(required = true, input = false) {
           }
         }
         calls.push("tool");
-        const failed = input.prompt === "failure" || input.prompt === "sensitive-failure";
+        const failed = ["failure", "sensitive-failure", "bash-exit"].includes(input.prompt);
+        const error = input.prompt === "bash-exit" ? `Exit code 7\n${rawResult}` : rawResult;
         const postName = failed ? "PostToolUseFailure" : "PostToolUse";
         const post = {
           ...payload,
           hook_event_name: postName,
           ...(failed
-            ? { error: input.prompt === "failure" ? "tool error" : rawResult, is_interrupt: false }
+            ? { error: input.prompt === "failure" ? "tool error" : error, is_interrupt: false }
             : { tool_response: input.prompt === "sensitive" ? rawResult : "ok" }),
         };
         for (const group of input.options.hooks[postName]) {
@@ -189,20 +143,20 @@ export async function fixture(required = true, input = false) {
     stopService,
     async configureReplacement() {
       const spec = configuration.spec;
-      spec.providers.replacement = {
-        ...spec.providers.policy,
-        config: { record_file: root + "/post.log", fail_file: root + "/fail" },
-        transport: {
-          ...spec.providers.policy.transport,
-          argv: ["/usr/bin/python3", new URL("../../../tests/fixtures/sdk-replace.py", import.meta.url).pathname],
-        },
-      };
+      // Keep both phases within one Provider discovery on busy test runners.
+      const policy = spec.providers.policy;
+      policy.config.record_file = root + "/post.log";
+      policy.config.fail_file = root + "/fail";
+      policy.transport.argv = [
+        "/usr/bin/python3", "-S",
+        fileURLToPath(new URL("../../../tests/fixtures/sdk-replace.py", import.meta.url)),
+      ];
       spec.events["tool.after"] = {
         enabled: true,
         required,
         steps: [
-          { id: "observe", provider: "replacement", operation: "record", effects: ["observe"], on_error: "report" },
-          { id: "replace", provider: "replacement", operation: "scan", effects: ["observe", "replace_result"], on_error: "report" },
+          { id: "observe", provider: "policy", operation: "record", effects: ["observe"], on_error: "report" },
+          { id: "replace", provider: "policy", operation: "scan", effects: ["observe", "replace_result"], on_error: "report" },
         ],
       };
       await writeFile(configFile, JSON.stringify(configuration));
@@ -219,36 +173,17 @@ export async function fixture(required = true, input = false) {
       });
       return bridge;
     },
-    async descriptor() {
-      const path = root + "/descriptor.json";
-      const { stdout } = await execute(binary, [
-        "config", "descriptor", "--config", configFile, "--agent", "app",
-        "--profile", "qoder-public-hooks",
-      ], { timeout: 8000 });
-      await writeFile(path, stdout, { mode: 0o600 });
-      return path;
+    descriptor() {
+      return writeDescriptor({ configFile, descriptorFile: root + "/descriptor.json" }, "qoder-public-hooks");
     },
     async attach() {
-      service = spawn(
-        binary,
-        [
-          "service",
-          "serve",
-          "--config",
-          configFile,
-          "--state-dir",
-          root + "/state",
-        ],
-        { stdio: "ignore" },
-      );
-      for (let i = 0; i < 200 && !existsSync(root + "/state/aw.sock"); i++)
-        await delay(10);
+      await start();
       const response = await execute(
         binary,
         [
           "connect",
           "--socket",
-          root + "/state/aw.sock",
+          endpoint,
           "--sdk-pid",
           String(process.pid),
           "--timeout-ms",

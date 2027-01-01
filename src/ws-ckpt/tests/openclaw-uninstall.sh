@@ -23,6 +23,10 @@ set -euo pipefail
 
 printf '%s\n' "$*" >>"$ARGV_LOG"
 
+if [ "${EMIT_STDERR_WARNING:-0}" = "1" ] && [ "${1:-}" = "config" ] && [ "${2:-}" = "get" ]; then
+    echo 'openclaw: SECURITY WARNING: Node.js 24.22.3 is below the recommended security patch level' >&2
+fi
+
 if [ "$*" = "--version" ]; then
     if [ "${VERSION_EXIT:-0}" != "0" ]; then
         exit "$VERSION_EXIT"
@@ -174,6 +178,7 @@ run_case() {
         UNINSTALL_FAIL="$uninstall_fail"
         OPENCLAW_BIN="$FAKE_OPENCLAW"
         OPENCLAW_STATE_DIR="$STATE_DIR"
+        EMIT_STDERR_WARNING="${CASE_EMIT_STDERR_WARNING:-0}"
     )
     if [ -n "$config_path" ]; then
         env_args+=(OPENCLAW_CONFIG_PATH="$config_path" EXPECT_CONFIG_PATH="$config_path")
@@ -447,5 +452,24 @@ if [ -s "$ARGV_LOG" ] || [ -e "$WRITTEN_ALLOW" ]; then
 fi
 grep -Fq "openclaw CLI" "$STDERR_LOG"
 grep -Fq "remove its ws-ckpt plugin registration" "$STDERR_LOG"
+
+# Regression for #14621: CLI warnings on stderr must not prevent uninstall
+# from parsing the allowlist and removing ws-ckpt-* entries.
+setup_config simple
+CASE_EMIT_STDERR_WARNING=1 run_case value "$MIXED_JSON"
+assert_calls "uninstall removes entries despite stderr security warning" \
+    "--version" \
+    "plugins uninstall ws-ckpt --force" \
+    "config get tools.allow --json" \
+    "config get tools.alsoAllow --json" \
+    "config set --help" \
+    "config set tools.alsoAllow $FILTERED_JSON --expect-current-json $MIXED_JSON"
+assert_written "uninstall with stderr warning" "$FILTERED_JSON"
+
+# Truly malformed allowlist JSON must still warn with the offending payload.
+setup_config simple
+run_case value '{not-json'
+grep -Fq "invalid tools allowlist value" "$STDERR_LOG"
+grep -Fq "{not-json" "$STDERR_LOG"
 
 echo "OpenClaw uninstall script tests passed"

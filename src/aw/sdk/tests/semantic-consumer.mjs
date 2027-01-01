@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { Instance } from "@anolisa/aw-sdk";
 import { LanguageSource } from "@anolisa/aw-sdk/sources";
+
+// Registration and Scope opening can each discover two Providers with 2 s deadlines.
+const RPC_TIMEOUT_MS = 5000;
 const capabilities = {
   adapter: "sdk",
   version: "aw-hook-source/v1",
@@ -19,6 +22,7 @@ const capabilities = {
 const instance = new Instance({
   endpoint: process.argv[2],
   target: "app",
+  timeoutMs: RPC_TIMEOUT_MS,
   availability: "required",
   capabilities,
   install: (routes) =>
@@ -141,6 +145,7 @@ async function main() {
   const inflated = new Instance({
     endpoint: process.argv[2],
     target: "app",
+    timeoutMs: RPC_TIMEOUT_MS,
     availability: "required",
     install: () => true,
     capabilities: {
@@ -152,7 +157,7 @@ async function main() {
     },
   });
   try {
-    await assert.rejects(inflated.connect());
+    await assert.rejects(inflated.connect(), { code: "binding_preflight" });
   } finally {
     await inflated.close();
   }

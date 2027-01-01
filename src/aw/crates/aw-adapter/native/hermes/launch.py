@@ -84,7 +84,7 @@ def check_submission(launch: dict[str, Any], session: str, text: Any) -> str | N
                 raise RuntimeError("AW input event cleanup failed")
     return None
 
-def main() -> None:
+def main() -> Any:
     launch_path = os.environ["AW_HERMES_LAUNCH"]
     # The private launch directory keeps imports off unverified profile caches.
     sys.pycache_prefix = str(Path(launch_path).parent / "pycache")
@@ -189,6 +189,8 @@ def main() -> None:
 
             return original_execution(tool_name, arguments, dispatch, **context)
 
+    cli_hooks = [hook for hook in launch["hooks"] if hook["event"] != "compact.before"]
+
     def prepare(args: Namespace) -> None:
         nonlocal post_restore, skill_restore, dispatch_restore, input_restore, reload_restore, reload_runtime, gateway_restore
         admit_reload = None
@@ -198,7 +200,7 @@ def main() -> None:
         # Join native background discovery without changing registration order.
         discover_plugins()
         expected = {"version": 1, "adapter": "hermes", "token": launch["token"],
-                    "pid": os.getpid(), "hooks": len(launch["hooks"])}
+                    "pid": os.getpid(), "hooks": len(cli_hooks)}
         try:
             receipt = json.loads(Path(launch["ready_path"]).read_text())
         except (OSError, ValueError):
@@ -213,7 +215,8 @@ def main() -> None:
             try:
                 from hermes_cli.gateway_agent import GatewayAgent
             except ImportError:
-                pass  # Older in-process Hermes releases have no GatewayAgent.
+                if len(cli_hooks) != len(launch["hooks"]):
+                    raise SystemExit("Hermes compact.before requires GatewayAgent") from None
             else:
                 original_run = GatewayAgent.run_conversation
 
@@ -313,7 +316,7 @@ def main() -> None:
             )
         key, plugin = loaded[0]
         expected_hooks = Counter(plugin.module.callback_event(hook, launch.get("final_result", False))
-                                 for hook in launch["hooks"])
+                                 for hook in cli_hooks)
         active_hooks = Counter(registration.key
                                for registration in manager._ownership_ledger.get(key, [])
                                if registration.kind == "hook" and registration.active)
@@ -334,7 +337,7 @@ def main() -> None:
         middleware.run_tool_execution_middleware = execution
         manager.discover_and_load = discovery
     try:
-        native.main()
+        return native.main()
     finally:
         plugins._get_pre_tool_call_directive_details = original_directives
         middleware.run_tool_execution_middleware = original_execution

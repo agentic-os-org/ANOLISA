@@ -9,9 +9,12 @@ use asc_daemon_protocol::{
     DaemonRequest, DaemonResponse, error_code,
     intent::{
         INTENT_REQUEST_BYTES,
-        drift::{DriftParams, REQUEST_VERSION},
+        drift::{
+            DriftParams, ObservationAccepted, ObservationContext, ObservationsParams,
+            ObserveParams, REQUEST_VERSION, TrajectoryParams, TrajectoryReply,
+        },
     },
-    method::INTENT_DRIFT,
+    method::{INTENT_DRIFT, INTENT_DRIFT_OBSERVATIONS, INTENT_DRIFT_OBSERVE, INTENT_TRAJECTORY},
 };
 use asc_intent::drift::{DriftResult, DriftState};
 use clap::Args;
@@ -40,55 +43,142 @@ impl Drift {
         }
         let state: DriftState = serde_json::from_str(&raw)
             .map_err(|_| IntentFailure::DriftInput("expected an intent drift state as JSON"))?;
-        let request = DaemonRequest {
-            method: INTENT_DRIFT.into(),
-            params: serde_json::to_value(DriftParams {
-                format_version: REQUEST_VERSION.into(),
-                state,
-            })
-            .map_err(|_| IntentFailure::Response)?,
-            trace_context: None,
-            compatibility: None,
-        };
-        if serde_json::to_vec(&request)
-            .map_err(|_| IntentFailure::Response)?
-            .len()
-            >= INTENT_REQUEST_BYTES
-        {
-            return Err(IntentFailure::Limit);
-        }
         writeln!(
             io::stderr(),
             "Intent drift data may be sent to the configured cloud model and may incur charges."
         )?;
-        let response = asc_daemon_client::call_interruptible(socket, &request, timeout, || {
-            interrupted.load(Ordering::Relaxed)
-        })
-        .map_err(|error| match error {
-            asc_daemon_client::ClientError::Interrupted => IntentFailure::Interrupted,
-            _ => IntentFailure::Transport,
-        })?;
-        check_interrupt(interrupted)?;
-        let result: DriftResult = match response {
-            DaemonResponse::Success(response) => {
-                serde_json::from_value(response.result).map_err(|_| IntentFailure::Response)?
-            }
-            DaemonResponse::Error(response) => {
-                let hint = match response.error.code.as_str() {
-                    error_code::UNAVAILABLE => "; check the daemon's cloud intent configuration",
-                    error_code::UNKNOWN_METHOD => "; use a daemon that supports intent.drift",
-                    _ => "",
-                };
-                return Err(IntentFailure::Daemon {
-                    code: response.error.code,
-                    hint: hint.into(),
-                });
-            }
-        };
+        let result = check(state, socket, timeout, interrupted)?;
         let mut output = io::stdout().lock();
         serde_json::to_writer(&mut output, &result).map_err(|_| IntentFailure::Output)?;
         writeln!(output)?;
         output.flush()?;
         Ok(0)
+    }
+}
+
+pub(super) fn check(
+    state: DriftState,
+    socket: &Path,
+    timeout: Duration,
+    interrupted: &AtomicBool,
+) -> Result<DriftResult, IntentFailure> {
+    let request = DaemonRequest {
+        method: INTENT_DRIFT.into(),
+        params: serde_json::to_value(DriftParams {
+            format_version: REQUEST_VERSION.into(),
+            state,
+        })
+        .map_err(|_| IntentFailure::Response)?,
+        trace_context: None,
+        compatibility: None,
+    };
+    send(&request, socket, timeout, interrupted)
+}
+
+pub(super) fn trajectory(
+    params: TrajectoryParams<DriftState>,
+    socket: &Path,
+    timeout: Duration,
+    interrupted: &AtomicBool,
+) -> Result<TrajectoryReply<DriftResult>, IntentFailure> {
+    let request = DaemonRequest {
+        method: INTENT_TRAJECTORY.into(),
+        params: serde_json::to_value(params).map_err(|_| IntentFailure::Response)?,
+        trace_context: None,
+        compatibility: None,
+    };
+    send(&request, socket, timeout, interrupted)
+}
+
+pub(super) fn enqueue(
+    state: DriftState,
+    context: ObservationContext,
+    socket: &Path,
+    timeout: Duration,
+    interrupted: &AtomicBool,
+) -> Result<ObservationAccepted, IntentFailure> {
+    let request = DaemonRequest {
+        method: INTENT_DRIFT_OBSERVE.into(),
+        params: serde_json::to_value(ObserveParams {
+            format_version: REQUEST_VERSION.into(),
+            state,
+            context,
+        })
+        .map_err(|_| IntentFailure::Response)?,
+        trace_context: None,
+        compatibility: None,
+    };
+    send(&request, socket, timeout, interrupted)
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct Observations {
+    /// Return only the observation accepted under this identifier.
+    #[arg(long)]
+    id: Option<String>,
+    /// Show only results for this native session.
+    #[arg(long)]
+    session: Option<String>,
+}
+
+impl Observations {
+    pub(super) fn run(
+        &self,
+        socket: &Path,
+        timeout: Duration,
+        interrupted: &AtomicBool,
+    ) -> Result<u8, IntentFailure> {
+        let request = DaemonRequest {
+            method: INTENT_DRIFT_OBSERVATIONS.into(),
+            params: serde_json::to_value(ObservationsParams {
+                observation_id: self.id.clone(),
+                session_id: self.session.clone(),
+            })
+            .map_err(|_| IntentFailure::Response)?,
+            trace_context: None,
+            compatibility: None,
+        };
+        let result: serde_json::Value = send(&request, socket, timeout, interrupted)?;
+        writeln!(io::stdout().lock(), "{result}")?;
+        Ok(0)
+    }
+}
+
+fn send<Reply: serde::de::DeserializeOwned>(
+    request: &DaemonRequest,
+    socket: &Path,
+    timeout: Duration,
+    interrupted: &AtomicBool,
+) -> Result<Reply, IntentFailure> {
+    if serde_json::to_vec(request)
+        .map_err(|_| IntentFailure::Response)?
+        .len()
+        >= INTENT_REQUEST_BYTES
+    {
+        return Err(IntentFailure::Limit);
+    }
+    let response = asc_daemon_client::call_interruptible(socket, request, timeout, || {
+        interrupted.load(Ordering::Relaxed)
+    })
+    .map_err(|error| match error {
+        asc_daemon_client::ClientError::Interrupted => IntentFailure::Interrupted,
+        _ => IntentFailure::Transport,
+    })?;
+    check_interrupt(interrupted)?;
+    match response {
+        DaemonResponse::Success(response) => {
+            serde_json::from_value(response.result).map_err(|_| IntentFailure::Response)
+        }
+        DaemonResponse::Error(response) => {
+            let hint = match response.error.code.as_str() {
+                error_code::UNAVAILABLE => "; check the daemon's cloud intent configuration",
+                error_code::UNKNOWN_METHOD => "; use a daemon that supports this intent method",
+                _ => "",
+            };
+            Err(IntentFailure::Daemon {
+                code: response.error.code,
+                hint: hint.into(),
+            })
+        }
     }
 }

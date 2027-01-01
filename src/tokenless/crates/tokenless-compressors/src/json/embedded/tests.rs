@@ -178,6 +178,22 @@ fn nested_html_reaches_the_renderer_and_everything_else_is_preserved() {
 }
 
 #[test]
+fn embedded_html_respects_name_boundaries_and_restores_each_rewrite() {
+    let original = json!({
+        "literal": format!("<!doctype html5>{}", rich("literal")),
+        "document": format!("<!DOCTYPE HTML>{}", rich("page")),
+        "fragment": rich("card").replacen("<div ", "<div\x0c", 1),
+    });
+    let store = CountingStore::default();
+    let outcome = compress(&original.to_string(), &store);
+    let mut view: Value = serde_json::from_str(&outcome.output).unwrap();
+    assert_eq!(view["literal"], original["literal"]);
+    assert_eq!(store.stashes.load(Ordering::Relaxed), 2);
+    assert_eq!(restore(&mut view, &store), 2);
+    assert_eq!(view, original);
+}
+
+#[test]
 fn the_lossless_early_return_no_longer_hides_embedded_html() {
     let input = serde_json::to_string_pretty(&json!({
         "data": {"id": 7, "description": rich("pretty")}

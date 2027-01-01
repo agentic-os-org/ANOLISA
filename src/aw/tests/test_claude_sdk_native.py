@@ -21,6 +21,8 @@ from claude_sdk_callbacks import (
     check_input_replacement,
     check_callback_timeouts,
     check_preserved_callbacks,
+    journal_records,
+    tool_callbacks,
 )
 import claude_short_acceptance
 
@@ -33,82 +35,43 @@ def document(
     tokenless: Path | None = None,
     tokenless_provider: Path | None = None,
 ) -> dict[str, Any]:
-    value = {
-        "apiVersion": "aw/v1alpha1",
-        "kind": "AWConfiguration",
-        "metadata": {"name": "claude-native"},
-        "spec": {
-            "daemon": {"startup": "on_demand", "endpoint": "auto", "state_dir": str(state)},
-            "execution": {"guarantee": "native_hook", "default_event_budget_ms": 5000},
-            "audit": {"enabled": True, "payload": "metadata_only"},
-            "agents": {"claude": {"adapter": "claude-sdk", "argv": [python, str(worker)]}},
-            "providers": {
-                "policy": {
-                    "transport": {
-                        "type": "stdio",
-                        "argv": [python, str(worker.parent / "policy.py")],
-                        "location": "agent",
-                    },
-                    "timeout_ms": 1000,
-                    "max_output_bytes": 4096,
-                }
-            },
-            "events": {
-                "tool.before": {
-                    "enabled": True,
-                    "required": True,
-                    "steps": [
-                        {
-                            "id": "check",
-                            "provider": "policy",
-                            "effects": ["observe", "block"],
-                            "on_error": "report" if mode == "before-report-failure" else "block",
-                        }
-                    ],
-                },
-                "tool.after": {
-                    "enabled": True,
-                    "required": True,
-                    "steps": [
-                        {
-                            "id": "record",
-                            "provider": "policy",
-                            "effects": ["observe"],
-                            "on_error": "report",
-                        }
-                    ],
-                },
-            },
+    before = [{
+        "id": "check",
+        "provider": "policy",
+        "effects": ["observe", "block"],
+        "on_error": "report" if mode == "before-report-failure" else "block",
+    }]
+    after = [{"id": "record", "provider": "policy", "effects": ["observe"], "on_error": "report"}]
+    policy = {
+        "transport": {
+            "type": "stdio",
+            "argv": [python, str(worker.parent / "policy.py")],
+            "location": "agent",
         },
+        "timeout_ms": 1000,
+        "max_output_bytes": 4096,
     }
-
-    if mode == "many-denials":
-        value["spec"]["events"]["tool.before"]["steps"].append(
-            {"id": "later", "provider": "policy", "effects": ["observe"], "on_error": "report"}
-        )
+    providers = {"policy": policy}
+    budget = 5000
     if mode.startswith("native-hook-"):
-        value["spec"]["providers"]["native"] = {
-            **value["spec"]["providers"]["policy"],
-            "protocol": "native-hook/v1alpha1",
-            "config": {},
-        }
-        value["spec"]["events"]["tool.before"]["steps"].extend(
-            [
-                {
-                    "id": "native",
-                    "provider": "native",
-                    "native": {},
-                    "on_error": "block" if mode == "native-hook-invalid-chain" else "report",
-                },
-                {"id": "later", "provider": "policy", "effects": ["observe"], "on_error": "report"},
-            ]
-        )
-        if mode == "native-hook-invalid-chain":
-            value["spec"]["execution"]["default_event_budget_ms"] = 55000
+        providers["native"] = {**policy, "protocol": "native-hook/v1alpha1", "config": {}}
+        invalid_chain = mode == "native-hook-invalid-chain"
+        before.append({
+            "id": "native",
+            "provider": "native",
+            "native": {},
+            "on_error": "block" if invalid_chain else "report",
+        })
+        if invalid_chain:
+            budget = 55000
+    if mode == "many-denials" or mode.startswith("native-hook-"):
+        before.append({"id": "later", "provider": "policy", "effects": ["observe"], "on_error": "report"})
     if tokenless is not None:
         if tokenless_provider is None:
             raise ValueError("Tokenless acceptance requires an explicit Provider executable")
-        value["spec"]["providers"]["tokenless"] = {
+        if mode in {"bash-compress-failure", "bash-compress-tool-failure", "http-mcp-compress-failure"}:
+            tokenless = Path("/bin/false")
+        providers["tokenless"] = {
             "protocol": "aw-provider/v1alpha2",
             "transport": {
                 "type": "stdio",
@@ -116,16 +79,7 @@ def document(
                 "argv": [
                     str(tokenless_provider),
                     "--cli",
-                    str(
-                        tokenless
-                        if mode
-                        not in {
-                            "bash-compress-failure",
-                            "bash-compress-tool-failure",
-                            "http-mcp-compress-failure",
-                        }
-                        else Path("/bin/false")
-                    ),
+                    str(tokenless),
                     "--data-dir",
                     str(state.parent / "tokenless"),
                 ],
@@ -135,7 +89,7 @@ def document(
             "config": {"version": 1},
         }
         if mode in {"bash-pretool", "bash-pretool-deny"}:
-            value["spec"]["events"]["tool.before"]["steps"].append(
+            before.append(
                 {
                     "id": "rewrite",
                     "provider": "tokenless",
@@ -144,7 +98,7 @@ def document(
                     "on_error": "report",
                 }
             )
-        value["spec"]["events"]["tool.after"]["steps"].append(
+        after.append(
             {
                 "id": "compress",
                 "provider": "tokenless",
@@ -153,7 +107,22 @@ def document(
                 "on_error": "report",
             }
         )
-    return value
+    return {
+        "apiVersion": "aw/v1alpha1",
+        "kind": "AWConfiguration",
+        "metadata": {"name": "claude-native"},
+        "spec": {
+            "daemon": {"startup": "on_demand", "endpoint": "auto", "state_dir": str(state)},
+            "execution": {"guarantee": "native_hook", "default_event_budget_ms": budget},
+            "audit": {"enabled": True, "payload": "metadata_only"},
+            "agents": {"claude": {"adapter": "claude-sdk", "argv": [python, str(worker)]}},
+            "providers": providers,
+            "events": {
+                "tool.before": {"enabled": True, "required": True, "steps": before},
+                "tool.after": {"enabled": True, "required": True, "steps": after},
+            },
+        },
+    }
 
 
 def run_case(
@@ -200,8 +169,13 @@ def run_case(
         "RTK_DB_PATH": str(state.parent / "rtk.db"),
     }
     command = [str(aw), "run", "--config", str(config), "--agent", "claude"]
+
+    def service_status() -> dict[str, Any]:
+        return json.loads(subprocess.check_output(
+            [str(aw), "service", "status", "--config", str(config)], env=env, timeout=10
+        ))
+
     process = None
-    daemon_pid = None
     try:
         record = {
             "command": command,
@@ -242,20 +216,12 @@ def run_case(
                 assert "AW tool.before does not support permission_prompt_tool_name" in stderr
             assert "native hooks ready" not in stderr
             assert not (case / "effect").exists()
-            status = json.loads(
-                subprocess.check_output(
-                    [str(aw), "service", "status", "--config", str(config)], env=env, timeout=10
-                )
-            )
+            status = service_status()
             assert status["result"]["bindings"] == status["result"]["events"] == 0
             return {"mode": mode, "output": str(case), "events": 0}
         assert process.returncode == 0, stderr
         assert "AW claude-sdk native hooks ready" in stderr
-        status = json.loads(
-            subprocess.check_output(
-                [str(aw), "service", "status", "--config", str(config)], env=env, timeout=10
-            )
-        )
+        status = service_status()
         assert status["result"]["bindings"] == status["result"]["events"] == 0, status
         daemon_pid = status["result"]["pid"]
         (case / "service-process.json").write_text(
@@ -325,12 +291,7 @@ def run_case(
                 "tenant": "fixture-tenant"
             }, report
         events = report["events"]
-        before = [event for event in events if event["hook_event_name"] == "PreToolUse"]
-        after = [
-            event
-            for event in events
-            if event["hook_event_name"] in {"PostToolUse", "PostToolUseFailure"}
-        ]
+        before, after = tool_callbacks(events)
         expected = (
             35
             if mode in {"many-denials", "native-hook-invalid-chain"}
@@ -369,10 +330,7 @@ def run_case(
             assert after[0]["hook_event_name"] == "PostToolUseFailure", report
         if mode == "permission-rewrite":
             assert (case / "permission-called").exists(), report
-        journals = []
-        for path in (state / "journal").glob("*.jsonl"):
-            records = [json.loads(line)["record"] for line in path.read_text().splitlines()]
-            journals.extend(records)
+        journals = journal_records(state)
         plans = [
             record["plan"]["event"]
             for record in journals
@@ -391,16 +349,26 @@ def run_case(
                 assert "native-local-diagnostic" not in json.dumps(report["tool_results"]), report
             native = json.loads((case / "native-input.json").read_text())
             assert native == before[-1], native
-            assert any(
-                record.get("kind") == "native" and record["status"] == "ok" for record in completed
-            )
+            # The Service records command execution before the Adapter checks the reply.
+            commands = [record for record in completed if record["kind"] == "native"]
+            assert len(commands) == expected, commands
+            exit_code = 2 if mode == "native-hook-deny-exit2" else 0
+            assert all(
+                record["status"] == "ok"
+                and record["call"]["method"] == "native_hook"
+                and record["call"]["step_id"] == "native"
+                and record["call"]["process"]["exit_code"] == exit_code
+                for record in commands
+            ), commands
+            rejected = {"native-hook-invalid-chain": 34, "native-hook-rewrite": 1}
+            diagnostic = "AW step failed; query instance audit for metadata"
+            assert stderr.splitlines().count(diagnostic) == rejected.get(mode, 0), stderr
+            assert "invalid_native_response" not in stderr and "aw hook failed:" not in stderr, stderr
             started = [record["step_id"] for record in journals if record.get("phase") == "started"]
             assert ("later" in started) == allowed, started
             if mode == "native-hook-invalid-chain":
                 assert started.count("native") == 35 and started.count("later") == 1, started
-                assert "invalid_native_response" in stderr and "aw hook failed:" in stderr, stderr
             if not allowed:
-                assert "invalid_native_response" not in stderr, stderr
                 assert any(
                     record.get("phase") == "closed" and record["status"] == "closed"
                     for record in journals
@@ -408,7 +376,6 @@ def run_case(
                 if mode != "native-hook-deny-no-reason":
                     assert "native command veto" in json.dumps(report["tool_results"]), report
             if mode == "native-hook-rewrite":
-                assert "invalid_native_response" in stderr, stderr
                 assert not (case / "policy-rewritten").exists()
         if mode in {
             "before-report-failure",
@@ -572,16 +539,26 @@ def main() -> None:
     ):
         parser.error("--short-policy requires real Tokenless and sec-core Provider executables")
     args.output.mkdir(parents=True, exist_ok=True)
+    aw, output = args.aw.resolve(), args.output.resolve()
     if not args.short_policy:
-        asyncio.run(check_callback_timeouts(args.output.resolve()))
-        asyncio.run(check_callback_payloads(args.output.resolve()))
-        asyncio.run(check_input_replacement(args.output.resolve()))
+        asyncio.run(check_callback_timeouts(output))
+        asyncio.run(check_callback_payloads(output))
+        asyncio.run(check_input_replacement(output))
         asyncio.run(check_preserved_callbacks())
     worker = (
         Path(__file__).resolve().parents[1]
         / "crates/aw-cli/tests/fixtures/claude-sdk/native_worker.py"
     )
-    modes = claude_short_acceptance.SCENARIOS if args.short_policy else [
+    if args.short_policy:
+        results = [
+            run_case(
+                aw, worker, output, mode, args.tokenless.resolve(), args.tokenless_provider.resolve(),
+                sec_core_provider=args.sec_core_provider, short=True,
+            )
+            for mode in claude_short_acceptance.SCENARIOS
+        ]
+    else:
+        modes = [
             "allow",
             "deny",
             "hook-failure",
@@ -621,26 +598,10 @@ def main() -> None:
             "bash-native-rewrite-plugin",
             "bash-native-rewrite-plugin-deny",
         ]
-    if args.short_policy:
-        results = [
-            run_case(
-                args.aw.resolve(),
-                worker,
-                args.output.resolve(),
-                mode,
-                args.tokenless.resolve(),
-                args.tokenless_provider.resolve(),
-                sec_core_provider=args.sec_core_provider,
-                short=True,
-            )
-            for mode in modes
-        ]
-    else:
-        results = [
-            run_case(args.aw.resolve(), worker, args.output.resolve(), mode)
-            for mode in modes
-        ]
+        results = [run_case(aw, worker, output, mode) for mode in modes]
     if args.tokenless is not None and not args.short_policy:
+        tokenless = args.tokenless.resolve()
+        provider = args.tokenless_provider.resolve()
         for mode in (
             "bash-compress",
             "bash-compress-observer-failure",
@@ -654,16 +615,7 @@ def main() -> None:
             "http-mcp-compress-failure",
             "http-mcp-error-compress",
         ):
-            results.append(
-                run_case(
-                    args.aw.resolve(),
-                    worker,
-                    args.output.resolve(),
-                    mode,
-                    args.tokenless.resolve(),
-                    args.tokenless_provider.resolve(),
-                )
-            )
+            results.append(run_case(aw, worker, output, mode, tokenless, provider))
     sessions = [result["session_id"] for result in results if "session_id" in result]
     assert len(set(sessions)) == len(sessions)
     (args.output / "results.json").write_text(json.dumps(results, indent=2))

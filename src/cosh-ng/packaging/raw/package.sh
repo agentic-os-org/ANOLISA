@@ -149,6 +149,9 @@ CONTRACT="${RAW_CONTRACT:-$(default_contract_path)}"
 BUILD_METADATA="${COSH_NG_BUILD_METADATA:-$BIN_DIR/cosh-ng-build.toml}"
 
 validate_target
+if [ "$COMMAND" = "stage" ]; then
+    python3 "$SCRIPT_DIR/validate-stage.py" "${DESTDIR:-}"
+fi
 for input in \
     "$CONTRACT" \
     "$SOURCE_ROOT/Cargo.toml" \
@@ -193,7 +196,6 @@ fi
 verify_native_binary_version
 
 if [ "$COMMAND" = "stage" ]; then
-    [ -n "${DESTDIR:-}" ] || die "DESTDIR is required by stage"
     stage_payload "$DESTDIR"
     printf 'Staged cosh-ng %s for %s-%s at %s\n' \
         "$VERSION" "$TARGET_OS" "$TARGET_ARCH" "$DESTDIR"
@@ -222,7 +224,8 @@ STAGE="$WORK/stage"
 stage_payload "$STAGE"
 install -d -m 0755 "$OUTPUT_DIR"
 ARTIFACT="cosh-ng-${VERSION}-${TARGET_OS}-${TARGET_ARCH}.tar.gz"
-TEMP_ARTIFACT="$OUTPUT_DIR/.${ARTIFACT}.tmp.$$"
+TEMP_ARTIFACT="$(mktemp "$OUTPUT_DIR/.${ARTIFACT}.tmp.XXXXXX")"
+chmod "$(printf '%04o' $(( 0666 & ~0$(umask) )))" "$TEMP_ARTIFACT"
 LC_ALL=C tar \
     --sort=name \
     --mtime="@$EPOCH" \

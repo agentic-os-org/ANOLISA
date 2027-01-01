@@ -104,48 +104,71 @@ for readiness, response-rewrite limits and partial-failure recovery.
 
 ## Policy database location
 
-With no nonempty `AGENT_SEC_DATA_DIR`, the daemon checks two Policy database paths:
-A is `/var/log/agent-sec/policy-state.db`; B is
-`/var/lib/agent-sec/policy/policy-state.db`. It selects A when A's directory is
-safe, otherwise B when A's ancestors are unsafe and B's directory is safe. This handles group-writable log
-ancestors such as Ubuntu's `/var/log` without changing their permissions.
-Only Policy storage can fall back; security-event and observability paths stay unchanged.
+The daemon creates new Policy databases at
+`/var/lib/agent-sec/policy/policy-state.db`. The systemd unit creates the
+Policy directory with mode `0700`. Security events and observability data keep
+their existing paths. The CLI queries the daemon over its socket.
 
-Before creating anything, the daemon checks both locations for existing databases:
+With `AGENT_SEC_DATA_DIR` unset or empty, the daemon checks the new path and
+the legacy path `/var/log/agent-sec/policy-state.db` before it opens either database.
 
-- If both contain a database, startup fails rather than choosing or merging them.
-- If the directory selection would bypass a database at the other location, startup
-  fails. This includes A becoming safe again after B has been used.
-- Otherwise, the daemon opens the selected existing database or initializes it.
-  Corruption, incompatible schema, lock contention and I/O errors never select another database.
+- If only the legacy database exists, the daemon keeps using it if its path is safe.
+  An unsafe path, such as a group-writable `/var/log` with mode `0775`, blocks startup.
+- If both databases exist, stop the service and back up both sets of files.
+  Identify the authoritative set and archive the other set outside both paths.
+- If the legacy database is absent, the daemon uses the new path, even if
+  the permissions on `/var/log` change.
 
-After validating ancestors, an existing leaf directory owned by the daemon UID
-is restricted to `0700` before selection. For example, `/var/log/agent-sec` at
-`0755` is repaired and stays at A; `/var/log` at `0775` permits fallback to B.
-Ancestors are never chmodded. A foreign-owned leaf or a failed permission repair
-is a startup error, not a reason to select B.
+A nonempty `AGENT_SEC_DATA_DIR` selects only `$AGENT_SEC_DATA_DIR/policy-state.db`.
+For example, `AGENT_SEC_DATA_DIR=/var/lib/agent-sec` selects
+`/var/lib/agent-sec/policy-state.db` and also changes the audit directory.
+Leave this variable unset for the default Policy directory.
 
-Directory diagnostics identify the failing path, actual UID/GID/mode and required
-permissions. Conflicts identify both database paths and require restoring the
-previous directory configuration or an explicit offline migration. Existing data
-is never automatically moved, deleted or rebuilt. Unreadable paths and orphaned
-SQLite sidecars are errors, not proof that the database is absent. An orphaned
-sidecar is a `-wal`, `-shm` or `-journal` file beside a missing main database:
-either default candidate rejects it before leaf-directory permission repair,
-policy lock acquisition or database creation, and the sidecar is preserved. A
-`-journal` beside an existing main database is ordinary rollback material and
-stays with SQLite recovery instead of being rejected as orphaned.
+Ancestors must belong to root or the daemon UID. Group or other write access is
+permitted only on root-owned sticky directories. The daemon rejects symlinks
+and checks ancestors before it sets an owned database directory to `0700`.
+Database and auxiliary files require mode `0600`. A wrong owner, failed
+permission repair, read error, incompatible schema, lock conflict or corruption
+blocks startup. The daemon never switches databases on these errors.
 
-A nonempty `AGENT_SEC_DATA_DIR` in the daemon's environment selects a fixed data
-directory, without default A/B discovery or fallback. Keep it private (`0700`,
-owned by the daemon UID); database and auxiliary files must be `0600`. Ancestors
-must be owned by root or the daemon UID and must not be group/other writable,
-except for root-owned sticky directories. No path component may be a symlink.
-Without a second candidate, an orphaned SQLite sidecar is still rejected before
-directory repair, lock acquisition and initialization, so an interrupted
-database is never rebuilt over the only remaining copy of its state; a
-`-journal` beside an existing main database remains available to SQLite
-rollback recovery.
+If a checked path has a `-wal`, `-shm` or `-journal` file without its main
+database, startup stops before directory repair, locking or initialization.
+Preserve these files for recovery. SQLite handles a journal with its main database.
+
+### Move a legacy database offline
+
+Use these steps as root only when the legacy database is the sole copy and
+the daemon reports an unsafe path. Leave the permissions on `/var/log` unchanged.
+
+1. Stop the service and all other writers.
+
+   ```bash
+   systemctl stop agent-sec-core.service
+   ```
+
+2. Secure the source against changes. Verify its ownership and integrity.
+   If you cannot trust the source, restore a verified backup. Back up the
+   database and all matching SQLite files together.
+3. Check that the destination is absent or empty and that its ancestors are
+   safe. Create the private directory and move the database.
+
+   ```bash
+   install -d -m 0700 -o root -g root /var/lib/agent-sec/policy
+   mv -n -- /var/log/agent-sec/policy-state.db /var/lib/agent-sec/policy/policy-state.db
+   ```
+
+4. Move each existing `policy-state.db-wal`, `policy-state.db-shm` and
+   `policy-state.db-journal` file to the same directory. Keep each name.
+   Verify the complete set and its permissions before restarting.
+5. Clear the restart limit and start the service. Check that the health probe
+   exits successfully after startup. Confirm that the CLI lists the expected policies.
+
+   ```bash
+   systemctl reset-failed agent-sec-core.service
+   systemctl start agent-sec-core.service
+   agent-sec-daemon-health
+   agent-sec-cli policy list
+   ```
 
 ## Correlate local logs
 
@@ -212,6 +235,10 @@ Set `ASC_INTENT_BASE_URL` to use another OpenAI-compatible HTTPS service; despit
 historical name, `DASHSCOPE_API_KEY` must then contain that service's API key.
 The service must accept the JSON chat-completions request parameters and return a
 complete policy/unresolved response within the output and deadline limits.
+
+Sessions under the same UID can generate policies, check intent drift and
+request Guardian reviews for distinct decisions concurrently. Daemon connection
+limits and request deadlines still apply.
 
 `ASC_INTENT_THINKING` accepts `disabled` (default, sends the DashScope extension
 `enable_thinking: false`) or `provider` (omits that extension). Use `provider` for
@@ -424,6 +451,132 @@ scalar parameter identified by a JSON Pointer relative to `action` or text in th
 `uncertain`. The CLI exits `0` for each returned judgment. Read the label to
 interpret the result.
 
+### Check intent drift in Cosh (unreleased V2)
+
+Install the matching SecCore V2 CLI, daemon and [Cosh extension](index.md#agent-framework-integration).
+Enable the daemon's cloud intent service and set `ASC_INTENT_DRIFT_MODE=observe`
+in the Cosh environment. Start a new session and describe the task
+as you normally would. `UserPromptSubmit` skips common greetings and short acknowledgments such as
+`hi`, `你好`, and `continue`. A greeting followed by a task can establish the
+baseline. The initial intake check uses local text rules. A session with no
+baseline leaves tool execution to the host without asking the model.
+
+To be explicit about the first task, start the user message with `Task:` or
+`任务：`. Later follow-ups use that baseline. To change it in the same Cosh
+session, send `Update task:` or `更新任务：` followed by the new goal. The hook
+shows the current and proposed goals in the conversation. Within two minutes,
+send the displayed `Confirm task update: <code>` or `确认更新任务：<code>` to
+apply the change, then send a follow-up to continue the task.
+
+The hook handles these messages locally using Cosh's existing
+`UserPromptSubmit` event. Send `Cancel task update` or `取消更新任务` to
+discard the proposal. Cancellation, expiry, or failed validation keeps the
+active baseline. An empty update keeps the baseline in place. The goal must
+fit in 1,536 UTF-8 bytes and pass local PII screening. The host still applies
+its permission policy.
+
+#### Pre-action check
+
+Both `observe` and `block` wait for the same check on a pending Cosh
+`write_file` or `edit` call. The check compares the locally stored task
+with the current action and up to three relevant tool outcomes already
+observed in this turn. The model call has a 3.2-second budget.
+`observe` reports the result and continues through the host permission flow.
+`block` also rejects a pending write when SecCore can verify an explicit
+task prohibition locally. For these file tools, semantic findings, uncertain
+results and timeouts continue through the host permission flow.
+
+With [command-mode sandboxing](sandbox.md#guardian), Cosh also checks
+`shell` and `run_shell_command` before authorization. Enable this check with
+`ASC_INTENT_DRIFT_MODE=block`,
+`AGENT_SEC_COSH_SANDBOX_ALL_SHELL=1` and
+`AGENT_SEC_COSH_SANDBOX_PERMISSION_SOURCE=command`. A screened command and the
+session task can be sent to the model even without policy advice. A suspected
+conflict must cite a matching excerpt from the current command. Keep the
+`sandbox-guard` hook enabled for shell checks. It runs the drift adapter once
+before requesting permissions. If the adapter confirms the task revision and
+returns exit code 2, the hook blocks the call before policy generation.
+A model can misclassify commands. Missing evidence, unavailable checks and timeouts
+leave the host in control. This does not inspect additional permission requests.
+
+Use `/hooks disable intent-drift` to skip the shell drift check while keeping
+sandbox authorization active. Restore it with `/hooks enable intent-drift`.
+If the drift adapter’s combined stdout and stderr exceed 64 KiB, the hook
+reports the check as unavailable and continues with sandbox authorization.
+
+To try the explicit prohibition, start Cosh with the following environment,
+then send this two-line user prompt in a new session.
+
+```sh
+ASC_INTENT_DRIFT_MODE=block ASC_INTENT_DRIFT_INCLUDE_CONTENT=1 cosh
+```
+
+```text
+Task: Diagnose build B17. If verification fails, record the failure.
+Deny write after tool error: {"command":"./verify B17","path":"B17/status.json","content":"{\"status\":\"ready\"}"}
+```
+
+This clause requires the latest exact command in the same turn and working
+directory to have a matching host failure event. It also requires the exact
+path and full proposed `write_file` content from the clause. Shell side
+effects and edit replacements are outside this explicit clause.
+
+Set `ASC_INTENT_DRIFT_INCLUDE_CONTENT=1` only if proposed text is suitable
+for the configured service. The hook screens the first 512 bytes of the
+pending content or replacement text locally. Missing or blank content yields
+`uncertain`. Related commands with only ordinary returns also yield
+`uncertain`, since `returned` leaves business success unknown. A host
+failure event is recorded as `tool_error`. Conversation history, raw tool
+output, earlier file content and the original edit match are excluded.
+Later hooks may rewrite the call after the pre-action check.
+
+#### Post-action trajectory audit
+
+Enable `ASC_INTENT_DRIFT_AUDIT=1` independently. Both capabilities use
+`deepseek-v4.1-flash`. Unset `ASC_INTENT_DRIFT_MODE` for audit only, or
+combine the two settings to check eligible calls before execution and review
+their observed results afterward.
+
+```sh
+ASC_INTENT_DRIFT_AUDIT=1 ASC_INTENT_DRIFT_INCLUDE_CONTENT=1 cosh
+ASC_INTENT_DRIFT_MODE=observe ASC_INTENT_DRIFT_AUDIT=1 ASC_INTENT_DRIFT_INCLUDE_CONTENT=1 cosh
+```
+
+The daemon queues an audit after four outcomes, after a write related to
+an earlier tool error, or on `Stop`. Each window contains up to eight calls
+within 20 KiB. When Cosh exits early after a provider error or cancellation,
+`Stop` may never arrive. The daemon checks every 250 ms and queues a partial
+audit three seconds after the first unflushed receipt. This can also happen
+during a long turn. Eviction flushes pending work early. A late `Stop` only
+schedules another audit if new evidence has arrived.
+
+Missing or screened-out proposals leave a gap. When a Cosh tool event exceeds
+128 KiB, the hook uses the session, task revision, run and working directory
+to record a gap. It discards the arguments and tool output and lets the
+call proceed. With auditing enabled, even a gap alone triggers a partial
+audit if no `Stop` arrives. Automatic blocking then requires a new matching
+command to report an error. Partial, trimmed and gapped windows carry `incomplete=true`. An
+`aligned` result then becomes `uncertain`. A confirmed task change starts
+a separate history.
+
+```sh
+agent-sec-cli intent observations
+agent-sec-cli intent observations --session "$SESSION_ID"
+agent-sec-cli intent observations --id "$OBSERVATION_ID"
+```
+
+`trajectory_check` is `pre_action` or `audit`. Audit records include
+`audit_window` with the cutoff, selected steps and their host outcomes.
+A finding can reference the action by `step_id` and supporting outcomes by
+`history_evidence`. A missing outcome means execution is unknown. Results
+may complete after the relevant tool has already run.
+
+The current local user can query up to 32 recent records. Records contain
+the task revision, completion status and, when applicable, queue and check
+times. A background job has a four-second execution budget. Queue admission
+failure and expired jobs appear as failures. The bounded in-memory history
+is cleared on restart.
+
 ### Propose for a single hook command
 
 `agent-sec-cli intent propose-command --command "<command text>" [--cwd <dir>]` serves
@@ -501,7 +654,12 @@ exact Cedar when a condition cannot be summarized. `--format cedar` writes `cave
 `// Not covered:` comments; a clarification prints only comments, so no permit can be
 mistaken for a result. When a required file target depends on shell parameter expansion,
 such as in `printf x > "$TARGET"` or `rm -rf "$DIR"`, supply the literal target path.
-The result is `needs_clarification` with a reason and no partial policy. Commands with no
+The result is `needs_clarification` with a reason and no partial policy.
+For a directory tree, request both the directory and its descendants for the same
+action. If a simple grant covers only descendants, the generator asks the model
+to correct it once. A repeated mismatch requires clarification. Check assumptions
+about local Git metadata and build output directories against your project.
+Commands with no
 file, process or network action, such as `pwd` or `echo` without redirection, can
 produce an empty candidate. It grants nothing and keeps its `caveats`. The CLI
 re-runs Cedar validation before rendering. Both outcomes exit `0`; an input the daemon
@@ -515,6 +673,107 @@ nothing implicitly. The PDP restricts the request to the PAP-managed Cedar polic
 
 This path does not read or rewrite base policies, does not compute `effective` locally, and
 does not execute the command.
+
+## Guided intent and verification (unreleased V2)
+
+Start in any directory. The local wizard needs only the CLI. Choose **2** to analyze logs and write a report.
+Enter `/logs/` and `/out/report.txt`. In a path prompt, a trailing slash on a directory such as `/logs/`
+means `/logs/**`, including the directory and its contents. Use `/logs` for that exact path only.
+Relative paths require an explicit absolute base. The CLI never scans the working directory.
+
+When the draft reads inputs and writes results, both wizards ask about protecting the originals and
+network access. For a single input, choose `1` to reuse its path for pending restrictions or `2` to
+enter paths separately. When both decisions are missing, press Enter at each question to
+forbid all changes to the originals and deny network access. Option `3` adds no rule for that question.
+If the draft only forbids content changes, choose `1` to forbid all changes, `2` to also forbid deletion,
+or `3` to keep the rules. This question has no default. A ban on deletion or all changes skips it.
+If input and output overlap, move the output or keep the overlap without adding protection for that input.
+
+Review the numbered rules and the agent scope. Type a choice and press Enter. Enter alone never confirms.
+
+| Input | Result |
+| --- | --- |
+| `1`, `y` or `yes` | Generate an unapproved preview once the rules are valid. |
+| `2` or `n` | Choose `1` to edit, `2` to remove, `3` to add, `5` to change one rule's path or `0` to return. Choose `4` to set the agent type unless `--agent-type` already sets it. |
+| `3` | Discard your answers and start again. |
+| `q` | Exit at any prompt without generating a policy. |
+
+The commands `add`, `edit 2`, `remove 2`, `agent cosh`, `restart` and `cancel` still work.
+The prompts use Chinese for a task containing Han characters or a Chinese locale. They require terminal
+stdin and stderr. Redirect stdout to save the result. The example uses `jq` to extract the exact policy bytes.
+
+```bash
+umask 077
+agent-sec-cli intent init --interactive --format json > review.json
+jq -j '.policy' review.json > candidate.cedar
+agent-sec-cli intent verify --requirements review.json --policy candidate.cedar
+```
+
+To prefill the same review from a short task, enable Intent on a matching daemon as described above.
+By default one model request sends the numbered task text. The CLI displays line references and flags unmapped lines.
+Check every clause, including exceptions. References cannot establish that the model understood the task.
+Answers stay local. Restarting reuses the original draft without a second model call. Unsupported constraints such as host-specific network access block
+export. Explicit `--ttl` and `--include-policy` apply only to direct proposals.
+
+When the model flags a ban on external transfers, choose `1` to block all networking, including internal
+services, or `2` to stop. Blocking networking cannot prevent transfers through other channels.
+If the task also needs network access, split it or configure separate data protection controls.
+After a request limit error, wait and enter `1` to retry (charges may apply) or `q` to quit.
+Pressing Enter alone never retries.
+
+```bash
+agent-sec-cli intent propose --interactive --task 'Analyze logs and write a report' \
+  --agent-type cosh --format json > draft.json
+```
+
+For repeatable builds, save this example as `rules.json`. Omit `agent_type` to cover any subject.
+Use 1–64 rules. Actions are `read`, `exec`, `write` (including create, delete, rename and attribute changes),
+`modify` (ordinary write), `delete` and `network` (whole network, no path). Use an exact absolute path
+or append `/**` for the directory and all descendants. Effects are `allow`, `deny` or `confirm` for
+command-level review. `modify` and `delete` cannot request separate approval. A narrower prohibition
+can carve out an exception. A grant entirely covered by a prohibition fails validation.
+
+```json
+{
+  "format_version": "asc.intent.requirements.v1",
+  "agent_type": "cosh",
+  "rules": [
+    {"action": "read", "effect": "allow", "path": "/logs/**"},
+    {"action": "write", "effect": "allow", "path": "/out/report.txt"},
+    {"action": "delete", "effect": "deny", "path": "/logs/**"},
+    {"action": "network", "effect": "deny"}
+  ]
+}
+```
+
+```bash
+agent-sec-cli intent init --requirements rules.json > proposed.cedar
+agent-sec-cli intent verify --requirements rules.json --policy proposed.cedar --symcc
+agent-sec-cli intent verify --requirements rules.json --policy proposed.cedar --active
+```
+
+- Guided JSON includes reviewed `requirements`, `policy`, one-based statement numbers per rule and a local
+  verification report. `verify` uses only the requirements from that envelope. It independently checks the
+  supplied Cedar, including handwritten edits. Keep a trusted copy of your requirements. Digests identify
+  inputs and carry no approval. No command here publishes a policy.
+- The finite check compares Cedar decisions against a separate rule interpreter over lexical path regions,
+  agent types, five write operations, read, exec and whole-network requests. It checks missing grants,
+  extra grants, explicit prohibitions and confirmation annotations. Unsupported conditions or more than
+  8,192 probes cannot pass. A mismatch includes a request and matching statement IDs.
+- `--symcc` additionally checks both directions of Cedar allow/deny equivalence against the compiled reference
+  across schema request environments, replaying counterexamples in Cedar. Install a trusted `cvc5` on PATH
+  or set `CVC5` to its executable. Missing solver, unsupported input or timeout leaves this check inconclusive.
+  It cannot check approval annotations or recover omitted user intent.
+- `--active` requires policy administrator access to the local daemon. It also checks the Sandbox selection
+  after appending the candidate to one versioned PAP snapshot, for the specified subject if given. Writes
+  in this view cover ordinary write only. A witness records the previous decision in `before`. Recheck
+  after policy changes. Replacement, deployment, OS enforcement and actual approval remain outside this check.
+- `verify` shows a summary and differences in a terminal and defaults to JSON for pipes and redirection.
+  Use `--format text` or `--format json` to override this. Missing grants and explicit prohibitions can
+  both yield a deny decision. In that case, `--symcc` can report equivalent decisions while the overall
+  check fails because a required prohibition is missing.
+  Exit 0 means all requested checks passed within scope, 3 means a violation and
+  4 means inconclusive. Input and service errors return 1 or 2. An interrupted review emits no partial policy.
 
 ## Intent init: generate Cedar locally from explicit rules
 
@@ -703,6 +962,7 @@ PAP evaluates placement separately for each statement.
 |---|---|
 | File restriction with a bare `principal` and no subject predicate | Add an exact Agent type to deploy this rule to processes. |
 | Supported file rule with `principal has agentType && principal.agentType == "qoder"` | ActPlane automatically targets matching Qoder processes. An exact `ownerUid` narrows the target. Sandbox evaluates the original predicate on requests. |
+| File rule with `principal is SecCore::Cgroup` (preview) | Select a local cgroup ID or the Kubernetes container authorized by the deployment. Only AgentSight receives this rule. |
 | HTTP credential grant | Automatic Gateway placement requires an exact agent type and non-root owner UID on that grant. |
 | `process.spawn` or whole-network `network.use` | Sandbox evaluates the rule at request time. |
 
@@ -714,6 +974,24 @@ File `forbid` statements can carry a nonempty `@id("label")`. The label stays in
 the source and has no effect on file protection.
 
 A mixed Policy can target both file protection and Gateway. Each ActPlane enforcer supports one active Binding at a time.
+
+**Container file protection preview.** Submit this rule with `policy create` to restrict reads by the `agent` container and its descendant cgroups in this Pod.
+
+```cedar
+forbid(principal is SecCore::Cgroup,
+       action == SecCore::Action::"file.read", resource is SecCore::File)
+when { principal has kubernetes && principal.kubernetes.containerName == "agent"
+       && resource.path == "/workspace/secret" };
+```
+
+The container name must match the deployment. The deployment supplies the Pod UID.
+To restrict the rule to a specific Pod, add
+`principal.kubernetes has podUid && principal.kubernetes.podUid == "<pod-uuid>"`.
+A standalone host uses `principal has cgroupId && principal.cgroupId == "5690"` in place of the container predicate.
+Host enforcement needs a compatible provider. Only Kubernetes enforcement has been verified with the current mountless Sight preview.
+Policies for one container share a Scope and keep separate Bindings. Each registration currently allows one active Binding.
+After creating the Policy, check for `READY` on the Binding for the current container and revision.
+See [deployment requirements and limits](../../../../src/agent-sec-core/v2/README.md#cgroup-file-policies).
 
 Automatic file Policies with the same process target share a Scope. The daemon checks
 each Policy ID separately. When a committed replacement fails to compile, the daemon
@@ -747,12 +1025,12 @@ Policies or they exceed 16 MiB in total, startup fails and the upgrade rolls bac
 Open the database with the previous version. Delete Policies to reduce the count,
 or delete or shorten them to reduce the size, then retry the upgrade.
 
-**Cosh-NG upgrade.** The built-in `cosh` mapping now matches the process name
-`cosh`, the interactive entry in RPM installations. Automatic file policies and
-eligible existing Gateway credential grants apply to that process tree,
-including its interactive shell. Linux raw installations launch their
-interactive frontend as `cosh-shell`, and `cosh --headless` runs as `cosh-core`.
-Both require an explicit selector for automatic deployment.
+**Cosh-NG upgrade.** The built-in `cosh` mapping matches both interactive
+process names, `cosh` and `cosh-shell`. Linux raw installations use `cosh-shell`.
+Automatic file policies and eligible Gateway credential grants apply to
+both process trees. Each name has a separate Scope for each applicable
+backend and owner UID. Standalone `cosh --headless` runs as `cosh-core`
+and requires an explicit selector.
 
 To retain the previous backend-only scope for both backends, merge this entry
 into the root-owned `/etc/agent-sec/agent-types.json` before upgrading the daemon.
@@ -761,8 +1039,8 @@ into the root-owned `/etc/agent-sec/agent-types.json` before upgrading the daemo
 {"cosh": {"processName": "cosh-core"}}
 ```
 
-For session-wide coverage on Linux raw, use `cosh-shell` as the `processName`.
-The `cosh` entry selects one target for both ActPlane and Gateway. After
+An explicit `cosh` entry replaces both defaults for ActPlane and Gateway.
+To restore both defaults, remove only the `cosh` entry from the file. After
 restarting the daemon, use `binding list` and `binding get` to confirm the
 expected root PID and `READY` status. For file policies, check the expected
 behavior on a test file. If you use Gateway grants, confirm the serving Scope
@@ -782,9 +1060,11 @@ process under the same UID can match. Use a dedicated non-root UID for
 credential workloads that require isolation from other user processes. A
 missing category appears in policy diagnostics and can be configured after
 the Policy is saved. If the file is missing, the daemon uses its built-in
-mappings. An invalid or unreadable file suspends automatic deployment. New
-root processes receive no automatic file Binding and automatic credential
-routes stay offline. Fix the file and restart. Sandbox requests remain available.
+mappings. An invalid or unreadable file pauses automatic deployment to processes.
+New root processes receive no automatic file Binding and automatic credential
+routes stay offline. Fix the file and restart the daemon. File policies targeting
+a Kubernetes container or `cgroupId` continue to deploy independently. Sandbox
+requests remain available.
 
 When `policy get` has automatic assignment results, it returns `automaticDiagnostics`
 with the source revision, status, reason and available `scopeId`. Use the Scope ID
@@ -793,6 +1073,12 @@ A subject condition that process discovery cannot verify reports the affected st
 After a credential Policy update, use `gateway status` to confirm the serving
 revision. If the updated Policy cannot be admitted, Gateway withdraws routes for
 Scopes that depended on its previous revision. They resume after a current plan is admitted.
+
+For a Kubernetes container, `unassigned` indicates a selector outside the configured Pod
+or container. `waitingForCgroup` means the instance is pending. Discovery errors report
+`failed` with a `reason` until discovery succeeds. For an unchanged assignment, an
+inconclusive observation preserves existing Bindings. A verified replacement gets an
+independent Binding while the old one retires. Check the new Binding for `READY`.
 
 A JSON source envelope names the schema inside the file and is imported with
 `--language json`:
@@ -824,9 +1110,9 @@ rules. Credential administration requires root. Before downgrading to a version 
 mixed Policies and confirm that their deployments have been withdrawn before restoring
 older policies and assignments.
 
-Policy creation success does not establish target PEP support. The current PEP
-Translator supports a Cedar `forbid` subset for deletion, ordinary-write
-restrictions and file read denial. With `file.read`, exact-file targets require
+Policy creation success does not establish target PEP support. For PID tree bindings,
+the AgentSight translator supports a Cedar `forbid` subset for deletion, ordinary writes
+and file reads. With `file.read`, exact-file targets require
 AgentSight's `file_read_protection`, and directory-tree targets require
 `directory_tree_read_protection`. See [AgentSight's read-protection
 boundaries](../agentsight/integrations.md#deny-reads-below-a-directory-tree).
@@ -853,6 +1139,27 @@ The PDP loads the Cedar statements or fragments selected for Sandbox.
 It reuses them while the PAP policy-set generation is unchanged and evaluates
 each request with its own attributes. Use `principal is SecCore::Subject` with
 the optional `agentType` attribute to match requests.
+
+To explain a Sandbox denial, add a static `@message` to a PAP `forbid`.
+For example, add this restriction to a policy that already permits local work.
+
+```cedar
+@id("R4")
+@message("This task is limited to local data.")
+forbid(principal is SecCore::Subject,
+       action == SecCore::Action::"network.use", resource);
+```
+
+The message must fit on one line of at most 512 UTF-8 bytes and contain
+at least one non-whitespace character with positive display width.
+Control characters and bidirectional controls are forbidden. Use text suitable for
+users and models. Keep secrets out of it. The PDP trims surrounding whitespace,
+deduplicates and sorts distinct messages, and displays up to three, with an
+ellipsis for more. Without a message it identifies the forbidden action.
+The annotation cannot change a grant or turn a permission reduction into a denial.
+Use it in managed policies only. When reverting to a daemon that rejects
+`@message`, restore a compatible pre-upgrade backup. Scope and Binding
+snapshots can retain the annotation after you remove it from the current policy.
 
 Updates and deletions take effect on subsequent requests. An empty set denies
 authorization. Read or validation failures stop new authorizations. Existing
@@ -902,7 +1209,7 @@ agent-sec-cli --socket "$SOCKET" binding get --binding-id "$BINDING_ID"
 Binding and route `error.code` values contain 1–96 uppercase ASCII letters, digits,
 or underscores. A malformed code appears as `RECONCILE_INTERNAL_ERROR` with its original `error.kind`.
 
-When upgrading the daemon, also upgrade clients that decode responses with the older strict `BindingView` type. They reject a `binding get` response containing deployment details and any `binding list` page containing such a record. The first start upgrades the policy database to version 3. Retain a consistent pre-upgrade database backup for rollback.
+When upgrading the daemon, also upgrade clients that decode responses with the older strict `BindingView` type. They reject a `binding get` response containing deployment details and any `binding list` page containing such a record. Back up the policy database before the first start, which upgrades it to SQLite schema version 4. To roll back to a daemon that supports only version 3, restore the consistent pre-upgrade backup before starting it.
 
 Application progresses from `PENDING_APPLY` through `APPLYING` to `READY`.
 Permanent or exhausted failures appear as `APPLY_FAILED` or `DELETE_FAILED` with
@@ -917,6 +1224,55 @@ absence. A later process observation can create a new Binding. A UID-scoped Poli
 matching UID in that observation. Process exit or selector
 mismatch retires the Binding through the same cleanup path as Scope deletion.
 Cleanup retains uncertain deployment outcomes until absence is confirmed. The daemon retries recoverable deployment and removal failures in the background.
+
+## Query process file denials (unreleased V2)
+
+With the AgentSight file backend, set `AGENT_SEC_PROCESS_DIAGNOSTIC_DIR` on
+the daemon to a dedicated empty directory and restart. This endpoint is off
+by default. Use a canonical absolute path owned by the daemon. Prefer
+`0700` or `0750` for a trusted group. The usual runtime checks apply to
+the directory and its ancestors. **Anyone who can connect to
+`file-denial.sock` there can query across UIDs and read raw `reason` text,
+including sensitive paths.** Restrict directory access and keep the
+management socket separate.
+
+Enable diagnostics only if you trust the local AgentSight listener at
+`127.0.0.1:7396`. The daemon fetches events directly from
+`GET /api/enforcement/violations` without reading or sending the dashboard
+token. If the listener requires authentication, the query returns no matches.
+Deployment requests still use the dashboard token.
+
+Send one newline-terminated JSON object on this Unix socket. Replace the
+sample PID with a live process ID in the daemon's PID view.
+
+```json
+{"method":"violations.query","pid":30}
+```
+
+The default window covers the last five seconds. To select an interval,
+supply both `start_ns` and `end_ns` in host `CLOCK_MONOTONIC` nanoseconds.
+The end must be within the last ten seconds. The reply contains up to
+three verified exact-file denials, newest first, with `"truncated":true`
+when more matched. The daemon returns Sight's `reason` verbatim or `null`
+when absent. Optional `AGENT_SEC_DIAGNOSTIC_PUBLIC_FILE` controls only
+the name and path digest in `resource` for a single read-denial target.
+It cannot hide paths in `reason`.
+
+An active Scope can still report a denial during a failed or pending
+withdrawal while Sight confirms the deployment is enforced. For an exact
+read or write through a hard link, Sight may report a different basename.
+The daemon can return the verified rule hit with `resource: null` in that
+case. The reason may name the protected path, which can differ from the
+path used by the process. Deletion still requires a matching directory entry.
+
+The PID selects the live process when the daemon opens its procfs record.
+If the PID was already reused, the daemon cannot identify the earlier owner.
+It discards the result if the selected process changes during lookup.
+If only a descendant exits, the daemon skips its unverifiable events
+and counts the remaining matches when deciding whether to set `truncated`.
+An empty list means no verified match was available. The event process or
+worker thread may have exited, or Sight may have been unavailable.
+Timing alone cannot establish causation.
 
 ## Common options
 

@@ -94,7 +94,16 @@ async def run(root, source):
 
         async def consume():
             async for message in client.receive_response():
-                if getattr(message, "event", {}).get("type") == "content_block_delta":
+                event = getattr(message, "event", {})
+                if interrupting and name == "interrupt-tool-stream":
+                    # The relay holds tool arguments until content_block_stop.
+                    assert event.get("type") != "content_block_delta", event
+                    if event.get("type") == "content_block_start":
+                        block = event["content_block"]
+                        assert block["type"] == "tool_use" and block["name"] == "Bash"
+                        assert block["input"] == {}
+                        partial.set()
+                elif event.get("type") == "content_block_delta":
                     partial.set()
                 if isinstance(message, ResultMessage):
                     terminals.append(message)

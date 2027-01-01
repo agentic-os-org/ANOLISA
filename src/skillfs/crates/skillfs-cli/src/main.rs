@@ -1,7 +1,7 @@
 //! SkillFS CLI — AI agent skill management via virtual filesystem.
 
 use std::ffi::OsString;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -55,6 +55,7 @@ mod mount_args;
 mod mount_file;
 mod package_validate;
 mod sls_ops;
+mod tools;
 
 use mount_args::Mount;
 
@@ -188,6 +189,24 @@ struct Cli {
     log_file: Option<PathBuf>,
 }
 
+/// Log filter for the process logger.
+///
+/// `--verbose` selects `debug`. Otherwise `RUST_LOG` is honored, as the
+/// container entrypoint and Kubernetes manifest document; when it is unset
+/// or cannot be parsed the level stays `info`. An empty value, or one that
+/// parses to zero directives (e.g. `RUST_LOG=,`), keeps ERROR logs instead
+/// of silencing the logger entirely, so failures stay visible.
+fn log_filter(verbose: bool) -> tracing_subscriber::EnvFilter {
+    use tracing_subscriber::EnvFilter;
+    if verbose {
+        return EnvFilter::new("debug");
+    }
+    EnvFilter::builder()
+        .with_default_directive(tracing_subscriber::filter::LevelFilter::ERROR.into())
+        .try_from_env()
+        .unwrap_or_else(|_| EnvFilter::new("info"))
+}
+
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Commands {
@@ -209,7 +228,7 @@ enum Commands {
         )]
         config: Option<PathBuf>,
 
-        /// Inspect one skill on a running managed multi-source mount.
+        /// Inspect one skill on a managed mount with multiple sources or at least one package.
         #[arg(
             long,
             value_name = "PATH",
@@ -261,6 +280,23 @@ enum Commands {
         #[arg(short, long, value_enum, default_value = "text")]
         format: OutputFormat,
     },
+
+    /// Expose one trusted plugin's stdio server via mcpfs-fusefs [experimental, Linux]
+    #[command(
+        after_help = "Run in the foreground. Inspect MOUNTPOINT/tools after startup.
+Stop with 'fusermount3 -u -- MOUNTPOINT' from another terminal."
+    )]
+    Tools {
+        #[command(flatten)]
+        server: tools::Server,
+
+        /// Existing empty directory for the separate read-only tool mount
+        mountpoint: PathBuf,
+    },
+
+    /// Launched by mcpfs on its stdio pipes, with a private server environment.
+    #[command(hide = true)]
+    ToolsStdio(tools::Server),
 
     /// List all skills
     List {
@@ -319,14 +355,11 @@ async fn main() {
         Commands::Classify { .. } => Some(SlsOpsGuard::new("classify")),
         Commands::Validate { .. } => Some(SlsOpsGuard::new("validate")),
         Commands::List { .. } => Some(SlsOpsGuard::new("list")),
+        Commands::Tools { .. } | Commands::ToolsStdio(_) => None,
         Commands::Explain { .. } | Commands::Stop { .. } | Commands::Supervise { .. } => None,
     };
 
-    let max_level = if cli.verbose {
-        tracing::Level::DEBUG
-    } else {
-        tracing::Level::INFO
-    };
+    let verbose = cli.verbose;
 
     // Initialize logging — to a file if --log-file was given, otherwise stderr.
     if let Some(ref log_path_template) = cli.log_file {
@@ -336,15 +369,10 @@ async fn main() {
             .replace("{pid}", &pid.to_string());
         let log_path = PathBuf::from(&log_path_str);
 
-        match std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&log_path)
-        {
+        match skillfs_core::startup_io::open_log(&log_path) {
             Ok(file) => {
                 let subscriber = tracing_subscriber::fmt()
-                    .with_max_level(max_level)
+                    .with_env_filter(log_filter(verbose))
                     .with_ansi(false) // no ANSI colour codes in log files
                     .with_timer(tracing_subscriber::fmt::time::LocalTime::rfc_3339())
                     .with_writer(std::sync::Mutex::new(file))
@@ -353,10 +381,24 @@ async fn main() {
                 // Can't use info!() yet — subscriber just set
                 eprintln!("skillfs: logging to {}", log_path.display());
             }
+            Err(_)
+                if matches!(cli.command, Commands::Mount(_))
+                    && log_path
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.file_type().is_fifo()) =>
+            {
+                let message = format!(
+                    "--log-file '{}' is a FIFO, expected a regular file",
+                    log_path.display()
+                );
+                eprintln!("skillfs: {message}");
+                finish_sls(sls_guard, Some(message));
+                std::process::exit(1);
+            }
             Err(e) => {
                 // Fall back to stderr and warn.
                 let subscriber = tracing_subscriber::fmt()
-                    .with_max_level(max_level)
+                    .with_env_filter(log_filter(verbose))
                     .with_timer(tracing_subscriber::fmt::time::LocalTime::rfc_3339())
                     .with_writer(std::io::stderr)
                     .finish();
@@ -370,7 +412,7 @@ async fn main() {
         }
     } else {
         let subscriber = tracing_subscriber::fmt()
-            .with_max_level(max_level)
+            .with_env_filter(log_filter(verbose))
             .with_timer(tracing_subscriber::fmt::time::LocalTime::rfc_3339())
             .with_writer(std::io::stderr)
             .finish();
@@ -407,9 +449,25 @@ async fn run(
                     mount_file::validate_options(args)?;
                 }
                 let inputs = if let Some(file) = mount_file {
+                    // Config validation walks every mountpoint component.
+                    // A dead endpoint would fail that walk with ENOTCONN.
+                    if !options.managed
+                        && managed::worker_fsname().is_none()
+                        && file.mountpoint.is_absolute()
+                    {
+                        skillfs_fuse::cleanup_stale_mount(&file.mountpoint)?;
+                    }
                     let file = file.validate()?;
                     options.config = None;
-                    (file.sources[0].clone(), file.mountpoint, Some(file.sources))
+                    // Package-only mounts use the first package for managed
+                    // identity only. It never becomes a legacy source.
+                    let source = file
+                        .sources
+                        .first()
+                        .or_else(|| file.packages.first().map(|p| &p.root))
+                        .ok_or("missing mount inputs")?
+                        .clone();
+                    (source, file.mountpoint.clone(), Some(file))
                 } else {
                     (
                         options
@@ -425,15 +483,15 @@ async fn run(
                 };
                 Ok(inputs)
             })();
-            let (source, mountpoint, sources) = match inputs {
+            let (source, mountpoint, mount_file) = match inputs {
                 Ok(inputs) => inputs,
                 Err(error) => {
                     finish_sls(guard, Some(error.to_string()));
                     return Err(error);
                 }
             };
-            if let Some(roots) = &sources {
-                options.read_only |= roots.len() > 1;
+            if let Some(file) = &mount_file {
+                options.read_only |= file.sources.len() != 1;
                 options.skill_discover_root = Some(mountpoint.join("skills"));
                 options.skill_layout = Some("flat".to_owned());
             }
@@ -454,8 +512,9 @@ async fn run(
                 // as a foreground worker, freezing resolved config inputs.
                 // Log this public mount invocation too — the detached worker's
                 // own mount record is separate.
-                let mount_config = sources.map(|sources| managed::ManagedMountConfig {
-                    sources,
+                let mount_config = mount_file.map(|file| managed::ManagedMountConfig {
+                    sources: file.sources,
+                    packages: file.packages,
                     allow_other: options.allow_other,
                     read_only: options.read_only,
                 });
@@ -474,7 +533,7 @@ async fn run(
             // Log the mount startup attempt as a best-effort ops record. The
             // mount may be long-running, so this captures startup success or
             // failure; the mount-session summary writer remains untouched.
-            let result = cmd_mount(source, sources, mountpoint, options).await;
+            let result = cmd_mount(source, mount_file, mountpoint, options).await;
             finish_sls(guard, err_reason(&result));
             result
         }
@@ -530,6 +589,8 @@ async fn run(
             }
             result
         }
+        Commands::Tools { server, mountpoint } => server.mount(&mountpoint),
+        Commands::ToolsStdio(server) => server.exec_stdio(),
         Commands::List {
             source,
             enabled_only,
@@ -681,55 +742,105 @@ fn finish_sls(guard: Option<SlsOpsGuard>, reason: Option<String>) {
 /// out-of-band change happened.
 const DRIFT_DEBOUNCE_MS: u64 = 200;
 
-/// Resolve the canonical path a daemon-facing path will occupy, resolving
-/// symlinks in **every** existing ancestor even when one or more trailing
-/// components do not exist yet.
-///
-/// A plain parent-only canonicalize (used previously) resolves only the
-/// direct parent, and falls back to the raw input when that parent does not
-/// exist. That misses `link-to-tmp/missing/leaf`, where `link-to-tmp` is a
-/// symlink into `/tmp` but `missing` does not exist yet: the raw lexical
-/// path shows no `/tmp` prefix, yet the object is created under `/tmp`. This
-/// walk climbs to the deepest existing ancestor, canonicalizes it (resolving
-/// the whole symlink chain), and re-appends the remaining components.
-///
-/// Returns `None` when the path cannot be reliably resolved (no existing
-/// ancestor, or an ancestor cannot be canonicalized) so the caller can fail
-/// closed instead of trusting an unverified lexical prefix.
-fn resolve_daemon_facing_path(p: &Path) -> Option<PathBuf> {
-    let mut trailing: Vec<std::ffi::OsString> = Vec::new();
-    let mut cursor = p;
-    loop {
-        // `exists()` follows symlinks, which is exactly what we want for
-        // ancestors: a symlinked ancestor pointing at an existing directory
-        // is the deepest resolvable point, and `canonicalize` resolves it.
-        if cursor.exists() {
-            let base = cursor.canonicalize().ok()?;
-            let mut result = base;
-            for name in trailing.iter().rev() {
-                result.push(name);
-            }
-            return Some(result);
+const MAX_DAEMON_PATH_SYMLINK_DEPTH: usize = 40;
+
+enum DaemonPathPart {
+    RootDir,
+    ParentDir,
+    Normal(OsString),
+}
+
+fn push_daemon_path_parts(stack: &mut Vec<DaemonPathPart>, path: &Path) {
+    let start = stack.len();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::CurDir => {}
+            Component::RootDir => stack.push(DaemonPathPart::RootDir),
+            Component::ParentDir => stack.push(DaemonPathPart::ParentDir),
+            Component::Normal(name) => stack.push(DaemonPathPart::Normal(name.to_os_string())),
         }
-        // No filename (e.g. a trailing `..`) means we cannot reason about
-        // the path safely — fail closed.
-        let name = cursor.file_name()?;
-        trailing.push(name.to_os_string());
-        match cursor.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => cursor = parent,
-            _ => {
-                // Reached the top with no existing ancestor. For an absolute
-                // path this only happens if `/` is missing; for a relative
-                // path, anchor at the current directory.
-                let base = Path::new(".").canonicalize().ok()?;
-                let mut result = base;
-                for name in trailing.iter().rev() {
-                    result.push(name);
+    }
+    stack[start..].reverse();
+}
+
+/// Resolve the canonical path a daemon-facing path will occupy, following
+/// symlinks component-by-component without `Path::exists()`.
+///
+/// Using `Path::exists()` skips dangling symlinks and symlink loops, so a
+/// path like `/run/link -> /tmp/missing` (or `/run/link/sub`) keeps its
+/// non-tmp lexical prefix and bypasses the `PrivateTmp=true` gate. Walking
+/// with `symlink_metadata` resolves every symlink hop (up to POSIX's 40-hop
+/// cap) even when the target does not exist yet, while still allowing
+/// regular-file and socket leaves.
+///
+/// Returns `None` when the path cannot be reliably resolved (empty input,
+/// symlink loop, `..` through a missing directory, non-directory parent, or
+/// metadata/readlink error) so callers fail closed.
+fn resolve_daemon_facing_path(p: &Path) -> Option<PathBuf> {
+    if p.as_os_str().is_empty() {
+        return None;
+    }
+    let abs = std::path::absolute(p).ok()?;
+    let mut resolved = PathBuf::new();
+    let mut pending = Vec::new();
+    push_daemon_path_parts(&mut pending, &abs);
+    let mut missing_depth = 0usize;
+    let mut symlink_hops = 0usize;
+
+    while let Some(part) = pending.pop() {
+        match part {
+            DaemonPathPart::RootDir => {
+                resolved.clear();
+                resolved.push(Path::new("/"));
+                missing_depth = 0;
+            }
+            DaemonPathPart::ParentDir => {
+                if missing_depth > 0 {
+                    return None;
                 }
-                return Some(result);
+                // Let the kernel enforce search permission before popping.
+                std::fs::metadata(resolved.join("..")).ok()?;
+                resolved.pop();
+            }
+            DaemonPathPart::Normal(name) => {
+                if missing_depth > 0 {
+                    resolved.push(name);
+                    missing_depth += 1;
+                    continue;
+                }
+                let candidate = resolved.join(&name);
+                match std::fs::symlink_metadata(&candidate) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        symlink_hops += 1;
+                        if symlink_hops > MAX_DAEMON_PATH_SYMLINK_DEPTH {
+                            return None;
+                        }
+                        let target = std::fs::read_link(&candidate).ok()?;
+                        push_daemon_path_parts(&mut pending, &target);
+                    }
+                    Ok(meta) if meta.file_type().is_dir() => {
+                        resolved = candidate;
+                    }
+                    Ok(_) => {
+                        if !pending.is_empty() {
+                            return None;
+                        }
+                        resolved = candidate;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        resolved = candidate;
+                        missing_depth = 1;
+                    }
+                    Err(_) => return None,
+                }
             }
         }
     }
+
+    if resolved.as_os_str().is_empty() {
+        return None;
+    }
+    Some(resolved)
 }
 
 /// Return `true` when a daemon-facing path resolves under a private-tmp
@@ -756,23 +867,56 @@ fn daemon_facing_path_under_private_tmp(candidate: &Path) -> bool {
     false
 }
 
-/// Return `true` when an operator-supplied daemon-facing argument resolves
-/// under a private-tmp root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrivateTmpCheck {
+    Allowed,
+    UnderPrivateTmp,
+    Unresolvable,
+}
+
+/// Classify an operator-supplied daemon-facing argument for the
+/// `PrivateTmp=true` gate.
 ///
-/// Resolution climbs to the deepest existing ancestor and canonicalizes it,
-/// so an ancestor symlink into `/tmp` is caught even when trailing
-/// components (e.g. a not-yet-created parent directory) do not exist. A path
-/// that cannot be reliably resolved is treated as unsafe (fail closed).
-fn daemon_facing_arg_under_private_tmp(path: &Path) -> bool {
+/// Resolution follows symlinks component-by-component without `Path::exists()`,
+/// so an ancestor or dangling symlink into `/tmp` or `/var/tmp` is caught even
+/// when trailing components do not exist yet. A path that cannot be reliably
+/// resolved is reported as `Unresolvable` so callers fail closed without
+/// blaming `/tmp`.
+fn check_daemon_facing_arg_private_tmp(path: &Path) -> PrivateTmpCheck {
     match resolve_daemon_facing_path(path) {
-        Some(resolved) => daemon_facing_path_under_private_tmp(&resolved),
-        None => true,
+        Some(resolved) if daemon_facing_path_under_private_tmp(&resolved) => {
+            PrivateTmpCheck::UnderPrivateTmp
+        }
+        Some(_) => PrivateTmpCheck::Allowed,
+        None => PrivateTmpCheck::Unresolvable,
     }
+}
+
+fn unresolvable_daemon_facing_arg_error(flag: &str, path: &Path) -> String {
+    format!(
+        "{flag} {} cannot be reliably resolved (for example, due to a symlink loop, \
+         a non-directory parent, `..` through a missing directory, or a permission/I/O error). \
+         Refusing to start because the PrivateTmp safety check cannot verify where this \
+         daemon-facing path resolves. Check the path, its parent directories, symlinks, \
+         and permissions.",
+        path.display()
+    )
+}
+
+// An in-place mount pins the source directory. A mount above it would
+// instead redirect subsequent source reads back into the FUSE worker.
+fn validate_source_location(source: &Path, mountpoint: &Path) -> Result<(), String> {
+    if source != mountpoint && source.starts_with(mountpoint) {
+        return Err(format!(
+            "source {source:?} and mountpoint {mountpoint:?} must not overlap: the mount would hide the source"
+        ));
+    }
+    Ok(())
 }
 
 async fn cmd_mount(
     source: PathBuf,
-    sources: Option<Vec<PathBuf>>,
+    mount_file: Option<mount_file::MountFile>,
     mountpoint: PathBuf,
     mut options: Mount,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -903,8 +1047,12 @@ async fn cmd_mount(
     //   --security + --decision-command           => scan -> resolve path
     //   --security + --activation-mode file        => activation.json consumer
     //   --security + both                          => startup error (dual source)
+    //   --decision-command without --security      => startup error
     //   --activation-mode file without --security  => startup error
     //   --security without either source           => startup error
+    if parsed_decision_command.is_some() && !security {
+        return Err("--decision-command requires --security".into());
+    }
     if activation_mode == ActivationMode::File && !security {
         return Err("--activation-mode file requires --security".into());
     }
@@ -1115,7 +1263,7 @@ async fn cmd_mount(
         }
     }
 
-    if security || parsed_decision_command.is_some() || events_log.is_some() {
+    if security {
         info!(
             security,
             decision_command = ?parsed_decision_command.as_ref().map(|c| {
@@ -1127,7 +1275,7 @@ async fn cmd_mount(
                 s
             }),
             events_log = ?events_log.as_ref().map(|p| p.display().to_string()),
-            "security mode: active resolver + refresh controller enabled"
+            "security mode configured"
         );
     }
 
@@ -1155,6 +1303,12 @@ async fn cmd_mount(
                 return Err(format!("invalid --events-log path '{}': {}", p.display(), e).into());
             }
         }
+    }
+
+    let managed_worker = managed::worker_fsname().is_some();
+    // A disconnected in-place mount also hides its source directory.
+    if source == mountpoint && !managed_worker {
+        skillfs_fuse::cleanup_stale_mount(&mountpoint)?;
     }
 
     // Validate source directory
@@ -1200,6 +1354,7 @@ async fn cmd_mount(
     let mount_canon = mountpoint
         .canonicalize()
         .unwrap_or_else(|_| mountpoint.clone());
+    validate_source_location(source_roots.physical_source_root(), &mount_canon)?;
     let in_place = source_roots.physical_source_root() == mount_canon;
     let notify_requires_resolver =
         notify_socket.is_some() && (in_place || ledger_backing_root.is_some());
@@ -1290,16 +1445,26 @@ async fn cmd_mount(
         // Daemon-facing root: the backing root when set, otherwise the
         // source is what the daemon scans directly.
         if let Some(ref br_path) = ledger_backing_root {
-            if daemon_facing_arg_under_private_tmp(br_path) {
-                return Err(format!(
-                    "--ledger-backing-root {} resolves under /tmp or /var/tmp, which the \
-                     agent-sec-core.service daemon cannot see because it runs with \
-                     PrivateTmp=true. Daemon-driven activation would be rejected and the \
-                     affected skills hidden. Use a daemon-visible backing root such as \
-                     /run/user/$UID/skillfs-ledger/... or /run/skillfs-ledger/... instead.",
-                    br_path.display()
-                )
-                .into());
+            match check_daemon_facing_arg_private_tmp(br_path) {
+                PrivateTmpCheck::UnderPrivateTmp => {
+                    return Err(format!(
+                        "--ledger-backing-root {} resolves under /tmp or /var/tmp, which the \
+                         agent-sec-core.service daemon cannot see because it runs with \
+                         PrivateTmp=true. Daemon-driven activation would be rejected and the \
+                         affected skills hidden. Use a daemon-visible backing root such as \
+                         /run/user/$UID/skillfs-ledger/... or /run/skillfs-ledger/... instead.",
+                        br_path.display()
+                    )
+                    .into());
+                }
+                PrivateTmpCheck::Unresolvable => {
+                    return Err(unresolvable_daemon_facing_arg_error(
+                        "--ledger-backing-root",
+                        br_path,
+                    )
+                    .into());
+                }
+                PrivateTmpCheck::Allowed => {}
             }
         } else if daemon_facing_path_under_private_tmp(source_roots.physical_source_root()) {
             return Err(format!(
@@ -1317,31 +1482,45 @@ async fn cmd_mount(
         // backing root: the daemon must reach them regardless of where the
         // scan target lives.
         if let Some(ref p) = activation_events_log {
-            if daemon_facing_arg_under_private_tmp(p) {
-                return Err(format!(
-                    "--activation-events-log {} resolves under /tmp or /var/tmp, which the \
-                     agent-sec-core.service daemon cannot see because it runs with \
-                     PrivateTmp=true. The daemon tails this JSONL file, so daemon-driven \
-                     activation would break and the affected skills be hidden. Use a \
-                     daemon-visible path such as /run/user/$UID/skillfs-ledger/... or \
-                     /run/skillfs-ledger/... instead.",
-                    p.display()
-                )
-                .into());
+            match check_daemon_facing_arg_private_tmp(p) {
+                PrivateTmpCheck::UnderPrivateTmp => {
+                    return Err(format!(
+                        "--activation-events-log {} resolves under /tmp or /var/tmp, which the \
+                         agent-sec-core.service daemon cannot see because it runs with \
+                         PrivateTmp=true. The daemon tails this JSONL file, so daemon-driven \
+                         activation would break and the affected skills be hidden. Use a \
+                         daemon-visible path such as /run/user/$UID/skillfs-ledger/... or \
+                         /run/skillfs-ledger/... instead.",
+                        p.display()
+                    )
+                    .into());
+                }
+                PrivateTmpCheck::Unresolvable => {
+                    return Err(
+                        unresolvable_daemon_facing_arg_error("--activation-events-log", p).into(),
+                    );
+                }
+                PrivateTmpCheck::Allowed => {}
             }
         }
         if let Some(ref p) = notify_socket {
-            if daemon_facing_arg_under_private_tmp(p) {
-                return Err(format!(
-                    "--notify-socket {} resolves under /tmp or /var/tmp, which the \
-                     agent-sec-core.service daemon cannot see because it runs with \
-                     PrivateTmp=true. The daemon owns this socket, so daemon-driven \
-                     activation would break and the affected skills be hidden. Use a \
-                     daemon-visible path such as /run/user/$UID/skillfs-ledger/... or \
-                     /run/skillfs-ledger/... instead.",
-                    p.display()
-                )
-                .into());
+            match check_daemon_facing_arg_private_tmp(p) {
+                PrivateTmpCheck::UnderPrivateTmp => {
+                    return Err(format!(
+                        "--notify-socket {} resolves under /tmp or /var/tmp, which the \
+                         agent-sec-core.service daemon cannot see because it runs with \
+                         PrivateTmp=true. The daemon owns this socket, so daemon-driven \
+                         activation would break and the affected skills be hidden. Use a \
+                         daemon-visible path such as /run/user/$UID/skillfs-ledger/... or \
+                         /run/skillfs-ledger/... instead.",
+                        p.display()
+                    )
+                    .into());
+                }
+                PrivateTmpCheck::Unresolvable => {
+                    return Err(unresolvable_daemon_facing_arg_error("--notify-socket", p).into());
+                }
+                PrivateTmpCheck::Allowed => {}
             }
         }
         // Explicit control socket. The daemon connects to this socket to
@@ -1350,17 +1529,23 @@ async fn cmd_mount(
         // control plane uses the default endpoint (`control_socket` is
         // None) the path is always under /run/user/<uid> and daemon-visible.
         if let Some(ref p) = control_socket {
-            if daemon_facing_arg_under_private_tmp(p) {
-                return Err(format!(
-                    "--control-socket {} resolves under /tmp or /var/tmp, which the \
-                     agent-sec-core.service daemon cannot see because it runs with \
-                     PrivateTmp=true. The daemon connects to this socket, so the resolver \
-                     control plane would be unreachable. Use the default \
-                     /run/user/$UID/skillfs/control.sock endpoint (omit --control-socket) \
-                     or another daemon-visible /run/... path instead.",
-                    p.display()
-                )
-                .into());
+            match check_daemon_facing_arg_private_tmp(p) {
+                PrivateTmpCheck::UnderPrivateTmp => {
+                    return Err(format!(
+                        "--control-socket {} resolves under /tmp or /var/tmp, which the \
+                         agent-sec-core.service daemon cannot see because it runs with \
+                         PrivateTmp=true. The daemon connects to this socket, so the resolver \
+                         control plane would be unreachable. Use the default \
+                         /run/user/$UID/skillfs/control.sock endpoint (omit --control-socket) \
+                         or another daemon-visible /run/... path instead.",
+                        p.display()
+                    )
+                    .into());
+                }
+                PrivateTmpCheck::Unresolvable => {
+                    return Err(unresolvable_daemon_facing_arg_error("--control-socket", p).into());
+                }
+                PrivateTmpCheck::Allowed => {}
             }
         }
     }
@@ -1388,6 +1573,9 @@ async fn cmd_mount(
     // already equal the source (which was checked above), so this branch
     // only ever runs in compat mode where a fresh dedicated mountpoint is
     // the expected ergonomic.
+    if mount_file.is_none() && source != mountpoint && !managed_worker {
+        skillfs_fuse::cleanup_stale_mount(&mountpoint)?;
+    }
     if !mountpoint.exists() {
         info!("creating mount point directory");
         std::fs::create_dir_all(&mountpoint)?;
@@ -1460,9 +1648,11 @@ async fn cmd_mount(
     info!("loading skills from source directory");
     let mut store = SkillStore::new();
     let mut listing_observer = None;
+    let mut packages = Default::default();
     let config = ParseConfig::default();
-    let errors = if let Some(roots) = &sources {
-        (store, listing_observer) = managed::live::load_sources(&mountpoint, roots, &config)?;
+    let errors = if let Some(file) = &mount_file {
+        (store, packages, listing_observer) =
+            managed::live::load_sources(&mountpoint, file, &config)?;
         Vec::new()
     } else {
         store.load_from_directory(runtime_roots.physical_source_root(), &config)
@@ -1477,8 +1667,16 @@ async fn cmd_mount(
 
     info!(count = store.len(), "skills loaded");
 
-    // Default membership is resolved from the store in memory. Rewriting a
-    // loaded views snapshot here would overwrite concurrent operator edits.
+    // Validate before creating the PID file or starting background workers.
+    // Package-only mounts have no legacy source for views.
+    let views_config = if mount_file
+        .as_ref()
+        .is_some_and(|file| file.sources.is_empty())
+    {
+        None
+    } else {
+        mount_file::load_views(runtime_roots.physical_source_root())?
+    };
 
     let shared_store: SharedSkillStore = Arc::new(parking_lot::RwLock::new(store));
 
@@ -1969,6 +2167,7 @@ async fn cmd_mount(
 
     // Mount options
     let options = MountOptions {
+        packages: Arc::new(packages),
         allow_other,
         read_only,
         foreground,
@@ -2009,6 +2208,14 @@ async fn cmd_mount(
             }
         }
         eprintln!();
+    } else if options.packages.iter().next().is_some() {
+        eprintln!(
+            "Experimental read-only plugin view: {:?}",
+            mountpoint.join("plugins")
+        );
+        eprintln!(
+            "SkillFS does not start MCP servers. Direct host edits remain outside the mount."
+        );
     } else {
         // Non-in-place / "compatibility" mount. SkillFS still serves the
         // virtual skill view at '{mountpoint}/skills/...', but the physical
@@ -2051,17 +2258,17 @@ async fn cmd_mount(
         eprintln!();
     }
 
+    // Resolve aliases before the FUSE overlay hides the original directory.
+    let mountpoint_for_signal = mountpoint.canonicalize()?;
+
     // Write PID file so the process can be managed without shell job control.
     // e.g. `kill -TERM $(cat /tmp/skillfs.pid)` to unmount cleanly.
     if let Some(ref pid_path) = pid_file {
         let pid = std::process::id();
-        std::fs::write(pid_path, format!("{}\n", pid))
+        skillfs_core::startup_io::write_pid(pid_path, pid)
             .map_err(|e| format!("failed to write pid file '{}': {}", pid_path.display(), e))?;
         info!(path = %pid_path.display(), pid, "wrote PID file");
     }
-
-    // Capture the mountpoint for signal-triggered cleanup.
-    let mountpoint_for_signal = mountpoint.clone();
 
     // Package W1 source drift observer wiring. Best-effort and visibility-only.
     //
@@ -2265,7 +2472,11 @@ async fn cmd_mount(
             resolver: active_resolver.clone(),
             protocol_event_writer: Some(protocol_event_writer.clone()),
         };
-        let handle = match server.with_context(ctx).start() {
+        let handle = match server
+            .with_context(ctx)
+            .with_packages(options.packages.clone())
+            .start()
+        {
             Ok(handle) => handle,
             Err(e) => {
                 return Err(abort_after_pid_file(
@@ -2297,11 +2508,8 @@ async fn cmd_mount(
     let runtime_pruned_skill_count: u64;
     let runtime_token_saved_estimate: u64;
     {
-        // Load ViewsConfig once; derive all metrics from a single canonical set.
         let store_guard = shared_store.read();
         let total_skills = store_guard.len() as u64;
-        let views_config = ViewsConfig::load(runtime_roots.physical_source_root());
-
         // Build the canonical "real existing default-view skills" set.
         // Deduplicates and filters out stale/typo names not in the store.
         let default_served: std::collections::HashSet<String> = if let Some(ref cfg) = views_config
@@ -2511,26 +2719,16 @@ async fn cmd_mount(
         }
     }
 
-    /// Trigger a clean FUSE unmount by calling fusermount3 -u.
-    /// This causes fuser::mount2 event loop to exit, which unblocks the
-    /// spawn_blocking thread and allows the process to exit cleanly.
-    ///
-    /// The mountpoint is passed as the raw OS string, like every other
-    /// unmount call site in this change: a lossy UTF-8 view of an
-    /// invalid-byte mountpoint names a different (U+FFFD-mangled,
-    /// nonexistent) path, so fusermount3 would unmount nothing, the
-    /// mount would stay live, and the blocking FUSE task would keep the
-    /// process from exiting after the handler returns.
-    fn trigger_unmount(mountpoint: &std::path::Path) {
+    fn trigger_unmount(mountpoint: &Path, managed_worker: bool) {
         if !managed::worker_may_unmount(mountpoint) {
             return;
         }
-        let output = std::process::Command::new("fusermount3")
-            .arg("-u")
-            .arg(mountpoint.as_os_str())
-            .output();
-        if !output.as_ref().is_ok_and(|output| output.status.success()) {
-            warn!(mountpoint = %mountpoint.display(), ?output, "signal-triggered FUSE unmount failed");
+        // Managed stop owns retries. A busy worker must keep serving
+        // its backing root and control socket until stop succeeds.
+        if let Err(error) =
+            skillfs_fuse::MountHandle::unmount_foreground(mountpoint, managed_worker)
+        {
+            warn!(mountpoint = %mountpoint.display(), %error, "signal-triggered FUSE unmount failed");
         }
     }
 
@@ -2544,15 +2742,29 @@ async fn cmd_mount(
                 _ = term.recv() => info!("received SIGTERM, unmounting"),
             }
         } => {
-            trigger_unmount(&mountpoint_for_signal);
-            // A busy mount still serves requests and needs its control plane.
-            mount_task.await
+            let shutdown = async {
+                tokio::task::spawn_blocking(move || trigger_unmount(&mountpoint_for_signal, managed_worker)).await?;
+                mount_task.await
+            };
+            if managed_worker {
+                shutdown.await
+            } else {
+                // Include helper execution and allow open handles to drain
+                // after lazy detach. A running spawn_blocking task cannot be
+                // aborted. Returning an error after cleanup makes main exit
+                // without waiting on it again during Tokio runtime drop.
+                tokio::time::timeout(std::time::Duration::from_secs(5), shutdown)
+                    .await
+                    .unwrap_or_else(|_| Ok(Err(FuseErr::UnmountFailed(
+                        "FUSE session did not exit within 5 seconds of the signal".into(),
+                    ))))
+            }
         }
     };
     let result = joined.unwrap_or_else(|error| Err(FuseErr::MountFailed(error.to_string())));
 
-    // Mount exited on its own (FUSE event loop returned). Stop heartbeats.
     heartbeat_handle.abort();
+    let _ = heartbeat_handle.await;
 
     // Make sure the drift watcher does not outlive the mount it was paired
     // with: shut it down explicitly so the underlying notify watcher and the
@@ -3023,6 +3235,8 @@ async fn cmd_validate(
             }
         }
     }
+
+    debug!(total, success, degraded, failed, "validation finished");
 
     (Ok(()), failed > 0)
 }

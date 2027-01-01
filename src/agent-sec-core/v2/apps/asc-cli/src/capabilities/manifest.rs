@@ -10,13 +10,14 @@
 pub(crate) const AGENTS: [&str; 6] = ["qoder", "qwen", "codex", "cosh", "openclaw", "hermes"];
 
 /// Canonical capability names; hook-level aliases such as `scan-code` are rejected.
-pub(crate) const CANONICAL_CAPABILITIES: [&str; 6] = [
+pub(crate) const CANONICAL_CAPABILITIES: [&str; 7] = [
     "code-scan",
     "prompt-scan",
     "pii-check",
     "skill-ledger",
     "observability",
     "sandbox",
+    "intent-drift",
 ];
 
 const HOOK_POLICIES: &[&str] = &["observe", "warn", "ask", "block"];
@@ -45,6 +46,7 @@ pub(crate) enum EnvKind {
         default: &'static str,
         max: Option<i64>,
         require_positive: bool,
+        clamp_positive_overflow: bool,
     },
     /// Fractional seconds, clamped to `max` when present.
     FloatTimeout {
@@ -55,6 +57,10 @@ pub(crate) enum EnvKind {
     Identifier,
     /// ANOLISA data root, validated syntactically without touching the filesystem.
     DataHome { default: &'static str },
+    /// Cosh pre-action mode uses literal, case-sensitive values.
+    IntentMode,
+    /// Enabled only by the literal digit one.
+    ExactOne,
     /// Cosh all-shell switch; invalid values block execution.
     AllShell,
     /// Literal configuration retained for validation by its owning hook.
@@ -127,6 +133,19 @@ const fn int_timeout(name: &'static str, default: &'static str) -> EnvSpec {
             default,
             max: None,
             require_positive: false,
+            clamp_positive_overflow: false,
+        },
+    }
+}
+
+const fn bounded_int_timeout(name: &'static str, default: &'static str, max: i64) -> EnvSpec {
+    EnvSpec {
+        name,
+        kind: EnvKind::IntTimeout {
+            default,
+            max: Some(max),
+            require_positive: true,
+            clamp_positive_overflow: true,
         },
     }
 }
@@ -146,6 +165,7 @@ const OBSERVABILITY_ENV: &[EnvSpec] = &[
             default: "5",
             max: Some(5),
             require_positive: true,
+            clamp_positive_overflow: false,
         },
     },
 ];
@@ -198,6 +218,13 @@ const CODEX_CODE: &[EnvSpec] = &[
     mode("CODE_SCANNER_MODE", "observe", CODE_MODES_BLOCK_ONLY),
     int_timeout("CODE_SCANNER_TIMEOUT", "10"),
 ];
+const CODEX_PROMPT: &[EnvSpec] = &[
+    hook_enabled("PROMPT_SCANNER_HOOK_ENABLED"),
+    plain_mode("PROMPT_SCANNER_MODE", "observe", PROMPT_MODES),
+    PROMPT_SCAN_MODE,
+    L2_MODEL,
+    bounded_int_timeout("PROMPT_SCANNER_TIMEOUT", "10", 300),
+];
 const CODEX_PII: &[EnvSpec] = &[
     hook_enabled("PII_CHECKER_HOOK_ENABLED"),
     mode("PII_CHECKER_MODE", "observe", HOOK_POLICIES),
@@ -206,7 +233,7 @@ const CODEX_PII: &[EnvSpec] = &[
 const CODEX_LEDGER: &[EnvSpec] = &[
     hook_enabled("SKILL_LEDGER_HOOK_ENABLED"),
     mode("SKILL_LEDGER_MODE", "ask", HOOK_POLICIES),
-    int_timeout("SKILL_LEDGER_TIMEOUT", "5"),
+    bounded_int_timeout("SKILL_LEDGER_TIMEOUT", "5", 300),
 ];
 
 const COSH_CODE: &[EnvSpec] = &[
@@ -250,6 +277,23 @@ const HERMES_LEDGER: &[EnvSpec] = &[
     mode("SKILL_LEDGER_MODE", "observe", HERMES_NATIVE_MODES),
 ];
 
+// The intent-drift hook handles prompts and proposals. The intent-trajectory
+// hook handles both outcome events and Stop under the same switches.
+const COSH_INTENT: &[EnvSpec] = &[
+    EnvSpec {
+        name: "ASC_INTENT_DRIFT_MODE",
+        kind: EnvKind::IntentMode,
+    },
+    EnvSpec {
+        name: "ASC_INTENT_DRIFT_AUDIT",
+        kind: EnvKind::ExactOne,
+    },
+    EnvSpec {
+        name: "ASC_INTENT_DRIFT_INCLUDE_CONTENT",
+        kind: EnvKind::ExactOne,
+    },
+];
+
 const COSH_SANDBOX: &[EnvSpec] = &[
     EnvSpec {
         name: "AGENT_SEC_COSH_SANDBOX_ALL_SHELL",
@@ -263,11 +307,15 @@ const COSH_SANDBOX: &[EnvSpec] = &[
         name: "AGENT_SEC_COSH_SANDBOX_RUNTIME_PERMISSIONS",
         kind: EnvKind::Literal(""),
     },
+    EnvSpec {
+        name: "AGENT_SEC_COSH_SANDBOX_APPROVAL_MODE",
+        kind: EnvKind::Literal("manual"),
+    },
 ];
 
-/// Limits the sandbox view to its implemented Cosh integration.
+/// Limits the sandbox and intent views to its implemented Cosh integration.
 pub(crate) fn supports(agent: &str, capability: &str) -> bool {
-    capability != "sandbox" || agent == "cosh"
+    !matches!(capability, "sandbox" | "intent-drift") || agent == "cosh"
 }
 
 /// Returns the environment contract of one supported agent/capability pair.
@@ -278,7 +326,8 @@ pub(crate) fn supports(agent: &str, capability: &str) -> bool {
 pub(crate) fn spec(agent: &str, capability: &str) -> CapabilitySpec {
     let (env, default_mode) = match (agent, capability) {
         ("qoder" | "qwen", "code-scan") => (QODER_CODE, "observe"),
-        ("qoder" | "qwen" | "codex", "prompt-scan") => (QODER_PROMPT, "observe"),
+        ("qoder" | "qwen", "prompt-scan") => (QODER_PROMPT, "observe"),
+        ("codex", "prompt-scan") => (CODEX_PROMPT, "observe"),
         ("qoder", "pii-check") => (QODER_PII, "observe"),
         ("qoder", "skill-ledger") => (QODER_LEDGER, "ask"),
         ("qwen", "pii-check") => (QWEN_PII, "observe"),
@@ -292,6 +341,7 @@ pub(crate) fn spec(agent: &str, capability: &str) -> CapabilitySpec {
         ("cosh", "prompt-scan") => (COSH_PROMPT, "ask"),
         ("cosh" | "openclaw", "pii-check") => (COSH_PII, "observe"),
         ("cosh", "skill-ledger") => (COSH_LEDGER, "ask"),
+        ("cosh", "intent-drift") => (COSH_INTENT, "-"),
         ("cosh", "sandbox") => (COSH_SANDBOX, "dangerous"),
         ("openclaw", "code-scan") => (OPENCLAW_CODE, "observe"),
         ("openclaw" | "hermes", "prompt-scan") => (COSH_PROMPT, "observe"),
@@ -314,7 +364,7 @@ pub(crate) fn spec(agent: &str, capability: &str) -> CapabilitySpec {
 pub(crate) fn static_default_timeout(agent: &str, capability: &str) -> Option<&'static str> {
     let timeout = match (agent, capability) {
         ("cosh", "sandbox") => "55",
-        ("qwen" | "cosh" | "openclaw" | "hermes", "skill-ledger") => "5",
+        ("cosh", "intent-drift") | ("qwen" | "cosh" | "openclaw" | "hermes", "skill-ledger") => "5",
         ("cosh" | "openclaw", "code-scan" | "pii-check" | "prompt-scan")
         | ("hermes", "code-scan" | "pii-check") => "10",
         ("hermes", "prompt-scan") => "15",
@@ -358,7 +408,7 @@ mod tests {
                 let spec = spec(agent, capability);
                 assert!(!spec.env.is_empty(), "{agent}/{capability} has no env");
                 assert!(
-                    capability == "sandbox"
+                    matches!(capability, "sandbox" | "intent-drift")
                         || spec
                             .env
                             .iter()

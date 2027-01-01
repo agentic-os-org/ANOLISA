@@ -96,12 +96,18 @@ impl TabularCompressor {
 struct Table {
     delimiter: u8,
     records: Vec<StringRecord>,
+    // StringRecord maps both an unquoted empty field and a quoted empty
+    // string to "". Keep source quoting in row-major order for these cells.
+    quoted: Vec<bool>,
 }
 
 impl Table {
     fn parse(input: &str) -> Option<Self> {
         let delimiter = detect_delimiter(input)?;
-        scan_records(input.as_bytes(), delimiter, usize::MAX, true)?;
+        let mut quoted = Vec::new();
+        let rows = scan_records(input.as_bytes(), delimiter, usize::MAX, true, |flag| {
+            quoted.push(flag);
+        })?;
         let records = csv::ReaderBuilder::new()
             .delimiter(delimiter)
             .has_headers(false)
@@ -109,16 +115,25 @@ impl Table {
             .records()
             .collect::<Result<Vec<_>, _>>()
             .ok()?;
-        Some(Self { delimiter, records })
+        // Apply quote information only when the scanner and CSV reader agree.
+        if rows != records.len() || records.first()?.len().checked_mul(rows)? != quoted.len() {
+            return None;
+        }
+        Some(Self {
+            delimiter,
+            records,
+            quoted,
+        })
     }
 
     fn render(&self) -> String {
         let mut output = String::new();
-        for (index, record) in self.records.iter().enumerate() {
+        let quotes = self.quoted.chunks_exact(self.records[0].len());
+        for (index, (record, quoted)) in self.records.iter().zip(quotes).enumerate() {
             if index > 0 {
                 output.push('\n');
             }
-            write_record(&mut output, record, self.delimiter);
+            write_record(&mut output, record, quoted, self.delimiter);
         }
         output
     }
@@ -130,7 +145,9 @@ fn detect_delimiter(input: &str) -> Option<u8> {
     let complete = bytes.len() <= DETECTION_BYTES;
     let mut found = None;
     for delimiter in *b",\t" {
-        if scan_records(prefix, delimiter, DETECTION_RECORDS, complete).is_some_and(|n| n >= 3) {
+        if scan_records(prefix, delimiter, DETECTION_RECORDS, complete, |_| {})
+            .is_some_and(|n| n >= 3)
+        {
             if found.is_some() {
                 return None;
             }
@@ -150,7 +167,13 @@ enum FieldState {
 
 // The csv reader deliberately accepts malformed quotes. Validate this input
 // boundary before canonicalizing, so a malformed field cannot acquire new meaning.
-fn scan_records(input: &[u8], delimiter: u8, limit: usize, complete: bool) -> Option<usize> {
+fn scan_records(
+    input: &[u8],
+    delimiter: u8,
+    limit: usize,
+    complete: bool,
+    mut on_field: impl FnMut(bool),
+) -> Option<usize> {
     let input = input.strip_prefix(b"\xef\xbb\xbf").unwrap_or(input);
     let mut state = FieldState::Start;
     let mut fields = 1;
@@ -167,6 +190,9 @@ fn scan_records(input: &[u8], delimiter: u8, limit: usize, complete: bool) -> Op
         if matches!(state, FieldState::Closed) && byte == b'"' {
             state = FieldState::Quoted;
             continue;
+        }
+        if byte == delimiter || (started && matches!(byte, b'\r' | b'\n')) {
+            on_field(matches!(state, FieldState::Closed));
         }
         if byte == delimiter {
             fields += 1;
@@ -202,13 +228,14 @@ fn scan_records(input: &[u8], delimiter: u8, limit: usize, complete: bool) -> Op
     }
 }
 
-fn write_record(output: &mut String, record: &StringRecord, delimiter: u8) {
-    for (index, cell) in record.iter().enumerate() {
+fn write_record(output: &mut String, record: &StringRecord, quoted: &[bool], delimiter: u8) {
+    for (index, (cell, &was_quoted)) in record.iter().zip(quoted).enumerate() {
         if index > 0 {
             output.push(char::from(delimiter));
         }
         // A leading U+FEFF is cell data here, not a document BOM.
-        if (output.is_empty() && cell.starts_with('\u{feff}'))
+        if (cell.is_empty() && was_quoted)
+            || (output.is_empty() && cell.starts_with('\u{feff}'))
             || cell
                 .bytes()
                 .any(|b| b == delimiter || matches!(b, b'"' | b'\r' | b'\n'))

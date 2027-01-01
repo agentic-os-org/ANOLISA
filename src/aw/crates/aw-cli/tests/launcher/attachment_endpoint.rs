@@ -52,12 +52,8 @@ fn qwenpaw_port_replaced_during_bind_never_receives_plugin_install() {
     fixture.provider(&mut document);
     let service = Service::start(&fixture, &document);
     let (_native, pid) = app(&fixture, port, true);
-    let mut command = fixture.command();
-    command
-        .args(["connect", "--config"])
-        .arg(fixture.root.join("aw.json"))
-        .args(["--agent", "qoder", "--pid"])
-        .arg(pid.to_string());
+    let mut command = fixture.agent_command("connect", "qoder");
+    command.arg("--pid").arg(pid.to_string());
     let attaching = Process::spawn(&fixture, command);
     let deadline = Instant::now() + TIMEOUT;
     while !fixture.root.join("preparing.pid").exists() {

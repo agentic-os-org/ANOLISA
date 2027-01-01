@@ -162,3 +162,9 @@ A separately cached required-mode guard still rejects calls. An async iterator e
 or is cancelled. If required cleanup exceeds the
 deadline, teardown reports `source_cleanup_unconfirmed` and cached wrappers
 continue to reject calls.
+
+In a cooperative profile that uses a Worker, asynchronous calls return after
+the policy decision. The SDK tracks Scope release in the background. A release
+failure preserves the call result, error, or cancellation. Await
+`source.teardown(timeoutMs)` if you need confirmation. Each caller has its own
+wait limit. Background cleanup alone does not keep Node.js running.

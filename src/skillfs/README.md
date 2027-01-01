@@ -51,9 +51,12 @@ mounted filesystem while ordinary skill files remain backed by the source tree.
 | `mkfifo` | Passthrough | Passthrough | FIFO only; device/socket nodes are rejected. |
 | `xattr user.*` | Passthrough | Passthrough | Ordinary passthrough paths only. |
 
+In the flat layout, `mkdir` and `rename` reject skill names that start with a dot,
+except for configured installer staging roots.
+
 ## Scope
 
-- Public CLI commands are `mount`, `stop`, `explain`, `classify`, `validate`, and `list`.
+- Public CLI commands are `mount`, `stop`, `explain`, `classify`, `validate`, `list`, and `tools` (experimental, requires mcpfs-fusefs).
 - Skill visibility is controlled by `skillfs-views.toml`.
 - FUSE write passthrough is supported while mounted, but only `SKILL.md`
   changes trigger store synchronization.
@@ -160,6 +163,8 @@ Use `skillfs mount --config /path/to/skillfs-mount.toml` with `mountpoint` and
 an ordered `sources` array to aggregate directories. Earlier sources win whole
 skill-name conflicts; multiple distinct sources are read-only. A single source
 is writable unless `--read-only` is supplied. Paths must be absolute.
+Experimental `[[packages]]` entries expose read-only Agent Plugins under
+`/plugins/<id>/` alongside or independently of `sources`.
 Add `--managed` for supervised recovery:
 
 ```bash
@@ -175,9 +180,10 @@ then start again with `--config ... --managed`.
 See the [configuration reference](../../docs/user-guide/en/skillfs/index.md#mount-configuration)
 for the TOML example, supported flags, and OpenClaw integration limits.
 
-`explain --config` inspects the current files. For a running Linux managed
-multi-source mount, use `skillfs explain --mountpoint /mnt/skillfs --skill demo`
-to see the worker's selected source and default directory membership.
+`explain --config` inspects the current files. For a Linux managed mount with
+multiple sources or at least one package, use
+`skillfs explain --mountpoint /mnt/skillfs --skill demo` to see the selected
+source and default directory membership at worker startup.
 See the [diagnostic reference](../../docs/user-guide/en/skillfs/index.md#explain)
 for output and exit codes.
 
@@ -303,8 +309,19 @@ heuristic command normalizations, for example:
   arguments, including line continuations and command substitutions, stay unchanged.
   Descriptor redirections do not end the argument scan. Inline code spans in lists
   or prose are independent; trailing parenthetical notes do not prevent rewriting.
-- `python -m venv` -> `uv venv`
-- `npm install` -> `pnpm install` / `yarn install`
+- `python -m venv .venv` -> `uv venv --allow-existing .venv`, which reuses an
+  existing environment as Python does. Commands that create multiple
+  environments, such as `python3 -m venv build test`, keep Python. Calls with
+  `--clear` keep plain `uv venv --clear` (uv before 0.8.0 ignores `--clear`
+  when `--allow-existing` is present).
+- `npm install` -> `pnpm install` / `yarn install`. Global installs
+  (`npm install -g`, `--global`) keep npm on pnpm hosts, because pnpm cannot
+  install global packages until `pnpm setup` has run.
+- `npm run` and `npm test` keep npm when they use `--` to forward arguments.
+  For example, `npm run build -- --mode local` still passes `--mode local`
+  to the build script.
+- They also keep npm when an option follows the script name, such as
+  `npm run lint --if-present`, because pnpm and Yarn pass it to the script.
 
 ## Read-Time Transform Pipeline
 
@@ -464,7 +481,7 @@ silently disabled adapter.
 crates/
   skillfs-core/   parser, store, views, compiler, env, watcher
   skillfs-fuse/   FUSE filesystem and POSIX passthrough layer
-  skillfs-cli/    mount / stop / explain / classify / validate / list
+  skillfs-cli/    mount / stop / explain / classify / validate / list / tools
 container/        sidecar image: Dockerfile, entrypoint, preflight, mount probe
 deploy/kubernetes/  Kubernetes sidecar manifests and example skill source
 docs/specs/       implementation specifications
@@ -485,6 +502,12 @@ scripts/          build.sh, test.sh, and optional POSIX harness
   - Verifies that `skill-discover` paths open secondary skills.
   - Verifies passthrough reads for physical files inside a skill directory.
   - Verifies clean unmount through `SIGTERM`.
+- [Optional Hermes test for a mounted plugin](docs/testing/plugin-consumers.md)
+- [Public plugin compatibility tests](docs/testing/plugin-corpus.md).
+  The [workflow](https://github.com/agentic-os-org/ANOLISA/actions/workflows/skillfs-plugin-compatibility.yaml)
+  runs weekly on `main`. To start a manual check, select **Run workflow** on
+  `main`. Download `skillfs-plugin-compatibility` from the run to see results
+  for each package. A failed check also saves the log.
 - [scripts/posix/run_pjdfstest.sh](scripts/posix/run_pjdfstest.sh)
   - Optional external POSIX harness; normal `cargo test` does not depend on it.
 

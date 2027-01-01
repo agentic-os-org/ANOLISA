@@ -3,6 +3,9 @@ name: agentsight
 description: 通过命令行或 Dashboard（前端） 查询 AgentSight 平台的 token 消耗数据、token 节省（优化）数据、审计事件和会话中断事件。当用户询问 token 用量、花费、消耗趋势、token 节省、优化效果、LLM 调用、进程行为审计，或询问会话中断、Agent 异常、LLM 错误等中断事件时使用此技能。
 ---
 
+在运行下面的命令前，先用 `command -v agentsight` 确认 CLI 在 PATH 中。
+若未找到，请使用安装时选择的二进制目录，不要假定固定安装路径。
+
 # Dashboard（前端）
 
 AgentSight 提供 Web Dashboard（前端） 用于可视化查看 token 消耗和会话历史。
@@ -34,10 +37,10 @@ sudo systemctl status agentsight
 
 | 命令 | 说明 |
 |------|------|
-| `/usr/local/bin/agentsight token --period today` | 今天消耗 |
-| `/usr/local/bin/agentsight token --period yesterday` | 昨天消耗 |
-| `/usr/local/bin/agentsight token --hours 3` | 最近 3 小时 |
-| `/usr/local/bin/agentsight token --period today --compare` | 今天 vs 昨天对比 |
+| `agentsight token --period today` | 今天消耗 |
+| `agentsight token --period yesterday` | 昨天消耗 |
+| `agentsight token --hours 3` | 最近 3 小时 |
+| `agentsight token --period today --compare` | 今天 vs 昨天对比 |
 
 ## 返回示例
 
@@ -55,14 +58,32 @@ sudo systemctl status agentsight
 
 | 命令 | 说明 |
 |------|------|
-| `/usr/local/bin/agentsight audit` | 最近 24 小时事件 |
-| `/usr/local/bin/agentsight audit --last 48` | 最近 48 小时 |
-| `/usr/local/bin/agentsight audit --pid 12345` | 指定进程 |
-| `/usr/local/bin/agentsight audit --type llm` | 仅 LLM 调用 |
-| `/usr/local/bin/agentsight audit --type process` | 仅进程行为 |
-| `/usr/local/bin/agentsight audit --summary` | 汇总统计 |
-| `/usr/local/bin/agentsight audit --summary --last 72` | 最近 72 小时汇总 |
-| `/usr/local/bin/agentsight audit --json` | JSON 格式 |
+| `agentsight audit` | 最近 24 小时事件 |
+| `agentsight audit --last 48` | 最近 48 小时 |
+| `agentsight audit --pid 12345` | 指定进程 |
+| `agentsight audit --type llm` | 仅 LLM 调用 |
+| `agentsight audit --type process` | 仅进程行为 |
+| `agentsight audit --summary` | 汇总统计 |
+| `agentsight audit --summary --last 72` | 最近 72 小时汇总 |
+| `agentsight audit --json` | 审计事件数组，无匹配时返回 `[]` |
+| `agentsight audit --summary --json` | 整个时间窗口的汇总对象 |
+
+## 按进程统计调用次数
+
+`--summary` 只按时间窗口汇总，会忽略 `--pid`、`--type` 和 `--exclude`。
+例如，要统计 PID 12345 最近 24 小时的 LLM 调用次数，先筛选明细，再数数组元素。
+下面的示例使用 Bash 和 Python 3。查询失败时保留错误，只有空数组才表示匹配到 0 条。
+
+```bash
+events=$(agentsight audit --last 24 --pid 12345 --type llm --json) &&
+    python3 -c '
+import json, sys
+rows = json.load(sys.stdin)
+if not isinstance(rows, list):
+    sys.exit("需要审计事件数组")
+print(len(rows))
+' <<< "$events"
+```
 
 ## 返回示例
 
@@ -82,10 +103,16 @@ Top commands:
   node server.js: 17 times
 ```
 
-**事件列表（JSON）：**
+**上述筛选命令的明细（JSON，摘录部分字段）：**
 ```json
-{"event_type":"llm_call","pid":1234,"comm":"python",
- "extra":{"provider":"OpenAI","model":"gpt-4o","input_tokens":1500,"output_tokens":800}}
+[
+  {
+    "event_type": "llm_call",
+    "pid": 12345,
+    "comm": "python",
+    "extra": {"provider": "OpenAI", "model": "gpt-4o", "input_tokens": 1500, "output_tokens": 800}
+  }
+]
 ```
 
 ## 事件类型
@@ -104,7 +131,7 @@ Top commands:
 中断类型：`llm_error`、`sse_truncated`、`context_overflow`、`agent_crash`、`token_limit`
 严重级别：`critical` > `high` > `medium` > `low`
 
-使用 `/usr/local/bin/agentsight interruption --help` 查看所有子命令和参数。
+使用 `agentsight interruption --help` 查看所有子命令和参数。
 
 ---
 

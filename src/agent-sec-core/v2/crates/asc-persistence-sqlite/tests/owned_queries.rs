@@ -541,6 +541,48 @@ fn root_qualified_sessions_preserve_owner_isolation() {
     }
 }
 
+/// QRY-003: empty keys retain the same ownership and disambiguation rules.
+#[test]
+fn empty_session_and_run_are_scoped_to_one_owner() {
+    let (directory, service, _) = seed();
+    let writer = ObservabilitySqliteWriter::new(&directory.path().join("obs.db")).unwrap();
+    let empty = ObservabilityRecord::from_json_value(&json!({
+        "hook":"before_agent_run", "observedAt":"2030-01-01T00:00:00Z",
+        "metadata":{"sessionId":"","runId":""}, "metrics":{"user_input":"hello"}
+    }))
+    .unwrap();
+    for uid in [1000, 2000] {
+        writer.write_or_raise(&empty, uid).unwrap();
+    }
+    let timeline = |scope, session: &str| {
+        service.timeline(
+            scope,
+            session,
+            "",
+            QueryWindow::default(),
+            page(0),
+            false,
+            &control(),
+        )
+    };
+    assert!(matches!(
+        timeline(QueryScope::All, ""),
+        Err(QueryError::InvalidArgument)
+    ));
+    for uid in [1000, 2000] {
+        let qualified = format!("{uid}_");
+        let own = timeline(QueryScope::Own(uid), "").unwrap();
+        assert_eq!(own["total"], 1);
+        assert_eq!(own["items"][0]["uid"], uid);
+        let root = timeline(QueryScope::All, &qualified).unwrap();
+        assert_eq!(root["items"][0]["uid"], uid);
+        assert_eq!(
+            timeline(QueryScope::Own(3000), &qualified).unwrap()["total"],
+            0
+        );
+    }
+}
+
 /// QRY-003: ordinary IDs stay unchanged; literal/qualified name collisions fail closed.
 #[test]
 fn unique_sessions_keep_their_ids_and_ambiguous_qualified_names_fail() {

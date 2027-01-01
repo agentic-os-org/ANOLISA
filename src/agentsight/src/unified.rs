@@ -1015,6 +1015,7 @@ impl AgentSight {
         }
         let resource_sampler_handle = Self::start_resource_sampler_if_enabled(
             config.features.resource_sampling_enabled,
+            config.features.auto_file_diagnosis,
             genai_sqlite_store.as_ref(),
             Arc::clone(&resource_targets),
             Arc::clone(&running),
@@ -1179,6 +1180,7 @@ impl AgentSight {
 
     fn start_resource_sampler_if_enabled(
         enabled: bool,
+        auto_file_diagnosis: bool,
         store: Option<&Arc<GenAISqliteStore>>,
         targets: Arc<RwLock<HashMap<u32, String>>>,
         running: Arc<AtomicBool>,
@@ -1191,7 +1193,13 @@ impl AgentSight {
             log::debug!("Resource sampling enabled but SQLite storage is unavailable");
             return None;
         };
-        match crate::health::resource::start_resource_sampler(Arc::clone(store), targets, running) {
+        match crate::health::resource::start_resource_sampler(
+            Arc::clone(store),
+            targets,
+            running,
+            auto_file_diagnosis,
+            crate::probes::hotwrites::diagnose,
+        ) {
             Ok(handle) => Some(handle),
             Err(error) => {
                 log::warn!("Failed to start Agent resource sampler: {error}");
@@ -3252,6 +3260,9 @@ mod attach_early_tests;
 #[cfg(test)]
 mod response_pending_tests;
 
+#[cfg(all(test, feature = "server"))]
+mod hotwrites_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3314,7 +3325,8 @@ mod tests {
         let targets = Arc::new(RwLock::new(HashMap::new()));
         let running = Arc::new(AtomicBool::new(true));
         assert!(
-            AgentSight::start_resource_sampler_if_enabled(false, None, targets, running).is_none()
+            AgentSight::start_resource_sampler_if_enabled(false, true, None, targets, running)
+                .is_none()
         );
     }
 
@@ -3323,7 +3335,8 @@ mod tests {
         let targets = Arc::new(RwLock::new(HashMap::new()));
         let running = Arc::new(AtomicBool::new(true));
         assert!(
-            AgentSight::start_resource_sampler_if_enabled(true, None, targets, running).is_none()
+            AgentSight::start_resource_sampler_if_enabled(true, false, None, targets, running)
+                .is_none()
         );
     }
 
@@ -3412,6 +3425,7 @@ mod tests {
         let running = Arc::new(AtomicBool::new(true));
         let handle = AgentSight::start_resource_sampler_if_enabled(
             true,
+            false,
             Some(&store),
             targets,
             Arc::clone(&running),

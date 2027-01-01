@@ -276,9 +276,23 @@ fn skipped_step_keeps_a_later_deny_and_both_durable_completions() {
 fn ordered_replacement_waits_for_a_skipped_predecessor_and_preserves_projection() {
     let mut skip = skipped_provider("skip");
     skip["on_error"] = json!("report");
+    ordered_replacements(skip, "skipped");
+}
+
+#[test]
+fn concurrent_native_writers_deliver_the_previous_result_after_a_noop() {
+    ordered_replacements(
+        json!({"id":"first", "provider":"policy", "operation":"replace",
+        "effects":["replace_result"], "on_error":"report"}),
+        "provider",
+    );
+}
+
+fn ordered_replacements(first: Value, kind: &str) {
+    let first_id = first["id"].as_str().unwrap();
     let fixture = Fixture::new(
         json!([]),
-        json!([skip,
+        json!([first,
             {"id":"replace", "provider":"policy", "operation":"replace", "effects":["replace_result"], "on_error":"report"}
         ]),
     );
@@ -295,10 +309,9 @@ fn ordered_replacement_waits_for_a_skipped_predecessor_and_preserves_projection(
             Err(mpsc::RecvTimeoutError::Timeout)
         ));
         assert!(fixture.calls().is_empty());
-        assert_eq!(
-            fixture.invoke(&event, "skip", &fixture.instance).unwrap()["kind"],
-            "skipped"
-        );
+        let initial = fixture.invoke(&event, first_id, &fixture.instance).unwrap();
+        assert_eq!(initial["kind"], kind);
+        assert!(initial["effects"].as_array().is_none_or(Vec::is_empty));
         let replaced = result
             .recv_timeout(Duration::from_secs(5))
             .unwrap()
@@ -309,7 +322,23 @@ fn ordered_replacement_waits_for_a_skipped_predecessor_and_preserves_projection(
         );
     });
     let calls = fixture.calls();
-    assert_eq!(calls.len(), 1);
+    if kind == "provider" {
+        assert_eq!(calls.len(), 2);
+        let results: std::collections::BTreeSet<_> = calls
+            .iter()
+            .map(|call| {
+                let tool = &call["request"]["event"]["tool"];
+                assert_eq!(tool["result"], tool["result_projection"]["text"]);
+                tool["result"].as_str().unwrap()
+            })
+            .collect();
+        assert_eq!(
+            results,
+            ["original result", "short result"].into_iter().collect()
+        );
+    } else {
+        assert_eq!(calls.len(), 1);
+    }
     assert_eq!(
         calls[0]["request"]["event"]["tool"]["result_projection"]["status"],
         "error"
@@ -322,7 +351,7 @@ fn ordered_replacement_waits_for_a_skipped_predecessor_and_preserves_projection(
         .map(|record| &record["record"])
         .filter(|record| record["phase"] == "completed")
         .collect();
-    assert_eq!(completed[0]["kind"], "skipped");
-    assert_eq!(completed[0]["call"]["step_id"], "skip");
+    assert_eq!(completed[0]["kind"], kind);
+    assert_eq!(completed[0]["call"]["step_id"], first_id);
     assert_eq!(completed[1]["call"]["step_id"], "replace");
 }

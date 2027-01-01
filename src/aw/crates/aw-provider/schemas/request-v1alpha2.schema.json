@@ -551,9 +551,48 @@
           "$ref": "#/$defs/obligation"
         }
       }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "api_version", "method", "request_id", "invoke_request_id",
+        "approval_id", "event_id", "step_id", "outcome", "config"
+      ],
+      "properties": {
+        "api_version": {"const": "aw-provider/v1alpha2"},
+        "method": {"const": "approval_release"},
+        "request_id": {"$ref": "#/$defs/bindingIdentifier"},
+        "invoke_request_id": {"$ref": "#/$defs/bindingIdentifier"},
+        "approval_id": {"$ref": "#/$defs/bindingIdentifier"},
+        "event_id": {"$ref": "#/$defs/bindingIdentifier"},
+        "step_id": {"$ref": "#/$defs/bindingIdentifier"},
+        "outcome": {"enum": ["denied", "cancelled", "expired"]},
+        "config": {"type": "object"}
+      }
     }
   ],
   "$defs": {
+    "linux_process": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "reference", "provenance"],
+      "properties": {
+        "kind": {"const": "linux_process"},
+        "provenance": {"enum": ["platform_confirmed", "peer_verified"]},
+        "reference": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["pid", "start_ticks", "pid_namespace", "boot_id"],
+          "properties": {
+            "pid": {"type": "integer", "minimum": 1, "maximum": 2147483647},
+            "start_ticks": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+            "pid_namespace": {"type": "string", "maxLength": 32, "pattern": "^pid:\\[[0-9]+\\]$"},
+            "boot_id": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"}
+          }
+        }
+      }
+    },
     "identity": {
       "type": "object",
       "additionalProperties": false,
@@ -577,7 +616,22 @@
             "target": {"type": "string", "minLength": 1, "maxLength": 128},
             "instance_id": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 512}, {"type": "null"}]},
             "startup_generation": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 512}, {"type": "null"}]},
-            "managed_target": {"anyOf": [{"type": "object", "additionalProperties": false, "required": ["kind", "reference", "provenance"], "properties": {"kind": {"type": "string", "minLength": 1, "maxLength": 128}, "reference": {"type": "string", "minLength": 1, "maxLength": 1024}, "provenance": {"$ref": "#/$defs/provenance"}}}, {"type": "null"}]},
+            "managed_target": {
+              "anyOf": [
+                {"type": "null"},
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["kind", "reference", "provenance"],
+                  "properties": {
+                    "kind": {"type": "string", "minLength": 1, "maxLength": 128, "not": {"const": "linux_process"}},
+                    "reference": {"type": "string", "minLength": 1, "maxLength": 1024},
+                    "provenance": {"$ref": "#/$defs/provenance"}
+                  }
+                },
+                {"$ref": "#/$defs/linux_process"}
+              ]
+            },
             "provenance": {"$ref": "#/$defs/provenance"}
           }
         },

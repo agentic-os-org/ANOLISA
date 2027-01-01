@@ -59,7 +59,10 @@ fn persist(repo: &SqlitePolicyRepository, target: TargetRef) -> BindingStateSnap
     })
     .unwrap();
     let intent = repo
-        .sync_scope_instances(&fixture.scope.scope_id, &[fixture.scope.process])
+        .sync_scope_instances(
+            &fixture.scope.scope_id,
+            &[fixture.scope.instance.process().unwrap().clone()],
+        )
         .unwrap()
         .remove(0);
     let saved = repo

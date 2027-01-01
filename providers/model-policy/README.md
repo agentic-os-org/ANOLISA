@@ -2,33 +2,45 @@
 
 [中文版](README_zh.md)
 
-An application that [checks each model send](../../docs/developer-guide/en/aw/deployment/native-sdk.md#check-each-model-send)
-can use this standalone Python 3 Provider. It compares the exact API and model
-names in AW metadata. The example permits `primary` on `responses` and blocks
-other pairs, including fallback models. An empty list denies that API.
+`model-policy` is a standalone Python 3 stdio Provider example that enforces an exact API and model allowlist when an application [checks each model send](../../docs/developer-guide/en/aw/deployment/native-sdk.md#check-each-model-send).
+The sample policy permits `primary` on `responses` and blocks all other pairs, including fallback models. An empty list denies every model on that API.
+The script uses only the Python standard library and writes no files.
 
-Run `python3 -B -m unittest discover -s tests` in this directory. Copy
-[provider.py](provider.py) to the agent host. In the SDK target's
-`aw.deployment.json`, put the contents of [capabilities.json](capabilities.json)
-at `capabilities.model-policy`. Set `configuration.spec.providers.model-policy`
-to the following object, adjusting both absolute paths and the allowed models.
+## Test and deploy
 
-```json
-{
-  "protocol": "aw-provider/v1alpha2",
-  "transport": {
-    "type": "stdio",
-    "location": "agent",
-    "argv": ["/usr/bin/python3", "/opt/model-policy/provider.py"]
-  },
-  "timeout_ms": 2500,
-  "max_output_bytes": 4096,
-  "config": {"allow": {"responses": ["primary"]}}
-}
-```
+1. Run the Provider unit tests from `providers/model-policy/`.
 
-Place [aw.yaml](aw.yaml) beside the deployment and start the Service with that
-policy. The Provider uses only the standard library and writes no files. To
-remove it, drop the policy entry and its deployment bindings, then remove the
-script. The [AW maintainers](../../.github/maintainers.json) maintain this
-source example under the [repository license](../../LICENSE).
+   ```bash
+   python3 -B -m unittest discover -s tests
+   ```
+
+   Confirm that `unittest` reports `OK`.
+
+2. Copy [provider.py](provider.py) to the Agent host (for example, `/opt/model-policy/provider.py`).
+
+3. In the SDK target's `aw.deployment.json`, copy [capabilities.json](capabilities.json) into `capabilities.model-policy`.
+
+4. Add the Provider binding under `configuration.spec.providers.model-policy`, updating both absolute paths and the `allow` map for your host.
+
+   ```json
+   {
+     "protocol": "aw-provider/v1alpha2",
+     "transport": {
+       "type": "stdio",
+       "location": "agent",
+       "argv": ["/usr/bin/python3", "/opt/model-policy/provider.py"]
+     },
+     "timeout_ms": 2500,
+     "max_output_bytes": 4096,
+     "config": {"allow": {"responses": ["primary"]}}
+   }
+   ```
+
+5. Place [aw.yaml](aw.yaml) beside `aw.deployment.json` and start the AW Service with that policy.
+
+## Remove
+
+1. Remove the `model-policy` entry from `aw.yaml` and its bindings from `aw.deployment.json`.
+2. Restart the Service and delete `/opt/model-policy/provider.py`.
+
+Maintained by the [AW maintainers](../../.github/maintainers.json) under the [repository license](../../LICENSE).

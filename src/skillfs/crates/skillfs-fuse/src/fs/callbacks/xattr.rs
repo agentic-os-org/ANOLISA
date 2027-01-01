@@ -1,12 +1,14 @@
 //! FUSE extended-attribute callbacks: `getxattr`, `listxattr`, `setxattr`, `removexattr`.
 
-use std::path::Path;
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
 
 use fuser::{ReplyEmpty, ReplyXattr, Request};
 
 use super::super::SkillFs;
 use crate::path::PathType;
 use crate::security::{SkillEventAction, SkillEventKind};
+use crate::sys::errno;
 use crate::xattr::{
     XattrNamespace, filter_user_xattr_list, is_protected_security_xattr,
     path_type_supports_xattr_passthrough, xattr_lget, xattr_llist, xattr_lremove, xattr_lset,
@@ -100,7 +102,7 @@ impl SkillFs {
             _ => return reply.error(libc::EOPNOTSUPP),
         };
 
-        let res = xattr_lget(&physical, name, size as usize);
+        let res = self.with_backing_xattr_path(&physical, |p| xattr_lget(p, name, size as usize));
         match res {
             Ok(buf) => {
                 if size == 0 {
@@ -189,7 +191,7 @@ impl SkillFs {
         // `user.*` namespace before honoring the caller-supplied `size`. The
         // filter is conservative — T3 only exposes `user.*`, so listing
         // anything else would contradict the get/set/remove namespace gate.
-        let full = match xattr_llist(&physical) {
+        let full = match self.with_backing_xattr_path(&physical, xattr_llist) {
             Ok(v) => v,
             Err(err) => return reply.error(err),
         };
@@ -294,7 +296,7 @@ impl SkillFs {
             }
         };
 
-        match xattr_lset(&physical, name, value, flags) {
+        match self.with_backing_xattr_path(&physical, |p| xattr_lset(p, name, value, flags)) {
             Ok(()) => {
                 self.emit_xattr_event(
                     req,
@@ -409,7 +411,7 @@ impl SkillFs {
             }
         };
 
-        match xattr_lremove(&physical, name) {
+        match self.with_backing_xattr_path(&physical, |p| xattr_lremove(p, name)) {
             Ok(()) => {
                 self.emit_xattr_event(
                     req,
@@ -435,6 +437,19 @@ impl SkillFs {
                 reply.error(err);
             }
         }
+    }
+
+    /// Pin the parent directory before running a leaf xattr syscall so
+    /// intermediate symlink swaps fail closed (`ENOTDIR`/`ELOOP`) and paths
+    /// at or above `PATH_MAX` remain reachable through `/proc/self/fd`.
+    fn with_backing_xattr_path<T>(
+        &self,
+        physical: &Path,
+        f: impl FnOnce(&Path) -> Result<T, i32>,
+    ) -> Result<T, i32> {
+        let (parent, leaf) = self.open_backing_parent(physical).map_err(|e| errno(&e))?;
+        let alias = PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd())).join(leaf);
+        f(&alias)
     }
 
     /// I4: hidden-skill write gate for the xattr mutators.
@@ -470,3 +485,6 @@ impl SkillFs {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

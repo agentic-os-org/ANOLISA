@@ -187,6 +187,7 @@ install: delivery-validate-install ## Install all prebuilt V2 files; DESTDIR opt
 	$(MAKE) -C "$(DELIVERY_ROOT)" delivery-install-core-files delivery-install-plugins-files delivery-install-skills-files
 
 test-packaging: ## Verify public installation and RPM ownership with fixtures only
+	bash "$(DELIVERY_ROOT)/tests/packaging/test-daemon-build.sh"
 	python3 "$(DELIVERY_ROOT)/tests/v2/packaging/test_delivery.py"
 	python3 "$(DELIVERY_ROOT)/tests/v2/packaging/test_rpm_split.py"
 	python3 "$(DELIVERY_ROOT)/tests/v2/packaging/test_rpm_service_migration.py"

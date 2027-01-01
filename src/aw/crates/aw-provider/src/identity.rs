@@ -19,6 +19,26 @@ pub enum Provenance {
     Unknown,
 }
 
+/// A verified root process in the Service's Linux procfs view.
+#[derive(Debug, Serialize)]
+pub struct LinuxProcess {
+    /// Process ID in this view.
+    pub pid: u32,
+    /// Field 22 of the process stat record, in clock ticks since boot.
+    pub start_ticks: u64,
+    /// Target's PID namespace link.
+    pub pid_namespace: String,
+    /// Kernel boot UUID.
+    pub boot_id: String,
+}
+
+impl LinuxProcess {
+    /// Attach the source of the root instance association to this reference.
+    pub fn managed_target(&self, provenance: Provenance) -> Value {
+        json!({"kind": "linux_process", "reference": self, "provenance": provenance})
+    }
+}
+
 /// Instance and task context established by the trusted Host's runtime.
 #[derive(Clone, Debug)]
 pub struct IdentityContext {
@@ -32,7 +52,12 @@ pub struct IdentityContext {
     pub task_id: Option<String>,
 }
 
-fn project(event: &Value, revision: &Value, context: Option<&IdentityContext>) -> Value {
+fn project(
+    event: &Value,
+    revision: &Value,
+    context: Option<&IdentityContext>,
+    process: Option<&LinuxProcess>,
+) -> Value {
     let agent = &event["agent"];
     let event_instance = agent["instance_id"].as_str();
     let instance = context
@@ -60,7 +85,7 @@ fn project(event: &Value, revision: &Value, context: Option<&IdentityContext>) -
             "target": agent["binding_id"],
             "instance_id": instance,
             "startup_generation": startup,
-            "managed_target": null,
+            "managed_target": context.zip(process).map(|(ctx, p)| p.managed_target(ctx.provenance)),
             "provenance": context.map_or(reported(instance.is_some()), |ctx| ctx.provenance),
         },
         "session": {
@@ -100,9 +125,18 @@ fn digest(value: &Value) -> String {
     format!("{:x}", Sha256::digest(value.to_string().as_bytes()))
 }
 
-pub(crate) fn complete_local(request: &mut Value, context: Option<&IdentityContext>) {
+pub(crate) fn complete_local(
+    request: &mut Value,
+    context: Option<&IdentityContext>,
+    process: Option<&LinuxProcess>,
+) {
     if request["method"] == "invoke" && request.get("identity").is_none() {
-        request["identity"] = project(&request["event"], &request["config_revision"], context);
+        request["identity"] = project(
+            &request["event"],
+            &request["config_revision"],
+            context,
+            process,
+        );
     }
 }
 
@@ -110,6 +144,14 @@ pub(crate) fn check(request: &Value) -> Result<(), Error> {
     let identity = &request["identity"];
     let instance = &identity["instance"];
     let session = &identity["session"];
+    let target = &instance["managed_target"];
+    if target["reference"].is_object()
+        && (target["provenance"] != instance["provenance"]
+            || instance["instance_id"].is_null()
+            || instance["startup_generation"].is_null())
+    {
+        return Err(Error::Invalid("process identity mismatch"));
+    }
     if identity["configuration"]["config_revision"] != request["config_revision"]
         || (session["native_session_id"].is_null() && !session["instance_id"].is_null())
         || (!session["native_session_id"].is_null()

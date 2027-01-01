@@ -56,6 +56,28 @@ def test_missing_requested_config_preserves_profile_and_allows_retry(case) -> No
     assert not session.exists()
 
 
+def test_missing_env_config_preserves_profile_and_allows_retry(
+    case, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, _, original, session = case
+    contents = session.read_bytes()
+    env_config = tmp_path / "env-provider.json"
+    monkeypatch.setenv("OPENCLAW_CONFIG_PATH", str(env_config))
+    env_manager = OpenClawCaseProfileManager(output_dir=tmp_path / "runs", profile_link_root=tmp_path / "links")
+
+    with pytest.raises(AgentEnvironmentError, match="base config not found"):
+        env_manager.prepare("case-1")
+    assert session.read_bytes() == contents
+    assert original.config_path.read_bytes() == b'{"provider":"original"}'
+    assert not original.link_path.is_symlink()
+
+    env_config.write_bytes(b'{"provider":"env-replacement"}')
+    replacement = env_manager.prepare("case-1")
+    assert replacement == original
+    assert replacement.config_path.read_bytes() == b'{"provider":"env-replacement"}'
+    assert not session.exists()
+
+
 @pytest.mark.parametrize("foreign_link", [True, False], ids=["foreign-link", "occupied-file"])
 def test_occupied_link_preserves_both_owners(case, tmp_path: Path, foreign_link: bool) -> None:
     manager, base, original, session = case

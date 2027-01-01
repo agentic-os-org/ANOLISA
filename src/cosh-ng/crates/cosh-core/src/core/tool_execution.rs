@@ -161,6 +161,19 @@ pub(super) fn parse_tool_arguments(raw: &str) -> Result<serde_json::Value, Argum
     Ok(value)
 }
 
+/// Arguments to store for a tool call that later requests replay.
+///
+/// Providers that validate the history answer 400 when `function.arguments` is
+/// not a JSON object, which would end the turn before the model can retry and
+/// break every later request of the session. The refused call's tool result
+/// still tells the model what was wrong.
+pub(super) fn replayable_arguments(raw: &str) -> String {
+    match parse_tool_arguments(raw) {
+        Ok(_) if !raw.trim().is_empty() => raw.to_string(),
+        _ => "{}".to_string(),
+    }
+}
+
 /// How many times in a row one tool may have its arguments refused before the
 /// run is stopped.
 ///

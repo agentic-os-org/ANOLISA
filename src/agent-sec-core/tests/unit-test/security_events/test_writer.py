@@ -1,5 +1,8 @@
 """Unit tests for security_events.writer."""
 
+# ruff: noqa: I001
+
+import errno
 import json
 import multiprocessing
 import os
@@ -7,7 +10,7 @@ import re
 import stat
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -821,6 +824,67 @@ class TestWriterFireAndForget:
 
         assert captured == [boom]
 
+    @pytest.mark.parametrize("err_no", [errno.ENOENT, errno.ENOTDIR])
+    def test_cleanup_suppresses_expected_lstat_disappearance(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, err_no: int
+    ) -> None:
+        captured: list[Exception] = []
+        path = tmp_path / "events.jsonl"
+        vanished = tmp_path / "events.jsonl.20260101-100000.000"
+        oldest_valid = tmp_path / "events.jsonl.20260101-110000.000"
+        newest_valid = tmp_path / "events.jsonl.20260101-120000.000"
+        for idx, candidate in enumerate((vanished, oldest_valid, newest_valid)):
+            candidate.write_text("old\n", encoding="utf-8")
+            mtime = time.time() - (30 - idx * 10)
+            os.utime(candidate, (mtime, mtime))
+
+        orig_lstat = Path.lstat
+
+        def _lstat_with_missing(target: Path) -> os.stat_result:
+            if target == vanished:
+                raise OSError(err_no, os.strerror(err_no))
+            return orig_lstat(target)
+
+        monkeypatch.setattr(Path, "lstat", _lstat_with_missing)
+        writer = JsonlEventWriter(path=path, backup_count=1, on_error=captured.append)
+
+        writer._cleanup_old_backups()
+
+        assert captured == []
+        assert not oldest_valid.exists()
+        assert newest_valid.exists()
+
+    @pytest.mark.parametrize("err_no", [errno.EACCES, errno.EIO])
+    def test_cleanup_invokes_on_error_for_unexpected_lstat_failure(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, err_no: int
+    ) -> None:
+        captured: list[Exception] = []
+        path = tmp_path / "events.jsonl"
+        bad = tmp_path / "events.jsonl.20260101-100000.000"
+        oldest_valid = tmp_path / "events.jsonl.20260101-110000.000"
+        newest_valid = tmp_path / "events.jsonl.20260101-120000.000"
+        for idx, candidate in enumerate((bad, oldest_valid, newest_valid)):
+            candidate.write_text("old\n", encoding="utf-8")
+            mtime = time.time() - (30 - idx * 10)
+            os.utime(candidate, (mtime, mtime))
+
+        boom = OSError(err_no, os.strerror(err_no))
+        orig_lstat = Path.lstat
+
+        def _lstat_with_error(target: Path) -> os.stat_result:
+            if target == bad:
+                raise boom
+            return orig_lstat(target)
+
+        monkeypatch.setattr(Path, "lstat", _lstat_with_error)
+        writer = JsonlEventWriter(path=path, backup_count=1, on_error=captured.append)
+
+        writer._cleanup_old_backups()
+
+        assert captured == [boom]
+        assert not oldest_valid.exists()
+        assert newest_valid.exists()
+
     def test_write_swallows_on_error_callback_failure(self, tmp_path: Path) -> None:
         """A misbehaving ``on_error`` (e.g. raises) must not surface to the
         caller — the writer's fire-and-forget contract is preserved.
@@ -872,3 +936,346 @@ class TestWriterThreadSafety:
             thread.join()
 
         assert errors == []
+
+
+def _run_bounded(
+    fn: Any,
+    *args: Any,
+    timeout: float = 1.0,
+) -> tuple[bool, Exception | None]:
+    errors: list[Exception] = []
+
+    def _target() -> None:
+        try:
+            fn(*args)
+        except Exception as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=_target, daemon=True)
+    thread.start()
+    thread.join(timeout=timeout)
+    return not thread.is_alive(), errors[0] if errors else None
+
+
+def _read_nonblocking(fd: int) -> bytes:
+    try:
+        return os.read(fd, 1024)
+    except BlockingIOError:
+        return b""
+
+
+class TestUnsafeAppendPaths:
+    def test_existing_symlink_is_refused(self, tmp_path: Path) -> None:
+        target = tmp_path / "external.txt"
+        target.write_text("seed\n", encoding="utf-8")
+        target.chmod(0o644)
+        path = tmp_path / "security-events.jsonl"
+        path.symlink_to(target)
+        captured: list[Exception] = []
+        writer = JsonlEventWriter(path=path, on_error=captured.append)
+
+        with pytest.raises(OSError) as exc_info:
+            writer.write_or_raise({"k": "v"})
+
+        assert exc_info.value.errno == errno.ELOOP
+        writer.write({"k": "v2"})
+        assert len(captured) == 1
+        assert isinstance(captured[0], OSError)
+        assert captured[0].errno == errno.ELOOP
+        assert target.read_text(encoding="utf-8") == "seed\n"
+        assert stat.S_IMODE(target.stat().st_mode) == 0o644
+        assert path.is_symlink()
+
+    def test_dangling_symlink_is_refused(self, tmp_path: Path) -> None:
+        target = tmp_path / "missing.jsonl"
+        path = tmp_path / "security-events.jsonl"
+        path.symlink_to(target)
+        writer = JsonlEventWriter(path=path)
+
+        with pytest.raises(OSError) as exc_info:
+            writer.write_or_raise({"k": "v"})
+
+        assert exc_info.value.errno == errno.ELOOP
+        assert not target.exists()
+        assert path.is_symlink()
+
+    def test_lock_symlink_falls_through(self, tmp_path: Path) -> None:
+        path = tmp_path / "events.jsonl"
+        lock_path = tmp_path / "events.jsonl.lock"
+        target = tmp_path / "other.txt"
+        target.write_text("keep\n", encoding="utf-8")
+        target.chmod(0o644)
+        lock_path.symlink_to(target)
+
+        JsonlEventWriter(path=path).write_or_raise({"seq": 1})
+
+        assert len(_read_event_lines(path)) == 1
+        assert target.read_text(encoding="utf-8") == "keep\n"
+        assert stat.S_IMODE(target.stat().st_mode) == 0o644
+        assert lock_path.is_symlink()
+
+        dangling_path = tmp_path / "events2.jsonl"
+        dangling_lock = tmp_path / "events2.jsonl.lock"
+        missing_target = tmp_path / "missing.lock"
+        dangling_lock.symlink_to(missing_target)
+
+        JsonlEventWriter(path=dangling_path).write_or_raise({"seq": 2})
+
+        assert len(_read_event_lines(dangling_path)) == 1
+        assert not missing_target.exists()
+        assert dangling_lock.is_symlink()
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX only")
+    def test_readerless_fifo_fails_fast(self, tmp_path: Path) -> None:
+        fifo = tmp_path / "security-events.jsonl"
+        os.mkfifo(fifo, 0o644)
+        os.chmod(fifo, 0o644)
+        writer = JsonlEventWriter(path=fifo)
+
+        finished, exc = _run_bounded(writer.write_or_raise, {"k": "v"})
+
+        assert finished
+        assert isinstance(exc, OSError)
+        assert exc.errno == errno.ENXIO
+        assert stat.S_IMODE(fifo.lstat().st_mode) == 0o644
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX only")
+    def test_reader_backed_fifo_is_refused(self, tmp_path: Path) -> None:
+        fifo = tmp_path / "security-events.jsonl"
+        os.mkfifo(fifo, 0o644)
+        os.chmod(fifo, 0o644)
+        writer = JsonlEventWriter(path=fifo)
+        read_fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            finished, exc = _run_bounded(writer.write_or_raise, {"k": "v"})
+            data = _read_nonblocking(read_fd)
+        finally:
+            os.close(read_fd)
+
+        assert finished
+        assert isinstance(exc, OSError)
+        assert exc.errno == errno.EINVAL
+        assert "not a regular file" in str(exc)
+        assert stat.S_IMODE(fifo.lstat().st_mode) == 0o644
+        assert data == b""
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX only")
+    def test_lock_fifo_falls_through(self, tmp_path: Path) -> None:
+        path = tmp_path / "security-events.jsonl"
+        lock_fifo = tmp_path / "security-events.jsonl.lock"
+        os.mkfifo(lock_fifo, 0o600)
+        writer = JsonlEventWriter(path=path)
+
+        finished, exc = _run_bounded(writer.write_or_raise, {"seq": 1})
+
+        assert finished
+        assert exc is None
+        assert len(_read_event_lines(path)) == 1
+
+    def test_rotate_avoids_dangling_symlink_collision(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        fixed_now = datetime(2026, 4, 8, 14, 30, 22, 123000, timezone.utc)
+
+        class _FixedDatetime:
+            @staticmethod
+            def now(_tz: Any = None) -> datetime:
+                return fixed_now
+
+        monkeypatch.setattr(
+            "agent_sec_cli.security_events.writer.datetime",
+            _FixedDatetime,
+        )
+
+        path = tmp_path / "security-events.jsonl"
+        path.write_text("old\n", encoding="utf-8")
+        slot0 = tmp_path / "security-events.jsonl.20260408-143022.123"
+        slot1 = tmp_path / "security-events.jsonl.20260408-143022.123.1"
+        slot2 = tmp_path / "security-events.jsonl.20260408-143022.123.2"
+        missing0 = tmp_path / "missing-0"
+        missing1 = tmp_path / "missing-1"
+        slot0.symlink_to(missing0)
+        slot1.symlink_to(missing1)
+
+        writer = JsonlEventWriter(path=path, max_bytes=1, backup_count=5)
+        writer.write_or_raise({"seq": 2})
+
+        assert slot0.is_symlink()
+        assert slot1.is_symlink()
+        assert not missing0.exists()
+        assert not missing1.exists()
+        assert slot2.exists()
+        assert not slot2.is_symlink()
+        assert slot2.read_text(encoding="utf-8") == "old\n"
+        assert json.loads(_read_event_lines(path)[0]) == {"seq": 2}
+
+    @pytest.mark.skipif(
+        hasattr(os, "geteuid") and os.geteuid() == 0,
+        reason="root bypasses directory mode 0o000",
+    )
+    def test_rotate_skips_symlink_into_unreadable_dir(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        fixed_now = datetime(2026, 4, 8, 14, 30, 22, 123000, timezone.utc)
+
+        class _FixedDatetime:
+            @staticmethod
+            def now(_tz: Any = None) -> datetime:
+                return fixed_now
+
+        monkeypatch.setattr(
+            "agent_sec_cli.security_events.writer.datetime",
+            _FixedDatetime,
+        )
+
+        locked_dir = tmp_path / "locked"
+        locked_dir.mkdir()
+        path = tmp_path / "security-events.jsonl"
+        path.write_text("old\n", encoding="utf-8")
+        slot0 = tmp_path / "security-events.jsonl.20260408-143022.123"
+        slot1 = tmp_path / "security-events.jsonl.20260408-143022.123.1"
+        slot2 = tmp_path / "security-events.jsonl.20260408-143022.123.2"
+        slot0.symlink_to(locked_dir / "target0")
+        slot1.symlink_to(locked_dir / "target1")
+
+        locked_dir.chmod(0o000)
+        try:
+            writer = JsonlEventWriter(path=path, max_bytes=1, backup_count=5)
+            writer.write_or_raise({"seq": 2})
+        finally:
+            locked_dir.chmod(0o700)
+
+        assert slot0.is_symlink()
+        assert slot1.is_symlink()
+        assert slot2.exists()
+        assert not slot2.is_symlink()
+        assert slot2.read_text(encoding="utf-8") == "old\n"
+        assert json.loads(_read_event_lines(path)[0]) == {"seq": 2}
+
+    def test_rotate_skips_rotation_when_slot_lstat_fails_with_eio(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        fixed_now = datetime(2026, 4, 8, 14, 30, 22, 123000, timezone.utc)
+
+        class _FixedDatetime:
+            @staticmethod
+            def now(_tz: Any = None) -> datetime:
+                return fixed_now
+
+        monkeypatch.setattr(
+            "agent_sec_cli.security_events.writer.datetime",
+            _FixedDatetime,
+        )
+
+        path = tmp_path / "security-events.jsonl"
+        path.write_text("old\n", encoding="utf-8")
+        slot0 = tmp_path / "security-events.jsonl.20260408-143022.123"
+        real_lstat = os.lstat
+
+        def _fake_lstat(target: os.PathLike[str] | str) -> os.stat_result:
+            if Path(target) == slot0:
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            return real_lstat(target)
+
+        moved: list[tuple[object, object]] = []
+        monkeypatch.setattr(
+            "agent_sec_cli.security_events.writer.os.lstat",
+            _fake_lstat,
+        )
+        monkeypatch.setattr(
+            "agent_sec_cli.security_events.writer.shutil.move",
+            lambda src, dst: moved.append((src, dst)),
+        )
+
+        captured: list[Exception] = []
+        writer = JsonlEventWriter(
+            path=path, max_bytes=1, backup_count=5, on_error=captured.append
+        )
+        writer.write({"seq": 2})
+
+        assert moved == []
+        assert len(captured) == 1
+        assert isinstance(captured[0], OSError)
+        assert captured[0].errno == errno.EIO
+        assert not slot0.exists()
+        lines = path.read_text(encoding="utf-8").splitlines()
+        assert lines[0] == "old"
+        assert json.loads(lines[1]) == {"seq": 2}
+
+    def test_cleanup_skips_backup_symlinks(self, tmp_path: Path) -> None:
+        log_path = tmp_path / "security-events.jsonl"
+        log_path.write_text('{"event_type": "current"}\n', encoding="utf-8")
+        now = time.time()
+
+        old_real = tmp_path / "security-events.jsonl.20260101-100000.000"
+        new_real = tmp_path / "security-events.jsonl.20260101-110000.000"
+        outside = tmp_path / "outside.txt"
+        entries = [
+            (old_real, 50),
+            (new_real, 10),
+            (outside, 500),
+        ]
+        for file_path, age in entries:
+            file_path.write_text("data\n", encoding="utf-8")
+            os.utime(file_path, (now - age, now - age))
+
+        link_to_file = tmp_path / "security-events.jsonl.20260101-090000.000"
+        link_to_file.symlink_to(outside)
+        dangling = tmp_path / "security-events.jsonl.20260101-080000.000"
+        dangling.symlink_to(tmp_path / "gone.txt")
+
+        writer = SecurityEventWriter(path=log_path, backup_count=1)
+        writer._cleanup_old_backups()
+
+        assert not old_real.exists()
+        assert new_real.exists()
+        assert link_to_file.is_symlink()
+        assert outside.exists()
+        assert dangling.is_symlink()
+
+    def test_cleanup_ignores_vanished_backup(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        log_path = tmp_path / "security-events.jsonl"
+        log_path.write_text('{"event_type": "current"}\n', encoding="utf-8")
+        now = time.time()
+
+        old_real = tmp_path / "security-events.jsonl.20260101-100000.000"
+        new_real = tmp_path / "security-events.jsonl.20260101-110000.000"
+        vanished = tmp_path / "security-events.jsonl.20260101-090000.000"
+        entries = [
+            (old_real, 50),
+            (new_real, 10),
+            (vanished, 90),
+        ]
+        for file_path, age in entries:
+            file_path.write_text("data\n", encoding="utf-8")
+            os.utime(file_path, (now - age, now - age))
+
+        original_lstat = Path.lstat
+
+        def flaky_lstat(entry: Path) -> os.stat_result:
+            if entry == vanished:
+                raise FileNotFoundError(entry)
+            return original_lstat(entry)
+
+        monkeypatch.setattr(Path, "lstat", flaky_lstat)
+        captured: list[Exception] = []
+        writer = JsonlEventWriter(
+            path=log_path,
+            backup_count=1,
+            on_error=captured.append,
+        )
+        writer._cleanup_old_backups()
+
+        assert captured == []
+        assert not old_real.exists()
+        assert new_real.exists()

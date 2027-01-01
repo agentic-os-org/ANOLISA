@@ -9,33 +9,279 @@
 set -euo pipefail
 
 # ── 参数校验 ──────────────────────────────────────────────
-DASHSCOPE_API_KEY="${1:-}"
-DINGTALK_CLIENT_ID="${2:-}"
-DINGTALK_CLIENT_SECRET="${3:-}"
-MODEL_NAME="${4:-qwen3-max}"
+usage() {
+  printf '%s\n' \
+    '用法: bash setup.sh <百炼API_KEY> <钉钉CLIENT_ID> <钉钉CLIENT_SECRET> [模型名称]' \
+    '      bash setup.sh -h | --help' \
+    '' \
+    '必填参数:' \
+    '  百炼API_KEY        以 sk- 开头，从 https://bailian.console.aliyun.com/ 获取' \
+    '  钉钉CLIENT_ID      即 AppKey，从钉钉开发者后台获取' \
+    '  钉钉CLIENT_SECRET  即 AppSecret，从钉钉开发者后台获取' \
+    '' \
+    '可选参数:' \
+    '  模型名称           默认 qwen3-max，可选 qwen3-235b-a22b-thinking-2507, deepseek-v3.2 等' \
+    '  -h, --help         显示本帮助信息并退出'
+}
 
-if [ -z "$DASHSCOPE_API_KEY" ] || [ -z "$DINGTALK_CLIENT_ID" ] || [ -z "$DINGTALK_CLIENT_SECRET" ]; then
-  echo "用法: bash setup.sh <百炼API_KEY> <钉钉CLIENT_ID> <钉钉CLIENT_SECRET> [模型名称]"
-  echo ""
-  echo "必填参数:"
-  echo "  百炼API_KEY        以 sk- 开头，从 https://bailian.console.aliyun.com/ 获取"
-  echo "  钉钉CLIENT_ID      即 AppKey，从钉钉开发者后台获取"
-  echo "  钉钉CLIENT_SECRET  即 AppSecret，从钉钉开发者后台获取"
-  echo ""
-  echo "可选参数:"
-  echo "  模型名称           默认 qwen3-max，可选 qwen3-235b-a22b-thinking-2507, deepseek-v3.2 等"
+_has_forbidden_control() {
+  # HT, LF and CR may pad a field. C1 needs its UTF-8 lead byte so that
+  # continuation bytes in ordinary multilingual names never match alone.
+  local LC_ALL=C
+  case "$1" in
+    *[$'\x01'-$'\x08']*|*[$'\x0e'-$'\x1f']*|*[$'\v\f\x7f']*) return 0 ;;
+    *$'\xc2'[$'\x80'-$'\x9f']*) return 0 ;;
+  esac
+  return 1
+}
+
+_has_invalid_utf8() {
+  # Match complete UTF-8 sequences bytewise, even on Bash 3.2. Raw single-byte
+  # C1 and other malformed UTF-8 are rejected before any install side effect.
+  local LC_ALL=C
+  local value="$1"
+  local i=0 len=${#value} byte need=0 lo=0 hi=0 code
+  while [ "$i" -lt "$len" ]; do
+    byte="${value:i:1}"
+    if [ "$need" -gt 0 ]; then
+      case "$byte" in [$'\x80'-$'\xbf']) ;; *) return 0 ;; esac
+      if [ "$lo" -gt 0 ] || [ "$hi" -gt 0 ]; then
+        code=$(printf '%d' "'$byte")
+        { [ "$code" -lt "$lo" ] || [ "$code" -gt "$hi" ]; } && return 0
+        lo=0; hi=0
+      fi
+      need=$((need - 1))
+    else
+      case "$byte" in
+        [$'\x01'-$'\x7f']) ;;
+        [$'\x80'-$'\xbf']) return 0 ;;
+        [$'\xc2'-$'\xdf']) need=1 ;;
+        $'\xe0') need=2; lo=160; hi=191 ;;
+        [$'\xe1'-$'\xec'$'\xee'-$'\xef']) need=2 ;;
+        $'\xed') need=2; lo=128; hi=159 ;;
+        $'\xf0') need=3; lo=144; hi=191 ;;
+        [$'\xf1'-$'\xf3']) need=3 ;;
+        $'\xf4') need=3; lo=128; hi=143 ;;
+        *) return 0 ;;
+      esac
+    fi
+    i=$((i + 1))
+  done
+  [ "$need" -eq 0 ] && return 1
+  return 0
+}
+
+_has_unicode_space() {
+  # Unicode White_Space outside ASCII and C1, plus zero-width space.
+  case "$1" in
+    # U+00A0, U+1680, U+3000
+    *$'\xc2\xa0'*|*$'\xe1\x9a\x80'*|*$'\xe3\x80\x80'*) return 0 ;;
+    # U+2000..U+200B
+    *$'\xe2\x80'[$'\x80'-$'\x8b']*) return 0 ;;
+    # U+2028, U+2029, U+202F, U+205F
+    *$'\xe2\x80'[$'\xa8\xa9\xaf']*|*$'\xe2\x81\x9f'*) return 0 ;;
+  esac
+  return 1
+}
+
+_validate_and_trim() {
+  # Check the original argument before stripping the four allowed padding
+  # characters. Return 2 for malformed UTF-8 so callers can keep the template
+  # diagnostic used by the config renderer.
+  local LC_ALL=C
+  local _var="$1"
+  local _val="$2"
+  local _ws=$' \t\r\n'
+  if _has_invalid_utf8 "$_val"; then
+    return 2
+  fi
+  if _has_forbidden_control "$_val" || _has_unicode_space "$_val"; then
+    return 1
+  fi
+  while [[ -n "$_val" && "$_ws" == *"${_val:0:1}"* ]]; do
+    _val="${_val:1}"
+  done
+  while [[ -n "$_val" && "$_ws" == *"${_val: -1}"* ]]; do
+    _val="${_val:0:${#_val}-1}"
+  done
+  [[ "$_val" != *["$_ws"]* ]] || return 1
+  printf -v "$_var" '%s' "$_val"
+}
+
+_reject_field() {
+  echo "错误: $1 不能包含空白或控制字符，请检查" >&2
+  exit 1
+}
+
+_reject_invalid_utf8() {
+  local template="${SKILL_DIR:+$SKILL_DIR/reference/}$1"
+  printf '%s: invalid UTF-8 surrogate at %s\n' "$template" "$2" >&2
+  exit 1
+}
+
+_validate_or_reject() {
+  local _var="$1"
+  local _raw="$2"
+  local _label="$3"
+  local _template="$4"
+  local _field="$5"
+  local _rc=0
+  _validate_and_trim "$_var" "$_raw" || _rc=$?
+  if [ "$_rc" -eq 2 ]; then
+    _reject_invalid_utf8 "$_template" "$_field"
+  elif [ "$_rc" -ne 0 ]; then
+    _reject_field "$_label"
+  fi
+}
+
+_set_model_name() {
+  local raw="${1-}"
+  _validate_or_reject MODEL_NAME "$raw" "模型名称" "active_model.json" "model"
+  if [[ -n "$raw" && -z "$MODEL_NAME" ]]; then
+    echo "错误: 模型名称不能为空白字符，请检查" >&2
+    exit 1
+  fi
+  MODEL_NAME="${MODEL_NAME:-qwen3-max}"
+}
+
+if [ "$#" -eq 1 ] && { [ "$1" = "-h" ] || [ "$1" = "--help" ]; }; then
+  usage
+  exit 0
+fi
+
+if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
+  usage >&2
   exit 1
 fi
 
-if [[ "$DASHSCOPE_API_KEY" != sk-* ]]; then
-  echo "错误: 百炼 API Key 应以 sk- 开头，请检查"
+_validate_or_reject DASHSCOPE_API_KEY "$1" "百炼 API Key" "dashscope.json" "api_key"
+_validate_or_reject DINGTALK_CLIENT_ID "$2" "钉钉 Client ID" "config.json.example" "channels.dingtalk.client_id"
+_validate_or_reject DINGTALK_CLIENT_SECRET "$3" "钉钉 Client Secret" "config.json.example" "channels.dingtalk.client_secret"
+
+if [ -z "$DASHSCOPE_API_KEY" ] ||
+   [ -z "$DINGTALK_CLIENT_ID" ] ||
+   [ -z "$DINGTALK_CLIENT_SECRET" ]; then
+  usage >&2
   exit 1
 fi
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SKILL_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+_set_model_name "${4-}"
+
+if [[ "$DASHSCOPE_API_KEY" != sk-* ]] || [ "${#DASHSCOPE_API_KEY}" -le 3 ]; then
+  echo "错误: 百炼 API Key 应以 sk- 开头且包含有效密钥内容，请检查" >&2
+  exit 1
+fi
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SKILL_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
+
+# Staged temp files are registered here so HUP/INT/TERM remove them on exit.
+TMP_PATHS=(); tmp_pid=""
+cleanup_temp_paths() {
+  local status=$? path
+  trap - EXIT
+  trap '' HUP INT TERM
+  for path in ${TMP_PATHS[@]+"${TMP_PATHS[@]}"} ${tmp_pid:+"$tmp_pid"}; do
+    rm -f -- "$path" 2>/dev/null || true
+  done
+  exit "$status"
+}
+trap cleanup_temp_paths EXIT
+trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+
+_has_control_chars() {
+  local value="$1" LC_ALL=C
+  case "$value" in
+    *[$'\x01'-$'\x1f'$'\x7f']*) return 0 ;;
+  esac
+  _has_forbidden_control "$value" || _has_invalid_utf8 "$value"
+}
+
+path_resolves_to_root() {
+  local value="$1" resolved part count=0
+  local -a parts=() stack=()
+  case "$value" in
+    /*) ;;
+    *) return 1 ;;
+  esac
+  if [ -d "$value" ]; then
+    resolved="$(cd -P -- "$value" 2>/dev/null && pwd -P)" || resolved=""
+    if [ -n "$resolved" ]; then
+      while [ "${resolved#//}" != "$resolved" ]; do
+        resolved="${resolved#/}"
+      done
+      [ "$resolved" = "/" ]
+      return
+    fi
+  fi
+  IFS='/' read -r -a parts <<< "$value"
+  for part in "${parts[@]}"; do
+    case "$part" in
+      ''|.) ;;
+      ..) if [ "$count" -gt 0 ]; then count=$((count - 1)); fi ;;
+      *) stack[$count]="$part"; count=$((count + 1)) ;;
+    esac
+  done
+  [ "$count" -eq 0 ]
+}
+
+validate_home_dir() {
+  if [ -z "${HOME:-}" ]; then
+    printf 'Error: HOME must be set and non-empty.\n' >&2; exit 1
+  fi
+  case "$HOME" in
+    /*) ;;
+    *) printf 'Error: HOME must be an absolute path: %s\n' "$HOME" >&2; exit 1 ;;
+  esac
+  if { [ -e "$HOME" ] || [ -L "$HOME" ]; } && [ ! -d "$HOME" ]; then
+    printf 'Error: HOME is not a directory: %s\n' "$HOME" >&2; exit 1
+  fi
+  if _has_control_chars "$HOME"; then
+    printf 'Error: HOME must not contain control characters.\n' >&2; exit 1
+  fi
+  if path_resolves_to_root "$HOME"; then
+    printf 'Error: HOME must not resolve to /.\n' >&2; exit 1
+  fi
+}
+
+validate_home_dir
 QWENPAW_DIR="$HOME/.qwenpaw"
 SECRET_DIR="$HOME/.qwenpaw.secret"
+
+# Setup only writes the default profile. Check other runtime selections
+# before installing packages or replacing any files in that profile.
+if [ -n "${QWENPAW_WORKING_DIR:-}" ] || [ -e "$HOME/.copaw" ] ||
+   [ "${QWENPAW_SECRET_DIR+x}" = x ]; then
+  python3 - "$QWENPAW_DIR" "$SECRET_DIR" <<'PY'
+import os
+import sys
+from pathlib import Path
+
+
+def check_root(selected, expected, source):
+    try:
+        if Path(selected).expanduser().resolve() == expected.resolve():
+            return
+    except (OSError, RuntimeError, ValueError):
+        raise SystemExit(f"错误: 无法解析 {source} 指定的目录。")
+    raise SystemExit(
+        f"错误: {source} 与默认部署目录不一致。"
+        "脚本只配置 ~/.qwenpaw 和 ~/.qwenpaw.secret，请按 SKILL.md 核对目标实例。"
+    )
+
+
+workspace, secret_root = map(Path, sys.argv[1:])
+working = os.environ.get("QWENPAW_WORKING_DIR")
+legacy = workspace.parent / ".copaw"
+if working:
+    check_root(working, workspace, "QWENPAW_WORKING_DIR")
+elif legacy.exists():
+    check_root(legacy, workspace, "~/.copaw")
+# An unset provider root follows the workspace. An empty one selects cwd.
+if "QWENPAW_SECRET_DIR" in os.environ:
+    check_root(os.environ["QWENPAW_SECRET_DIR"], secret_root, "QWENPAW_SECRET_DIR")
+PY
+fi
 
 echo "=============================="
 echo " QwenPaw 安装部署"
@@ -45,49 +291,253 @@ echo "钉钉 Client ID: ${DINGTALK_CLIENT_ID:0:8}..."
 echo "模型: $MODEL_NAME"
 echo ""
 
-# ── 步骤 1: 检查并安装 uv ─────────────────────────────────
-echo "[1/6] 检查 uv..."
-if command -v uv &>/dev/null; then
-  echo "  uv 已安装: $(uv --version 2>/dev/null)"
-else
-  echo "  uv 未安装，正在安装..."
-  if pip install uv -i https://mirrors.aliyun.com/pypi/simple/ -q 2>/dev/null; then
-    echo "  uv 安装完成 (pip): $(uv --version 2>/dev/null)"
-  else
-    echo "  pip 安装失败，尝试官方脚本..."
-    curl -LsSf https://astral.sh/uv/install.sh | sh
-    export PATH="$HOME/.local/bin:$PATH"
-    echo "  uv 安装完成 (script): $(uv --version 2>/dev/null)"
+# Reject symlinked state directories before uv, qwenpaw, or ~/.bashrc is touched.
+for qwenpaw_path in "$QWENPAW_DIR" "$QWENPAW_DIR/media" "$QWENPAW_DIR/active_skills" "$QWENPAW_DIR/customized_skills"; do
+  if [ -L "$qwenpaw_path" ]; then
+    echo "错误: 配置目录不能是符号链接: $qwenpaw_path" >&2
+    exit 1
   fi
-fi
-
-# ── 步骤 2: 安装 QwenPaw ──────────────────────────────────
-echo "[2/6] 安装 QwenPaw..."
-if command -v qwenpaw &>/dev/null; then
-  echo "  qwenpaw 已安装: $(qwenpaw --version 2>/dev/null || echo '未知版本')"
-else
-  if uv pip install qwenpaw --index-url https://mirrors.aliyun.com/pypi/simple/ 2>/dev/null; then
-    echo "  安装完成 (阿里云镜像)"
-  else
-    echo "  阿里云镜像安装失败，尝试官方脚本..."
-    curl -fsSL https://qwenpaw.agentscope.io/install.sh | bash
-  fi
-  export PATH="$HOME/.qwenpaw/bin:$PATH"
-  # 写入 bashrc（如果还没有的话）
-  if ! grep -q '.qwenpaw/bin' "$HOME/.bashrc" 2>/dev/null; then
-    echo 'export PATH="$HOME/.qwenpaw/bin:$PATH"' >> "$HOME/.bashrc"
-  fi
-  echo "  安装完成: $(qwenpaw --version 2>/dev/null || echo '请重新打开终端')"
-fi
-
-# ── 步骤 3: 创建目录结构 ──────────────────────────────────
-echo "[3/6] 创建目录结构..."
+done
 for secret_path in "$SECRET_DIR" "$SECRET_DIR/providers" "$SECRET_DIR/providers/builtin" "$SECRET_DIR/providers/custom"; do
   if [ -L "$secret_path" ]; then
     echo "错误: 密钥目录不能是符号链接: $secret_path" >&2
     exit 1
   fi
 done
+
+# ── 步骤 1: 检查并安装 uv ─────────────────────────────────
+echo "[1/6] 检查 uv..."
+_probe_uv() {
+  local candidate="$1"
+  local out=""
+  if out="$("$candidate" --version 2>/dev/null)" && [ -n "$out" ]; then
+    printf '%s\n' "$out"
+    return 0
+  fi
+  return 1
+}
+_resolve_installed_uv() {
+  hash -r 2>/dev/null || true
+  if [ -f "$HOME/.local/bin/uv" ] && [ -x "$HOME/.local/bin/uv" ] && uv_version="$(_probe_uv "$HOME/.local/bin/uv")"; then
+    uv_command="$HOME/.local/bin/uv"
+    return 0
+  elif [ -f "$HOME/.cargo/bin/uv" ] && [ -x "$HOME/.cargo/bin/uv" ] && uv_version="$(_probe_uv "$HOME/.cargo/bin/uv")"; then
+    uv_command="$HOME/.cargo/bin/uv"
+    return 0
+  elif command -v uv &>/dev/null && uv_version="$(_probe_uv uv)"; then
+    uv_command="uv"
+    return 0
+  fi
+  return 1
+}
+_try_pip_install_uv() {
+  local label="$1"
+  shift
+  if "$@" install uv -i https://mirrors.aliyun.com/pypi/simple/ -q 2>/dev/null; then
+    if _resolve_installed_uv; then
+      echo "  uv 安装完成 ($label): $uv_version"
+      return 0
+    fi
+  fi
+  return 1
+}
+uv_command=""
+uv_version=""
+if command -v uv &>/dev/null && uv_version="$(_probe_uv uv)"; then
+  uv_command="uv"
+  echo "  uv 已安装: $uv_version"
+elif [ -f "$HOME/.local/bin/uv" ] && [ -x "$HOME/.local/bin/uv" ] && uv_version="$(_probe_uv "$HOME/.local/bin/uv")"; then
+  # Non-login shells may not include the user installation on PATH yet.
+  uv_command="$HOME/.local/bin/uv"
+  echo "  uv 已安装: $uv_version ($uv_command)"
+elif [ -f "$HOME/.cargo/bin/uv" ] && [ -x "$HOME/.cargo/bin/uv" ] && uv_version="$(_probe_uv "$HOME/.cargo/bin/uv")"; then
+  # Legacy uv installs and cargo-installed uv live under ~/.cargo/bin.
+  uv_command="$HOME/.cargo/bin/uv"
+  echo "  uv 已安装: $uv_version ($uv_command)"
+else
+  if command -v uv &>/dev/null \
+    || { [ -f "$HOME/.local/bin/uv" ] && [ -x "$HOME/.local/bin/uv" ]; } \
+    || { [ -f "$HOME/.cargo/bin/uv" ] && [ -x "$HOME/.cargo/bin/uv" ]; }; then
+    echo "  警告: 检测到 uv 但无法正常运行，尝试重新安装..." >&2
+  else
+    echo "  uv 未安装，正在安装..."
+  fi
+  if [ -z "$uv_command" ] && command -v pip &>/dev/null; then
+    _try_pip_install_uv "pip" pip || true
+  fi
+  if [ -z "$uv_command" ] && command -v pip3 &>/dev/null; then
+    _try_pip_install_uv "pip3" pip3 || true
+  fi
+  if [ -z "$uv_command" ] && command -v python3 &>/dev/null; then
+    _try_pip_install_uv "python3 -m pip" python3 -m pip || true
+  fi
+  if [ -z "$uv_command" ]; then
+    echo "  pip 安装失败或未获得可用 uv，尝试官方脚本..."
+    curl -LsSf https://astral.sh/uv/install.sh | sh
+    export PATH="$HOME/.local/bin:$PATH"
+    if _resolve_installed_uv; then
+      if [ "$uv_command" = "$HOME/.cargo/bin/uv" ]; then
+        export PATH="$HOME/.cargo/bin:$PATH"
+      fi
+    else
+      echo "错误: uv 安装后仍不可用，请手动安装 uv 并确保其在 PATH 中可执行" >&2
+      exit 1
+    fi
+    echo "  uv 安装完成 (script): $uv_version"
+  fi
+fi
+
+config_has_path_entry() {
+    local config_file="$1" bin_dir="$2"
+    [ -r "$config_file" ] || return 1
+    if ! command -v awk >/dev/null 2>&1; then
+        grep -qF -- "$bin_dir" "$config_file" 2>/dev/null
+        return
+    fi
+    LC_ALL=C awk -v bin="$bin_dir" '
+    function regex_escape(s,    i, c, out) {
+        out = ""
+        for (i = 1; i <= length(s); i++) {
+            c = substr(s, i, 1)
+            out = out (c ~ /[A-Za-z0-9_\/]/ ? c : "\\" c)
+        }
+        return out
+    }
+    function entry_matches(e) {
+        sub(/\/$/, "", e); sub(/\$\{[^}]*\}$/, "", e); sub(/\$[A-Za-z_][A-Za-z0-9_]*$/, "", e)
+        return e == "$HOME/" bin || e == "${HOME}/" bin || e == "~/" bin || e ~ ("^/(home/[^/]+|Users/[^/]+|root)/" bin_re "$")
+    }
+    function line_has_entry(s,    i, n, c, q, esc, depth, start, value, j, ch, q2, esc2, e) {
+        n = length(s); q = ""; esc = 0; depth = 0
+        for (i = 1; i <= n; i++) {
+            c = substr(s, i, 1)
+            if (esc) { esc = 0; continue }
+            if (c == "\\" && q != "\047") { esc = 1; continue }
+            if (q != "") { if (c == q) q = ""; continue }
+            if (c == "\"" || c == "\047") { q = c; continue }
+            if (c == "#" && (i == 1 || substr(s, i - 1, 1) ~ /[ \t]/)) break
+            if (c == "(") { depth++; continue }
+            if (c == ")") { if (depth > 0) depth--; continue }
+            if (depth > 0) continue
+            if (substr(s, i, 5) != "PATH=" && substr(s, i, 6) != "PATH+=") continue
+            if (i > 1 && substr(s, i - 1, 1) !~ /[ \t;&|]/) continue
+            start = i + (substr(s, i, 5) == "PATH=" ? 5 : 6)
+            j = start; value = ""; q2 = ""; esc2 = 0
+            while (j <= n) {
+                ch = substr(s, j, 1)
+                if (esc2) { value = value ch; esc2 = 0; j++; continue }
+                if (ch == "\\" && q2 != "\047") { esc2 = 1; j++; continue }
+                if (q2 != "") { if (ch == q2) { q2 = ""; j++; continue } value = value ch; j++; continue }
+                if (ch == "\"" || ch == "\047") { q2 = ch; j++; continue }
+                if (ch ~ /[ \t;&|()]/) break
+                value = value ch; j++
+            }
+            sub(/\\$/, "", value); gsub(/\$\{HOME\}/, "$HOME", value)
+            while (match(value, /\$\{[^}]*\}/)) value = substr(value, 1, RSTART - 1) substr(value, RSTART + RLENGTH)
+            e = ""
+            for (k = 1; k <= length(value) + 1; k++) {
+                ch = (k <= length(value) ? substr(value, k, 1) : ":")
+                if (ch == ":") { if (entry_matches(e)) return 1; e = "" } else e = e ch
+            }
+            i = j - 1
+        }
+        return 0
+    }
+    function count_parens(s,    i, c, q, esc, depth) {
+        q = ""; esc = 0; depth = 0
+        for (i = 1; i <= length(s); i++) {
+            c = substr(s, i, 1)
+            if (esc) { esc = 0; continue }
+            if (c == "\\" && q != "\047") { esc = 1; continue }
+            if (q != "") { if (c == q) q = ""; continue }
+            if (c == "\"" || c == "\047") { q = c; continue }
+            if (c == "(") depth++
+            else if (c == ")") depth--
+        }
+        return depth
+    }
+    BEGIN { found = 0; in_func = 0; brace = 0; in_sub = 0; heredoc = ""; heredoc_tabs = 0; bin_re = regex_escape(bin) }
+    {
+        line = $0
+        if (heredoc != "") {
+            check = line; if (heredoc_tabs) sub(/^\t+/, "", check)
+            if (check == heredoc) heredoc = ""
+            next
+        }
+        if (!in_func) {
+            t = line; sub(/^[ \t]+/, "", t)
+            if (t ~ /^(function[ \t]+)?[A-Za-z_][A-Za-z0-9_]*[ \t]*\(\)[ \t]*\{/ || t ~ /^function[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*\{/) { in_func = 1; brace = 0 }
+        }
+        if (in_func) {
+            q = ""; esc = 0
+            for (i = 1; i <= length(line); i++) {
+                c = substr(line, i, 1)
+                if (esc) { esc = 0; continue }
+                if (c == "\\" && q != "\047") { esc = 1; continue }
+                if (q != "") { if (c == q) q = ""; continue }
+                if (c == "\"" || c == "\047") { q = c; continue }
+                if (c == "{") brace++; else if (c == "}") brace--
+            }
+            if (brace <= 0) in_func = 0
+            next
+        }
+        t = line; sub(/^[ \t]+/, "", t)
+        if (t == "") next
+        if (in_sub > 0) { in_sub += count_parens(line); next }
+        if (t ~ /^\(/) { d = count_parens(line); if (d > 0) in_sub = d; next }
+        if (line_has_entry(line)) { found = 1; exit }
+        if (match(line, /<<-?[ \t]*["\047]?[A-Za-z_][A-Za-z0-9_]*["\047]?/)) {
+            tok = substr(line, RSTART, RLENGTH)
+            heredoc_tabs = (substr(tok, 1, 3) == "<<-")
+            sub(/^<<-?[ \t]*["\047]?/, "", tok); sub(/["\047]?$/, "", tok)
+            heredoc = tok
+        }
+    }
+    END { exit (found ? 0 : 1) }
+    ' "$config_file"
+}
+
+# ── 步骤 2: 安装 QwenPaw ──────────────────────────────────
+echo "[2/6] 安装 QwenPaw..."
+# Non-login shells may not have read the PATH entry written by setup.
+if ! command -v qwenpaw &>/dev/null \
+  && [ -n "${QWENPAW_DIR:-}" ] \
+  && [ -f "${QWENPAW_DIR}/bin/qwenpaw" ] \
+  && [ -x "${QWENPAW_DIR}/bin/qwenpaw" ]; then
+  export PATH="$PATH:${QWENPAW_DIR}/bin"
+fi
+if qwenpaw_version="$(qwenpaw --version 2>/dev/null)" && [ -n "$qwenpaw_version" ]; then
+  echo "  qwenpaw 已安装: $qwenpaw_version"
+else
+  uv_pip_args=(pip install qwenpaw)
+  if [ -z "${VIRTUAL_ENV:-}" ]; then
+    uv_pip_args+=(--system)
+  fi
+  if "$uv_command" "${uv_pip_args[@]}" --index-url https://mirrors.aliyun.com/pypi/simple/ 2>/dev/null; then
+    echo "  安装完成 (阿里云镜像)"
+  else
+    echo "  阿里云镜像安装失败，尝试官方脚本..."
+    curl -fsSL https://qwenpaw.agentscope.io/install.sh | bash
+  fi
+  export PATH="$HOME/.qwenpaw/bin:$PATH"
+  if ! qwenpaw_version="$(qwenpaw --version 2>/dev/null)" || [ -z "$qwenpaw_version" ]; then
+    echo "  错误: 安装后无法运行 qwenpaw --version，请检查 Python 环境和 PATH。" >&2
+    exit 1
+  fi
+  # 写入 bashrc（如果还没有的话）
+  if ! config_has_path_entry "$HOME/.bashrc" ".qwenpaw/bin"; then
+    # A read-only ~/.bashrc must not abort the remaining steps under set -e.
+    if ! { { [ ! -s "$HOME/.bashrc" ] || [ -z "$(tail -c 1 "$HOME/.bashrc")" ] ||
+             printf '\n' >> "$HOME/.bashrc"; } &&
+           printf '%s\n' 'export PATH="$HOME/.qwenpaw/bin:$PATH"' >> "$HOME/.bashrc"; } 2>/dev/null; then
+      echo '  警告: 无法写入 ~/.bashrc，请手动添加: export PATH="$HOME/.qwenpaw/bin:$PATH"' >&2
+    fi
+  fi
+  echo "  安装完成: $qwenpaw_version"
+fi
+
+# ── 步骤 3: 创建目录结构 ──────────────────────────────────
+echo "[3/6] 创建目录结构..."
 mkdir -p "$QWENPAW_DIR/media"
 mkdir -p "$QWENPAW_DIR/active_skills"
 mkdir -p "$QWENPAW_DIR/customized_skills"
@@ -95,125 +545,305 @@ mkdir -p "$QWENPAW_DIR/customized_skills"
 chmod 700 "$SECRET_DIR" "$SECRET_DIR/providers" "$SECRET_DIR/providers/builtin" "$SECRET_DIR/providers/custom"
 echo "  目录创建完成"
 
-# ── 辅助函数：安全渲染 JSON 模板并原子写入（0600）──────────
-# 通过环境变量传递敏感值，避免 sed 转义/分隔符破坏、命令行泄露以及明文 0644 窗口。
-render_json_template() {
-  local template_path="$1"
-  local dest_path="$2"
-  shift 2
-  python3 - "$template_path" "$dest_path" "$@" <<'PY'
-import json
-import os
-import sys
-import tempfile
-from pathlib import Path
-
-template_path = Path(sys.argv[1])
-dest_path = Path(sys.argv[2])
-assignments = sys.argv[3:]
-
-if len(assignments) % 2 != 0:
-    raise SystemExit("render_json_template requires <dotted.key> <env_var> pairs")
-
-with template_path.open("r", encoding="utf-8") as fh:
-    data = json.load(fh)
-
-for i in range(0, len(assignments), 2):
-    dotted_key = assignments[i]
-    env_var = assignments[i + 1]
-    value = os.environ[env_var]
-    parts = dotted_key.split(".")
-    cursor = data
-    for part in parts[:-1]:
-        if not isinstance(cursor, dict) or part not in cursor:
-            raise SystemExit(f"template missing key path: {dotted_key}")
-        cursor = cursor[part]
-    if not isinstance(cursor, dict) or parts[-1] not in cursor:
-        raise SystemExit(f"template missing key path: {dotted_key}")
-    cursor[parts[-1]] = value
-
-payload = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
-dest_path.parent.mkdir(parents=True, exist_ok=True)
-fd = None
-tmp_name = None
-try:
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest_path.name}.", dir=dest_path.parent)
-    with os.fdopen(fd, "w", encoding="utf-8") as out:
-        fd = None
-        if hasattr(os, "fchmod"):
-            os.fchmod(out.fileno(), 0o600)
-        out.write(payload)
-        out.flush()
-        os.fsync(out.fileno())
-    if not hasattr(os, "fchmod"):
-        os.chmod(tmp_name, 0o600)
-    os.replace(tmp_name, dest_path)
-    tmp_name = None
-finally:
-    if fd is not None:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-    if tmp_name is not None:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-PY
-}
-
 # ── 步骤 4: 写入配置文件 ──────────────────────────────────
 echo "[4/6] 写入配置文件..."
 
-# 3a: config.json — 从模板安全写入（含钉钉密钥，保持 0600）
-CONFIG_TEMPLATE="$SKILL_DIR/reference/config.json.example"
-if [ ! -f "$CONFIG_TEMPLATE" ]; then
-  echo "  错误: 找不到模板文件 $CONFIG_TEMPLATE"
-  exit 1
-fi
+# Verify all required reference Markdown files exist and target paths are not directories before publishing configs.
+REQUIRED_MD_FILES=(AGENTS.md SOUL.md PROFILE.md MEMORY.md BOOTSTRAP.md HEARTBEAT.md)
+for md_file in "${REQUIRED_MD_FILES[@]}"; do
+  src="$SKILL_DIR/reference/$md_file"
+  dest="$QWENPAW_DIR/$md_file"
+  if [ ! -f "$src" ]; then
+    echo "  错误: 找不到参考文件 $src" >&2
+    exit 1
+  fi
+  if [ ! -L "$dest" ] && [ -d "$dest" ]; then
+    echo "  错误: 参考文件目标路径是目录: $dest" >&2
+    exit 1
+  fi
+done
+
+# Stage all three files before replacing any working configuration.
 QP_DINGTALK_CLIENT_ID="$DINGTALK_CLIENT_ID" \
 QP_DINGTALK_CLIENT_SECRET="$DINGTALK_CLIENT_SECRET" \
-render_json_template \
-  "$CONFIG_TEMPLATE" \
-  "$QWENPAW_DIR/config.json" \
-  "channels.dingtalk.client_id" "QP_DINGTALK_CLIENT_ID" \
-  "channels.dingtalk.client_secret" "QP_DINGTALK_CLIENT_SECRET"
-echo "  config.json 已写入"
-
-# 3b: dashscope.json — 百炼提供商
-DASHSCOPE_TEMPLATE="$SKILL_DIR/reference/dashscope.json"
-if [ ! -f "$DASHSCOPE_TEMPLATE" ]; then
-  echo "  错误: 找不到模板文件 $DASHSCOPE_TEMPLATE"
-  exit 1
-fi
 QP_DASHSCOPE_API_KEY="$DASHSCOPE_API_KEY" \
-render_json_template \
-  "$DASHSCOPE_TEMPLATE" \
-  "$SECRET_DIR/providers/builtin/dashscope.json" \
-  "api_key" "QP_DASHSCOPE_API_KEY"
-echo "  dashscope.json 已写入"
-
-# 3c: active_model.json — 活跃模型
-ACTIVE_MODEL_TEMPLATE="$SKILL_DIR/reference/active_model.json"
-if [ ! -f "$ACTIVE_MODEL_TEMPLATE" ]; then
-  echo "  错误: 找不到模板文件 $ACTIVE_MODEL_TEMPLATE"
-  exit 1
-fi
 QP_MODEL_NAME="$MODEL_NAME" \
-render_json_template \
-  "$ACTIVE_MODEL_TEMPLATE" \
-  "$SECRET_DIR/providers/active_model.json" \
-  "model" "QP_MODEL_NAME"
+python3 - "$SKILL_DIR/reference" "$QWENPAW_DIR" "$SECRET_DIR/providers" <<'PY'
+import errno
+import json
+import math
+import os
+import shutil
+import signal
+import stat
+import sys
+import tempfile
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
+
+def _terminate(signum, _frame):
+    signal.signal(signum, signal.SIG_IGN)
+    raise SystemExit(128 + signum)
+
+
+for _name in ("SIGHUP", "SIGTERM"):
+    _sig = getattr(signal, _name, None)
+    if _sig is not None:
+        try:
+            signal.signal(_sig, _terminate)
+        except (OSError, ValueError):
+            pass
+
+
+def _validate_utf8_strings(data, template: Path) -> None:
+    stack = [("$", data)]
+    while stack:
+        location, value = stack.pop()
+        if isinstance(value, str):
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise SystemExit(
+                    f"{template}: invalid UTF-8 surrogate at {location}"
+                ) from exc
+        elif isinstance(value, dict):
+            for key, item in reversed(list(value.items())):
+                if isinstance(key, str):
+                    try:
+                        key.encode("utf-8")
+                    except UnicodeEncodeError as exc:
+                        raise SystemExit(
+                            f"{template}: invalid UTF-8 surrogate in key at {location}"
+                        ) from exc
+                child = f"{location}.{key}" if location != "$" else str(key)
+                stack.append((child, item))
+        elif isinstance(value, list):
+            for idx in range(len(value) - 1, -1, -1):
+                stack.append((f"{location}[{idx}]", value[idx]))
+
+
+# The final check in step 5 repeats these two rules; keep them the same.
+# Their messages leave out the key and number, since output may be shared.
+def _exact_number(token: str) -> float:
+    # json accepts NaN and Infinity, and reads 1e400 as inf. Neither can be
+    # written back as valid JSON.
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON number")
+    try:
+        # Compare values, not text: 1.10 and 1e-3 may be reformatted safely.
+        exact = Decimal(token) == Decimal(json.dumps(value))
+    except InvalidOperation:
+        exact = False
+    if not exact:
+        raise ValueError("JSON number would change when written back")
+    return value
+
+
+def _unique_keys(pairs: list) -> dict:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate JSON key in one object")
+    return fields
+
+
+def render_template(template: Path, assignments: dict) -> str:
+    try:
+        if not template.is_file():
+            raise SystemExit(f"错误: 找不到模板文件 {template}")
+        with template.open(encoding="utf-8-sig") as fh:
+            data = json.load(
+                fh,
+                object_pairs_hook=_unique_keys,
+                parse_constant=_exact_number,
+                parse_float=_exact_number,
+            )
+    except (ValueError, OSError) as exc:
+        raise SystemExit(f"{template}: {exc}") from exc
+
+    for dotted_key, env_var in assignments.items():
+        parts = dotted_key.split(".")
+        cursor = data
+        for part in parts[:-1]:
+            if not isinstance(cursor, dict) or part not in cursor:
+                raise SystemExit(f"{template}: missing key path: {dotted_key}")
+            cursor = cursor[part]
+        if not isinstance(cursor, dict) or parts[-1] not in cursor:
+            raise SystemExit(f"{template}: missing key path: {dotted_key}")
+        cursor[parts[-1]] = os.environ[env_var]
+    _validate_utf8_strings(data, template)
+    return json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+
+
+def save_previous(dest, backups):
+    """Keep a private, same-filesystem recovery path until the last rename."""
+    try:
+        mode = dest.lstat().st_mode
+    except FileNotFoundError:
+        return
+    if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+        raise OSError("cannot save a non-regular configuration")
+    folder = tempfile.mkdtemp(prefix=f".{dest.name}.", dir=dest.parent)
+    previous = Path(folder) / "previous"
+    backups[dest] = previous
+    if stat.S_ISLNK(mode):
+        previous.symlink_to(os.readlink(dest))
+    else:
+        try:
+            os.link(dest, previous)
+        except OSError as exc:
+            if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.EMLINK, errno.ENOSYS):
+                raise
+            shutil.copy2(dest, previous, follow_symlinks=False)
+
+
+def roll_back(published, backups):
+    for dest, identity, payload in reversed(published):
+        previous = backups.get(dest)
+        try:
+            current = dest.lstat()
+            if not stat.S_ISREG(current.st_mode) or not os.path.samestat(current, identity):
+                raise OSError("configuration was replaced after publication")
+            if current.st_size != identity.st_size or dest.read_bytes() != payload.encode("utf-8"):
+                raise OSError("configuration was edited after publication")
+            # A concurrent rename leaves the open file intact but changes the name.
+            if not os.path.samestat(dest.lstat(), identity):
+                raise OSError("configuration was replaced during rollback")
+            if previous is None:
+                dest.unlink()
+            else:
+                os.replace(previous, dest)
+        except OSError as exc:
+            # Retain the old copy for recovery and keep restoring the other files.
+            backups.pop(dest, None)
+            recovery = f" (previous file: {previous})" if previous is not None else ""
+            print(f"Warning: cannot restore {dest}: {exc}{recovery}", file=sys.stderr)
+
+
+reference, workspace, providers = map(Path, sys.argv[1:])
+configs = (
+    (
+        reference / "config.json.example",
+        workspace / "config.json",
+        {
+            "channels.dingtalk.client_id": "QP_DINGTALK_CLIENT_ID",
+            "channels.dingtalk.client_secret": "QP_DINGTALK_CLIENT_SECRET",
+        },
+    ),
+    (
+        reference / "dashscope.json",
+        providers / "builtin" / "dashscope.json",
+        {"api_key": "QP_DASHSCOPE_API_KEY"},
+    ),
+    (
+        reference / "active_model.json",
+        providers / "active_model.json",
+        {"model": "QP_MODEL_NAME"},
+    ),
+)
+
+rendered_err_target = None
+rendered = []
+staged = {}
+backups = {}
+published = []
+try:
+    for template, dest, assignments in configs:
+        rendered_err_target = dest
+        if not dest.is_symlink() and dest.is_dir():
+            raise SystemExit(f"错误: 配置文件路径是目录: {dest}")
+        rendered.append((dest, render_template(template, assignments)))
+
+    for dest, payload in rendered:
+        rendered_err_target = dest
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            prefix=f".{dest.name}.",
+            dir=dest.parent,
+            delete=False,
+        ) as out:
+            staged[dest] = out.name
+            if hasattr(os, "fchmod"):
+                os.fchmod(out.fileno(), 0o600)
+            else:
+                os.chmod(out.name, 0o600)
+            out.write(payload)
+            out.flush()
+            os.fsync(out.fileno())
+
+    # The last destination needs no snapshot: no later rename can fail.
+    for dest, _ in rendered[:-1]:
+        rendered_err_target = dest
+        save_previous(dest, backups)
+
+    for dest, payload in rendered:
+        rendered_err_target = dest
+        identity = os.lstat(staged[dest])
+        # A signal can arrive after the rename but before Python resumes.
+        published.append((dest, identity, payload))
+        os.replace(staged[dest], dest)
+        del staged[dest]
+except (OSError, KeyboardInterrupt, SystemExit) as exc:
+    if published:
+        last = published[-1][0]
+        if last in staged:
+            # A successful rename consumes the staging name. Rollback also
+            # checks the destination identity and bytes before touching it.
+            if isinstance(exc, OSError) or os.path.lexists(staged[last]):
+                published.pop()
+            else:
+                del staged[last]
+    # After the last rename the complete set is already in place.
+    if len(published) < len(configs):
+        roll_back(published, backups)
+    if isinstance(exc, OSError):
+        raise SystemExit(f"{rendered_err_target}: {exc}") from exc
+    if isinstance(exc, KeyboardInterrupt):
+        raise SystemExit(128 + signal.SIGINT) from None
+    raise
+finally:
+    for previous in backups.values():
+        try:
+            if os.path.lexists(previous):
+                previous.unlink()
+            previous.parent.rmdir()
+        except OSError as cleanup_error:
+            print(f"Warning: cannot clean up {previous}: {cleanup_error}", file=sys.stderr)
+    for tmp_name in staged.values():
+        try:
+            os.unlink(tmp_name)
+        except OSError as unlink_err:
+            print(
+                f"警告: 清理临时配置文件失败 {tmp_name}: {unlink_err}",
+                file=sys.stderr,
+            )
+PY
+echo "  config.json 已写入"
+echo "  dashscope.json 已写入"
 echo "  active_model.json 已写入"
 
-# 3d: Markdown 文件 — 复制到 ~/.qwenpaw/
-for md_file in AGENTS.md SOUL.md PROFILE.md MEMORY.md BOOTSTRAP.md HEARTBEAT.md; do
+# 3d: Markdown 文件 — 复制到 ~/.qwenpaw/（原子替换避免写穿已有符号链接）
+for md_file in "${REQUIRED_MD_FILES[@]}"; do
   src="$SKILL_DIR/reference/$md_file"
+  dest="$QWENPAW_DIR/$md_file"
+  if [ ! -L "$dest" ] && [ -d "$dest" ]; then
+    echo "  错误: 参考文件目标路径是目录: $dest" >&2
+    exit 1
+  fi
   if [ -f "$src" ]; then
-    cp "$src" "$QWENPAW_DIR/$md_file"
+    tmp_md=$(mktemp "$QWENPAW_DIR/.${md_file}.XXXXXX")
+    TMP_PATHS+=("$tmp_md")
+    if cp "$src" "$tmp_md" && chmod 644 "$tmp_md" && python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$tmp_md" "$dest"; then
+      :
+    else
+      rm -f "$tmp_md"
+      exit 1
+    fi
   else
-    echo "  警告: 找不到 $src，跳过"
+    echo "  错误: 找不到参考文件 $src" >&2
+    exit 1
   fi
 done
 echo "  Markdown 文件已复制"
@@ -241,7 +871,25 @@ done
 
 # 验证 JSON 合法性
 for jf in "$QWENPAW_DIR/config.json" "$SECRET_DIR/providers/builtin/dashscope.json" "$SECRET_DIR/providers/active_model.json"; do
-  if python3 -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$jf" 2>/dev/null; then
+  if python3 -c 'import json, math, sys
+from decimal import Decimal
+def exact_number(token):
+    value = float(token)
+    if not math.isfinite(value) or Decimal(token) != Decimal(json.dumps(value)):
+        raise ValueError("number cannot be kept")
+    return value
+def unique_keys(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate key")
+    return fields
+with open(sys.argv[1], encoding="utf-8-sig") as fh:
+    json.load(
+        fh,
+        object_pairs_hook=unique_keys,
+        parse_constant=exact_number,
+        parse_float=exact_number,
+    )' "$jf" 2>/dev/null; then
     echo "  JSON OK: $jf"
   else
     echo "  JSON ERROR: $jf"
@@ -257,16 +905,187 @@ fi
 
 # ── 步骤 6: 启动服务 ─────────────────────────────────────
 echo "[6/6] 启动服务..."
-
-# 先停掉旧进程（如果有）
-if pgrep -f "qwenpaw app" > /dev/null 2>&1; then
-  echo "  停止已有 QwenPaw 进程..."
-  kill $(pgrep -f "qwenpaw app") 2>/dev/null || true
+PID_FILE="$QWENPAW_DIR/qwenpaw.pid"
+if [ -L "$PID_FILE" ] || [ -d "$PID_FILE" ]; then
+  echo "错误: PID 文件不能是符号链接或目录: $PID_FILE" >&2
+  exit 1
+fi
+if [ -L "$QWENPAW_DIR/qwenpaw.log" ] || [ -d "$QWENPAW_DIR/qwenpaw.log" ]; then
+  echo "错误: 日志文件不能是符号链接或目录: $QWENPAW_DIR/qwenpaw.log" >&2
+  exit 1
+fi
+# 仅停掉上一次由本脚本启动且通过 UID 与命令行校验的 QwenPaw 进程（如果有）
+OLD_QWENPAW_PID="$(python3 - "$PID_FILE" "$$" "$PPID" <<'PY'
+import os, re, stat, subprocess, sys
+from pathlib import Path
+def _is_qwenpaw_app(args_str, argv):
+    tokens = argv if argv is not None else args_str.split()
+    while tokens and os.path.basename(tokens[0]) in ("nohup", "env"):
+        is_env = os.path.basename(tokens[0]) == "env"
+        tokens = tokens[1:]
+        after_dd = False
+        while tokens:
+            tok = tokens[0]
+            if after_dd:
+                if "=" in tok and not tok.startswith("=") and "/" not in tok.split("=", 1)[0]:
+                    tokens = tokens[1:]
+                    continue
+                break
+            if tok == "--":
+                tokens = tokens[1:]
+                if is_env:
+                    after_dd = True
+                    continue
+                break
+            if not is_env:
+                break
+            if tok in ("--unset", "--chdir", "--argv0", "--env0-from"):
+                tokens = tokens[2:]
+            elif tok.startswith(("--unset=", "--chdir=", "--argv0=", "--env0-from=")):
+                tokens = tokens[1:]
+            elif tok == "--split-string" or tok.startswith("--split-string="):
+                return False
+            elif tok == "-" or tok in ("--ignore-environment", "--null", "--debug", "--list-signal-handling", "--block-signal", "--default-signal", "--ignore-signal") or tok.startswith(("--block-signal=", "--default-signal=", "--ignore-signal=")):
+                tokens = tokens[1:]
+            elif tok.startswith("--"):
+                return False
+            elif tok.startswith("-"):
+                step = 1
+                for k, ch in enumerate(tok[1:]):
+                    if ch == "S":
+                        return False
+                    if ch in ("u", "C", "a"):
+                        if k + 1 == len(tok[1:]):
+                            step = 2
+                        break
+                    if ch not in ("i", "0", "v"):
+                        return False
+                tokens = tokens[step:]
+            elif "=" in tok and not tok.startswith("=") and "/" not in tok.split("=", 1)[0]:
+                tokens = tokens[1:]
+            else:
+                break
+    if len(tokens) < 2:
+        return False
+    exe = os.path.basename(tokens[0])
+    if exe == "qwenpaw":
+        return tokens[1] == "app"
+    is_py = exe.lower() in ("python", "pypy3") or exe.lower().startswith("python3")
+    is_sh = exe in ("sh", "bash", "dash", "zsh")
+    idx = 1 if (is_py or is_sh) else None
+    while idx is not None and idx < len(tokens):
+        flag = tokens[idx]
+        if flag == "--":
+            idx += 1
+            break
+        if flag == "-":
+            return False
+        if is_py:
+            if not flag.startswith("-"):
+                break
+            if flag == "--check-hash-based-pycs":
+                idx += 2
+            elif flag.startswith("--"):
+                return False
+            else:
+                step = 1
+                for k, ch in enumerate(flag[1:]):
+                    if ch in ("c", "m"):
+                        return False
+                    if ch in ("W", "X", "Q"):
+                        if k + 1 == len(flag[1:]):
+                            step = 2
+                        break
+                    if ch not in ("b", "B", "d", "E", "i", "I", "O", "P", "q", "s", "S", "u", "v", "x", "t"):
+                        return False
+                idx += step
+        else:
+            if not flag.startswith(("-", "+")):
+                break
+            if flag == "+":
+                return False
+            if flag in ("--init-file", "--rcfile"):
+                idx += 2
+            elif flag.startswith(("--init-file=", "--rcfile=")):
+                idx += 1
+            elif flag in ("--debug", "--debugger", "--login", "--noediting", "--noprofile", "--norc", "--no-rcs", "--posix", "--restricted", "--verbose"):
+                idx += 1
+            elif flag.startswith("--"):
+                return False
+            else:
+                cluster = flag[1:]
+                step = 1
+                for k, ch in enumerate(cluster):
+                    if ch in ("c", "s", "D") or (flag.startswith("-") and ch == "n"):
+                        return False
+                    if ch == "o":
+                        glued = exe == "zsh" and k + 1 < len(cluster)
+                        if glued:
+                            opt_name = cluster[k + 1:]
+                        else:
+                            if idx + step >= len(tokens):
+                                return False
+                            opt_name = tokens[idx + step]
+                        if exe == "zsh":
+                            norm = opt_name.lower().replace("_", "").replace("-", "")
+                            neg = flag.startswith("+")
+                            if norm.startswith("no") and norm[2:] in ("shinstdin", "stdin", "exec"):
+                                neg = not neg
+                                norm = norm[2:]
+                            if (norm in ("shinstdin", "stdin") and not neg) or (norm == "exec" and neg):
+                                return False
+                        elif flag.startswith("-") and opt_name == "noexec":
+                            return False
+                        if glued:
+                            break
+                        step += 1
+                    elif ch == "O" and exe == "bash":
+                        step += 1
+                idx += step
+    if idx is not None and idx + 1 < len(tokens) and os.path.basename(tokens[idx]) == "qwenpaw" and tokens[idx + 1] == "app":
+        return True
+    if argv is None:
+        # Handle space-containing executable/script paths when ps joins argv with spaces.
+        for j in range(1, len(tokens)):
+            if tokens[j] == "app" and any(os.path.basename(c) == "qwenpaw" and os.path.isfile(c) for c in ([" ".join(tokens[:j])] + ([" ".join(tokens[idx:j])] if idx is not None and idx < j else []))):
+                return True
+    return False
+def _read_process_info(pid):
+    try:
+        proc = subprocess.run(["ps", "-ww", "-o", "uid=,args=", "-p", str(pid)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True, check=False)
+        lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()] if proc.returncode == 0 else []
+        parts = lines[0].split(None, 1) if lines else []
+        return (int(parts[0]), parts[1], None) if len(parts) == 2 and parts[0].isdigit() else None
+    except OSError:
+        try:
+            proc_dir = Path("/proc") / str(pid)
+            argv = [arg.decode("utf-8", "surrogateescape") for arg in (proc_dir / "cmdline").read_bytes().split(b"\x00") if arg]
+            return (proc_dir.stat().st_uid, " ".join(argv), argv) if argv else None
+        except OSError:
+            return None
+pid_path, excluded = Path(sys.argv[1]), {os.getpid(), os.getppid(), int(sys.argv[2]), int(sys.argv[3])}
+try:
+    raw_pid = pid_path.read_bytes()[:64].strip() if stat.S_ISREG(os.lstat(pid_path).st_mode) else b""
+except OSError:
+    raw_pid = b""
+if re.fullmatch(rb"[0-9]+", raw_pid) and int(raw_pid) > 1 and int(raw_pid) not in excluded:
+    info = _read_process_info(int(raw_pid))
+    if info is not None and info[0] == os.getuid() and _is_qwenpaw_app(info[1], info[2]):
+        print(int(raw_pid))
+PY
+)"
+if [ -n "$OLD_QWENPAW_PID" ]; then
+  echo "  停止已有 QwenPaw 进程 (PID: $OLD_QWENPAW_PID)..."
+  kill "$OLD_QWENPAW_PID" 2>/dev/null || true
   sleep 2
 fi
-
 nohup qwenpaw app --host 0.0.0.0 --port 8088 > "$QWENPAW_DIR/qwenpaw.log" 2>&1 &
 QWENPAW_PID=$!
+tmp_pid="$(mktemp "$QWENPAW_DIR/.qwenpaw.pid.XXXXXX")"
+if ! (chmod 600 "$tmp_pid" && printf '%s\n' "$QWENPAW_PID" > "$tmp_pid" && python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$tmp_pid" "$PID_FILE"); then
+  rm -f "$tmp_pid"
+  exit 1
+fi
 echo "  QwenPaw 已启动 (PID: $QWENPAW_PID)"
 echo "  等待服务就绪..."
 sleep 5
@@ -285,6 +1104,7 @@ echo "=============================="
 echo ""
 echo "服务地址:  http://localhost:8088/"
 echo "日志文件:  $QWENPAW_DIR/qwenpaw.log"
+echo "PID 文件:  $PID_FILE"
 echo "停止服务:  kill $QWENPAW_PID"
 echo ""
 echo "在钉钉中搜索你的机器人名称即可开始对话。"

@@ -93,11 +93,10 @@ docker version 2>&1 | head -20     # failure reason stays visible; no silent fal
 # Daemon liveness and whether the current user has permission
 # (permission denied on docker.sock means the user is not in the docker group)
 docker info 2>&1 | head -40
-# Engine and API version - the prune semantics below assume
-# Docker Engine 23.0+ / API >= v1.42
-docker version --format '{{.Server.Version}} {{.Server.APIVersion}}'
+# Check the API used by the client as well as the server's maximum.
+docker version --format 'engine={{.Server.Version}} client={{.Client.APIVersion}} server={{.Server.APIVersion}}'
 # Storage driver and data-root location - required context for disk work
-# (empty output here means no socket access - re-run with sudo before disk work)
+# Stop disk checks on a failed lookup or missing data-root. Verify the daemon first.
 docker info --format '{{.Driver}} {{.DockerRootDir}}'
 # Compose availability (v2 is a docker subcommand, v1 a standalone binary)
 docker compose version 2>/dev/null || docker-compose --version 2>/dev/null
@@ -129,7 +128,7 @@ command is missing from the image (for example no `curl`), the interval is too
 short, or the process listens on `127.0.0.1` while the probe targets the
 container IP from the network namespace.
 
-**Restart loops**: check `.State.ExitCode` and `.State.RestartCount` with
+**Restart loops**: check `.State.ExitCode` and `.RestartCount` with
 `docker inspect`, then read the logs (next section) for the crash reason.
 `ExitCode 137` means OOM kill or `docker kill` - confirm with
 `.State.OOMKilled`.
@@ -166,10 +165,28 @@ Safety rules:
 
 ```bash
 docker system df                 # totals and reclaimable per object type
-docker system df -v | head -80   # per-object detail - the longest listing, keep it bounded
-docker image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}' | head -50   # bounded on busy hosts
-docker volume ls --format '{{.Name}}' | grep -E '^[0-9a-f]{64}$'     # anonymous volumes only
-docker volume ls --format '{{.Name}}' | grep -vE '^[0-9a-f]{64}$'    # named volumes only
+bash -o pipefail -c 'docker system df -v | sed -n 1,80p'   # per-object detail - the longest listing, keep it bounded
+bash -o pipefail -c 'docker image ls --format "{{.Repository}}:{{.Tag}} {{.Size}}" | sed -n 1,50p'   # bounded on busy hosts
+docker network ls --filter type=custom --format 'table {{.ID}}\t{{.Name}}\t{{.Driver}}\t{{.Scope}}'
+docker network inspect <network-id> --format 'name={{.Name}} created={{.Created}} driver={{.Driver}} scope={{.Scope}} internal={{.Internal}} attachable={{.Attachable}} endpoints={{len .Containers}}'
+docker volume ls --format '{{.Name}}\t{{.Driver}}'                    # all volumes with driver context
+docker volume ls --filter dangling=true --format '{{.Name}}\t{{.Driver}}' # unreferenced candidates
+```
+
+The two bounded listings keep Docker's failure status: `bash -o pipefail`
+makes a failing `docker system df -v` or `docker image ls` fail the command
+instead of hiding behind the last pipeline stage, and `sed -n` drains long
+output so Docker does not die from SIGPIPE. A plain `| head` exits 0 after a
+failed listing and leaves an `sh -e` inventory with partial output.
+
+An empty `docker volume ls` result is a successful inventory. The
+`dangling=true` result is a candidate list, not proof that a volume is
+anonymous. Review the full mount names of running and stopped containers.
+Two names can look identical when truncated. Removing stopped containers
+can release volumes that are absent from the initial candidate list.
+
+```bash
+docker ps -a --no-trunc --format '{{.Names}}\t{{.Status}}\t{{.Mounts}}'
 ```
 
 **Destructive power of the prune family** (Docker Engine 23.0+ / API >= v1.42):
@@ -186,19 +203,53 @@ docker volume ls --format '{{.Name}}' | grep -vE '^[0-9a-f]{64}$'    # named vol
 | `docker system prune` | stopped containers + dangling images + unused networks + build cache | medium |
 | `docker system prune -a --volumes` | all of the above, plus unreferenced images and anonymous volumes | **extreme** |
 
-On API versions below v1.42 (Engine 19.03 / 20.10 - still common on legacy
-hosts), `docker volume prune` and `docker system prune --volumes` also
-remove **named** volumes. Treat them at the same extreme level as
-`docker volume prune -a` there.
+Check the client API in the same context and environment as the planned
+prune. An older client or `DOCKER_API_VERSION` can select an API below
+v1.42 even on a newer server. At those versions `docker volume prune`
+and `docker system prune --volumes` also remove unused **named** volumes.
+Stop if the API or affected volumes are unclear.
 
 Before any prune, take a read-only inventory and show the affected objects to
 the user for confirmation. Bound the blast radius with `--filter until=...`
 only where the subcommand supports it: container / image / network prune
 accept `until=<timestamp>`, builder prune accepts `until=24h`; volume prune
-supports only `all` / `label` filters, and `system prune`'s time window does
-not apply to volumes. Do not invent filters that will be silently ignored.
-Execute one category at a time (containers, then images, then builder cache)
-and re-check `docker system df` in between.
+supports only `all` / `label` filters. `docker system prune` rejects
+`--filter until=...` combined with `--volumes` before pruning anything:
+`ERROR: The "until" filter is not supported with "--volumes"`
+(exit 1). Run the time-bounded prune without `--volumes` (for example
+`docker system prune --filter until=24h`). Repeat the `dangling=true` query
+and obtain confirmation for the new list before a separate
+`docker volume prune` step. This step has no time filter. Do not
+invent filters that will be silently ignored. Execute one category at a time
+(containers, then images, then builder cache) and re-check `docker system df`
+in between. `docker system prune` also removes unused custom networks; follow
+`references/network-inventory-checklist.md` before the first prune. The
+planner's `scripts/docker_prune_plan.py --until 24h --volumes` output includes
+this network preflight and the ordered prune commands without executing them.
+If stdout is closed or the pipe breaks, the planner writes
+`error: cannot write prune plan: ...` to stderr and exits 1; `--help` output
+handles a closed pipe the same way. The same single diagnostic and exit 1
+replace the shutdown error when fd 1 is closed after startup.
+
+With `--build-cache`, use a duration such as `--until 24h` or omit the
+cutoff. Buildx requires a duration for the `until` filter on
+`docker builder prune`. The planner rejects an absolute cutoff before
+printing any steps. To keep a calendar or Unix cutoff, omit
+`--build-cache` and review the system prune separately.
+
+For microsecond cutoffs, the CLI preserves `µs` and `μs` on UTF-8 output.
+On other or unknown output encodings it prints the equivalent `us`, so a
+redirected command keeps the same duration.
+For a Unix cutoff, pass at least nine ASCII digits of epoch seconds with
+an optional fraction of up to nine digits, such as
+`--until 1700000000.000000001`. The planner preserves the fraction and
+rejects seconds outside the nonnegative signed 64-bit range.
+
+Docker duration cutoffs follow Go duration syntax. A decimal component may omit
+the digits before or after its dot, so `.5s`, `5.s`, and the compound value
+`1h.5m` are valid. At least one digit is required for each component, making
+`.s` invalid. The planner preserves the spelling supplied to `--until` while
+checking the resulting nanoseconds against the signed 64-bit limit.
 
 Before deleting, walk through `references/cleanup-safety-checklist.md`.
 
@@ -235,10 +286,10 @@ Key points:
 | Symptom | Locate with | Action |
 |---------|-------------|--------|
 | Container exits immediately | `docker inspect` `.State.ExitCode` + logs | Fix per exit code; 137 means OOM first |
-| Restart loop | `.State.RestartCount` + logs | Find the crash cause in logs; check OOMKilled |
+| Restart loop | `.RestartCount` + logs | Find the crash cause in logs; check OOMKilled |
 | Health check never passes | `{{json .State.Health}}` log array | Fix probe command / interval / listen address |
-| Disk full under the docker data-root | `sudo docker info --format '{{.DockerRootDir}}'` + `sudo df -h <data-root>` | Follow the cleanup flow - one category at a time, never `prune -a --volumes` blindly |
-| Container log fills the disk | `DATA_ROOT=$(sudo docker info --format '{{.DockerRootDir}}'); sudo sh -c "du -sh '$DATA_ROOT'/containers/*/*-json.log \| sort -h \| tail"` (the glob must expand inside the privileged shell) | With user confirmation: `sudo truncate -s 0 <file>` - never `rm` (it orphans the fd until the container restarts); log rotation config is a daemon topic (out of scope here) |
+| Disk full under the Docker data-root | Check `docker system df` and [local filesystem usage](references/diagnostics-quickref.md#disk-and-log-footprint) | Follow the cleanup flow one category at a time |
+| Container log fills the disk | Check [JSON log sizes](references/diagnostics-quickref.md#disk-and-log-footprint) and `docker logs --tail 100 <c>` | Report the container and size. Do not truncate or remove daemon-managed logs. Discuss rotation with the operator. |
 | `permission denied ... docker.sock` | `docker info` | Report the permission gap to the user with the exact command and its root-equivalent impact; do not auto-add the user to the docker group; use a one-off `sudo docker` only |
 | Port already in use | `ss -ltnp \| grep <port>` | Find the occupying process; change the mapping or stop the old one |
 
@@ -262,8 +313,8 @@ Show the user the impact and obtain explicit confirmation before any of:
    (persistent root-equivalent access; needs re-login to take effect)
 6. Host-namespace container options such as `--pid=host` +
    `--cap-add=SYS_PTRACE` (same exposure class as `--privileged`)
-7. Truncating or deleting container log files on disk (use
-   `sudo truncate -s 0 <file>`, never `rm`)
+7. Recreating containers to apply new log rotation settings (plan for
+   downtime and preservation of data first)
 
 For each confirmation provide: the list of affected objects, how to roll
 back, and a less destructive alternative. Until the user agrees, run

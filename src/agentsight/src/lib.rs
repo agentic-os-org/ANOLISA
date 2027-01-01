@@ -24,6 +24,7 @@
 
 pub mod atif;
 pub mod chrome_trace;
+mod cmdline_match;
 pub mod config;
 pub mod database;
 pub mod ecs_metadata;

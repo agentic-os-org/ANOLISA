@@ -6,7 +6,7 @@ use std::{
     collections::BTreeMap,
     fs,
     os::unix::fs::PermissionsExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Output},
     sync::atomic::AtomicBool,
     time::{Duration, Instant},
@@ -83,14 +83,18 @@ impl Fixture {
     }
 
     pub(super) fn init(&self) -> Command {
+        self.init_at(&self.prefix, &self.config, &self.state)
+    }
+
+    pub(super) fn init_at(&self, prefix: &Path, config: &Path, state: &Path) -> Command {
         let mut command = self.command();
         command
             .args(["config", "init", "--prefix"])
-            .arg(&self.prefix)
+            .arg(prefix)
             .arg("--config")
-            .arg(&self.config)
+            .arg(config)
             .arg("--state-dir")
-            .arg(&self.state)
+            .arg(state)
             .args(["--qoder", "/bin/true"]);
         command
     }

@@ -8,7 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use cosh_platform::detect::Distro;
-use cosh_platform::pkg::{pkg_list, pkg_search};
+use cosh_platform::pkg::{pkg_install, pkg_list, pkg_remove, pkg_search};
 use cosh_types::error::ErrorCode;
 
 struct EnvironmentGuard {
@@ -191,7 +191,7 @@ fn package_list_preserves_backend_failures_and_successful_empty_results() {
 
         for case in cases {
             write_backend(&bin.join(backend), case.stdout, case.stderr, case.exit_code);
-            let result = pkg_list(&distro, true);
+            let result = pkg_list(&distro);
             let scenario = format!("{backend}: {}", case.name);
             match case.expected {
                 Expected::Empty => {
@@ -228,6 +228,90 @@ fn package_list_preserves_backend_failures_and_successful_empty_results() {
     }
 
     check_zypper_table_records(&bin);
+    check_dnf5_results(&bin);
+    check_zypper_exit_codes(&bin);
+}
+
+// Streams, layout and exit codes of dnf5 5.2.18.0 on Fedora 43.
+fn check_dnf5_results(bin: &Path) {
+    let dnf = bin.join("dnf");
+    fs::write(
+        &dnf,
+        r#"#!/bin/sh
+case "$1 $2" in
+"list --installed")
+    printf 'Installed packages\ntree.x86_64 2.2.1-2.fc43 fedora\n' ;;
+"list "*)
+    echo 'No matching packages to list' >&2
+    exit 1 ;;
+"search "*)
+    printf 'Matched fields: name (exact), summary\n'
+    printf ' tree.x86_64\tFile system : tree viewer\n'
+    printf 'Matched fields: name, summary\n'
+    printf ' ebtree.x86_64\tElastic binary tree library\n' ;;
+"remove "*)
+    echo 'Nothing to do.'
+    echo 'No packages to remove for argument: tree' >&2 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&dnf, fs::Permissions::from_mode(0o755)).unwrap();
+    let distro = Distro::Fedora {
+        version: "43".to_string(),
+    };
+
+    let list = pkg_list(&distro).unwrap();
+    assert_eq!(list.total, 1, "{list:?}");
+    assert_eq!(list.packages[0].name, "tree");
+    assert_eq!(list.packages[0].version, "2.2.1-2.fc43");
+
+    let search = pkg_search(&distro, "tree").unwrap();
+    assert_eq!(search.total, 1, "{search:?}");
+    assert_eq!(search.packages[0].name, "tree");
+    assert_eq!(search.packages[0].summary, "File system : tree viewer");
+
+    for (dry_run, code) in [
+        (false, ErrorCode::PkgBackendError),
+        (true, ErrorCode::PkgNotFound),
+    ] {
+        let error = pkg_remove(&distro, "tree", dry_run).expect_err("tree is not installed");
+        assert_eq!(error.code, code, "dry_run={dry_run}: {error}");
+        assert!(error.message.contains("is not installed"), "{error}");
+    }
+}
+
+// Zypper exits 104 when nothing matched and 106 when it completed the command
+// but skipped a repository that failed to refresh.
+fn check_zypper_exit_codes(bin: &Path) {
+    let zypper = bin.join("zypper");
+    let distro = Distro::OpenSUSE {
+        version: "fixture".to_string(),
+    };
+    let rows = "S | Name | Summary | Type\n\
+                --+------+---------+-----\n\
+                i | fixture | Fixture | package\n";
+    let skipped = "Some of the repositories have not been refreshed because of an error.\n";
+
+    write_backend(&zypper, "No matching items found.\n", "", 104);
+    assert_eq!(pkg_search(&distro, "fixture").unwrap().total, 0);
+    let error = pkg_install(&distro, "fixture", false).expect_err("exit 104 installs nothing");
+    assert_eq!(error.code, ErrorCode::PkgBackendError, "{error}");
+
+    write_backend(&zypper, rows, skipped, 106);
+    let search = pkg_search(&distro, "fixture").unwrap();
+    assert_eq!(search.total, 1, "{search:?}");
+    assert_eq!(search.packages[0].name, "fixture");
+
+    write_backend(&zypper, "(1/1) Installing: fixture [done]\n", skipped, 106);
+    for dry_run in [true, false] {
+        let installed = pkg_install(&distro, "fixture", dry_run).unwrap();
+        assert!(!installed.already_installed, "dry_run={dry_run}");
+    }
+
+    write_backend(&zypper, rows, "Repository is locked.\n", 7);
+    assert!(pkg_search(&distro, "fixture").is_err());
+    assert!(pkg_install(&distro, "fixture", false).is_err());
 }
 
 fn check_zypper_table_records(bin: &Path) {
@@ -277,7 +361,7 @@ fn check_zypper_table_records(bin: &Path) {
             }
 
             write_backend(&bin.join("zypper"), &list_output, "", 0);
-            let list = pkg_list(&distro, true).unwrap();
+            let list = pkg_list(&distro).unwrap();
             write_backend(&bin.join("zypper"), &search_output, "", 0);
             let search = pkg_search(&distro, "fixture-*").unwrap();
             let expected = if populated { statuses.len() } else { 0 };
@@ -304,7 +388,7 @@ fn check_zypper_table_records(bin: &Path) {
 
     for output in ["", "Loading repository data...\nNo matching items found.\n"] {
         write_backend(&bin.join("zypper"), output, "", 0);
-        assert_eq!(pkg_list(&distro, true).unwrap().total, 0);
+        assert_eq!(pkg_list(&distro).unwrap().total, 0);
         assert_eq!(pkg_search(&distro, "fixture-*").unwrap().total, 0);
     }
 }

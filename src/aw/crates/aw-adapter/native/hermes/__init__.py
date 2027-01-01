@@ -109,6 +109,9 @@ def register(ctx: Any) -> None:
     seen = set()
     for hook in launch["hooks"]:
         event = hook.get("event")
+        if event == "compact.before":
+            # The Gateway prime receipt covers its private summary dispatch.
+            continue
         step = hook.get("step")
         action = hook.get("on_error")
         timeout = hook.get("timeout")

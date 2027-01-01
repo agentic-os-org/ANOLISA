@@ -294,7 +294,7 @@ fn special_files_never_block_source_or_snapshot_hashing() {
     let (_dir, path) = state();
     let fifo = path.join("fifo");
     nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRUSR).unwrap();
-    let _socket = std::os::unix::net::UnixListener::bind(path.join("socket")).unwrap();
+    let _socket = std::os::unix::net::UnixListener::bind(path.join("s")).unwrap();
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let source = hash_tree(&path, false);

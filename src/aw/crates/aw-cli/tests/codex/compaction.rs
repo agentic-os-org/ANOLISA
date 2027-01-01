@@ -9,7 +9,6 @@ fn optional_pre_compact_only_checks_inventory_on_supported_entrypoints() {
     // The existing installation predates PreCompact.
     install(&f);
     f.compact_observers(&mut doc);
-    f.save(&doc);
     let service = Service::start(&f, &doc);
 
     let mut tui = command(&f, "run");
@@ -41,7 +40,6 @@ fn required_pre_compact_rejects_an_unsupported_tui() {
     doc["spec"]["events"] = json!({"compact.before":{"enabled":true,"required":true,
         "steps":[{"id":"before","provider":"policy","operation":"compact",
                   "effects":["observe"],"on_error":"report"}]}});
-    f.save(&doc);
     let service = Service::start(&f, &doc);
     let output = f.run(command(&f, "run"));
     assert!(!output.status.success());

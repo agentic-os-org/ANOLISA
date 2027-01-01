@@ -561,12 +561,70 @@ pub(super) async fn handle_extensions(
                 Err(error) => return extension_installer_error(request_id, &error),
             };
             ext_manager.refresh();
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            // A package whose manifest fails to load is absent from the list and
+            // exists only as diagnostics keyed by its scanned directory name.
+            let scoped_loaded = !name.is_empty()
+                && ext_manager
+                    .list()
+                    .iter()
+                    .any(|extension| extension.name == name);
+            let scoped_unloaded =
+                !name.is_empty() && !ext_manager.unloaded_package_diagnostics(name).is_empty();
+            if !name.is_empty() && !scoped_loaded && !scoped_unloaded {
+                return registry_error(request_id, &format!("extension not found: {name}"));
+            }
             let runtime_context = crate::extension::ExtensionContextSnapshot::build(ext_manager);
             let mcp_runtime = McpRuntime::start(ext_manager).await;
             let mcp_statuses = mcp_runtime.statuses().to_vec();
             let mcp_diagnostics = mcp_runtime.diagnostics().to_vec();
             let agents = extension_agent_registry(ext_manager, config);
             mcp_runtime.shutdown().await;
+            if !name.is_empty() {
+                // Scope the report to the named extension: capability identities
+                // are canonicalized as "{extension}/{kind}/{local}", so a
+                // "{name}/" prefix selects only the named extension's
+                // capabilities; package names cannot contain '/'.
+                let scope = format!("{name}/");
+                let scoped = ext_manager
+                    .list()
+                    .iter()
+                    .find(|extension| extension.name == name);
+                let diagnostics = scoped
+                    .into_iter()
+                    .flat_map(|extension| extension.diagnostics.iter())
+                    .chain(ext_manager.unloaded_package_diagnostics(name).iter())
+                    .cloned()
+                    .collect::<Vec<_>>();
+                return registry_success(
+                    request_id,
+                    serde_json::json!({
+                        "name": name,
+                        "extensions": scoped
+                            .map(extension_registry_value)
+                            .into_iter()
+                            .collect::<Vec<_>>(),
+                        "diagnostics": diagnostics,
+                        "mcp_servers": mcp_statuses
+                            .iter()
+                            .filter(|status| status.id.starts_with(&scope))
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                        "mcp_diagnostics": mcp_diagnostics
+                            .iter()
+                            .filter(|diagnostic| diagnostic.message.starts_with(&scope))
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                        "agents": agents
+                            .list()
+                            .iter()
+                            .filter(|agent| agent.id.starts_with(&scope))
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                        "recovery": recovery,
+                    }),
+                );
+            }
             let live = live_runtime.map(|runtime| runtime.projection(None));
             let diagnostics = ext_manager
                 .catalog_diagnostics()

@@ -123,7 +123,7 @@ pub(super) fn assess_pipeline(
         confidence = AssessmentConfidence::High;
         side_effects.push(SideEffectClass::RemoteCodeExecution);
         reasons.insert(0, "remote-code-execution");
-    } else if readonly_pipeline_evidence {
+    } else if readonly_pipeline_evidence && impact != RiskImpact::High && !git_family_present {
         impact = RiskImpact::Low;
         confidence = AssessmentConfidence::High;
         reasons.insert(0, "readonly-pipeline-executor");
@@ -149,9 +149,9 @@ pub(super) fn assess_pipeline(
         side_effects.push(SideEffectClass::None);
     }
 
-    // Ask-mode cards must disclose even when the readonly-pipeline branch
-    // above lowered the aggregate impact; auto gating stays with the allowlist.
-    if !policy.auto_mode && git_family_present {
+    // Disclose git repo-config execution in both ask and auto modes so
+    // piped git invocations can never be downgraded to AutoAllow.
+    if git_family_present {
         impact = RiskImpact::High;
         insert_structural_reason(&mut reasons, "git-repo-config-execution");
     }

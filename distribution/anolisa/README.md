@@ -137,7 +137,23 @@ contract as a state snapshot for adapter management, while raw artifacts keep
 their own release-specific contract. `bash scripts/package-manifests.sh /absolute/manifests.tar.gz`
 assembles the data bundle consumed by `scripts/install-anolisa.sh`.
 Prebuilt archives and native npm packages include the same registry beside
-`bin/anolisa`; keep their `bin/` and `share/` trees together. A manually copied
+`bin/anolisa`; keep their `bin/` and `share/` trees together. Builds containing
+`bin/anolisa-telemetry` also deliver that resident worker alongside the CLI.
+It links only the telemetry core to reduce resident code pages; installs without
+it retain the CLI upload loop. On upgrade, the RPM install/upgrade scriptlet
+and `anolisa update self` re-run `telemetry enable`, which rewrites the unit
+and restarts only a service this installation owns — one whose `ExecStart`
+points at this install's CLI or worker; a host that opted out of collection is
+never restarted. An upgrade that no longer ships the worker retires the old
+binary and repoints the unit at the CLI fallback: a running service is
+restarted through the rewritten unit, while a stopped one is rewritten with
+a manager reload — never started, and its enablement state left unchanged,
+so the next start cannot reference the
+deleted binary and a deliberately disabled service stays disabled. The offline
+`telemetry prepare --no-service` path writes and enables the unit for the
+target system's first boot without reloading or starting anything in the
+build environment. See the [telemetry command reference](../../docs/user-guide/en/getting-started/anolisa-cli.md#telemetry)
+for the user-facing commands. A manually copied
 single binary needs the installer data bundle for RPM adapter management.
 The installer refuses to overwrite registry contracts still owned by older
 component RPMs; upgrade those packages first.

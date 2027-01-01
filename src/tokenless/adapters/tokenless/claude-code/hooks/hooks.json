@@ -24,7 +24,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "^(?!(?:Read|Glob|NotebookRead)$).+",
+        "matcher": "^(?!(?:Read|Glob|NotebookRead|Write|Edit)$).+",
         "hooks": [
           {
             "type": "command",

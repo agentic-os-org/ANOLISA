@@ -9,6 +9,11 @@ use crate::service::MemoryService;
 
 const TOOL: &str = "mem_write";
 
+fn audit_error(svc: &MemoryService, path: &str, err: MemoryError) -> MemoryError {
+    svc.audit_log(AuditEntry::new(TOOL).path(path).error(err.to_string()));
+    err
+}
+
 /// Write a file. Creates parent directories. If the file exists and
 /// `overwrite == false`, returns `AlreadyExists`.
 pub fn write(svc: &MemoryService, path: &str, content: &str, overwrite: bool) -> Result<u64> {
@@ -47,11 +52,17 @@ pub fn write(svc: &MemoryService, path: &str, content: &str, overwrite: bool) ->
 
     // Surface "is a directory" early so users get a clean error instead
     // of EISDIR from open(2).
-    if let Ok(meta) = safe_fs::metadata(svc.mount.root_fd.as_fd(), rel_path) {
-        if meta.is_dir() {
+    match safe_fs::metadata(svc.mount.root_fd.as_fd(), rel_path) {
+        Ok(meta) if meta.is_dir() => {
             let err = MemoryError::InvalidArgument(format!("'{rel}' is a directory"));
             svc.audit_log(AuditEntry::new(TOOL).path(rel).error(err.to_string()));
             return Err(err);
+        }
+        Ok(_) => {}
+        Err(MemoryError::NotFound(_)) => {}
+        Err(e) => {
+            svc.audit_log(AuditEntry::new(TOOL).path(rel).error(e.to_string()));
+            return Err(e);
         }
     }
 
@@ -66,7 +77,9 @@ pub fn write(svc: &MemoryService, path: &str, content: &str, overwrite: bool) ->
             return Err(e);
         }
         if let Some(parent) = resolved.parent() {
-            std::fs::create_dir_all(parent)?;
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                return Err(audit_error(svc, &rel, MemoryError::Io(e)));
+            }
         }
     }
 

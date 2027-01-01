@@ -4,7 +4,9 @@ import importlib.util
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
 
+import httpx
 import pytest
 
 
@@ -43,16 +45,78 @@ def sandbox(monkeypatch: pytest.MonkeyPatch):
     spec = importlib.util.spec_from_file_location("ce_runner.sandbox_helpers", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    probe_exec = module._probe_exec
     monkeypatch.setattr(module, "_wait_healthy", action("health"))
     monkeypatch.setattr(module, "_probe_exec", action("probe"))
     monkeypatch.setattr(module.time, "sleep", action("sleep"))
     return SimpleNamespace(
         module=module,
+        probe_exec=probe_exec,
         events=events,
         failures=failures,
         warnings=warnings,
         container=container,
     )
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"stdout": ["ok"]},
+        {"stdout": "not ok"},
+        {"stdout": "ok\n", "exit_code": 1},
+        {"stdout": "ok", "exit_code": False},
+    ],
+)
+def test_unready_executor_releases_container(
+    sandbox: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, body: dict[str, object]
+) -> None:
+    post = Mock(return_value=httpx.Response(200, json=body))
+    monkeypatch.setattr(sandbox.module.httpx, "post", post)
+    monkeypatch.setattr(sandbox.module, "_probe_exec", sandbox.probe_exec)
+
+    with pytest.raises(TimeoutError, match="after 5 attempts"):
+        sandbox.module.start_sandbox_container("image", "trial", 9200)
+
+    assert post.call_count == 5
+    assert [name for name, _, _ in sandbox.events][-3:] == ["stop", "remove", "sleep"]
+
+
+def test_executor_can_recover_after_more_than_five_retries(
+    sandbox: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    replies = [
+        httpx.Response(503),
+        httpx.Response(200, text="starting"),
+        httpx.Response(200, json=[]),
+        httpx.Response(200, json={"stdout": None}),
+        httpx.Response(200, json={}),
+        httpx.ConnectError("restarting"),
+        httpx.Response(200, json={"stdout": "ok\n", "exit_code": 0}),
+    ]
+    post = Mock(side_effect=replies)
+    monkeypatch.setattr(sandbox.module.httpx, "post", post)
+    sandbox.probe_exec("http://localhost:9200", max_attempts=7)
+
+    assert post.call_count == 7
+    assert [args[0] for name, args, _ in sandbox.events if name == "sleep"] == [
+        1,
+        2,
+        4,
+        4,
+        4,
+        4,
+    ]
+
+
+def test_executor_accepts_stdout_only_reply(
+    sandbox: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    post = Mock(return_value=httpx.Response(200, json={"stdout": "ok"}))
+    monkeypatch.setattr(sandbox.module.httpx, "post", post)
+    sandbox.probe_exec("http://localhost:9200")
+    assert post.call_count == 1
+    assert not sandbox.events
 
 
 @pytest.mark.parametrize("stage", ["health", "probe"])

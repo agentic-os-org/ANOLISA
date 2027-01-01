@@ -1,10 +1,12 @@
 //! Explicit policy changes address an existing instance, never the candidate's daemon path.
 
 use super::{Arguments, Exit, Result};
+use crate::configuration::{self, Binding};
 use aw_service::{Operation, ProcessIdentity};
 use serde_json::Value;
 use std::{
     fs,
+    path::Path,
     time::{Duration, Instant},
 };
 
@@ -38,17 +40,19 @@ pub(super) fn update(args: &Arguments) -> Result<Exit> {
         .get("--policy")
         .or_else(|| args.flags.get("--config"))
         .ok_or("select --config or provide --policy with --socket")?;
-    let config = super::read_file(path, aw_config::MAX_DOCUMENT_BYTES)?;
-    let config = crate::configuration::from_bytes(
-        std::path::Path::new(path),
-        config,
-        args.flags.get("--binding").map(std::path::Path::new),
-    )?
-    .bytes;
+    let binding = args.flags.get("--binding").map(Path::new);
+    let selection = if args.flags.contains_key("--policy") && args.flags.contains_key("--config") {
+        Binding::Shared(binding)
+    } else {
+        Binding::Selectable(binding)
+    };
+    let candidate = configuration::load_with(Path::new(path), selection)?;
+    let binding_selects_service = binding.is_some() && candidate.source_sha256.is_none();
+    let config = candidate.bytes;
     aw_config::Validator::new()?.parse(&config)?;
     super::run::install_signals()?;
     let deadline = Instant::now() + Duration::from_secs(30);
-    let client = super::connect_service(args, deadline)?;
+    let client = super::connect_endpoint(args, deadline, binding_selects_service)?;
     let status = client.call_cancellable(Operation::Status, deadline, &super::run::CANCELLED)?;
     let instance = select(args, &status, process.as_ref())?;
     let expected = args

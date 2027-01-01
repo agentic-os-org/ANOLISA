@@ -255,23 +255,23 @@ fn scan_role_name_attrs(s: &str) -> Option<(String, String, String, String, &str
         name = inner;
         pos += 1 + next;
     }
-    let mut attrs: Vec<String> = Vec::new();
+    let mut attrs = Vec::new();
+    let mut reference = None;
     while s[pos..].starts_with(" [") {
         let close = pos + 1 + s[pos + 1..].find(']')?;
-        attrs.push(s[pos + 2..close].to_owned());
+        let attr = &s[pos + 2..close];
+        if let Some(value) = attr.strip_prefix("ref=") {
+            // A record has only one reference column.
+            if reference.replace(value).is_some() {
+                return None;
+            }
+        } else {
+            attrs.push(attr);
+        }
         pos = close + 1;
     }
-    let reference = attrs
-        .iter()
-        .find(|a| a.starts_with("ref="))
-        .map(|a| a[4..].to_owned())
-        .unwrap_or_default();
-    let attrs = attrs
-        .iter()
-        .filter(|a| !a.starts_with("ref="))
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let reference = reference.unwrap_or_default().to_owned();
+    let attrs = attrs.join(" ");
     Some((role, name, attrs, reference, &s[pos..]))
 }
 

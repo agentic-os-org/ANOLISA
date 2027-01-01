@@ -17,30 +17,104 @@ from unittest.mock import patch
 
 from aw_sdk import AwError
 from aw_sdk._profile_bootstrap import bootstrap_profile
+from aw_sdk._profile_stream import _Request
 from aw_sdk.profile_source import ProfileSource
 from aw_sdk.sources import SourceDenied, SourceResultWithheld
 from aw_sdk.transport import rpc
-from test_profile_eval import capability, document, field, target
-from test_profile_source import MODULE, load_module, tool_target
-from test_source_mutation import start_aw_service, stop_service
-
-
-def submit_target() -> dict:
-    return target(
-        MODULE,
-        "prompt",
-        call="async",
-        hooks={"input.submit": capability("block", actions=("block",), mode="control")},
-        fields={
-            "prompt": field("arg.0"),
-            "session_id": field("arg.1"),
-            "turn_id": field("arg.2"),
-        },
-    )
+from profile_fixture import (
+    MODULE, capability, document, field, load_module, submit_target, target, tool_target,
+)
+from service_fixture import (
+    PROVIDER_SCRIPT, configuration, start_aw_service, start_service, stdio_provider, stop_service,
+)
 
 
 @unittest.skipUnless("AW_TEST_BINARY" in os.environ, "requires AW_TEST_BINARY")
 class ProfileServiceTests(unittest.IsolatedAsyncioTestCase):
+
+    async def test_sync_call_allows_a_full_window_for_each_approval(self) -> None:
+        module = load_module()
+        self.addCleanup(sys.modules.pop, MODULE, None)
+        calls, approvals = [], []
+        module.run = lambda payload: calls.append(payload)
+
+        def present(request, cancel_event):
+            approvals.append((request["event"], request["requestId"]))
+            return "allow_once"
+
+        gate = capability("block", "ask", actions=("block",), mode="control")
+        spec = target(
+            MODULE, hooks={"tool.before": gate, "permission.request": gate},
+            fields={"tool_name": {"const": "Shell"}, "input": field("arg.0", "json")},
+        )
+        steps = [
+            {"id": name, "provider": "p", "operation": "approval",
+             "effects": ["ask"], "on_error": "block"}
+            for name in ("first", "second")
+        ]
+        # A structured Provider may return ask alone, even if it can also block.
+        tool_steps = [
+            {"id": "guard", "provider": "guard", "effects": ["ask", "block"], "on_error": "block"},
+            {**steps[0], "effects": ["ask", "block"]},
+            steps[1],
+        ] + [
+            {"id": name, "provider": "cmd", "effects": ["ask"], "on_error": "block"}
+            for name in ("third", "fourth")
+        ]
+        with (
+            tempfile.TemporaryDirectory(dir="/tmp") as tmp,
+            patch("aw_sdk.profile_source.version", return_value="1.4"),
+        ):
+            root = Path(tmp)
+            script = root / "provider.py"
+            script.write_text(PROVIDER_SCRIPT)
+            command = root / "command.py"
+            command.write_text("import sys\nsys.stdin.read()\nprint('true')\n", encoding="utf-8")
+            guard = root / "guard.py"
+            guard.write_text(
+                "import sys\nprint('true' if 'forbidden' in sys.stdin.read() else 'false')\n",
+                encoding="utf-8",
+            )
+            config = configuration(
+                root / "s", "serial-approval",
+                {
+                    "p": stdio_provider(script, root / "log"),
+                    "cmd": stdio_provider(command, protocol="aw-hook/v1alpha1"),
+                    "guard": stdio_provider(guard, protocol="aw-hook/v1alpha1"),
+                },
+                {
+                    "tool.before": {
+                        "enabled": True, "steps": tool_steps, "approval_timeout_ms": 60000,
+                    },
+                    "permission.request": {
+                        "enabled": True, "steps": steps, "approval_timeout_ms": 5000,
+                    },
+                },
+                budget_ms=1000,
+            )
+            service, endpoint = await start_service(root / "aw.json", config)
+            try:
+                profile = ProfileSource.probe(document(spec), on_approval_requested=present)
+                profile.install()
+                try:
+                    profile.verify()
+                    await profile.activate(endpoint=str(endpoint), target="app", timeout_ms=1000)
+                    async with profile.request() as session:
+                        with self.assertRaises(SourceDenied):
+                            await asyncio.to_thread(module.run, {"command": "forbidden"})
+                        # Native permission runs first. The boolean guard cannot prompt.
+                        self.assertEqual([event for event, _ in approvals], ["permission.request"])
+                        approvals.clear()
+                        await asyncio.to_thread(module.run, {"command": "date"})
+                        # Eight RPCs, four tool approvals and one native permission prompt.
+                        budget = _Request(session).wait_budget(1000, spec["hooks"], False)
+                        self.assertEqual(budget, 3 + 8 * 2 + 4 * 60 + 5)
+                    self.assertEqual(len({key for _, key in approvals}), 5)
+                    self.assertEqual(calls, [{"command": "date"}])
+                finally:
+                    await profile.teardown()
+            finally:
+                stop_service(service)
 
     async def test_profile_presents_both_gates_and_adopts_the_approved_rewrite(
         self,
@@ -83,8 +157,8 @@ class ProfileServiceTests(unittest.IsolatedAsyncioTestCase):
             tempfile.TemporaryDirectory(dir="/tmp") as tmp,
             patch("aw_sdk.profile_source.version", return_value="1.4"),
         ):
-            service, endpoint, _ = await asyncio.to_thread(
-                start_aw_service, Path(tmp), approvals=True, logical_rewrite=True
+            service, endpoint, _ = await start_aw_service(
+                Path(tmp), approvals=True, logical_rewrite=True
             )
             try:
                 profile = ProfileSource.probe(
@@ -132,7 +206,7 @@ class ProfileServiceTests(unittest.IsolatedAsyncioTestCase):
                 tempfile.TemporaryDirectory(prefix="awprofile-", dir="/tmp") as tmp,
             ):
                 root = Path(tmp)
-                service, endpoint, _ = await asyncio.to_thread(start_aw_service, root)
+                service, endpoint, _ = await start_aw_service(root)
                 config = root / "aw.json"
                 descriptor = root / "deployment.json"
                 descriptor.write_text(
@@ -197,6 +271,9 @@ class ProfileServiceTests(unittest.IsolatedAsyncioTestCase):
                                     "result:safe:[REDACTED]",
                                 )
                             self.assertEqual(original, {"command": "raw:SECRET"})
+                            await asyncio.wait_for(
+                                asyncio.gather(*profile._requests), 3
+                            )
                             self.assertTrue(first.task.closed)
                             async with profile.request() as second:
                                 self.assertNotEqual(
@@ -239,7 +316,7 @@ class ProfileServiceTests(unittest.IsolatedAsyncioTestCase):
 
         module.run, module.prompt = run, prompt
         with tempfile.TemporaryDirectory(prefix="awprofile-", dir="/tmp") as tmp:
-            service, endpoint, _ = await asyncio.to_thread(start_aw_service, Path(tmp))
+            service, endpoint, _ = await start_aw_service(Path(tmp))
             try:
                 with patch("aw_sdk.profile_source.version", return_value="1.5.2"):
                     profile = ProfileSource.probe(
@@ -268,8 +345,9 @@ class ProfileServiceTests(unittest.IsolatedAsyncioTestCase):
                     try:
                         await asyncio.wait_for(entered.wait(), 3)
                         owner.cancel()
-                        with self.assertRaisesRegex(AwError, "source_close_pending"):
+                        with self.assertRaises(asyncio.CancelledError):
                             await asyncio.wait_for(owner, 3)
+                        self.assertEqual(source.last_cleanup_code, "source_close_pending")
                         status = await rpc(
                             str(endpoint), None, {"method": "status"}, 1000
                         )
@@ -318,7 +396,7 @@ class ProfileServiceTests(unittest.IsolatedAsyncioTestCase):
         stream_target = submit_target()
         stream_target["call"] = "async_iter"
         with tempfile.TemporaryDirectory(prefix="awprofile-", dir="/tmp") as tmp:
-            service, endpoint, _ = await asyncio.to_thread(start_aw_service, Path(tmp))
+            service, endpoint, _ = await start_aw_service(Path(tmp))
             try:
                 with patch("aw_sdk.profile_source.version", return_value="1.5.2"):
                     profile = ProfileSource.probe(
@@ -337,15 +415,12 @@ class ProfileServiceTests(unittest.IsolatedAsyncioTestCase):
                             release.clear()
                             results.clear()
                             session = source.session("A", timeout_ms=500)
-                            with self.assertRaisesRegex(
-                                AwError, "source_close_pending"
-                            ):
-                                async with profile.request(session):
-                                    stream = module.prompt("ok", "A", "turn-a")
-                                    self.assertEqual(await anext(stream), "ok")
-                                    if action != "close":
-                                        reader = asyncio.create_task(anext(stream))
-                                        await asyncio.wait_for(reading.wait(), 3)
+                            async with profile.request(session):
+                                stream = module.prompt("ok", "A", "turn-a")
+                                self.assertEqual(await anext(stream), "ok")
+                                if action != "close":
+                                    reader = asyncio.create_task(anext(stream))
+                                    await asyncio.wait_for(reading.wait(), 3)
                             with self.assertRaisesRegex(
                                 AwError, "source_close_pending"
                             ):

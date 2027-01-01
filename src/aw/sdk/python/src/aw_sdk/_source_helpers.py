@@ -1,17 +1,20 @@
-"""Pure JSON normalization, argument isolation and descriptor helpers for aw_sdk.sources."""
+"""Normalize payloads, isolate arguments and wrap source inputs."""
 
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager
+from collections.abc import AsyncIterator as AsyncIteratorABC
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import copy_context
 from copy import deepcopy
 from decimal import Decimal
+import functools
 import hashlib
+import inspect
 import json
 import math
 from pathlib import Path
-from typing import Any, AsyncGenerator, Callable, Iterable, Iterator, Mapping
+from typing import Any, AsyncGenerator, AsyncIterator, Callable, Iterable, Iterator, Mapping
 from uuid import uuid4
 
 from aw_sdk.transport import AwError
@@ -77,6 +80,23 @@ def model_request_fields(
     return fields
 
 
+def callback_response(result: dict) -> tuple[int, bytes, bytes, Any]:
+    """Validate both byte streams before exposing a native or semantic reply."""
+    if type(result.get("code")) is not int or result["code"] not in (0, 2):
+        raise AwError("invalid_callback_response")
+    outputs = []
+    for key in ("stdout", "stderr"):
+        value = result.get(key)
+        if (
+            not isinstance(value, list)
+            or len(value) > 1024 * 1024
+            or any(type(n) is not int or not 0 <= n <= 255 for n in value)
+        ):
+            raise AwError("invalid_callback_response")
+        outputs.append(bytes(value))
+    return result["code"], outputs[0], outputs[1], reply_directive(result)
+
+
 def reply_directive(result: dict) -> Any:
     directive = result.get("directive")
     if "replacement_json" in result:
@@ -126,30 +146,25 @@ def normalize_json(value: Any, *, depth: int = 0, seen: set[int] | None = None) 
         return str(value)
     if isinstance(value, bytes):
         return value.decode("utf-8", errors="replace")
+    sequence = isinstance(value, (list, tuple))
+    if not sequence and not isinstance(value, Mapping):
+        return str(value)
     active = set() if seen is None else seen
     marker = id(value)
-    if isinstance(value, (list, tuple)):
-        if marker in active:
-            raise AwError("source_invalid_payload")
-        active.add(marker)
-        try:
+    if marker in active:
+        raise AwError("source_invalid_payload")
+    active.add(marker)
+    try:
+        if sequence:
             return [normalize_json(item, depth=depth + 1, seen=active) for item in value]
-        finally:
-            active.discard(marker)
-    if isinstance(value, Mapping):
-        if marker in active:
-            raise AwError("source_invalid_payload")
-        active.add(marker)
-        try:
-            normalized: dict[str, Any] = {}
-            for key, item in value.items():
-                if not isinstance(key, str):
-                    raise AwError("source_invalid_payload")
-                normalized[key] = normalize_json(item, depth=depth + 1, seen=active)
-            return normalized
-        finally:
-            active.discard(marker)
-    return str(value)
+        normalized: dict[str, Any] = {}
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise AwError("source_invalid_payload")
+            normalized[key] = normalize_json(item, depth=depth + 1, seen=active)
+        return normalized
+    finally:
+        active.discard(marker)
 
 
 def is_plain_json(value: Any, *, depth: int = 0, wire_integers: bool = False) -> bool:
@@ -187,9 +202,7 @@ def default_extract_input(*args: Any, **kwargs: Any) -> dict[str, Any]:
         if isinstance(result, dict):
             return result
     if not args and kwargs:
-        result = normalize_json(kwargs)
-        if isinstance(result, dict):
-            return result
+        return normalize_json(kwargs)
     payload: dict[str, Any] = {"args": normalize_json(list(args))}
     if kwargs:
         payload["kwargs"] = normalize_json(kwargs)
@@ -217,13 +230,38 @@ def isolate_call_args(
 def snapshot_input_arg(value: Any, snapshot_arg: Callable[[Any], Any] | None) -> Any:
     if is_plain_json(value):
         return deepcopy(value)
-    if type(value) in (bytes, float, complex):
+    if type(value) in (float, complex):
         return value
     if snapshot_arg is not None:
         copy = snapshot_arg(value)
-        if copy is not value:
+        # CPython can reuse the empty bytes singleton even for an explicit copy.
+        if copy is not value or (
+            type(value) is bytes and not value and type(copy) is bytes
+        ):
             return copy
     raise AwError("source_input_snapshot_required")
+
+
+def capture_tool_args(
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    snapshot_arg: Callable[[Any], Any] | None,
+) -> tuple[tuple[Any, ...], dict[str, Any], Exception | None]:
+    """Keep opaque arguments for a possible selector miss and isolate the rest."""
+    failure = None
+
+    def capture(value: Any) -> Any:
+        nonlocal failure
+        try:
+            return snapshot_input_arg(value, snapshot_arg)
+        except Exception as error:
+            if failure is None:
+                failure = error
+            return value
+
+    call_args = tuple(capture(arg) for arg in args)
+    call_kwargs = {key: capture(value) for key, value in kwargs.items()}
+    return call_args, call_kwargs, failure
 
 
 def snapshot_stream_chunk(value: Any) -> Any:
@@ -358,19 +396,60 @@ def tool_executed() -> Iterator[None]:
         raise
 
 
+def is_lazy_result(value: Any) -> bool:
+    """Return True when value is a lazy iterator, generator or async iterator."""
+    return (
+        inspect.isgenerator(value)
+        or inspect.isasyncgen(value)
+        or isinstance(value, (Iterator, AsyncIteratorABC))
+    )
+
+
+def close_lazy_result(value: Any) -> None:
+    """Best-effort close of a synchronous generator or iterator."""
+    closer = getattr(value, "close", None)
+    if callable(closer):
+        try:
+            closer()
+        except Exception:
+            pass
+
+
+async def aclose_lazy_result(value: Any) -> None:
+    """Best-effort close of a sync or async lazy result."""
+    acloser = getattr(value, "aclose", None)
+    if callable(acloser):
+        try:
+            await acloser()
+            return
+        except Exception:
+            return
+    close_lazy_result(value)
+
+
 class ActiveStream:
     """Own the native generator and cancel its read before closing it."""
 
-    def __init__(self, stream: AsyncGenerator[Any, None]) -> None:
+    def __init__(
+        self,
+        stream: AsyncGenerator[Any, None],
+        native_step: Callable[[], AbstractContextManager] = nullcontext,
+    ) -> None:
+        self.native_step = native_step
         self.stream = stream
         self.context = copy_context()
         self.pending: asyncio.Task | None = None
         self.closing: asyncio.Task | None = None
 
+    async def _step(self, action: Callable[[], Any]) -> Any:
+        # A consumer can resume the stream from a different task at each yield.
+        with self.native_step():
+            return await action()
+
     async def read(self) -> Any:
         if self.closing is not None:
             raise AwError("source_session_closed")
-        self.pending = asyncio.create_task(anext(self.stream), context=self.context)
+        self.pending = asyncio.create_task(self._step(self.stream.__anext__), context=self.context)
         try:
             result = await asyncio.shield(self.pending)
         except asyncio.CancelledError:
@@ -381,6 +460,14 @@ class ActiveStream:
             raise
         self.pending = None
         return result
+
+    async def release(self, streams: set[ActiveStream]) -> None:
+        """Keep interrupted closes in the session until the drain can join them."""
+        try:
+            await self.close()
+        finally:
+            if self.closing is not None and self.closing.done():
+                streams.discard(self)
 
     async def close(self) -> None:
         if self.closing is None:
@@ -393,7 +480,7 @@ class ActiveStream:
         if pending is not None:
             cancelled = pending.cancel()
             await asyncio.gather(pending, return_exceptions=True)
-        await asyncio.create_task(self.stream.aclose(), context=self.context)
+        await asyncio.create_task(self._step(self.stream.aclose), context=self.context)
         if pending is not None and (cancelled or self.pending is pending):
             self.pending = None
             if not pending.cancelled():

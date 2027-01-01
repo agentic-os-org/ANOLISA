@@ -2,7 +2,9 @@
 
 use super::{
     adapter::{Adapter, HookBinding, HookOutput},
-    bridge, Arguments, Result,
+    bridge,
+    hook::{can_report_failure, failure_reply, DeliveryError},
+    Arguments, Result,
 };
 use aw_adapter::{
     reload::{Plan, Step},
@@ -126,7 +128,7 @@ pub(super) fn invoke_bound(
     };
     // QwenPaw tracks the actual tool generator in middleware, including its
     // finally path. Qoder exposes separate native before/terminal callbacks.
-    let lifecycle = |phase| -> Result<()> {
+    let lifecycle = |phase| {
         // SAFETY: the native exec-form callback's parent is corroborated locally.
         client.call(
             Operation::BridgeLifecycle {
@@ -136,8 +138,7 @@ pub(super) fn invoke_bound(
                 key: key.clone(),
             },
             Instant::now() + Duration::from_secs(2),
-        )?;
-        Ok(())
+        )
     };
     let session_lease = |finish| {
         client.call(
@@ -155,12 +156,19 @@ pub(super) fn invoke_bound(
         lifecycle(LifecyclePhase::ToolStart)?;
     }
     let result = (|| {
+        // Plan lookup is a transport operation. An unresponsive optional
+        // service must not consume Qoder's entire native callback window.
+        let lookup = if binding.native_fallback() {
+            transport_deadline.min(Instant::now() + super::hook::TRANSPORT_ALLOWANCE)
+        } else {
+            transport_deadline
+        };
         let route = client.call(
             Operation::HookPlan {
                 instance_id: id.clone(),
                 event: event.into(),
             },
-            transport_deadline,
+            lookup,
         )?;
         let plan: Plan = serde_json::from_value(route["plan"].clone())?;
         let selected = |step: &Step| {
@@ -196,29 +204,8 @@ pub(super) fn invoke_bound(
         if plan.groups.is_empty() {
             // An empty policy still consumes the native correlation. A replay
             // after adding steps must not acquire a new execution budget.
-            let close = if event == "input.submit" {
-                Operation::CloseInputEvent {
-                    instance_id: id.clone(),
-                    session_id: normalized["session_id"]
-                        .as_str()
-                        .ok_or("missing session")?
-                        .into(),
-                    turn_id: normalized["turn_id"].as_str().ok_or("missing turn")?.into(),
-                }
-            } else {
-                Operation::CloseHookEvent {
-                    instance_id: id.clone(),
-                    event: event.into(),
-                    session_id: normalized["session_id"]
-                        .as_str()
-                        .ok_or("missing session")?
-                        .into(),
-                    call_id: normalized["tool"]["call_id"]
-                        .as_str()
-                        .ok_or("missing tool call")?
-                        .into(),
-                }
-            };
+            let close =
+                super::hook::close_operation(id.clone(), event, &normalized, "missing tool call")?;
             client.call(close, deadline)?;
             let mut output = adapter.reply(false);
             if plan.observe
@@ -250,6 +237,15 @@ pub(super) fn invoke_bound(
         )?)?;
         let mut outputs = Vec::new();
         let mut blocked = false;
+        let mandatory_result = |candidate: &Step| {
+            selected(candidate)
+                && (candidate.on_error == "withhold_result"
+                    || candidate
+                        .result_policy
+                        .as_ref()
+                        .map_or(plan.replacement, |p| p.replaces_result && !p.best_effort))
+        };
+        let any_mandatory_result = plan.groups.iter().flatten().any(mandatory_result);
         let mut groups = plan.groups.into_iter().peekable();
         while let Some(group) = groups.next() {
             let results = std::thread::scope(|scope| {
@@ -268,35 +264,30 @@ pub(super) fn invoke_bound(
                                 &native,
                                 deadline,
                             );
-                            match result {
-                                Ok(output) => (output, false),
-                                Err(_) => {
-                                    let block = matches!(event, "input.submit" | "tool.before")
-                                        && step.on_error == "block";
-                                    let mut output = adapter.reply(block);
-                                    if binding.adapter == "hermes"
-                                        && event == "tool.after"
-                                        && selected(step)
-                                        && (step.on_error == "withhold_result"
-                                            || step
-                                                .result_policy
-                                                .as_ref()
-                                                .map_or(plan.replacement, |p| {
-                                                    p.replaces_result && !p.best_effort
-                                                }))
-                                    {
-                                        output.stdout = br#"{"aw_withheld":true}"#.to_vec();
-                                    }
-                                    if block {
-                                        // Keep native JSON vetoes visible to group scheduling.
-                                        output.exit = NativeExit::Code(2);
-                                    }
-                                    output.stderr.extend_from_slice(
-                                        b"AW step failed; query instance audit for metadata\n",
-                                    );
-                                    (output, true)
-                                }
+                            if let Ok(Some(output)) = result {
+                                return Ok((output, false));
                             }
+                            let block = matches!(event, "input.submit" | "tool.before")
+                                && step.on_error == "block";
+                            let final_step =
+                                handle.steps.last().map(String::as_str) == Some(step.id.as_str());
+                            let withhold = binding.adapter == "hermes"
+                                && event == "tool.after"
+                                && (mandatory_result(step) || (final_step && any_mandatory_result));
+                            // A delivery error forbids a neutral reply, but a selected
+                            // veto or result guard must still take effect.
+                            if !block && !withhold {
+                                result?;
+                            }
+                            let mut output = failure_reply(adapter, block);
+                            if withhold {
+                                output.stdout = br#"{"aw_withheld":true}"#.to_vec();
+                            }
+                            if block {
+                                // Keep native JSON vetoes visible to group scheduling.
+                                output.exit = NativeExit::Code(2);
+                            }
+                            Ok((output, true))
                         })
                     })
                     .collect::<Vec<_>>();
@@ -305,19 +296,32 @@ pub(super) fn invoke_bound(
                     .map(|child| child.join().map_err(|_| "callback worker failed"))
                     .collect::<std::result::Result<Vec<_>, _>>()
             })?;
-            blocked |= results
-                .iter()
-                .any(|(output, _)| matches!(output.exit, NativeExit::Code(2)));
-            let failed = results.iter().any(|(_, failed)| *failed);
-            outputs.extend(results.into_iter().map(|(output, _)| output));
-            if matches!(event, "input.submit" | "tool.before")
+            // A sibling veto takes precedence regardless of the plan or completion order.
+            let mut delivery_error = None;
+            let mut failed = false;
+            for result in results {
+                match result {
+                    Ok((output, fallback)) => {
+                        blocked |= matches!(output.exit, NativeExit::Code(2));
+                        failed |= fallback;
+                        outputs.push(output);
+                    }
+                    Err(error) => {
+                        failed = true;
+                        delivery_error.get_or_insert(error);
+                    }
+                }
+            }
+            let stop_on_veto = matches!(event, "input.submit" | "tool.before")
                 && blocked
                 && matches!(
                     binding.adapter.as_str(),
                     "qwenpaw" | "qoder-sdk" | "openclaw" | "hermes"
-                )
-            {
-                let close = if binding.adapter == "qoder-sdk" {
+                );
+            if stop_on_veto || delivery_error.is_some() {
+                let close = if binding.adapter == "qoder-sdk"
+                    && matches!(event, "tool.before" | "tool.after")
+                {
                     Operation::CloseHookEvent {
                         instance_id: id.clone(),
                         event: event.into(),
@@ -338,12 +342,20 @@ pub(super) fn invoke_bound(
                         || !matches!(error, aw_service::Error::Rejected(ref code) if code == "unknown_event")
                     {
                         // Cleanup uncertainty must retain the native veto and its reason.
-                        if let Some(output) = outputs.last_mut() {
+                        if !blocked {
+                            eprintln!("AW event cleanup failed: {error}");
+                        } else if let Some(output) = outputs.last_mut() {
                             output.stderr.extend_from_slice(
                                 b"AW event cleanup failed; query instance audit for metadata\n",
                             );
                         }
                     }
+                }
+                if let Some(error) = delivery_error {
+                    if !blocked {
+                        return Err(DeliveryError(error).into());
+                    }
+                    eprintln!("AW step failed: {error}");
                 }
                 break;
             }
@@ -355,7 +367,14 @@ pub(super) fn invoke_bound(
             plan.skill_check.as_deref(),
         )
     })();
-    if event == "input.submit" {
+    let denied = result.as_ref().is_ok_and(aw_adapter::reload::denied);
+    let delivery_failed = result
+        .as_ref()
+        .is_err_and(|error| error.is::<DeliveryError>());
+    // An optional dispatch error allows the tool to run. Keep it admitted
+    // until Qoder reports completion.
+    let stop_before_tool = denied || (result.is_err() && !binding.native_fallback());
+    let cleanup = if event == "input.submit" {
         client.call(
             Operation::CloseInputEvent {
                 instance_id: id.clone(),
@@ -366,20 +385,27 @@ pub(super) fn invoke_bound(
                 turn_id: normalized["turn_id"].as_str().ok_or("missing turn")?.into(),
             },
             Instant::now() + Duration::from_secs(2),
-        )?;
+        )
+    } else if session_hook {
+        session_lease(true)
+    } else if binding.adapter == "qoder"
+        && (event == "tool.after" || (event == "tool.before" && stop_before_tool))
+    {
+        lifecycle(LifecyclePhase::ToolEnd)
+    } else {
+        return result;
+    };
+    if let Err(error) = cleanup {
+        if !denied && !delivery_failed {
+            return Err(error.into());
+        }
+        eprintln!("AW callback cleanup failed: {error}");
     }
-    if session_hook {
-        session_lease(true)?;
+    if session_hook && !delivery_failed {
         return Ok(result.unwrap_or_else(|error| {
             eprintln!("AW session observation failed: {error}");
             adapter.reply(false)
         }));
-    }
-    let denied = result.as_ref().is_ok_and(aw_adapter::reload::denied);
-    if binding.adapter == "qoder"
-        && (event == "tool.after" || (event == "tool.before" && (denied || result.is_err())))
-    {
-        lifecycle(LifecyclePhase::ToolEnd)?;
     }
     result
 }
@@ -395,8 +421,9 @@ fn step_output(
     has_projection: bool,
     native: &Value,
     deadline: Instant,
-) -> Result<HookOutput> {
-    let value = client.call(
+) -> aw_adapter::Result<Option<HookOutput>> {
+    // A missing reply leaves the active plan responsible for the failure action.
+    let Ok(value) = client.call(
         Operation::InvokeStep {
             event_id: handle.event_id.clone(),
             instance_id: handle.instance_id.clone(),
@@ -404,16 +431,22 @@ fn step_output(
             native_environment: Some(std::env::vars_os().collect()),
         },
         deadline,
-    )?;
+    ) else {
+        return Ok(None);
+    };
+    let can_report = can_report_failure(&value);
     let replaces = step
         .result_policy
         .as_ref()
         .is_some_and(|p| p.replaces_result);
-    let checked = value["kind"] == "provider"
-        && (value["status"] == "ok"
-            || (value["assurance"] == "best_effort" && value["failure_action"] == "report"))
+    let final_writer =
+        replaces && handle.steps.last().map(String::as_str) == Some(step.id.as_str());
+    let checked = (value["checked"] == true
+        || (value["kind"] == "provider"
+            && (value["status"] == "ok"
+                || (value["assurance"] == "best_effort" && value["failure_action"] == "report"))))
         && has_projection;
-    let mut output = aw_adapter::callback::StepDelivery {
+    let reply = aw_adapter::callback::StepDelivery {
         on_error: &step.on_error,
         replaces_result: replaces,
         has_projection,
@@ -426,23 +459,26 @@ fn step_output(
         native,
         value,
         &mut std::io::stderr(),
-    )?;
-    if adapter_id == "qwenpaw" && event == "tool.after" {
-        // Only the replacement Provider can release a held result. A successful
-        // no-op must be distinguishable from a skipped or unavailable callback.
-        if !replaces {
-            output.stdout.clear();
-        } else if checked && output.stdout.is_empty() {
-            output.stdout =
-                serde_json::to_vec(&serde_json::json!({"aw_replacement":native["tool_response"]}))?;
+    )
+    .and_then(|mut output| {
+        if adapter_id == "qwenpaw" && event == "tool.after" {
+            // Only the final replacement callback can release a held result. A successful
+            // no-op must be distinguishable from a skipped or unavailable callback.
+            if !final_writer {
+                output.stdout.clear();
+            } else if checked && output.stdout.is_empty() {
+                output.stdout = serde_json::to_vec(
+                    &serde_json::json!({"aw_replacement":native["tool_response"]}),
+                )?;
+            }
         }
+        aw_adapter::reload::adopt_step(adapter_id, event, &step.on_error, output)
+    });
+    match reply {
+        Ok(output) => Ok(Some(output)),
+        Err(_) if can_report => Ok(None),
+        Err(error) => Err(error),
     }
-    Ok(aw_adapter::reload::adopt_step(
-        adapter_id,
-        event,
-        &step.on_error,
-        output,
-    )?)
 }
 
 fn native_reply(

@@ -436,6 +436,41 @@ test('reuse page survives React 18 StrictMode mount-unmount-remount without load
   cleanup2();
 });
 
+test('reuse judge stops after the submitted row and allows another run', async () => {
+  const { driver, page, calls, original, unmount } = await renderReuseReview('unknown');
+  driver.slots[3].setter(new Set(['target', 'other', 'third']));
+  const action = (key) => findElement(driver.render(page).element,
+    (node) => node.type === 'button' && elementText(node).join('').includes(key));
+  const result = { judged: 1, skipped: 0, failed: 0, downgraded: 0,
+    judged_good: 1, judged_bad: 0, judged_unclear: 0 };
+  const pending = action('reuse.runJudgeSelected').props.onClick();
+  calls.runReuseJudgements[0].resolve(result);
+  await settle();
+  assert.equal(calls.runReuseJudgements.length, 2);
+  const buttons = (key) => collectElements(driver.render(page).element)
+    .filter(node => node.type === 'button' && elementText(node).join('').includes(key));
+  const stops = buttons('reuse.stopJudge');
+  assert.equal(stops.length, 2, 'toolbar and selection bar both offer Stop');
+  assert.match(stops[0].props.className, /\bpx-3 py-1\.5 text-sm\b/);
+  assert.match(stops[1].props.className, /\bpx-2 py-1 text-xs\b/);
+  stops[1].props.onClick();
+  assert.deepEqual(buttons('reuse.stoppingJudge').map(node => node.props.disabled), [true, true]);
+  assert.equal(calls.runReuseJudgements[1].args[1].signal.aborted, false);
+  calls.runReuseJudgements[1].resolve(result);
+  await settle();
+  assert.equal(calls.runReuseJudgements.length, 2);
+  calls.fetchReuseSessions[1].resolve({ sessions: [original] });
+  await pending;
+  assert.equal(driver.slots[9].value.examined, 2);
+  assert.equal(driver.slots[9].value.judged, 2);
+  driver.slots[3].setter(new Set(['target']));
+  const next = action('reuse.runJudgeSelected').props.onClick();
+  assert.equal(calls.runReuseJudgements.length, 3);
+  unmount();
+  calls.runReuseJudgements[2].resolve(result);
+  await next;
+});
+
 test('reuse batch judge aborts in-flight loop on unmount and stops firing paid requests', async () => {
   const { driver, page, calls, unmount } = await renderReuseReview('unknown', 'unconfirmed');
   driver.slots[3].setter(new Set(['target', 'other', 'third']));
@@ -1476,9 +1511,10 @@ test('security overview: a failed card must not keep the previous range payload'
 
 // ─── CausalAttributionPanel ──────────────────────────────────────────────────
 //
-// Hook-slot map: 0 complaint · 1 loading · 2 error · 3 caseData · 4 cached
+// Hook-slot map: 0 complaint · 1 loading · 2 runError · 3 runCase · 4 runCached
 // 5 history · 6 selectedAltIdx · 7 stageIdx · 8 elapsed · 9 requestVersion ref
-// 10 runTimer ref. Effect per render: [history load + request-version bump].
+// 10 runTimer ref · 11 submitted. Slots 2-4 hold raw run values. Rendering
+// gates them on the trimmed complaint matching slot 11. Effect per render: [history load + request-version bump].
 
 function findNode(node, predicate) {
   if (node == null || typeof node !== 'object') return null;
@@ -1528,6 +1564,48 @@ function renderCausalPanel() {
   const cleanup = rendered.effects[0](); // mount: load this (session, round)'s history
   return { calls, driver, panel, rendered, ApiRequestError, navigations, cleanup };
 }
+
+test('causal results and errors follow the submitted complaint', async () => {
+  const previous = global.window;
+  global.window = { setInterval: () => 1, clearInterval() {} };
+  try {
+    const { driver, panel, calls } = renderCausalPanel();
+    const render = () => driver.render(panel, { sessionId: 'sess-1', roundIndex: 0 }).element;
+    const text = () => elementText(render()).join('');
+    const edit = (value) => findNode(render(), n => n.type === 'textarea').props.onChange({ target: { value } });
+    const click = (label) => findNode(render(), n => n.type === 'button'
+      && elementText(n).join('').includes(label)).props.onClick();
+
+    edit(' A ');
+    const a = click('发起归因');
+    edit('B');
+    const result = { id: 'a', title: 'History A', verdict: 'verdict_A', nodes: [], edges: [], outcome: 'pass' };
+    calls.runCausalAttribution[0].resolve({ case: result, cached: true });
+    await a;
+    assert.doesNotMatch(text(), /verdict_A|已缓存/);
+    assert.match(text(), /History A/);
+
+    const b = click('发起归因');
+    calls.runCausalAttribution[1].reject(new Error('B_FAILED'));
+    await b;
+    assert.match(text(), /B_FAILED/);
+    assert.doesNotMatch(text(), /verdict_A/);
+    click('History A');
+    assert.match(text(), /verdict_A/);
+    edit(' A ');
+    assert.match(text(), /verdict_A/);
+    click('引用靠谱吗');
+    assert.doesNotMatch(text(), /verdict_A|已缓存/);
+    const preset = click('发起归因');
+    edit('C');
+    calls.runCausalAttribution[2].reject(new Error('PRESET_FAILED'));
+    await preset;
+    assert.doesNotMatch(text(), /PRESET_FAILED/);
+  } finally {
+    if (previous === undefined) delete global.window;
+    else global.window = previous;
+  }
+});
 
 test('causal attribution survives storage being denied before mount or after a run', async () => {
   const previousWindow = global.window;
@@ -3205,6 +3283,8 @@ async function semanticFilterScenario(mutation, outcome = 'success') {
     ).props.onClick();
   } else if (mutation === 'query_changed') {
     input.props.onChange({ target: { value: 'find something else' } });
+  } else if (mutation === 'query_whitespace') {
+    input.props.onChange({ target: { value: '  find the widget  ' } });
   } else {
     findElement(
       r.element,
@@ -3247,6 +3327,7 @@ for (const mutation of [
   'agent_same_candidates',
   'source_same_candidates',
   'range_same_candidates',
+  'query_whitespace',
 ]) {
   for (const outcome of ['success', 'empty', 'failure', 'pending', 'unconfigured']) {
     test(`agent sessions: ${mutation} preserves ${outcome} ranking ownership`, async () => {
@@ -3275,6 +3356,15 @@ for (const mutation of [
     });
   }
 }
+
+test('agent sessions: changing the search terms still issues a fresh ranking request', async () => {
+  const result = await semanticFilterScenario('query_changed', 'success');
+  assert.equal(result.requests, 2, 'a changed normalized query must re-rank');
+  assert.equal(result.pending_timers, 0, 'the second request settles after its debounce');
+  assert.equal(result.semantic_loading, false);
+  assert.deepEqual(result.matches, ['session-0']);
+  assert.equal(result.semantic_error, false);
+});
 
 test('agent sessions: changed filters cancel the superseded ranking', async () => {
   const result = await semanticFilterScenario('source_changed_candidates', 'pending');
@@ -3459,6 +3549,7 @@ for (const navigation of ['clear', 'select']) {
         await pending;
         assert.equal(driver.slots[3].value?.id ?? null, navigation === 'clear' ? null : 'saved');
         assert.equal(driver.slots[0].value, navigation === 'clear' ? '' : saved.complaint);
+        assert.equal(driver.slots[11].value, navigation === 'clear' ? '' : saved.complaint);
         assert.equal(driver.slots[2].value, null);
         assert.equal(driver.slots[1].value, false);
         assert.equal(timers.size, 0);

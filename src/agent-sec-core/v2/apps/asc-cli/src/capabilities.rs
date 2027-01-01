@@ -240,7 +240,7 @@ fn normalize(
 
 const AGENT_LIST: &str = "qoder, qwen, codex, cosh, openclaw, hermes";
 const CAPABILITY_LIST: &str =
-    "code-scan, prompt-scan, pii-check, skill-ledger, observability, sandbox";
+    "code-scan, prompt-scan, pii-check, skill-ledger, observability, sandbox, intent-drift";
 
 /// Builds the capability records selected by the optional filters.
 ///
@@ -309,7 +309,7 @@ mod tests {
         let records = query(&empty(), None, None).expect("no filters");
         assert_eq!(
             records.len(),
-            AGENTS.len() * (CANONICAL_CAPABILITIES.len() - 1) + 1
+            AGENTS.len() * (CANONICAL_CAPABILITIES.len() - 2) + 2
         );
         let pairs: Vec<(&str, &str)> = records
             .iter()
@@ -318,7 +318,11 @@ mod tests {
         let mut expected = pairs.clone();
         expected.sort_unstable();
         assert_eq!(pairs, expected);
-        assert!(records.iter().all(|record| record.enabled));
+        assert!(
+            records
+                .iter()
+                .all(|record| record.enabled == (record.capability != "intent-drift"))
+        );
         assert!(records.iter().all(|record| record.diagnostics.is_empty()));
     }
 

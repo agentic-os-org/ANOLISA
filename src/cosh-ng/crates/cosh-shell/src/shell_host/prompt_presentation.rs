@@ -32,6 +32,10 @@ pub(super) struct PromptPresentation {
     assistance_control: Option<AssistanceControl>,
     pending_starts: VecDeque<PromptDisplayStart>,
     selection_surface: super::raw_relay::selection_surface::SelectionSurface,
+    /// Width most recently synchronized to the child PTY; zero before that.
+    terminal_columns: usize,
+    /// Rows above the cursor after the last candidate draw, including early wide wraps.
+    native_candidate_echoed_extra_rows: usize,
 }
 
 impl PromptPresentation {
@@ -41,6 +45,8 @@ impl PromptPresentation {
             assistance_control: None,
             pending_starts: VecDeque::new(),
             selection_surface: Default::default(),
+            terminal_columns: 0,
+            native_candidate_echoed_extra_rows: 0,
         }
     }
 
@@ -50,18 +56,39 @@ impl PromptPresentation {
         &mut self.selection_surface
     }
 
+    pub(super) fn terminal_columns(&self) -> usize {
+        self.terminal_columns
+    }
+
+    pub(super) fn native_candidate_echoed_extra_rows(&self) -> usize {
+        self.native_candidate_echoed_extra_rows
+    }
+
+    pub(super) fn set_native_candidate_echoed_extra_rows(&mut self, extra_rows: usize) {
+        self.native_candidate_echoed_extra_rows = extra_rows;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_terminal_columns(&mut self, columns: usize) {
+        self.terminal_columns = columns;
+    }
+
     pub(super) fn sync_outer_winsize(
         &mut self,
         master_fd: i32,
         child_pid: u32,
         last_winsize: &mut nix::pty::Winsize,
     ) -> std::io::Result<()> {
-        super::raw_relay::terminal_size::sync_outer_terminal_winsize(
+        let result = super::raw_relay::terminal_size::sync_outer_terminal_winsize(
             master_fd,
             child_pid,
             last_winsize,
             self,
-        )
+        );
+        if result.is_ok() {
+            self.terminal_columns = usize::from(last_winsize.ws_col);
+        }
+        result
     }
 
     pub(super) fn with_assistance_control(mut self, control: AssistanceControl) -> Self {

@@ -25,7 +25,7 @@ export const NavBar: React.FC<NavBarProps> = ({ capabilities }) => {
         </div>
 
         {/* Navigation Links */}
-        <div className="flex flex-1 flex-wrap items-center justify-end gap-1">
+        <div className="grid w-full grid-cols-2 gap-1 sm:flex sm:flex-1 sm:flex-wrap sm:items-center sm:justify-end">
           {visibleItems.map((item) => {
             // Match on a `/` boundary so a route never claims a sibling path
             // that shares its prefix, and so no entry needs the exact-root
@@ -37,7 +37,7 @@ export const NavBar: React.FC<NavBarProps> = ({ capabilities }) => {
               <NavLink
                 key={item.path}
                 to={item.path}
-                className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors ${
+                className={`px-2.5 py-2 rounded-lg text-sm font-medium transition-colors ${
                   isActive
                     ? 'bg-blue-100 text-blue-700'
                     : 'text-gray-600 hover:bg-gray-100 hover:text-gray-900'

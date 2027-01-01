@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopeDiscoverySeed {
     pub scope: asc_policy_types::scope::PreparedScope,
+    pub cgroup: Option<asc_policy_types::binding::CgroupIdentity>,
     pub pinned_process: Option<asc_policy_types::process_discovery::ProcessIdentity>,
     pub instances: Vec<asc_policy_types::process_discovery::ProcessIdentity>,
 }

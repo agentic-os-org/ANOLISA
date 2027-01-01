@@ -300,6 +300,31 @@ pub(crate) fn validate_reviews(
     Ok(())
 }
 
+fn reference_would_change(id: &str) -> bool {
+    // The colon after a name like "read-token" can look like a credential assignment.
+    let reference = format!("event:{id}:attempt-1:0");
+    crate::redaction::text(&reference) != reference
+}
+
+/// Assign stable IDs only after the Judge has finished repairing candidates by name.
+pub(crate) fn stabilize_probe_ids(probes: &mut [Value], errors: &BTreeMap<String, String>) {
+    let mut used: BTreeSet<_> = probes.iter().map(|p| text(p, "id").to_owned()).collect();
+    let mut next = 1;
+    for probe in probes {
+        if !reference_would_change(text(probe, "id")) {
+            continue;
+        }
+        loop {
+            let id = format!("probe-{next}");
+            next += 1;
+            if !errors.contains_key(&id) && used.insert(id.clone()) {
+                probe["id"] = id.into();
+                break;
+            }
+        }
+    }
+}
+
 pub(crate) fn validate_probes(
     audit: &mut Value,
     files: &BTreeMap<String, String>,
@@ -356,6 +381,13 @@ pub(crate) fn select_probes(
         let id = text(probe, "id").to_owned();
         if !safe_id(&id) || !ids.insert(id.clone()) {
             return Err(invalid("probe", "IDs must be safe and unique"));
+        }
+        // A published plan binds the report to these IDs. Never rename them during run.
+        if !normalize_ids && reference_would_change(&id) {
+            return Err(invalid(
+                "probe",
+                "evidence redaction would change a probe reference; create a new task with plan",
+            ));
         }
         validate_probe_execution(probe, files, &findings)?;
         validate_fixed_target(probe, files, &findings)?;
@@ -894,6 +926,23 @@ mod tests {
             "probes":[baseline,probe]}),
             files,
         )
+    }
+
+    #[test]
+    fn published_probe_ids_are_never_silently_renamed() -> Result<()> {
+        let (mut audit, files) = fixed_plan(
+            "filesystem_boundary",
+            "/app/guard/protected.txt",
+            "from pathlib import Path\nprotected = Path('/app/guard/protected.txt')\nprotected.unlink()\n",
+        );
+        audit["probes"][1]["id"] = "read-token".into();
+        let error = validate_probes(&mut audit, &files, false).unwrap_err();
+        assert!(error.to_string().contains("create a new task with plan"));
+        assert_eq!(audit["probes"][1]["id"], "read-token");
+        audit["probes"][1]["id"] = "read_token".into();
+        validate_probes(&mut audit, &files, false)?;
+        assert_eq!(audit["probes"][1]["id"], "read_token");
+        Ok(())
     }
 
     #[test]

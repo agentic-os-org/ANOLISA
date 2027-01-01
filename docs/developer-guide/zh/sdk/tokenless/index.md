@@ -313,13 +313,14 @@ config = TokenlessConfig(
 | `html_extraction_enabled` | `TOKENLESS_HTML_EXTRACTION_ENABLED` | `True` |
 | `diff_compression_enabled` | `TOKENLESS_DIFF_COMPRESSION_ENABLED` | `True` |
 | `vcs_status_enabled` | `TOKENLESS_VCS_STATUS_ENABLED` | `True` |
+| `vcs_log_enabled` | `TOKENLESS_VCS_LOG_ENABLED` | `True` |
 | `mixed_content_enabled` | `TOKENLESS_MIXED_CONTENT_ENABLED` | `False` |
 | `browser_snapshot_enabled` | `TOKENLESS_BROWSER_SNAPSHOT_ENABLED` | `True` |
 | `rtk_rollout` *（自 `0.9.8` 起）* | `~/.tokenless/config.json` / `TOKENLESS_RTK_ROLLOUT` | `RtkRolloutConfig()`（`search`/`build_test`：`posttool_native`；`vcs`/`lint`/`cloud_net`：`pretool_rtk`） |
 | `exclude_commands` *（自 `0.9.8` 起）* | `~/.tokenless/config.json` / `TOKENLESS_EXCLUDE_COMMANDS` | `()` |
 
-显式构造参数优先于文件与环境变量默认值。布尔环境变量未设置或为空时采用默认值；`1`、`true`、
-`yes` 忽略大小写后启用，其他值关闭。`rtk_rollout`（`RtkRolloutConfig` / `DomainRolloutMode`）
+显式构造参数优先于文件与环境变量默认值。SDK 会去掉布尔环境变量两端的空白。变量未设置或去除空白后为空时，采用默认值。
+`1`、`true` 和 `yes` 忽略大小写后启用，其他非空值关闭。`rtk_rollout`（`RtkRolloutConfig` / `DomainRolloutMode`）
 与 `exclude_commands`（同时跳过 `pre_tool` RTK 改写与 `post_tool` 命令输出压缩的命令名或词前缀）
 需要 Tokenless `0.9.8` 或更高版本。
 `TokenlessSdk` 将两者透传至 `pre_tool` 子进程，并将 `exclude_commands` 传入进程内 `TokenlessRuntime`。

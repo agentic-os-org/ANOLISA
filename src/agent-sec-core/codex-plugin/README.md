@@ -84,10 +84,10 @@ TUI 不会将这些变量传给服务端。请在服务端的启动环境中设�
 | `CODE_SCANNER_TIMEOUT` | `10` | 代码扫描 agent-sec-cli 超时秒数 |
 | `PROMPT_SCANNER_HOOK_ENABLED` | `true` | 设为 `false` 时完全跳过 Prompt Scanner hook |
 | `PROMPT_SCANNER_MODE` | `observe` | 提示词注入检测透出模式：`observe`(仅观察记录，不拦截) / `deny`(检测到注入时拦截 prompt) |
-| `PROMPT_SCANNER_TIMEOUT` | `10` | 提示词扫描 agent-sec-cli 超时秒数 |
+| `PROMPT_SCANNER_TIMEOUT` | `10` | 提示词扫描 agent-sec-cli 超时秒数；非正数或非法值使用 `10`，大于 `300` 的值封顶为 `300` |
 | `SKILL_LEDGER_HOOK_ENABLED` | `true` | 设为 `false` 时完全跳过 Skill Ledger hook |
 | `SKILL_LEDGER_MODE` | `ask` | `observe` 静默审计；`warn` 告警放行；`ask` 在 Codex fallback 为 `warn`；`block` 阻断；`debug` 等价于 `observe`，`deny` 等价于 `block` |
-| `SKILL_LEDGER_TIMEOUT` | `5` | Skill 完整性校验 agent-sec-cli 超时秒数 |
+| `SKILL_LEDGER_TIMEOUT` | `5` | Skill 完整性校验 agent-sec-cli 超时秒数；非正数或非法值使用 `5`，大于 `300` 的值封顶为 `300` |
 | `PII_CHECKER_HOOK_ENABLED` | `true` | 设为 `false` 时完全跳过 PII Checker hook |
 | `PII_CHECKER_MODE` | `observe` | `observe` 静默审计；`warn` 告警放行；`ask` 在不支持确认的事件 fallback 为 `warn`；`block` 在可控边界阻断；`debug` 等价于 `observe`，`deny` 等价于 `block` |
 | `PII_CHECKER_TIMEOUT` | `5` | PII 检测 agent-sec-cli 超时秒数 |

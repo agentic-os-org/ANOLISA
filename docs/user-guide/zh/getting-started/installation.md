@@ -299,6 +299,18 @@ anolisa update all
 `update all` 只更新已记录的组件，不更新 CLI。脚本安装的 CLI 使用
 `anolisa update self`，RPM 管理的 CLI 使用 `sudo anolisa update self`。
 
+脚本安装的 CLI 会在 `bin/` 同级的 `share/anolisa/components/` 下保存组件集成契约。
+`anolisa update self` 会将这些契约与 CLI 一起替换，更新失败时恢复原文件。
+若某个契约由 RPM 包管理，更新会拒绝覆盖，请先升级该软件包。
+
+`anolisa` 0.5.1 及更早版本的更新器只替换程序，旧契约会保留。从这些版本更新后，
+请再运行一次安装脚本，使契约与新 CLI 一致。首次安装时若设置过
+`ANOLISA_INSTALL_DIR`，请使用相同的值：
+
+```bash
+curl -fsSL https://get.agentic-os.sh | bash
+```
+
 ### 清理旧版 anolisa-system-helper
 
 早期版本提供的 `anolisa system setup` 会将 CLI 二进制复制为独立的 root helper

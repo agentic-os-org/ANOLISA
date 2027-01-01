@@ -530,3 +530,48 @@ fn metadata_alias_expansion_is_bounded() {
             .any(|f| f["rule"] == "skill-frontmatter-invalid")
     );
 }
+
+#[test]
+fn leading_whitespace_bash_scripts_do_not_exhaust_scanners() {
+    for (script, expected_rule) in [
+        (
+            format!("{}rm -rf /\n", " ".repeat(2_500)),
+            Some("shell-recursive-delete"),
+        ),
+        (
+            format!("{}cat /etc/shadow\n", "\t".repeat(2_500)),
+            Some("shell-read-sensitive-file"),
+        ),
+        (format!("{}echo hi\n", " ".repeat(2_500)), None),
+    ] {
+        let (_temporary, root) = skill();
+        fs::write(root.join("main.sh"), &script).unwrap();
+        let scans = ScannerRegistry::default()
+            .scan(&root, None, deadline())
+            .unwrap();
+        for scan in &scans {
+            assert!(
+                !scan
+                    .findings
+                    .iter()
+                    .any(|f| f.rule == "scanner-rule-error" || f.rule == "code-scanner-error"),
+                "{} hit rule error: {:?}",
+                scan.scanner,
+                scan.findings
+            );
+        }
+        if let Some(rule) = expected_rule {
+            assert_eq!(scans[0].status, ScanStatus::Warn);
+            assert!(
+                scans[0].findings.iter().any(|f| f.rule == rule),
+                "code-scanner missing {rule}: {:?}",
+                scans[0].findings
+            );
+        } else {
+            assert_eq!(scans[0].status, ScanStatus::Pass);
+            assert_eq!(scans[1].status, ScanStatus::Pass);
+            assert!(scans[0].findings.is_empty(), "{:?}", scans[0].findings);
+            assert!(scans[1].findings.is_empty(), "{:?}", scans[1].findings);
+        }
+    }
+}

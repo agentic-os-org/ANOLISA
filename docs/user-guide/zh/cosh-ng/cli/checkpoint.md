@@ -42,7 +42,7 @@ cosh-cli checkpoint restore before-change --workspace /home/agent/project
 恢复成功且仍有迁移数据或备份需要检查时，JSON 响应仍为 `ok: true`，并在
 `meta.warning` 中保留 daemon 提供的提示和位置；常规成功响应省略该字段。
 数据来源与子卷丢失时的处理方式见
-[ws-ckpt 恢复说明](../../ws-ckpt/index.md#恢复中断的初始化与悬空注册)。
+[ws-ckpt 恢复说明](../../ws-ckpt/troubleshooting.md#恢复中断的初始化与悬空注册)。
 
 ## 典型回滚流程
 

@@ -9,6 +9,7 @@ use crate::{AutomaticDiagnostic, PapError};
 pub(crate) enum ScopeOutcome {
     Assigned,
     WaitingForProcess,
+    WaitingForCgroup,
     Failed(String),
 }
 
@@ -81,6 +82,7 @@ impl PlanningDiagnostics {
         &self,
         id: &ResourceId,
         revision: Revision,
+        container_outcome: impl Fn(&ResourceId) -> ScopeOutcome,
     ) -> Vec<AutomaticDiagnostic> {
         let Some(&index) = self.policy_indices.get(&(id.clone(), revision)) else {
             return Vec::new();
@@ -113,8 +115,22 @@ impl PlanningDiagnostics {
             if statement_ids.is_empty() {
                 continue;
             }
-            let (state, reason) = match &scope.outcome {
+            // A running worker can lose or regain observation between planning
+            // passes. Never hide a publication or startup failure with a live read.
+            let live;
+            let outcome = if matches!(
+                scope.group.selector,
+                asc_policy_types::scope::ScopeSelector::KubernetesContainerCgroup { .. }
+            ) && !matches!(scope.outcome, ScopeOutcome::Failed(_))
+            {
+                live = container_outcome(&scope.id);
+                &live
+            } else {
+                &scope.outcome
+            };
+            let (state, reason) = match outcome {
                 ScopeOutcome::Assigned => ("assigned", None),
+                ScopeOutcome::WaitingForCgroup => ("waitingForCgroup", None),
                 ScopeOutcome::WaitingForProcess => ("waitingForProcess", None),
                 ScopeOutcome::Failed(reason) => ("failed", Some(reason.clone())),
             };

@@ -99,10 +99,7 @@ pub(crate) fn format_evidence(format: BuildLogFormat, line: &str) -> Evidence {
                 || trimmed.trim_matches('=').trim() == "FAILURES"
                 || trimmed.contains("short test summary info")
                 || is_pytest_summary(trimmed, &lower),
-            trimmed.contains("::")
-                && [" PASSED", " FAILED", " SKIPPED", " XFAIL", " XPASS"]
-                    .iter()
-                    .any(|marker| trimmed.contains(marker)),
+            pytest_outcome(trimmed).is_some(),
         ),
         BuildLogFormat::Unittest => (
             is_unittest_run_summary(trimmed),
@@ -311,11 +308,7 @@ fn routine_family(
             }
         }
         BuildLogFormat::Pytest => {
-            if trimmed.contains("::")
-                && [" PASSED", " SKIPPED"]
-                    .iter()
-                    .any(|marker| trimmed.contains(marker))
-            {
+            if pytest_outcome(trimmed) == Some("PASSED") {
                 Some(RoutineFamily::PytestPass)
             } else if is_pytest_progress(trimmed) {
                 Some(RoutineFamily::PytestProgress)
@@ -381,6 +374,31 @@ fn is_pytest_summary(line: &str, lower: &str) -> bool {
         && (line.starts_with('=') || line.chars().next().is_some_and(|c| c.is_ascii_digit()))
 }
 
+fn pytest_outcome(line: &str) -> Option<&str> {
+    let (_, test) = line.split_once("::")?;
+    let body = pytest_progress_prefix(test).unwrap_or(test);
+    // Parameter IDs are opaque: even an unmatched '[' or ']' is valid.
+    // Read the outcome from the right, never from inside an ID or reason.
+    let has_reason = body.ends_with(')');
+    let result = if has_reason {
+        body.rsplit_once(" (")?.0
+    } else {
+        body
+    };
+    let (node, outcome) = result.rsplit_once(char::is_whitespace)?;
+    let node = node.trim_end();
+    if node.is_empty()
+        || (!node.ends_with(']') && (node.contains('[') || node.contains(char::is_whitespace)))
+    {
+        return None;
+    }
+    match outcome {
+        "PASSED" if !has_reason => Some(outcome),
+        "FAILED" | "SKIPPED" | "XFAIL" | "XPASS" => Some(outcome),
+        _ => None,
+    }
+}
+
 fn unittest_outcome(line: &str) -> Option<&str> {
     let (description, outcome) = line.rsplit_once(" ... ")?;
     let (method, case) = description.strip_suffix(')')?.split_once(" (")?;
@@ -420,21 +438,30 @@ fn is_unittest_run_summary(line: &str) -> bool {
         && duration.trim_end().parse::<f64>().is_ok()
 }
 
-fn is_pytest_progress(line: &str) -> bool {
-    let Some(open) = line.rfind('[') else {
-        return false;
+fn pytest_progress_prefix(line: &str) -> Option<&str> {
+    let (prefix, progress) = line.rsplit_once('[')?;
+    let progress = progress.strip_suffix(']')?.trim();
+    let valid = match progress.strip_suffix('%') {
+        Some(number) => number.parse::<u8>().is_ok_and(|number| number <= 100),
+        None => progress.split_once('/').is_some_and(|(current, total)| {
+            !current.is_empty()
+                && !total.is_empty()
+                && current.bytes().all(|byte| byte.is_ascii_digit())
+                && total.bytes().all(|byte| byte.is_ascii_digit())
+                && current
+                    .parse::<u64>()
+                    .ok()
+                    .zip(total.parse::<u64>().ok())
+                    .is_some_and(|(current, total)| total > 0 && current <= total)
+        }),
     };
-    let Some(percent) = line[open + 1..].strip_suffix(']') else {
-        return false;
-    };
-    let Some(number) = percent.trim().strip_suffix('%') else {
-        return false;
-    };
-    if !number.parse::<u8>().is_ok_and(|value| value <= 100) {
-        return false;
-    }
+    valid.then(|| prefix.trim_end())
+}
 
-    let progress = line[..open].trim_end();
+fn is_pytest_progress(line: &str) -> bool {
+    let Some(progress) = pytest_progress_prefix(line) else {
+        return false;
+    };
     let outcomes = progress
         .rsplit_once(char::is_whitespace)
         .map_or(progress, |(_, outcomes)| outcomes);

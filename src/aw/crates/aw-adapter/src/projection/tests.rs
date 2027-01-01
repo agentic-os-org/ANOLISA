@@ -273,6 +273,62 @@ fn qoder_structured_result_has_an_explicit_string_envelope() {
 }
 
 #[test]
+fn qoder_sdk_bash_failure_replaces_only_returned_exit_diagnostics() {
+    let native = json!({"hook_event_name":"PostToolUseFailure", "tool_name":"Bash",
+        "tool_input":{"command":"run"}, "error":"Exit code 23\nout marker\nerr marker"});
+    assert_eq!(
+        project("qoder-sdk", &native),
+        Some(json!({"text":native["error"], "status":"error",
+            "content_origin":"command_output", "command":"run"}))
+    );
+    for (replacement, expected) in [
+        (
+            "Exit code 23\nout safe\nerr safe",
+            "Exit code 23\nout safe\nerr safe",
+        ),
+        ("withheld", "Exit code 23\nwithheld"),
+    ] {
+        let output = reply("qoder-sdk", &native, replacement).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            json!({"decision":"block", "reason":expected})
+        );
+    }
+    for (key, value) in [
+        ("tool_name", json!("Read")),
+        ("is_interrupt", json!(true)),
+        ("tool_input", json!({"run_in_background":true})),
+        ("tool_input", json!({"pty":true})),
+        ("error", json!("tool exception")),
+        ("error", json!("Exit code 0\ninvalid")),
+        ("error", json!("Exit code 007\ninvalid")),
+        ("error", json!("Exit code 256\ninvalid")),
+        ("error", json!("Exit code 7 raw\ninvalid")),
+        ("error", json!(7)),
+    ] {
+        let mut unsupported = native.clone();
+        unsupported[key] = value;
+        assert!(project("qoder-sdk", &unsupported).is_none());
+        assert!(reply("qoder-sdk", &unsupported, "safe").is_err());
+        assert!(qoder_withheld(&unsupported).is_none());
+    }
+}
+
+#[test]
+fn qoder_bash_exit_limit_counts_utf16_units_including_the_header() {
+    let mut error = format!("Exit code 7\n{}safe-end", "🦀".repeat(4990));
+    assert_eq!(error.encode_utf16().count(), 10_000);
+    let mut native = json!({"hook_event_name":"PostToolUseFailure", "tool_name":"Bash",
+        "tool_input":{}, "error":error});
+    assert_eq!(project("qoder-sdk", &native).unwrap()["text"], error);
+    assert!(reply("qoder-sdk", &native, &error).is_ok());
+    error.push('!');
+    native["error"] = json!(error);
+    assert!(project("qoder-sdk", &native).is_none());
+    assert!(reply("qoder-sdk", &native, "safe").is_err());
+}
+
+#[test]
 fn qoder_sdk_read_projects_and_replaces_only_its_native_text_slot() {
     let native = json!({"hook_event_name":"PostToolUse", "tool_name":"Read",
         "tool_input":{"file_path":"file.txt"},
@@ -354,10 +410,14 @@ fn paired_projections_match_the_selected_slot_and_short_policy_inventory() {
         ("deepseek-harness", deepseek),
     ] {
         let value = decoded_result(adapter, &native);
-        let (pointer, _) = text_slot(adapter, &native, &value).unwrap();
+        let event = json!({"native":native, "tool":{"result":value}});
         let projection = project(adapter, &native).unwrap();
         let paths = &projection["text_paths"];
-        assert_eq!(paths[0], pointer, "{adapter}");
+        assert_eq!(
+            paths,
+            &json!(replacement_paths(adapter, &event)),
+            "{adapter}"
+        );
         assert_eq!(
             inventory["adapters"][adapter]["compression"]["paired_result_pointers"],
             json!([paths]),
@@ -402,6 +462,9 @@ fn openclaw_pairs_only_matching_exec_output() {
         } else {
             assert!(projection.get("text_paths").is_none());
         }
+        let event = json!({"native":native, "tool":{"result":native["event"]["result"]}});
+        let paths = replacement_paths("openclaw", &event);
+        assert_eq!(paths.len(), if paired { 2 } else { 1 });
         let output = reply("openclaw", &native, "safe").unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&output.stdout).unwrap()["aw_replacement"],
@@ -536,6 +599,10 @@ fn hermes_after_callbacks_correlate_the_same_decoded_result() {
 fn sdk_projects_and_replaces_string_and_structured_text_slots() {
     for (result, expected_replaced) in [
         (json!("raw output"), json!("redacted")),
+        (
+            json!({"stdout": "raw output", "output": "raw output"}),
+            json!({"stdout": "redacted", "output": "raw output"}),
+        ),
         (
             json!({"text": "raw output", "meta": 1}),
             json!({"text": "redacted", "meta": 1}),

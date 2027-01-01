@@ -271,6 +271,61 @@ fn parse_ignores_comments_and_blank_lines() {
     assert_eq!(cfg.analysis_mode, "smart");
 }
 
+// Every key `apply_simple_config_line` recognizes must also count as
+// consumable content for the doctor. The dispatch and the consumable check
+// share one implementation, so this list only has to pin the keys that
+// existed when the check stopped drifting (the doctor used to miss
+// `shell.integration` and `shell.login_identity`). Library-only so the
+// shared lib/bin test inventory does not grow.
+library_tests! {
+#[test]
+fn simple_config_content_consumable_covers_legacy_keys() {
+    use super::parse::simple_config_content_consumable;
+    for key in [
+        "shell.default",
+        "shell.integration",
+        "shell.status_symbols",
+        "shell.login_identity",
+        "shell.analysis_mode",
+        "shell.approval_mode",
+        "shell.adapter_default",
+        "shell.input_wait_timeout_secs",
+        "shell.trusted_command",
+        "shell.trusted_project_root",
+        "ui.language",
+        "ui.startup_banner",
+        "ui.startup_hooks",
+        "ui.debug",
+        "ui.log_level",
+        "logging.level",
+        "health.enabled",
+        "health.role",
+        "health.memory_sensitive",
+        "health.pressure_notices",
+        "health.network_capacity_notices",
+        "health.fs_event_notices",
+        "health.host_event_notices",
+        "health.maintenance.enabled",
+        "health.maintenance.reason",
+        "health.maintenance.until_epoch_seconds",
+        "health.verbose",
+    ] {
+        let content = format!("{key} = value\n");
+        assert!(
+            simple_config_content_consumable(&content),
+            "legacy key {key} must be consumable"
+        );
+    }
+    assert!(simple_config_content_consumable(""));
+    assert!(simple_config_content_consumable("# comment\n\n"));
+    assert!(!simple_config_content_consumable("unknown.key = value\n"));
+    assert!(!simple_config_content_consumable(
+        "this = = not valid toml\n"
+    ));
+    assert!(!simple_config_content_consumable("not a config line\n"));
+}
+}
+
 #[test]
 fn parse_boolean_fields() {
     let content = "ui.startup_banner = false\nui.startup_hooks = true\nui.debug = on\n";

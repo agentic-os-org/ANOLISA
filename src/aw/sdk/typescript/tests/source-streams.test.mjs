@@ -7,7 +7,7 @@ test("tool streams use the checked arguments through the first native read", asy
   class Request {
     constructor(command) { this.command = command; }
   }
-  const { source, tasks } = fakeSource(async () => ({ decision: "continue" }));
+  const { source, tasks } = fakeSource();
   await source.withSession({}, async (session) => {
     const caller = new AbortController();
     const tool = {
@@ -44,7 +44,7 @@ test("tool streams use the checked arguments through the first native read", asy
 });
 
 test("tool streams recheck the admitted snapshot before opening the native stream", async () => {
-  const { source } = fakeSource(async () => ({ decision: "continue" }));
+  const { source } = fakeSource();
   await source.withSession({}, async (session) => {
     let extracts = 0;
     const stream = session.wrapToolStream(async function* read() {
@@ -75,7 +75,7 @@ test("tool arguments with custom array behavior require a snapshot callback", as
 
 test("close reports cleanup errors from interrupted native reads", { timeout: 3000 }, async () => {
   for (const stop of ["caller", "session", "both"]) {
-    const { source, tasks } = fakeSource(async () => ({ decision: "continue" }));
+    const { source, tasks } = fakeSource();
     const session = source.session();
     const caller = new AbortController();
     const abort = new Error("caller aborted");
@@ -112,7 +112,7 @@ test("close reports cleanup errors from interrupted native reads", { timeout: 30
 });
 
 test("close does not report an already delivered native read error", async () => {
-  const { source, tasks } = fakeSource(async () => ({ decision: "continue" }));
+  const { source, tasks } = fakeSource();
   const failure = new Error("native read failed");
   const session = source.session();
   const stream = session.wrapToolStream(async function* read() { throw failure; })();
@@ -123,7 +123,7 @@ test("close does not report an already delivered native read error", async () =>
 
 test("cancelled stream factories report independent cleanup errors", { timeout: 3000 }, async () => {
   for (const wrapper of ["wrapToolStream", "wrapInputStream"]) {
-    const { source, tasks } = fakeSource(async () => ({ decision: "continue" }));
+    const { source, tasks } = fakeSource();
     const session = source.session();
     const caller = new AbortController();
     const callerOwnsStop = wrapper === "wrapInputStream";
@@ -153,7 +153,7 @@ test("cancelled stream factories report independent cleanup errors", { timeout: 
 
 test("factory and read cancellation recognize direct and wrapped abort reasons", { timeout: 3000 }, async () => {
   for (const phase of ["direct", "wrapped", "read"]) {
-    const { source, tasks } = fakeSource(async () => ({ decision: "continue" }));
+    const { source, tasks } = fakeSource();
     const session = source.session();
     const signal = session.signal;
     const entered = Promise.withResolvers();
@@ -183,7 +183,7 @@ test("factory and read cancellation recognize direct and wrapped abort reasons",
 });
 
 test("close does not repeat a factory error already delivered to the consumer", async () => {
-  const { source, tasks } = fakeSource(async () => ({ decision: "continue" }));
+  const { source, tasks } = fakeSource();
   const session = source.session();
   const error = new Error("factory failed");
   const stream = session.wrapToolStream(async function factory() { throw error; })();
@@ -194,7 +194,7 @@ test("close does not repeat a factory error already delivered to the consumer", 
 });
 
 test("close retains the Task until a late iterator is available for cleanup", { timeout: 3000 }, async () => {
-  const { source, tasks } = fakeSource(async () => ({ decision: "continue" }));
+  const { source, tasks } = fakeSource();
   const session = source.session({ timeoutMs: 100 });
   const entered = Promise.withResolvers();
   const release = Promise.withResolvers();
@@ -232,8 +232,28 @@ test("close retains the Task until a late iterator is available for cleanup", { 
   assert.equal(tasks[0].closed, true);
 });
 
+for (const bufferStream of [false, true]) {
+  test(`tool streams resolve promise chunks before collection (bufferStream: ${bufferStream})`, async () => {
+    const { source, tasks } = fakeSource();
+    await source.withSession({}, async (session) => {
+      const read = session.wrapToolStream(function chunks() {
+        return new ReadableStream({
+          start(controller) {
+            controller.enqueue(Promise.resolve("chunk"));
+            controller.close();
+          },
+        });
+      }, { bufferStream });
+      assert.deepEqual(await Array.fromAsync(read({})), ["chunk"]);
+      const [event, payload] = tasks[0].events.at(-1);
+      assert.equal(event, "tool.after");
+      assert.deepEqual(payload.result, ["chunk"]);
+    });
+  });
+}
+
 test("stream extractResult receives native chunks while isolating plain JSON chunks", async () => {
-  const { source, tasks } = fakeSource(async () => ({ decision: "continue" }));
+  const { source, tasks } = fakeSource();
   await source.withSession({}, async (session) => {
     const wrappedBigInt = session.wrapToolStream(
       async function* bigints() {
@@ -261,7 +281,7 @@ test("stream extractResult receives native chunks while isolating plain JSON chu
 });
 
 test("plain objects with optional undefined properties snapshot cleanly", async () => {
-  const { source, tasks } = fakeSource(async () => ({ decision: "continue" }));
+  const { source, tasks } = fakeSource();
   await source.withSession({}, async (session) => {
     const ask = session.wrapInput(async (req) => ({ text: req.text, hasTurn: "turnId" in req, turnId: req.turnId }));
     const run = session.wrapTool(async (args) => ({ cmd: args.command, hasCwd: "cwd" in args, cwd: args.cwd }), { name: "sh" });
@@ -279,4 +299,150 @@ test("plain objects with optional undefined properties snapshot cleanly", async 
   assert.equal(tasks[0].events[0][0], "input.submit");
   assert.equal(tasks[0].events[0][1].text, "hello");
   assert.deepEqual(tasks[0].events[1][1].input, { command: "ls" });
+});
+
+test("maxStreamItems handles rejected chunks without waiting for pending ones", { timeout: 3000 }, async () => {
+  const { source, tasks } = fakeSource();
+  await source.withSession({}, async (session) => {
+    for (const bufferStream of [false, true]) {
+      for (const pending of [false, true]) {
+        const failure = new Error("second failed");
+        const chunk = Promise.withResolvers();
+        const read = session.wrapToolStream(function chunks() {
+          return new ReadableStream({
+            start(controller) {
+              controller.enqueue("first");
+            },
+            pull(controller) {
+              if (!pending) chunk.reject(failure);
+              controller.enqueue(chunk.promise);
+              controller.close();
+            },
+          }, { highWaterMark: 0 });
+        }, { bufferStream, maxStreamItems: 1 });
+
+        const delivered = [];
+        await assert.rejects(async () => {
+          for await (const item of read({})) delivered.push(item);
+        }, pending
+          ? { code: "source_stream_result_too_large", toolExecuted: true }
+          : (error) => error === failure && error.toolExecuted);
+        if (pending) chunk.reject(failure);
+        assert.deepEqual(delivered, bufferStream ? [] : ["first"]);
+      }
+    }
+  });
+  assert.equal(tasks[0].events.some(([event]) => event === "tool.after"), false);
+});
+
+test("maxStreamItems rejects overflow steps before reading step.value and closes iterators", async () => {
+  for (const replaceResult of [false, true]) {
+    const { source, tasks } = fakeSource();
+    await source.withSession({}, async (session) => {
+      if (replaceResult)
+        source.instance.options.capabilities.events["tool.after"].push("replace_result");
+      await session.prepare();
+      if (replaceResult) {
+        tasks[0].routes.hooks = [
+          { event: "tool.before" },
+          { event: "tool.after", replace_result: true },
+        ];
+      }
+      let firstReads = 0;
+      let secondReads = 0;
+      let closed = false;
+      const wrappedSync = session.wrapTool(
+        () => {
+          let index = 0;
+          return {
+            next() {
+              if (++index === 1) {
+                return {
+                  done: false,
+                  get value() {
+                    firstReads++;
+                    return "first";
+                  },
+                };
+              }
+              return {
+                done: false,
+                get value() {
+                  secondReads++;
+                  throw new Error("second getter evaluated");
+                },
+              };
+            },
+            return() {
+              closed = true;
+              return { done: true };
+            },
+          };
+        },
+        { name: "lazy_sync", bufferStream: true, maxStreamItems: 1 },
+      );
+      await assert.rejects(wrappedSync({ command: "ok" }), {
+        code: "source_stream_result_too_large",
+        toolExecuted: true,
+      });
+      assert.equal(firstReads, 1);
+      assert.equal(secondReads, 0);
+      assert.equal(closed, true);
+
+      for (const bufferStream of [true, false]) {
+        if (replaceResult && !bufferStream) continue;
+        let asyncFirst = 0;
+        let asyncSecond = 0;
+        let asyncClosed = false;
+        const wrappedAsync = session.wrapToolStream(
+          () => {
+            let index = 0;
+            return {
+              [Symbol.asyncIterator]() {
+                return this;
+              },
+              async next() {
+                if (++index === 1) {
+                  return {
+                    done: false,
+                    get value() {
+                      asyncFirst++;
+                      return "first";
+                    },
+                  };
+                }
+                return {
+                  done: false,
+                  get value() {
+                    asyncSecond++;
+                    throw new Error("second async getter evaluated");
+                  },
+                };
+              },
+              async return() {
+                asyncClosed = true;
+                return { done: true };
+              },
+            };
+          },
+          { name: "lazy_async", bufferStream, maxStreamItems: 1 },
+        );
+        const delivered = [];
+        await assert.rejects(
+          async () => {
+            for await (const chunk of wrappedAsync({ command: "ok" })) delivered.push(chunk);
+          },
+          { code: "source_stream_result_too_large", toolExecuted: true },
+        );
+        assert.deepEqual(delivered, bufferStream ? [] : ["first"]);
+        assert.equal(asyncFirst, 1);
+        assert.equal(asyncSecond, 0);
+        assert.equal(asyncClosed, true);
+      }
+    });
+    assert.equal(
+      tasks[0].events.some(([event]) => event === "tool.after"),
+      false,
+    );
+  }
 });

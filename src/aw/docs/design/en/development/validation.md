@@ -36,7 +36,11 @@ Local entrypoints retain the same checks without requiring Actions orchestration
 Scope selection must use the complete change and preserve candidate/tested SHA
 identity.
 
-Compile the full inventory once and run all Provider workspaces in full.
+Check the layout of every workspace. On pull requests, include the ws-ckpt
+Provider in formatting, Clippy, inventory compilation and unit tests when
+the diff touches that Provider, its bundled Skill, the shared `aw-provider`
+protocol, or related build, packaging and CI inputs. Check all other
+Providers on every AW run. Outside pull requests, check all Providers.
 Reuse the build for two concurrent AW groups, shared tests and dedicated CLI
 Adapter suites. Both groups and the subsequent doctests share 600 seconds.
 

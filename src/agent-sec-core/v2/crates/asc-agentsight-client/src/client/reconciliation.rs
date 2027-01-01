@@ -125,7 +125,7 @@ impl<T, R> AgentSightClient<T, R> {
             .unwrap_or(DEFAULT_AGENTSIGHT_ROUTE)
     }
 
-    fn decode_target(&self, target: &TargetRef) -> Result<Uuid, AgentSightClientError> {
+    pub(super) fn decode_target(&self, target: &TargetRef) -> Result<Uuid, AgentSightClientError> {
         if target.route != self.route() || target.cleanup.len() > 4096 {
             return Err(rejected("AGENTSIGHT_INVALID_TARGET_REFERENCE"));
         }
@@ -423,11 +423,11 @@ impl<T: AgentSightTransport, R: ProcessIdentityResolver> TargetDeploymentClient
     }
 }
 
-fn digest(bytes: &[u8]) -> String {
+pub(super) fn digest(bytes: &[u8]) -> String {
     format!("sha256:{:x}", Sha256::digest(bytes))
 }
 
-fn failure(error: &AgentSightClientError) -> Failure {
+pub(super) fn failure(error: &AgentSightClientError) -> Failure {
     Failure::new(
         match error.kind {
             AgentSightClientErrorKind::Retryable => FailureKind::Retryable,

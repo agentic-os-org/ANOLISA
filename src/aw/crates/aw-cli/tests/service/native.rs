@@ -53,11 +53,7 @@ fn native_callback_environment_replaces_binding_without_changing_provider_input_
                 .remove("native_environment");
         }
         let result = service
-            .client
-            .call(
-                serde_json::from_value(operation).unwrap(),
-                Instant::now() + TIMEOUT,
-            )
+            .call(serde_json::from_value(operation).unwrap())
             .unwrap();
         assert_eq!(result["status"], "ok");
         let stdout: Vec<u8> = serde_json::from_value(result["native"]["stdout"].clone()).unwrap();
@@ -66,11 +62,7 @@ fn native_callback_environment_replaces_binding_without_changing_provider_input_
         assert_eq!(observed["bound"], expected_bound);
         assert_eq!(observed["stdin"], "6e617469766520696e70757400ff");
         let provider = service
-            .client
-            .call(
-                invoke_environment(&handle, "check", environment),
-                Instant::now() + TIMEOUT,
-            )
+            .call(invoke_environment(&handle, "check", environment))
             .unwrap();
         assert_eq!(provider["status"], "ok");
         let calls = fixture.calls("invoke");
@@ -121,20 +113,13 @@ fn invalid_native_environments_are_recorded_failures_and_consume_the_step_claim(
         value["tool"]["call_id"] = json!(format!("invalid-env-{index}"));
         let handle = lease(&service.client, &binding, value, b"{}");
         let result = service
-            .client
-            .call(
-                invoke_environment(&handle, "raw", Some(environment)),
-                Instant::now() + TIMEOUT,
-            )
+            .call(invoke_environment(&handle, "raw", Some(environment)))
             .unwrap();
         assert_eq!(result["status"], "error");
         assert_eq!(result["failure"], "native_environment");
         assert_eq!(result["failure_action"], "block");
         assert_eq!(result["call"]["process"], Value::Null);
-        assert!(service
-            .client
-            .call(invoke(&handle, "raw"), Instant::now() + TIMEOUT)
-            .is_err());
+        assert!(service.call(invoke(&handle, "raw")).is_err());
         let evidence = terminal(&service.client, &handle.event_id).to_string();
         assert!(evidence.contains("native_environment"));
         assert!(!evidence.contains(PRIVATE_MARKER));
@@ -170,26 +155,14 @@ fn changing_native_snapshots_does_not_restart_event_budget_or_allow_replay() {
     );
     let snapshot = |value: &str| Some(BTreeMap::from([("CALLBACK_STEP".into(), value.into())]));
     let first = service
-        .client
-        .call(
-            invoke_environment(&handle, "raw", snapshot("first")),
-            Instant::now() + TIMEOUT,
-        )
+        .call(invoke_environment(&handle, "raw", snapshot("first")))
         .unwrap();
     assert_eq!(first["status"], "ok");
     assert!(service
-        .client
-        .call(
-            invoke_environment(&handle, "raw", snapshot("replay")),
-            Instant::now() + TIMEOUT
-        )
+        .call(invoke_environment(&handle, "raw", snapshot("replay")))
         .is_err());
     let second = service
-        .client
-        .call(
-            invoke_environment(&handle, "second", snapshot("second")),
-            Instant::now() + TIMEOUT,
-        )
+        .call(invoke_environment(&handle, "second", snapshot("second")))
         .unwrap();
     assert_eq!(second["status"], "error");
     assert_eq!(second["failure"], "transport");
@@ -276,10 +249,7 @@ fn raw_bytes_nonzero_and_after_status_are_preserved_without_provider_discovery()
         let input = [PRIVATE_MARKER.as_bytes(), &[0, 255, 10]].concat();
         let value = event(&binding, name, "unused");
         let handle = lease(&service.client, &binding, value.clone(), &input);
-        let result = service
-            .client
-            .call(invoke(&handle, "raw"), Instant::now() + TIMEOUT)
-            .unwrap();
+        let result = service.call(invoke(&handle, "raw")).unwrap();
         assert_eq!(result["kind"], "native");
         assert_eq!(result["status"], "ok");
         assert_eq!(result["native"]["stdout"], json!(input));
@@ -296,14 +266,8 @@ fn raw_bytes_nonzero_and_after_status_are_preserved_without_provider_discovery()
         let text = serde_json::to_string(&evidence).unwrap();
         assert!(!text.contains(PRIVATE_MARKER));
         assert!(!text.contains("diagnostic"));
-        assert!(service
-            .client
-            .call(request(&binding, value, &input), Instant::now() + TIMEOUT)
-            .is_err());
-        assert!(service
-            .client
-            .call(invoke(&handle, "raw"), Instant::now() + TIMEOUT)
-            .is_err());
+        assert!(service.call(request(&binding, value, &input)).is_err());
+        assert!(service.call(invoke(&handle, "raw")).is_err());
     }
     fixture.assert_reaped();
 }
@@ -336,31 +300,14 @@ fn concurrent_opens_share_one_mixed_event_and_reject_mismatched_inputs() {
         .all(|other| other.event_id == handle.event_id));
     assert_eq!(handle.steps, ["check", "raw"]);
     assert!(service
-        .client
-        .call(
-            request(&binding, value.clone(), b"different"),
-            Instant::now() + TIMEOUT
-        )
+        .call(request(&binding, value.clone(), b"different"))
         .is_err());
     let mut other = value.clone();
     other["tool"]["input"] = json!({"changed": true});
-    assert!(service
-        .client
-        .call(request(&binding, other, input), Instant::now() + TIMEOUT)
-        .is_err());
+    assert!(service.call(request(&binding, other, input)).is_err());
     thread::scope(|scope| {
-        let provider = scope.spawn(|| {
-            service
-                .client
-                .call(invoke(handle, "check"), Instant::now() + TIMEOUT)
-                .unwrap()
-        });
-        let native = scope.spawn(|| {
-            service
-                .client
-                .call(invoke(handle, "raw"), Instant::now() + TIMEOUT)
-                .unwrap()
-        });
+        let provider = scope.spawn(|| service.call(invoke(handle, "check")).unwrap());
+        let native = scope.spawn(|| service.call(invoke(handle, "raw")).unwrap());
         assert_eq!(provider.join().unwrap()["effects"][0]["type"], "block");
         assert_eq!(native.join().unwrap()["native"]["stdout"], json!(input));
     });
@@ -376,10 +323,7 @@ fn concurrent_opens_share_one_mixed_event_and_reject_mismatched_inputs() {
         completed[0]["record"]["call"]["host_event_id"],
         completed[1]["record"]["call"]["host_event_id"]
     );
-    assert!(service
-        .client
-        .call(request(&binding, value, input), Instant::now() + TIMEOUT)
-        .is_err());
+    assert!(service.call(request(&binding, value, input)).is_err());
     fixture.assert_reaped();
 }
 
@@ -401,10 +345,7 @@ fn native_signals_and_output_limit_faults_remain_distinct() {
             event(&binding, "tool.before", "unused"),
             b"{}",
         );
-        let result = service
-            .client
-            .call(invoke(&handle, "raw"), Instant::now() + TIMEOUT)
-            .unwrap();
+        let result = service.call(invoke(&handle, "raw")).unwrap();
         if signal {
             assert_eq!(result["status"], "ok");
             assert_eq!(result["native"]["signal"], 15);
@@ -442,11 +383,7 @@ fn release_cancels_only_owned_events_and_retains_terminal_audit() {
         b"{}",
     );
     thread::scope(|scope| {
-        let pending = scope.spawn(|| {
-            service
-                .client
-                .call(invoke(&handle, "raw"), Instant::now() + TIMEOUT)
-        });
+        let pending = scope.spawn(|| service.call(invoke(&handle, "raw")));
         let deadline = Instant::now() + TIMEOUT;
         while !fs::read_dir(&fixture.0).unwrap().any(|entry| {
             entry
@@ -460,13 +397,9 @@ fn release_cancels_only_owned_events_and_retains_terminal_audit() {
         }
         assert_eq!(
             service
-                .client
-                .call(
-                    Operation::ReleaseInstance {
-                        instance_id: binding.instance_id.clone()
-                    },
-                    Instant::now() + TIMEOUT
-                )
+                .call(Operation::ReleaseInstance {
+                    instance_id: binding.instance_id.clone()
+                })
                 .unwrap()["released"],
             true
         );
@@ -479,27 +412,16 @@ fn release_cancels_only_owned_events_and_retains_terminal_audit() {
         true
     );
     assert!(service
-        .client
-        .call(
-            request(&binding, event(&binding, "tool.before", "unused"), b"{}"),
-            Instant::now() + TIMEOUT
-        )
+        .call(request(
+            &binding,
+            event(&binding, "tool.before", "unused"),
+            b"{}"
+        ))
         .is_err());
-    let status = service
-        .client
-        .call(Operation::Status, Instant::now() + TIMEOUT)
-        .unwrap();
+    let status = service.call(Operation::Status).unwrap();
     assert_eq!(status["bindings"], 1);
     assert_eq!(status["events"], 1);
-    service
-        .client
-        .call(
-            Operation::ReleaseInstance {
-                instance_id: other.instance_id,
-            },
-            Instant::now() + TIMEOUT,
-        )
-        .unwrap();
+    service.release(&other);
     assert_eq!(
         terminal(&service.client, &other_handle.event_id)["terminal"],
         true
@@ -522,17 +444,14 @@ fn expired_lease_cannot_restart_and_large_raw_frames_remain_bounded() {
     let value = event(&binding, "tool.before", "unused");
     let handle = lease(&service.client, &binding, value.clone(), b"{}");
     terminal(&service.client, &handle.event_id);
-    assert!(service
-        .client
-        .call(request(&binding, value, b"{}"), Instant::now() + TIMEOUT)
-        .is_err());
+    assert!(service.call(request(&binding, value, b"{}")).is_err());
     let large = vec![255u8; aw_provider::MAX_MESSAGE_BYTES + 1];
     assert!(service
-        .client
-        .call(
-            request(&binding, event(&binding, "tool.after", "unused"), &large),
-            Instant::now() + TIMEOUT
-        )
+        .call(request(
+            &binding,
+            event(&binding, "tool.after", "unused"),
+            &large
+        ))
         .is_err());
     fixture.assert_reaped();
 }
@@ -555,10 +474,7 @@ fn maximum_raw_byte_arrays_round_trip_within_the_frame_limit() {
         event(&binding, "tool.before", "unused"),
         &input,
     );
-    let result = service
-        .client
-        .call(invoke(&handle, "raw"), Instant::now() + TIMEOUT)
-        .unwrap();
+    let result = service.call(invoke(&handle, "raw")).unwrap();
     assert_eq!(result["native"]["stdout"], json!(input));
     assert_eq!(result["native"]["exit_code"], 0);
     terminal(&service.client, &handle.event_id);
@@ -604,10 +520,7 @@ fn accepted_native_hook_events_keep_their_boolean_size_and_depth_quotas() {
             value["tool"]["input"] = nested;
         }
         let handle = lease(&service.client, &binding, value.clone(), b"native input");
-        let result = service
-            .client
-            .call(invoke(&handle, "check"), Instant::now() + TIMEOUT)
-            .unwrap();
+        let result = service.call(invoke(&handle, "check")).unwrap();
         assert_eq!(result["status"], "ok");
         assert_eq!(
             result["effects"],
@@ -642,30 +555,15 @@ fn serial_native_callbacks_reuse_the_original_budget_and_once_only_claims() {
     let binding = fixture.bind(&service.client);
     let value = event(&binding, "tool.before", "unused");
     let first = lease(&service.client, &binding, value.clone(), b"{}");
-    assert_eq!(
-        service
-            .client
-            .call(invoke(&first, "raw"), Instant::now() + TIMEOUT)
-            .unwrap()["status"],
-        "ok"
-    );
+    assert_eq!(service.call(invoke(&first, "raw")).unwrap()["status"], "ok");
     let second = lease(&service.client, &binding, value.clone(), b"{}");
     assert_eq!(first.event_id, second.event_id);
-    assert!(service
-        .client
-        .call(invoke(&second, "raw"), Instant::now() + TIMEOUT)
-        .is_err());
-    let result = service
-        .client
-        .call(invoke(&second, "second"), Instant::now() + TIMEOUT)
-        .unwrap();
+    assert!(service.call(invoke(&second, "raw")).is_err());
+    let result = service.call(invoke(&second, "second")).unwrap();
     assert_eq!(result["status"], "error");
     assert_eq!(result["failure"], "transport");
     assert_eq!(result["failure_action"], "block");
     terminal(&service.client, &first.event_id);
-    assert!(service
-        .client
-        .call(request(&binding, value, b"{}"), Instant::now() + TIMEOUT)
-        .is_err());
+    assert!(service.call(request(&binding, value, b"{}")).is_err());
     fixture.assert_reaped();
 }

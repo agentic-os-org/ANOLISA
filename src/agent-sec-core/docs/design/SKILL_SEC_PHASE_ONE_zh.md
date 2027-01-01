@@ -431,7 +431,8 @@ scan/certify/noop 成功处理后将路径记入 daemon 实际使用的配置文
 管理员还须移除保存项并重启 daemon 才撤销授权。保存失败追加业务 `warnings`，不隐藏扫描 findings 或激活结果。启动、status 和聚合
 请求共用这一份配置发现集合。
 
-`enableDefaultSkillDirs` 默认开启，省略时也为 true。daemon 启动时从本地 `/etc/passwd` 获取
+首次安装 V2 RPM 或通过源码新装核心组件时，安装程序将 `enableDefaultSkillDirs` 设为 false。
+省略该字段仍按 true 处理。开启后，daemon 启动时从本地 `/etc/passwd` 获取
 HOME，加入系统及标准用户目录，详见 [V2 指南](../../../../docs/user-guide/zh/agent-sec-core/skillsec-v2.md#系统配置与信任)。
 不使用调用者环境变量或 CLI 发现。仅默认发现限制为 10,000 个目录项、1,024 个新增 Skill；
 显式模式保持完整。单目录错误保留发现结果，返回 `discoveryErrors` 和失败状态。

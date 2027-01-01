@@ -215,7 +215,11 @@ class PiiScanCapability(AgentSecCoreCapability):
             return
 
         verdict = self._safe_string(scan.get("verdict")) or "pass"
-        findings = self._as_list(scan.get("findings"))
+        findings = [
+            item
+            for item in self._as_list(scan.get("findings"))
+            if isinstance(item, dict)
+        ]
 
         if verdict == "pass" or not findings:
             logger.info(f"[agent-sec-core] {self.id} PASS source={source}")

@@ -58,8 +58,9 @@ ktuner check --conservative    # 仅高置信度建议
 ktuner check --only vm.swappiness   # 只报告点名的参数
 ktuner check --exclude vm.dirty_ratio   # 报告其余全部、去掉这一项
 
-# 预览改动但不应用（dry-run）
-sudo ktuner tune --dry-run
+# 预览改动但不应用（无需 root）
+ktuner tune --dry-run
+ktuner fix vm.swappiness --dry-run
 
 # 应用建议（需要 root）
 sudo ktuner tune               # 应用全部
@@ -69,7 +70,6 @@ sudo ktuner tune --only vm.swappiness       # 只应用点名的参数
 
 # 修复单个参数
 sudo ktuner fix vm.swappiness
-sudo ktuner fix vm.swappiness --dry-run   # 预览单个参数，不做实际变更
 
 # 解释参数为何应该改 —— 多个参数共用一份诊断
 ktuner why net.core.somaxconn vm.swappiness
@@ -85,7 +85,9 @@ sudo ktuner rollback --category net   # 只恢复账本中该分类的条目
 sudo ktuner rollback --list --category net   # 预览同一集合
 ```
 
-`sudo ktuner fix <param> --dry-run` 以与 `tune --dry-run` 相同的形态预览这一次
+运行 `fix` 示例时，请选用本机 `ktuner check` 推荐的参数；`vm.swappiness` 仅作示例。
+
+`ktuner fix <param> --dry-run` 以与 `tune --dry-run` 相同的形态预览这一次
 单参数写入（`dry_run`、`status`、`blocked`、`would_apply`、`would_skip`，
 写入会清零互斥孪生时两者都会多出 `would_clear`），不写入任何东西并以 `0` 退出，
 便于改参数前先看清结果。它不需要 root；参数不在计划里、不可写或运行时危险时，
@@ -105,7 +107,7 @@ sudo ktuner rollback --list --category net   # 预览同一集合
 原值读不到的只写参数报告 `previous: null`，因为这次写入无法记账。
 
 所有输出为 stdout 上的 JSON，错误为 stderr 上的 JSON。退出码：`0` 成功、
-`1` check 发现可改进项或 rollback 仍有值未恢复、`2` 命令错误。
+`1` check 发现可改进项、diff 发现差异或 rollback 仍有值未恢复、`2` 命令错误。
 回滚遇到写入失败或路径缺失时返回 `1`（包括部分恢复），仍在 stdout 输出 JSON 计数，
 并保留记录以便重试。本体还会点名恢复了什么——`restored_params` 列出实际落地的账本 key，
 它不等于调用方点名的集合：互斥孪生会随清零它的条目一起恢复，`--exclude` / `--category`
@@ -123,6 +125,10 @@ sudo ktuner rollback --list --category net   # 预览同一集合
 只恢复了一部分的批退役已落地的条目、保留其余以便重试并退出 `1`，而任一名字不在账本里就在
 动任何东西之前拒绝整条命令（`2`），与单参数版本同一条命令错误。
 
+`ktuner check` 根据运行中的进程识别服务（`services`）和工作负载（`workload`）。
+进程退出后，即使父进程尚未回收它，也不会再触发针对该服务的调优建议。
+如果只有主线程退出，仍有工作线程运行，ktuner 会继续识别该进程。
+
 `check --only <param>`（可重复）只报告点名的建议，`check --exclude <param>`
 （可重复）报告其余全部。名字的解析与 `fix`/`why` 完全一致，选择在
 `--category`/`--conservative` 过滤之后生效。未命中范围内任何建议的名字不是
@@ -137,6 +143,12 @@ sudo ktuner rollback --list --category net   # 预览同一集合
 `network`、`memory`、`io`、`cpu`——各自等于以同名分类运行 `check --category`
 时保留的建议条数（安全类建议只计入 `security` 一次）。与其他计数一样，它们跟随
 `--category`、`--only`、`--exclude` 过滤后剩下的报告。
+在混合使用 cgroup v1 和 v2 的主机上，`check` 从
+`/sys/fs/cgroup/unified` 读取 v2 限制，从同级的控制器挂载目录读取 v1 限制。
+例如，若 v1 将内存限制为 1 GiB，v2 的 cpuset 只允许使用一个 CPU，
+`system.memory_gb` 和 `system.cpu_cores` 就都会显示 1。
+若 v2 直接挂载在 `/sys/fs/cgroup`，名为 `unified` 的子组按普通 cgroup 处理。
+
 报告中的 `system` 对象描述这台机器本身：原有的 `kernel`、`cpu_cores`、
 `memory_gb`、`numa_nodes` 之外，新增 `os_distro`、`cpu_model`、`disks`
 清单（每块磁盘一条，携带磁盘规则的门槛字段 `hidden`、`holders`、
@@ -145,6 +157,12 @@ sudo ktuner rollback --list --category net   # 预览同一集合
 用于缩放的生效值，会被约束进程的 cgroup 限额夹紧；`cpu_cores_host` 与
 `memory_gb_host` 是宿主本身的值——没有限额约束时两者相等，有限额时宿主值
 更大。
+
+例如，所有 cgroup v1 控制器可以共同挂载在 `/sys/fs/cgroup`。若宿主有 64 个
+CPU 和 128 GiB 内存，作业的 cpuset 只允许使用 2 个 CPU，内存上限为 4 GiB，
+则 `ktuner check` 会报告 `cpu_cores: 2` 和 `memory_gb: 4`，同时保留
+`cpu_cores_host: 64` 和 `memory_gb_host: 128`。
+
 `ktuner why <param>…` 解释一个或多个参数。单个参数保持原有的平铺形态：推荐项携带
 `check` 对同一参数发布的字段（没有任何写路径会采纳时带 `skip_reason`），已达推荐值的
 参数输出 `{"param": …, "current": …, "status": "optimal"}`。两个及以上参数在一次运行里
@@ -188,12 +206,47 @@ sudo ktuner rollback --list --category net   # 预览同一集合
 退出码 `0`），账本保留；`rollback <param>…` 与 `--category` 同时给出是用法错误（`2`，stderr JSON），
 未知类别按 `check`、`tune` 的报错文字拒绝。
 
+## 检查报告中的网卡速率
+
+绑定接口可能把 veth 固定的 10,000 Mbps 加到物理端口速率上。
+例如，千兆网卡与 veth 绑定后，内核可能报告 11,000 Mbps。KTuner
+会过滤该虚高速率以及通过 VLAN、网桥传递的虚高读数。混合绑定接口
+以其余端口的速率之和为上限，求和时排除已断开和备用的成员。
+网桥以其余端口的最高速率为上限。若可能参与计算的端口速率未知，
+KTuner 跳过这项比较。
+
+如果绑定速率中包含多个活动物理端口的贡献，`system.network` 可以在
+绑定接口名下保留它们的合计速率。KTuner 会检查各成员的链路状态，
+并核对包括虚拟端口在内的活动成员速率之和是否与内核读数一致。
+例如，两条 5 Gbps 链路与一个活动 veth 绑定后，即使内核报告
+20,000 Mbps，调优也按 10,000 Mbps 计算。veth 断开或处于备用状态时，
+实际的 10,000 Mbps 聚合速率也会保留。这里的速率表示链路能力，
+不代表实测吞吐量。
+
+### 部署前按预计负载检查
+
+服务尚未启动时，可先按预计负载查看建议。例如，在部署延迟敏感型数据库之前，
+可以单独查看脏页比例建议。
+
+```bash
+ktuner check --workload io-latency --only vm.dirty_ratio
+```
+
+`--workload` 接受 `memory-intensive`、`io-throughput`、`io-latency`、
+`network-intensive` 或 `mixed`。报告的 `workload` 是评分和建议采用的负载，
+`detected_workload` 是根据实际主机识别的负载。评估之后再应用筛选条件。
+省略选项时，`check` 自动识别负载，报告中没有 `detected_workload`。
+
+这里只指定规则使用的负载类别。硬件、进程和监听端口仍来自本机。
+此选项仅限 `check`，不会写入设置，也不会改变后续 `tune` 的行为。
+
 ## 权限边界
 
 | 命令 | Root | 作用 |
 |------|------|------|
-| `check`、`why` | 否 | 只读诊断；绝不写内核 |
-| `tune --dry-run` | 否 | 预览改动，不写入 |
+| `diff` | 否 | 仅读取指定的两份报告 |
+| `check`、`why`、`pressure` | 否 | 只读诊断；绝不写内核 |
+| `tune --dry-run`、`fix <param> --dry-run` | 否 | 预览改动，不写入 |
 | `tune`、`fix`、`rollback` | 是（`sudo`） | 写 `/proc/sys`；非 root 直接报错。`rollback --list` 只读但同样需要 root（ledger 是 0700 root 目录下的 0600 文件） |
 
 安全保证：
@@ -201,7 +254,46 @@ sudo ktuner rollback --list --category net   # 预览同一集合
 - **代码执行 deny-list**：可能导致代码执行的参数（`kernel.core_pattern`、`kernel.modprobe`、`kernel.hotplug` 等）在所有写入路径上被无条件阻止。匹配基于解析后的文件系统路径，因此拼写变体无法绕过。
 - **并发操作**：tune、fix、库导入和 rollback 通过同一把锁串行执行原值读取、写入、账本更新和持久化。过期诊断值不会被用作新的回滚原值；无法读取账本时阻止新写入。此保证不覆盖外部 sysctl 写入者或崩溃恢复。
 - **回滚安全**：已应用的改动会被记录；部分回滚失败时绝不丢弃其余参数的原始值。
-- **无自主 root**：ktuner 非 root 运行时一律报错。通过 cosh 调用时，沙箱守卫与权限提示确保任何 `sudo ktuner tune` 都经人工批准才执行。
+- **无自主 root**：应用或回滚变更需要 root。通过 cosh 调用时，沙箱守卫与权限提示确保任何 `sudo ktuner tune` 都经人工批准才执行。
+
+---
+
+## 离线比较两份报告
+
+在维护前后分别运行一次 `check`，保持主机、ktuner 版本和筛选条件一致。
+每次都保留标准输出。发现建议时 `check` 会返回 `1`，报告仍然可用。
+
+```bash
+ktuner check > before.json
+# 完成维护后再执行下一条命令
+ktuner check > after.json
+ktuner diff before.json after.json
+```
+
+可以把两份文件复制到另一台装有此命令的 Linux 主机上比较。
+`diff` 无需 root，不执行诊断，也不读取回滚记录。它按 `param` 原名匹配，
+保留大小写和标点。输出始终包含三个按参数名排序的 JSON 对象。
+
+- `added` 只在后一份报告出现，值为新的建议。
+- `removed` 只在前一份报告出现，值为原来的建议。筛选条件变化也会让建议消失，不能据此断定问题已修复。
+- `changed` 在两份报告中都出现，用 `before` 和 `after` 展示发生变化的建议。
+
+每份建议比较 `current`、`recommended`、`writable`、可选的 `skip_reason`、
+`confidence`、`category` 和 `subcategory`。评分、主机信息、说明文字与行顺序不影响结果。
+
+三个对象都为空时返回 `0`，有任何差异时返回 `1`。请使用完整的 `check` 输出。
+文件不可读、缺少必需的报告或建议字段、参数名为空或同一份报告中参数重名时，
+命令返回 `2`，仅在标准错误中输出 JSON 错误。
+
+---
+
+## 采样资源压力
+
+运行 `ktuner pressure --interval-ms 500`，在同一个等待窗口测量系统级 CPU、内存和 I/O 停顿。
+省略选项时默认等待一秒。每项的 `some_us` 与该项的实测间隔 `elapsed_us` 对照，
+其中已包含 `full_us`。系统级 CPU 的 `full_us` 始终为 `null`。
+整项为 `null` 表示缺少可比较的读数，零表示计数没有增加。容器中可能看到宿主机的压力。
+命令不会修改设置。全部读数不可用时，以 JSON 返回错误，退出码为 2。
 
 ---
 

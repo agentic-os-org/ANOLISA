@@ -11,6 +11,17 @@ import type {
 } from "./index.js";
 import { AwError } from "./index.js";
 
+/** Read-only identifiers for the current tool call. */
+export interface ExecutionContext {
+  readonly taskId: string;
+  readonly sessionId: string;
+  readonly callId: string;
+  readonly toolName: string;
+}
+
+/** Return the identity during native tool execution, or undefined outside it. */
+export function currentExecutionContext(): ExecutionContext | undefined;
+
 export type SourceEvent =
   | "compact.before"
   | "session.start"
@@ -32,6 +43,7 @@ export class SourceDenied extends AwError {
   readonly callId?: string;
   readonly turnId?: string;
   readonly toolName?: string;
+  readonly toolExecuted?: boolean;
   constructor(
     event: SourceEvent,
     details?: {
@@ -39,6 +51,7 @@ export class SourceDenied extends AwError {
       callId?: string;
       turnId?: string;
       toolName?: string;
+      toolExecuted?: boolean;
     },
   );
 }
@@ -346,7 +359,12 @@ export interface SourceSessionOptions {
   environment?: Record<string, string>;
 }
 
+type ToolOwner = "native" | "js";
+type ToolPhase = "tool.before" | "tool.after";
+
 export class SourceSession {
+  /** Fixed per phase after prepare() for a registration with nativeToolHooks. */
+  readonly toolOwners?: Readonly<Partial<Record<ToolPhase, ToolOwner>>>;
   readonly sessionId: string;
   readonly events: readonly SourceEvent[];
   readonly admission: Admission;
@@ -389,7 +407,7 @@ export class SourceSession {
   beforeTool(
     name: string,
     input: Record<string, unknown>,
-    options?: { callId?: string; sessionId?: string; signal?: AbortSignal },
+    options?: { callId?: string; sessionId?: string; signal?: AbortSignal; toolSource?: ToolOwner },
   ): Promise<{
     callId: string;
     input: Record<string, unknown>;
@@ -399,7 +417,7 @@ export class SourceSession {
     name: string,
     input: Record<string, unknown>,
     result: unknown,
-    options: { callId: string; sessionId?: string; signal?: AbortSignal },
+    options: { callId: string; sessionId?: string; signal?: AbortSignal; toolSource?: ToolOwner },
   ): Promise<SemanticDecision>;
   wrapInputStream<Args extends unknown[], Yield>(
     fn: (...args: Args) => AsyncIterable<Yield> | Promise<AsyncIterable<Yield>>,
@@ -493,6 +511,25 @@ export class SourceSession {
 }
 
 export interface LanguageSourceCreateOptions extends SourceCapabilityOptions {
+  /**
+   * Declare the verified native callbacks for a fixed, required registration.
+   * Install the callbacks in the host. Read session.toolOwners after prepare()
+   * and pass each callback's own toolSource and the same callId to both phases.
+   * Use explicit calls. Automatic tool wrappers reject this mode.
+   * Omit this option and the source tags to return to one callback path.
+   */
+  nativeToolHooks?: {
+    "tool.before"?: {
+      mode: "observe" | "control";
+      effects: readonly ("observe" | "block" | "replace_input" | "ask")[];
+      failure_actions: readonly [];
+    };
+    "tool.after"?: {
+      mode: "observe" | "control";
+      effects: readonly ("observe" | "replace_result")[];
+      failure_actions: readonly "withhold_result"[];
+    };
+  };
   /** Accept policy updates between sdk/application sessions. */
   reloadable?: boolean;
   endpoint: string;
@@ -507,6 +544,8 @@ export interface LanguageSourceCreateOptions extends SourceCapabilityOptions {
 }
 
 export class LanguageSource {
+  /** Last automatic close failure. Call session.close() to inspect the error. */
+  readonly lastCleanupCode?: string;
   readonly instance: Instance;
   constructor(instance: Instance, options?: { ownsInstance?: boolean });
   static create(options: LanguageSourceCreateOptions): LanguageSource;

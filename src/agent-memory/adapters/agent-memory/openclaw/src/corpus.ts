@@ -228,9 +228,10 @@ export function toCorpusReadHandle(storePath: string): string {
  * reader entirely and reaches the supplements for any path shape.
  */
 export function fromCorpusReadHandle(lookup: string): string {
-  return lookup.startsWith(AGENT_MEMORY_READ_NAMESPACE)
-    ? lookup.slice(AGENT_MEMORY_READ_NAMESPACE.length)
-    : lookup;
+  if (!lookup.startsWith(AGENT_MEMORY_READ_NAMESPACE)) return lookup;
+  // A literal store directory can share the prefix with generated handles.
+  const candidate = lookup.slice(AGENT_MEMORY_READ_NAMESPACE.length);
+  return toCorpusReadHandle(candidate) === lookup ? candidate : lookup;
 }
 
 /** A hit exactly as this plugin's MCP `memory_search` reports it. */

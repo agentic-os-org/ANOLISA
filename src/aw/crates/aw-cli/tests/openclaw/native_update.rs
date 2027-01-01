@@ -4,12 +4,14 @@ use super::*;
 #[test]
 fn native_gateway_checks_launch_identity_and_completed_run_replay() {
     let fixture = Fixture::new();
-    for (script, count) in [("startup.mjs", 12), ("reload.mjs", 9)] {
+    for (script, count) in [("startup.mjs", 15), ("reload.mjs", 9)] {
         let mut command = Command::new("node");
         command
             .args(["--test", "--test-reporter=tap"])
             .arg(source(script));
-        let output = fixture.run(command);
+        // The startup suite exercises the real 15-second release timeout.
+        let output = support::Process::spawn(&fixture, command)
+            .finish_with_timeout(std::time::Duration::from_secs(35));
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
             output.status.success()
@@ -58,20 +60,9 @@ fn native_gateway_updates_between_confirmed_runs() {
                 .starts_with("native-")),
         "normal Gateway exit must release its prepared assets"
     );
-    let starts = fs::read_dir(fixture.root.join("state/journal"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| {
-            path.extension()
-                .is_some_and(|extension| extension == "jsonl")
-        })
-        .flat_map(|path| {
-            fs::read_to_string(path)
-                .unwrap()
-                .lines()
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        })
+    let starts = fixture
+        .journals()
+        .flat_map(|text| text.lines().map(str::to_owned).collect::<Vec<_>>())
         .map(|line| serde_json::from_str::<Value>(&line).unwrap())
         .filter(|record| {
             record["record"]["plan"]["executionEvent"]["data"]["name"] == "instance.started"

@@ -27,8 +27,12 @@ class TaskMetadataCommentTests(unittest.TestCase):
         self.runner = Path(temporary.name) / "runner"
         self.script = self.runner / "scripts" / "list_tasks.py"
         self.script.parent.mkdir(parents=True)
-        # Byte-copy the full real script, preserving its normal relative task-root layout.
+        # Byte-copy the full real script and its path helper, preserving its normal relative task-root layout.
         shutil.copyfile(SCRIPT, self.script)
+        shutil.copyfile(
+            SCRIPT.with_name("task_paths.py"),
+            self.script.with_name("task_paths.py"),
+        )
         self.tasks = self.runner / "claw-eval" / "tasks"
         self.tasks.mkdir(parents=True)
 

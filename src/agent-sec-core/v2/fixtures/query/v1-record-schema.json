@@ -260,6 +260,10 @@
           "default": null,
           "title": "Pii Scan Input Sha256"
         },
+        "prompt_scan_input_sha256": {
+          "default": null,
+          "title": "Prompt Scan Input Sha256"
+        },
         "history_messages_count": {
           "default": null,
           "title": "History Messages Count"

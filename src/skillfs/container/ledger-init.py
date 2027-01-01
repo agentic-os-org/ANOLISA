@@ -9,16 +9,46 @@ import shutil
 import stat
 import tempfile
 from pathlib import Path
+from typing import cast
+
+_JUNCTION_REPARSE_TAG = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+
+
+def _is_link(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    if is_junction is not None:
+        try:
+            if is_junction():
+                return True
+        except OSError:
+            return False
+        return False
+    if os.name == "nt":
+        try:
+            return os.lstat(path).st_reparse_tag == _JUNCTION_REPARSE_TAG
+        except OSError:
+            return False
+    return False
 
 
 def seed(package: Path, source: Path) -> list[Path]:
     """Publish the complete seed once; never overwrite an existing Ledger tree."""
     package = package.resolve(strict=True)
-    if source.is_symlink():
+    if not package.is_dir():
+        raise ValueError(f"package must be a directory: {package}")
+    if _is_link(source) or _is_link(source.parent):
         raise ValueError("source must not be a symlink")
     source = source.resolve()
-    if source == package or source.is_relative_to(package) or package.is_relative_to(source):
+    if (
+        source == package
+        or source.is_relative_to(package)
+        or package.is_relative_to(source)
+    ):
         raise ValueError("package and source must be separate trees")
+    if source.exists() and not source.is_dir():
+        raise ValueError(f"source must be a directory: {source}")
     skills = sorted(p for p in package.iterdir() if not p.name.startswith("."))
     skills = [p for p in skills if p.is_dir() and (p / "SKILL.md").is_file()]
     if not skills:
@@ -27,7 +57,7 @@ def seed(package: Path, source: Path) -> list[Path]:
     for skill in skills:
         for path in [skill, *sorted(skill.rglob("*"))]:
             mode = path.lstat().st_mode
-            if path.is_symlink() or not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+            if _is_link(path) or not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
                 raise ValueError(f"bundle contains a link or special file: {path}")
             if ".skill-meta" in path.relative_to(package).parts:
                 raise ValueError(f"bundle must not supply Ledger state: {path}")
@@ -35,39 +65,56 @@ def seed(package: Path, source: Path) -> list[Path]:
             if path.is_file():
                 with path.open("rb") as stream:
                     digest = hashlib.file_digest(stream, "sha256").hexdigest()
-            inventory[str(path.relative_to(package))] = [digest, mode & 0o111]
+            inventory[path.relative_to(package).as_posix()] = [digest, mode & 0o111]
 
     marker = source / ".skillfs-seed.json"
     if source.exists() and any(source.iterdir()):
         # ponytail: upgrades use a new volume; add migration only with a version policy.
-        if not marker.is_file() or json.loads(marker.read_text()) != inventory:
-            raise ValueError("seed differs or is unrecognized; use a new source volume and rescan")
+        try:
+            marker_mode = marker.lstat().st_mode
+            if _is_link(marker) or not stat.S_ISREG(marker_mode):
+                raise ValueError("marker is not a regular file")
+            recorded = json.loads(marker.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError) as exc:
+            raise ValueError(
+                "seed differs or is unrecognized; use a new source volume and rescan"
+            ) from exc
+        if recorded != inventory:
+            raise ValueError(
+                "seed differs or is unrecognized; use a new source volume and rescan"
+            )
         if source.stat().st_uid != os.geteuid() or source.stat().st_mode & 0o077:
             raise ValueError("existing source must be owned by this UID with mode 0700")
     else:
         source.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix=".skillfs-seed-", dir=source.parent) as tmp:
+        with tempfile.TemporaryDirectory(
+            prefix=".skillfs-seed-", dir=source.parent
+        ) as tmp:
             staged = Path(tmp) / "source"
             staged.mkdir(mode=0o700)
-            for relative, (digest, executable) in inventory.items():
+            for relative, (checksum, executable) in inventory.items():
                 target = staged / relative
-                if digest is None:
+                if checksum is None:
                     target.mkdir(mode=0o755)
                     target.chmod(0o755)
                 else:
                     # Omit package xattrs, including stale activation on directories.
                     shutil.copyfile(package / relative, target)
-                    target.chmod(0o644 | executable)
-            (staged / marker.name).write_text(json.dumps(inventory, sort_keys=True) + "\n")
-            if source.exists():
-                source.rmdir()
+                    target.chmod(0o644 | cast(int, executable))
+            (staged / marker.name).write_text(
+                json.dumps(inventory, sort_keys=True) + "\n", encoding="utf-8"
+            )
+            # POSIX rename replaces an empty directory atomically and leaves
+            # it intact on failure. A nonempty destination still wins.
             staged.rename(source)
     return [source / p.name for p in skills]
 
 
 def activate(skills: list[Path]) -> None:
     """Use the daemon's real scanner and activation policy without auto-approval."""
-    from agent_sec_cli.daemon.jobs.skill_ledger.processor import process_skill_change
+    from agent_sec_cli.daemon.jobs.skill_ledger.processor import (
+        process_skill_change,
+    )
     from agent_sec_cli.daemon.jobs.skill_ledger.protocol import SkillFsChange
     from agent_sec_cli.skill_ledger.config import load_config, save_config
 

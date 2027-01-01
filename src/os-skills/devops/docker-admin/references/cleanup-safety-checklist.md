@@ -8,9 +8,10 @@ return to read-only diagnostics.
 
 - [ ] A read-only inventory of the objects to be deleted has been produced
       (`docker ps -a`, `docker image ls`, `docker volume ls`,
-      `docker system df -v | head -80`) and shown to the user; on hosts
-      with many objects, bound the listing with `--format` plus
-      `head` / `--filter`
+      `bash -o pipefail -c 'docker system df -v | sed -n 1,80p'`) and shown
+      to the user; on hosts with many objects, bound the listing with
+      `--format` plus `sed -n` / `--filter` under `bash -o pipefail` (a plain
+      `| head` hides Docker's failure status)
 - [ ] `docker system df` baseline recorded so the reclaimed space can be
       compared afterwards
 - [ ] Stopped containers are not being actively investigated by a human
@@ -20,18 +21,29 @@ return to read-only diagnostics.
 - [ ] Scope bounded with `--filter until=...` only where the subcommand
       supports it (container / image / network prune; builder prune uses
       `until=24h`) - volume prune has no time filter
+- [ ] No `docker system prune --filter until=... --volumes` combination:
+      Docker CLI rejects `until` with `--volumes` and prunes nothing; run
+      the time-bounded prune without `--volumes`, then repeat the
+      `docker volume ls --filter dangling=true` check and confirm again
+      before a separate `docker volume prune` step
 
 ## Volume protection (named volumes)
 
-- [ ] No `docker volume prune [-a]` and no `docker system prune --volumes`
-      will run (on API < v1.42 - Engine 19.03 / 20.10 - both also remove
-      named volumes; treat them as extreme there)
+- [ ] Checked the client API with `docker version` in the same environment.
+      An older client or `DOCKER_API_VERSION` can lower the request version
+      even on a recent daemon
+- [ ] No `docker volume prune -a` and no `docker system prune --volumes`
+      without explicit confirmation (on API < v1.42 - Engine 19.03 / 20.10 -
+      plain `docker volume prune` also removes named volumes; treat it as
+      extreme there). Plain `docker volume prune` on API >= v1.42 removes
+      only unused anonymous volumes and still needs the inventory above
 - [ ] No `docker compose down --volumes` (unless the user confirmed each
       volume by name)
 - [ ] Any single-volume removal uses the exact name: `docker volume rm <name>`,
       never wildcards
-- [ ] Containers that mounted the volume were listed first
-      (`docker ps -a --filter volume=<name>`)
+- [ ] Checked full mount names with `docker ps -a --no-trunc --format '{{.Names}}\t{{.Mounts}}'`.
+      Include volumes that would lose their last reference when stopped
+      containers are removed
 - [ ] Database-class volumes (postgres / mysql / redis and similar) are not
       deleted by default, even if the user says "remove the old one"
 

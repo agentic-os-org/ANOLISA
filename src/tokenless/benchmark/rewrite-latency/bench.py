@@ -13,12 +13,18 @@ import random
 import re
 import shlex
 import shutil
+import stat
 import statistics
 import subprocess
 import sys
 import tempfile
 import time
+import uuid
+from contextlib import suppress
 from pathlib import Path
+
+PARENT_ATTEMPTS = 8
+_SHA256_CHUNK_SIZE = 128 * 1024
 
 CASES = {
     "git": ("git status", "replace_arguments"),
@@ -61,6 +67,58 @@ def hook_payload(request: dict, cwd: Path) -> dict:
     }
 
 
+def validate_rewrite(command: str, original: str) -> None:
+    """Check the fixed benchmark commands without executing shell output."""
+    try:
+        _check_stages(command, original)
+    except ValueError as exc:
+        raise ValueError(f"{exc}: {command!r}") from exc
+
+
+def _check_stages(command: str, original: str) -> None:
+    words = shlex.split(command)
+    # Each git/ls segment gets its own launcher and attribution variables.
+    # The legacy grep case can keep its input stage native.
+    for part in re.split(r" (&&|\|) ", original):
+        if part in ("&&", "|"):
+            if words[:1] != [part]:
+                raise ValueError("rewrite changed the command separator")
+            words.pop(0)
+            continue
+        payload = shlex.split(part)
+        if not payload:
+            raise ValueError("empty requested command")
+        native_stage = payload[0] == "cat" and words[:1] == payload[:1]
+        if not native_stage:
+            if words[:1] == ["env"]:
+                words.pop(0)
+            while words and words[0].startswith(
+                # Keep in sync with the POSIX launcher in tokenless-runtime/src/entry.rs.
+                (
+                    "TOKENLESS_AGENT_ID=",
+                    "TOKENLESS_SESSION_ID=",
+                    "TOKENLESS_TOOL_USE_ID=",
+                    "TOKENLESS_DATA_DIR=",
+                    "TOKENLESS_RTK_RUN_ID=",
+                    "TOKENLESS_RTK_ORDINAL=",
+                )
+            ):
+                words.pop(0)
+            launcher = Path(words.pop(0)).name if words else ""
+            if launcher == "tokenless" and words[:1] == ["rtk"]:
+                words.pop(0)
+            elif launcher != "rtk":
+                raise ValueError("rewrite missing RTK launcher")
+            if payload[0] == "cat":
+                # RTK exposes a rewritten cat stage as read.
+                payload[0] = "read"
+        if words[: len(payload)] != payload:
+            raise ValueError("rewrite changed the requested command")
+        del words[: len(payload)]
+    if words:
+        raise ValueError("rewrite added unexpected arguments")
+
+
 def validate_response(layer: str, raw: str, request: dict, expected: str) -> str:
     """Reject fail-open hooks and protocol errors masquerading as fast rewrites."""
     value = json.loads(raw)
@@ -95,12 +153,12 @@ def validate_response(layer: str, raw: str, request: dict, expected: str) -> str
     if not isinstance(command, str):
         raise ValueError("command is not a string")
     if expected == "replace_arguments":
-        if (
-            not command
-            or command == original["command"]
-            or not any(Path(token).name == "rtk" for token in shlex.split(command))
-        ):
-            raise ValueError("rewrite was not applied")
+        try:
+            validate_rewrite(command, original["command"])
+        except ValueError as exc:
+            raise ValueError(
+                f"{layer} rewrite of {original['command']!r}: {exc}"
+            ) from exc
     elif arguments != original:
         raise ValueError("passthrough changed the original arguments")
     return command
@@ -165,6 +223,18 @@ def run_process(
     return elapsed, result
 
 
+def _update_sha256(digest, path: Path) -> None:
+    with path.open("rb") as handle:
+        while chunk := handle.read(_SHA256_CHUNK_SIZE):
+            digest.update(chunk)
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    _update_sha256(digest, path)
+    return digest.hexdigest()
+
+
 def fingerprint(plugin: Path) -> dict:
     binary = plugin / "bin/tokenless"
     files = sorted(
@@ -176,12 +246,11 @@ def fingerprint(plugin: Path) -> dict:
     )
     digest = hashlib.sha256()
     for path in files:
-        digest.update(
-            str(path.relative_to(plugin)).encode() + b"\0" + path.read_bytes()
-        )
+        digest.update(str(path.relative_to(plugin)).encode() + b"\0")
+        _update_sha256(digest, path)
     result = {
         "plugin": str(plugin),
-        "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+        "binary_sha256": _sha256_file(binary),
         "adapter_sha256": digest.hexdigest(),
     }
     build = plugin / "build.json"
@@ -244,9 +313,7 @@ def benchmark(
                 )
             metadata["rtk_version"] = result.stdout.strip()
             metadata["rtk_command"] = rtk
-            metadata["rtk_binary_sha256"] = hashlib.sha256(
-                Path(rtk[0]).read_bytes()
-            ).hexdigest()
+            metadata["rtk_binary_sha256"] = _sha256_file(Path(rtk[0]))
             metadata["expected_actions"] = actions
             metadata["normalized_commands"] = {}
             contexts[label] = (plugin, state, env, rtk, actions)
@@ -291,14 +358,17 @@ def benchmark(
                         f"{label}/{name}/{layer}: "
                         f"exit {result.returncode}: {result.stderr}"
                     )
-                if layer == "rtk_cli":
-                    rewritten = result.stdout.strip()
-                    if not rewritten or rewritten == command:
-                        raise ValueError(f"{label}/{name}: RTK did not rewrite")
-                else:
-                    rewritten = validate_response(
-                        layer, result.stdout, request, expected
-                    )
+                try:
+                    if layer == "rtk_cli":
+                        rewritten = result.stdout.strip()
+                        validate_rewrite(rewritten, command)
+                    else:
+                        rewritten = validate_response(
+                            layer, result.stdout, request, expected
+                        )
+                except ValueError as exc:
+                    raise ValueError(f"{label}/{name}/{layer}: {exc}") from exc
+                if layer != "rtk_cli":
                     rewritten = normalize_command(rewritten, plugin, state)
                     # The correlation IDs differ only by entrypoint; compare
                     # the actual rewritten command across layers and builds.
@@ -338,6 +408,90 @@ def resolve_argument_path(parser: argparse.ArgumentParser, path: Path, label: st
         parser.error(f"{label} is not resolvable: {error}")
 
 
+def prepare_parents(output: Path, created: list[Path]) -> None:
+    missing = []
+    for parent in output.parents:
+        if parent.is_dir():
+            break
+        missing.append(parent)
+    for parent in reversed(missing):
+        try:
+            parent.mkdir()
+        except FileExistsError:
+            # A peer can win mkdir and then remove the directory. Let stat
+            # propagate ENOENT so the caller restarts from a fresh scan.
+            if not stat.S_ISDIR(parent.stat().st_mode):
+                raise NotADirectoryError(f"--output parent is not a directory: {parent}")
+        else:
+            created.append(parent)
+
+
+def writable_report_mode(output: Path) -> int | None:
+    """Check a resolved destination without following a newly swapped link."""
+    try:
+        mode = output.lstat().st_mode
+    except FileNotFoundError:
+        return None
+    if stat.S_ISDIR(mode):
+        raise IsADirectoryError(f"--output is a directory: {output}")
+    if not stat.S_ISREG(mode):
+        raise OSError(f"--output is not a regular file: {output}")
+    if not os.access(output, os.W_OK):
+        raise PermissionError(f"--output is not writable: {output}")
+    return stat.S_IMODE(mode)
+
+
+def prepare_output(output: Path, created: list[Path], temporary: Path | None = None):
+    """Check the destination before timing or open its sibling for publication."""
+    for attempt in range(PARENT_ATTEMPTS):
+        try:
+            prepare_parents(output, created)
+            if temporary is not None:
+                # Once open, the temporary file prevents a peer's rmdir.
+                return temporary.open("x", encoding="utf-8")
+
+            if writable_report_mode(output) is not None:
+                return
+            # access() hides ENOENT. Rescan even if a peer has already
+            # recreated the parent by the time we see the failed check.
+            if os.access(output.parent, os.W_OK | os.X_OK):
+                return
+        except FileNotFoundError:
+            # Bound retries if a directory is continually removed.
+            if attempt == PARENT_ATTEMPTS - 1:
+                raise
+    raise PermissionError(f"--output parent is not writable: {output.parent}")
+
+
+def write_report(output: Path, report: dict, created: list[Path]) -> None:
+    """Prefer atomic replacement where directory permissions allow it."""
+    data = json.dumps(report, indent=2) + "\n"
+    if writable_report_mode(output) is not None:
+        if not os.access(output.parent, os.W_OK):
+            # The file may be writable even when we cannot create a sibling.
+            output.write_text(data, encoding="utf-8")
+            return
+        stream = tempfile.NamedTemporaryFile(
+            dir=output.parent, mode="w", encoding="utf-8", delete=False
+        )
+        temporary = Path(stream.name)
+    else:
+        # Exclusive creation applies the process umask to the normal file mode.
+        temporary = output.parent / f".{uuid.uuid4().hex}.tmp"
+        stream = prepare_output(output, created, temporary)
+    try:
+        with stream:
+            stream.write(data)
+        # Rename only requires directory permissions. Check the report itself
+        # again in case it appeared or changed while writing the sibling.
+        mode = writable_report_mode(output)
+        if mode is not None:
+            temporary.chmod(mode)
+        os.replace(temporary, output)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -373,9 +527,31 @@ def main() -> None:
                 parser.error(f"missing plugin resource: {root / name}")
         variants[label] = root
     cwd = resolve_argument_path(parser, args.cwd, "--cwd")
-    report = benchmark(variants, cwd, args.samples, args.warmup, args.seed)
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(report, indent=2) + "\n")
+    created = []
+    try:
+        try:
+            output = args.output.resolve()
+            prepare_output(output, created)
+        except (OSError, RuntimeError) as error:
+            parser.error(f"cannot prepare --output {args.output}: {error}")
+
+        report = benchmark(variants, cwd, args.samples, args.warmup, args.seed)
+        try:
+            # A link may have appeared or changed targets during sampling.
+            output = args.output.resolve()
+            if args.output.is_symlink():
+                # Writing through a link cannot create its target's parents.
+                output.parent.stat()
+            write_report(output, report, created)
+            created.clear()
+        except (OSError, RuntimeError) as error:
+            raise SystemExit(f"cannot write --output {args.output}: {error}") from error
+    finally:
+        # Only remove empty directories created by this invocation.
+        for parent in reversed(created):
+            with suppress(OSError):
+                parent.rmdir()
+
     print("variant\tcase/layer\tmedian_ms\tp90_ms")
     for label, variant in report["variants"].items():
         for name, result in variant["measurements"].items():

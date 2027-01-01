@@ -2,95 +2,103 @@
 
 [中文版](README_zh.md)
 
-Use this Provider when an application should ask for approval on **every mapped
-shell call** while a policy is active. AW holds the call and sends its exact
-input to the application's approval callback. Only `allow_once` approves that
-call. Rejection, cancellation or timeout prevents it from proceeding.
+The `Ask` Provider pauses every mapped shell tool call and sends its exact input to your application's approval callback.
+Only an `allow_once` decision lets the call run; rejection, cancellation, or timeout blocks execution.
+`Ask` implements `confirm` on `tool.before` over `aw-provider/v1alpha2` with no external backend, UI, or persistent state.
 
-## Try the switch
+## Try the live policy switch
 
-On Linux, run this from the repository root with the pinned Rust toolchain and Python 3.11 or later.
+Prerequisites: Linux host, repository-pinned Rust toolchain, and Python 3.11 or newer.
 
-```bash
-make -C providers/ask check-switch
-```
+1. Run the switch check from the repository root.
 
-The [example](examples/switch.py) starts an isolated AW Service, exercises a
-simulated tool and removes its temporary configuration on exit. Expect
-`initial not_configured`, `unrelated checked`, `reject denied`, `allow checked`,
-then `off not_configured`. The unrelated tool passes through the Hook without
-prompting. Only the two mapped calls request approval.
-It scripts the answers for testing and runs no shell command.
+   ```bash
+   make -C providers/ask check-switch
+   ```
 
-## Bind once
+2. Confirm that the [demo script](examples/switch.py) prints these lines in order and removes its temporary files on exit:
+   - `initial not_configured`
+   - `unrelated checked`
+   - `reject denied`
+   - `allow checked`
+   - `off not_configured`
 
-```bash
-make -C providers/ask build
-make -C providers/ask install PREFIX="$HOME/.local"
-```
+Unmapped tools pass through without prompting, and the script executes no real shell commands.
 
-In the deployment next to `aw.yaml`, bind `ask` to the absolute path of
-`$HOME/.local/libexec/aw/providers/ask/aw-provider-ask` over stdio with empty
-config. Set `capabilities.ask` to the contents of the installed
-`share/aw/providers/ask/capabilities.json`. Map the application's shell tools
-in `targets.app.shell_tools`. The example's `deployment()` shows all three
-fields. Keep this binding even when the policy starts disabled.
+## Bind Ask once
 
-Use the matching Service and SDK. Set the application's `AW_SOCKET` to the
-semantic endpoint (`io.sock`). Register your approval callback at startup,
-show the operator the actual tool and input, and honor cancellation. Python
-applications can pass an existing callback named `present`.
+1. Build and install the `Ask` binary from the repository root.
 
-```python
-import os
+   ```bash
+   make -C providers/ask build
+   make -C providers/ask install PREFIX="$HOME/.local"
+   ```
 
-from aw_sdk.sources import LanguageSource
+2. Add these three entries to your deployment file next to `aw.yaml` (see `deployment()` in [examples/switch.py](examples/switch.py)):
+   - Bind `ask` over stdio to the absolute path of `$HOME/.local/libexec/aw/providers/ask/aw-provider-ask` with empty `config`.
+   - Copy the installed `share/aw/providers/ask/capabilities.json` into `capabilities.ask`.
+   - Map your shell tools under `targets.app.shell_tools`.
 
-source = LanguageSource.create(
-    endpoint=os.environ["AW_SOCKET"], target="app",
-    reloadable=True, on_approval_requested=present,
-)
-```
+   Keep these deployment bindings even when approval starts disabled.
 
-In TypeScript pass `reloadable: true, onApprovalRequested: present` to
-`LanguageSource.create`. Use required availability. With reload enabled,
-Python `async with source.session()` and TypeScript `source.withSession()` pin
-the policy before application code runs. For manual sessions, call
-`await session.prepare()` before work and `await session.close()` in a
-`finally` block. Execute only the checked input after a successful decision.
+3. Set `AW_SOCKET` in the application environment to the Service semantic socket (`io.sock`), and register your approval callback at startup.
 
-## Switch at idle
+   Python (`present` is your callback that shows the tool and input and respects cancellation):
 
-Enable approval in the complete short policy.
+   ```python
+   import os
 
-```yaml
-apiVersion: aw/v1alpha2
-providers:
-  ask:
-    shell_approval: enforce
-```
+   from aw_sdk.sources import LanguageSource
 
-To disable it, remove just the `ask` entry. Keep other Providers. If none remain,
-use `providers: {}`. On the controller, set `AW_MANAGEMENT_SOCKET` to the
-Service management endpoint (`aw.sock`). Pause dispatch, close active sessions
-and apply the complete policy.
+   source = LanguageSource.create(
+       endpoint=os.environ["AW_SOCKET"], target="app",
+       reloadable=True, on_approval_requested=present,
+   )
+   ```
 
-```bash
-aw update --socket "$AW_MANAGEMENT_SOCKET" --agent app --policy aw.yaml
-```
+   TypeScript: pass `reloadable: true, onApprovalRequested: present` to `LanguageSource.create`.
 
-Check the active revision before resuming dispatch. A pending approval keeps
-the instance busy. A `busy` response or explicit rejection before activation
-leaves the running policy unchanged. Updates never queue. After a timeout or
-lost response, query the active revision. For `policy_activation_indeterminate`,
-stop dispatch, fix the audit failure and restart the Service and worker with
-the intended configuration. See [recovery steps](../../docs/developer-guide/en/aw/deployment/policy-updates.md#failures-and-recovery).
+4. Keep default `required` availability and pin policy per session.
+   - Use `async with source.session()` (Python) or `source.withSession()` (TypeScript) to pin the active revision before application work starts.
+   - If you manage sessions manually, call `await session.prepare()` before work and `await session.close()` in a `finally` block.
+   - Execute only the checked input after AW returns an allow decision.
 
-Ask implements `confirm` on `tool.before` through `aw-provider/v1alpha2`. It has
-no risk classifier, UI, backend or persistent data. Disabling it leaves other
-checks and native permissions in place. To uninstall, remove its deployment
-binding on restart and delete its executable, capability file and
-`share/doc/aw-provider-ask` under the installation prefix.
+## Switch approval at idle
 
-Maintained with AW in this directory under [Apache-2.0](../../LICENSE).
-Report issues through the repository's AW issue tracker.
+1. Enable approval in your complete `aw/v1alpha2` short policy (`aw.yaml`).
+
+   ```yaml
+   apiVersion: aw/v1alpha2
+   providers:
+     ask:
+       shell_approval: enforce
+   ```
+
+   To disable approval later, remove only the `ask` entry and keep other Providers (or write `providers: {}` if none remain).
+
+2. On the controller, set `AW_MANAGEMENT_SOCKET` to the Service management socket (`aw.sock`), pause new task dispatch, and wait for active sessions to close.
+
+3. Apply the updated policy from the Service configuration directory.
+
+   ```bash
+   aw update --socket "$AW_MANAGEMENT_SOCKET" --agent app --policy aw.yaml
+   ```
+
+4. Verify the active revision matches your updated policy before resuming dispatch.
+
+### Troubleshooting policy switches
+
+| Condition | Cause | Action |
+| --- | --- | --- |
+| `aw update` returns `busy` | An active session or pending approval is still open | Finish or cancel the pending approval, close active sessions, and run `aw update` again (updates do not queue). |
+| Rejection before activation | Policy validation or admission failed | Running policy stays unchanged. Fix `aw.yaml` and retry. |
+| Timeout or lost response | Controller lost the reply during activation | Query the active revision before retrying or resuming dispatch. |
+| `policy_activation_indeterminate` | Audit logging failed during activation | Stop dispatch, fix the audit failure, and restart the Service and worker with the intended policy. See [recovery steps](../../docs/developer-guide/en/aw/deployment/policy-updates.md#failures-and-recovery). |
+
+## Uninstall
+
+1. Remove the `ask` entry from `aw.yaml` and its bindings from the deployment file before restarting the Service.
+2. Delete `$HOME/.local/libexec/aw/providers/ask/aw-provider-ask`, `$HOME/.local/share/aw/providers/ask/capabilities.json`, and `$HOME/.local/share/doc/aw-provider-ask`.
+
+Disabling or removing `Ask` leaves other Providers and native Agent permissions unchanged.
+Maintained with AW under [Apache-2.0](../../LICENSE). Report issues in the repository AW issue tracker.

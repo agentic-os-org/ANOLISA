@@ -247,9 +247,10 @@ impl SlsOpsWriter {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            // A legit SLS file is never a symlink; O_NOFOLLOW blocks a
-            // swap-to-symlink between the existence check and the open.
-            opts.custom_flags(libc::O_NOFOLLOW);
+            // The deployment-owned log is a regular file. O_NOFOLLOW blocks
+            // a swap-to-symlink, while O_NONBLOCK prevents a substituted FIFO
+            // from hanging a best-effort telemetry write.
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
 
         if let Err(e) = opts
@@ -390,6 +391,39 @@ mod tests {
         // skipped silently and must not panic.
         let writer = SlsOpsWriter::with_path("/nonexistent/deep/dir/skillfs.jsonl");
         writer.write(&SlsOpsRecord::new("mount", 7, None)); // no panic
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writer_does_not_block_on_fifo_target() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::FileTypeExt;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("skillfs.jsonl");
+        let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // A FIFO without a reader would block a normal append-only open.
+        let result = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(result, 0, "create FIFO test target");
+
+        let write_path = path.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            SlsOpsWriter::with_path(&write_path).write(&SlsOpsRecord::new("list", 1, None));
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "writing to a FIFO target without a reader must fail promptly without blocking"
+        );
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        assert!(
+            meta.file_type().is_fifo(),
+            "the writer must leave the deployment FIFO target untouched"
+        );
     }
 
     #[test]

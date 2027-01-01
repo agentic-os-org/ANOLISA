@@ -28,7 +28,7 @@ A curated collection of operational skills for AI Agents, covering system admini
 - **setup-mcp** — Configure MCP servers in Copilot Shell
 
 ### System Admin
-- **alinux-admin** — ALinux 4 system management (systemd, SSH, firewalld, NetworkManager)
+- **alinux-admin** — Manage ALinux 4, Debian and Ubuntu systems (systemd, SSH, dnf, yum, APT, NetworkManager, Netplan, systemd-networkd, firewalld, UFW and nftables)
 - **backup-restore** — System backup and restore
 - **ktuner** — Kernel parameter auto-tuning (analyze, apply, rollback)
 - **storage-resize** — Alibaba Cloud disk expansion (XFS/EXT4/Btrfs)
@@ -45,7 +45,7 @@ A curated collection of operational skills for AI Agents, covering system admini
 - **aliyun-ecs** — ECS instance lifecycle management via Alibaba Cloud CLI
 
 ### Security
-- **alinux-cve-query** — Query Alibaba Cloud Linux CVE vulnerability info
+- **alinux-cve-query** — Check CVE impact and fixes for Alibaba Cloud Linux, Debian and Ubuntu
 
 ### Others
 - **anolisa-guide** — ANOLISA components usage, configuration, and billing guide

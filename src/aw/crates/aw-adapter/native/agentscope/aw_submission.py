@@ -22,13 +22,17 @@ from agentscope.message import Msg, TextBlock
 from agentscope.middleware import MiddlewareBase
 
 from aw_scope_ledger import (
-    COMPACTION_CONTEXT_BYTES, CallbackFailure, close_turn_scope, open_turn_scope,
-    turn_scope, wait_owned,
+    COMPACTION_CONTEXT_BYTES, AwTaskScope, CallbackFailure, close_turn_scope, open_turn_scope,
+    cleanup_blocks_native_reply, turn_scope, wait_owned,
 )
 
 
 class SubmissionDenied(RuntimeError):
     """The submission did not enter native reasoning or memory."""
+
+
+class ModelRequestDenied(RuntimeError):
+    """AW stopped a model request before transport dispatch."""
 
 
 _turn: ContextVar[dict | None] = ContextVar("aw_agentscope_turn", default=None)
@@ -328,18 +332,39 @@ class AwSubmissionAgent(Agent):
 
         token = scope_token = execution_token = None
         try:
-            scope = await open_turn_scope(self._aw_config, self._aw_execution_factory)
+            try:
+                scope = await open_turn_scope(self._aw_config, self._aw_execution_factory)
+            except (CallbackFailure, OSError, TimeoutError, ValueError):
+                if (self._aw_execution_factory is not None
+                        or self._aw_config.get("native_fallback") is not True
+                        or cleanup_blocks_native_reply()):
+                    raise
+                from aw_agentscope import AwToolMiddleware
+
+                AwToolMiddleware._diagnostic(b"AW optional reply scope unavailable\n")
+                # An unconfirmed child stays owned by the ledger. Keep this
+                # native reply separate from it and never replay the handler.
+                scope = AwTaskScope({**self._aw_config, "hooks": []})
+                scope.failed = True
             execution_token = current_execution.set(scope.execution.lease if scope.execution else None)
             scope_token = turn_scope.set(scope)
             token = _turn.set({"agent": self, "scope": scope, "session": session, "id": uuid4().hex})
-            yield
+            hooks = [h for h in scope.config["hooks"] if h["event"] == "model.before_request"]
+            if hooks:
+                with self._aw_model_boundary(scope, hooks, session):
+                    yield
+            else:
+                yield
         finally:
             try:
                 if scope is not None:
                     await _settle_scope(scope)
                     if not scope.closed or scope.reservation is not None:
                         error = sys.exc_info()[1]
-                        if error is None or isinstance(error, GeneratorExit):
+                        optional = (self._aw_execution_factory is None
+                                    and self._aw_config.get("native_fallback") is True
+                                    and not any(not task.done() for task in scope.tasks))
+                        if not optional and (error is None or isinstance(error, GeneratorExit)):
                             raise CallbackFailure("aw_scope_cleanup_failed")
                         from aw_agentscope import AwToolMiddleware
 
@@ -366,3 +391,45 @@ class AwSubmissionAgent(Agent):
             ), turn_scope.get())) as stream:
                 async for item in stream:
                     yield item
+
+    def _aw_validate_models(self) -> None:
+        from importlib.metadata import version
+        from agentscope.model import OpenAIChatModel
+        from aw_model_versions import verified_model_stack
+
+        if (
+            not verified_model_stack(version("agentscope"))
+            or "_call_model" in vars(self) or type(self)._call_model is not Agent._call_model
+            or type(self.model) is not OpenAIChatModel
+            or (self.model_config.fallback_model is not None
+                and type(self.model_config.fallback_model) is not OpenAIChatModel)
+        ):
+            raise CallbackFailure("aw_unsupported_chat_model")
+
+    def _aw_model_boundary(self, scope: AwTaskScope, hooks: list, session: str) -> Any:
+        from agentscope.model import OpenAIChatModel
+        from aw_agentscope import AwToolMiddleware
+        from aw_model import bind_model, check_model_steps, checked_client
+
+        self._aw_validate_models()
+
+        def verify() -> None:
+            if (turn_scope.get() is not scope or self.state.session_id != session
+                    or scope.closed or scope.failed):
+                raise CallbackFailure("aw_model_scope_changed")
+
+        async def check(request: dict) -> None:
+            payload = {"event": "model.before_request", "session_id": session,
+                       "model_request": request}
+            if self.state.reply_id:
+                payload["turn_id"] = self.state.reply_id
+            await check_model_steps(
+                hooks, payload, verify, scope.invoke, AwToolMiddleware._diagnostic, ModelRequestDenied,
+            )
+
+        async def guarded(model: Any) -> Any:
+            if type(model) is not OpenAIChatModel:
+                raise CallbackFailure("aw_unsupported_chat_model")
+            return await checked_client(model, check)
+
+        return bind_model(self, guarded, verify)

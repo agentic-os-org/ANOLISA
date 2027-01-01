@@ -209,14 +209,20 @@ test("public Qoder install only confirms the declared final Post replacement", (
   }
 });
 
-test("unexpected replacement from an observe step or a failed tool is refused", async () => {
-  for (const [name, input, forgedAt] of [
-    ["PostToolUse", post, "observe"],
-    ["PostToolUseFailure", failedPost, "replace"],
+test("unexpected Post directives are refused outside their event, tool and step", async () => {
+  const block = { decision: "block", reason: "Exit code 7\nsafe" };
+  for (const [name, input, forgedAt, forged] of [
+    ["PostToolUse", post, "observe", replacement],
+    ["PostToolUse", post, "replace", block],
+    ["PostToolUseFailure", failedPost, "replace", replacement],
+    ["PostToolUseFailure", failedPost, "observe", block],
+    ["PostToolUseFailure", { ...failedPost, tool_name: "Read" }, "replace", block],
+    ["PostToolUseFailure", failedPost, "replace", { ...block, reason: "" }],
+    ["PostToolUseFailure", failedPost, "replace", { ...block, extra: true }],
   ]) {
     const task = scope(async (selected) => ({
       code: 0,
-      stdout: Buffer.from(JSON.stringify(selected.step === forgedAt ? replacement : {})),
+      stdout: Buffer.from(JSON.stringify(selected.step === forgedAt ? forged : {})),
     }));
     task.routes = postRoutes();
     const attached = qoderOptions(task);

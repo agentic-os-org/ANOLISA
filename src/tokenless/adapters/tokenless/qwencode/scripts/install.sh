@@ -103,12 +103,140 @@ fi
 SETTINGS_JSON="$HOME/.qwen/settings.json"
 if [ -f "$SETTINGS_JSON" ] && command -v python3 &>/dev/null; then
     if python3 -c "
-import json, sys
+import errno, json, os, stat, sys, tempfile
 path = sys.argv[1]
-with open(path) as f:
-    d = json.load(f)
-if not isinstance(d, dict) or not isinstance(d.get('hooks'), dict):
+component = sys.argv[2]
+replaced = False
+
+def require_no_macos_acl(fd):
+    # Python's Linux xattr APIs do not cover native macOS ACLs. Until those
+    # ACLs can be copied safely, refuse to replace a file that has one or to
+    # write into a temporary file that inherited one from its directory.
+    if sys.platform != 'darwin':
+        return
+    import ctypes
+    try:
+        libc = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+        get_acl = libc.acl_get_fd
+        get_acl.argtypes = [ctypes.c_int]
+        get_acl.restype = ctypes.c_void_p
+        free_acl = libc.acl_free
+        free_acl.argtypes = [ctypes.c_void_p]
+        free_acl.restype = ctypes.c_int
+        ctypes.set_errno(0)
+        acl = get_acl(fd)
+    except (AttributeError, OSError) as error:
+        raise OSError('cannot inspect native macOS ACL: {}'.format(error)) from error
+    if acl:
+        free_acl(acl)
+        raise OSError('native macOS ACL cannot be preserved safely')
+    error = ctypes.get_errno()
+    # Darwin's acl_get_fd reports ENOENT when the file has no ACL. Treat all
+    # other failures, including an unspecified errno, as an unknown policy.
+    if error != errno.ENOENT:
+        raise OSError('cannot inspect native macOS ACL: {}'.format(
+            os.strerror(error) if error else 'no error code'))
+
+def copy_xattrs(source, destination, acl_only):
+    # ACL failures must prevent replacement: otherwise access can change.
+    # Other attributes are best effort because SELinux and trusted namespaces
+    # can reject unprivileged operations even when the file is writable.
+    skipped = []
+    if not hasattr(os, 'listxattr'):
+        return skipped
+    try:
+        source_attrs = set(os.listxattr(source))
+        temp_attrs = set(os.listxattr(destination))
+    except OSError as error:
+        if error.errno in (errno.ENOTSUP, errno.EOPNOTSUPP):
+            return skipped
+        raise
+    for attr in sorted(source_attrs | temp_attrs):
+        is_acl = attr in ('system.posix_acl_access', 'system.posix_acl_default')
+        if is_acl != acl_only:
+            continue
+        try:
+            if attr not in source_attrs:
+                os.removexattr(destination, attr)
+            else:
+                value = os.getxattr(source, attr)
+                if attr not in temp_attrs or os.getxattr(destination, attr) != value:
+                    os.setxattr(destination, attr, value)
+        except OSError as error:
+            if is_acl:
+                raise OSError('cannot preserve access control attribute {}: {}'.format(attr, error)) from error
+            skipped.append((attr, error))
+    return skipped
+
+def write_settings(d):
+    global replaced
+    # Replace the real target so a symlinked settings.json stays a symlink.
+    # Write and sync the replacement before changing the directory entry.
+    target = os.path.realpath(path)
+    # Check the effective write permission without truncating the settings.
+    # Replacing a directory entry alone would bypass a read-only file.
+    original_fd = os.open(target, os.O_WRONLY | getattr(os, 'O_NOFOLLOW', 0))
+    try:
+        original = os.fstat(original_fd)
+        require_no_macos_acl(original_fd)
+    finally:
+        os.close(original_fd)
+    if original.st_nlink != 1:
+        # Replacing one hard link would leave the others pointing at stale data.
+        raise OSError('settings file has multiple hard links; resolve them before retrying')
+    tmp_path = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(prefix='.settings.json.', dir=os.path.dirname(target))
+        with os.fdopen(fd, 'w') as f:
+            # Keep the new contents private even if the original owner lacks
+            # access and ownership must be transferred before copying the ACL.
+            os.fchmod(f.fileno(), 0)
+            # A macOS directory can grant access through an inherited ACL even
+            # when the temporary file's mode is zero. Check before any data is
+            # written, and leave the original intact if that ACL exists.
+            require_no_macos_acl(f.fileno())
+            json.dump(d, f, indent=2)
+            f.flush()
+            replacement = os.fstat(f.fileno())
+            if (replacement.st_uid, replacement.st_gid) != (original.st_uid, original.st_gid):
+                try:
+                    os.fchown(f.fileno(), original.st_uid, original.st_gid)
+                except OSError as error:
+                    raise OSError('cannot preserve settings owner/group: {}'.format(error)) from error
+            # The temporary file remains private with an inherited default ACL.
+            # Remove or copy that ACL before restoring the original mode:
+            # chmod first could enable inherited named-user permissions.
+            copy_xattrs(target, tmp_path, acl_only=True)
+            os.fchmod(f.fileno(), stat.S_IMODE(original.st_mode))
+            # User xattrs can require file write permission, so copy them only
+            # after restoring the original access restrictions and ownership.
+            skipped = copy_xattrs(target, tmp_path, acl_only=False)
+            os.fsync(f.fileno())
+        directory_fd = os.open(os.path.dirname(target), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+        try:
+            os.replace(tmp_path, target)
+            replaced = True
+            tmp_path = None
+            for attr, error in skipped:
+                print('[{}] WARNING: Could not reconcile extended attribute {}: {}'.format(
+                    component, attr, error), file=sys.stderr)
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except FileNotFoundError:
+                pass
+try:
+    with open(path) as f:
+        d = json.load(f)
+except Exception as error:
+    print('[{}] Cleanup detail: {}'.format(component, error), file=sys.stderr)
     sys.exit(1)
+if not isinstance(d, dict) or not isinstance(d.get('hooks'), dict):
+    sys.exit(3)
 changed = False
 for event, definitions in d['hooks'].items():
     if not isinstance(definitions, list):
@@ -137,11 +265,21 @@ for event, definitions in d['hooks'].items():
 if all(isinstance(v, list) and not v for v in d['hooks'].values()):
     del d['hooks']
 if changed:
-    with open(path, 'w') as f:
-        json.dump(d, f, indent=2)
+    try:
+        write_settings(d)
+    except Exception as error:
+        print('[{}] Cleanup detail: {}'.format(component, error), file=sys.stderr)
+        sys.exit(4 if replaced else 1)
     sys.exit(0)
-sys.exit(1)
-" "$SETTINGS_JSON" 2>/dev/null; then
+sys.exit(3)
+" "$SETTINGS_JSON" "$COMPONENT"; then
         echo "[${COMPONENT}] Cleaned up tokenless hook entries from ${SETTINGS_JSON} (extension provides them via qwen-extension.json)."
+    else
+        cleanup_status=$?
+        if [ "$cleanup_status" -eq 4 ]; then
+            echo "[${COMPONENT}] WARNING: Settings in ${SETTINGS_JSON} were replaced, but final synchronization failed; the change may not survive a crash." >&2
+        elif [ "$cleanup_status" -ne 3 ]; then
+            echo "[${COMPONENT}] WARNING: Could not clean up legacy hooks in ${SETTINGS_JSON}; the existing settings were left unchanged." >&2
+        fi
     fi
 fi

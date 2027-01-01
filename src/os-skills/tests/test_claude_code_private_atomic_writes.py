@@ -60,6 +60,8 @@ echo ':'
 """
 
 STUBS = {
+    "dpkg-query": "#!/bin/sh\necho 'ok installed'\n",
+    "apt-get": "#!/bin/sh\nexit 1\n",
     "rpm": "#!/usr/bin/env bash\nexit 0\n",
     "sudo": "#!/usr/bin/env bash\nexit 0\n",
     "dnf": "#!/usr/bin/env bash\nexit 0\n",
@@ -149,6 +151,75 @@ class ClaudeCodeEmbeddedMergeHelperTestCase(unittest.TestCase):
         self.assertEqual(victim.read_text(encoding="utf-8"), "do-not-overwrite")
         self.assertTrue(tmp_link.is_symlink())
 
+    def test_same_second_backups_retain_each_settings_version(self) -> None:
+        self.settings.write_bytes(b'{"env": {}, "keep": true}\r\n')
+        snapshots = []
+        for index in range(3):
+            snapshots.append(self.settings.read_bytes())
+            result = self._run_helper(api_key=f"fixture-{index}", backup=self.backup)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            backups = list(self.root.glob("settings.json.bak.*"))
+            self.assertCountEqual([path.read_bytes() for path in backups], snapshots)
+            current = next(
+                path for path in backups if path.read_bytes() == snapshots[-1]
+            )
+            self.assertIn(f"Existing settings backed up to {current}\n", result.stdout)
+            if os.name == "posix":
+                self.assertEqual(_mode_of(current), 0o600)
+
+        self.assertEqual(self.backup.read_bytes(), snapshots[0])
+        self.assertEqual(list(self.root.glob("*.tmp")), [])
+
+    def test_merge_preserves_settings_changed_during_staging(self) -> None:
+        edited = b'{"theme":"blue","keep":true}\n'
+        for existing, step in ((False, 1), (True, 1), (True, 2)):
+            with self.subTest(existing=existing, fsync=step):
+                original = b'{"theme":"dark","keep":true}\n'
+                if existing:
+                    self.settings.write_bytes(original)
+                prologue = (
+                    "import os, sys\n"
+                    "real_fsync = os.fsync\n"
+                    "calls = 0\n"
+                    "def save_edit(fd):\n"
+                    "    global calls\n"
+                    "    real_fsync(fd)\n"
+                    "    calls += 1\n"
+                    f"    if calls == {step}:\n"
+                    "        with open(sys.argv[1], 'wb') as other:\n"
+                    f"            other.write({edited!r})\n"
+                    "os.fsync = save_edit\n"
+                )
+                result = self._run_helper(
+                    backup=self.backup if existing else None, prologue=prologue
+                )
+
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("changed", result.stderr)
+                self.assertNotIn(API_KEY, result.stderr + result.stdout)
+                self.assertEqual(self.settings.read_bytes(), edited)
+                self.assertEqual(self.backup.exists(), step == 2)
+                if step == 2:
+                    self.assertEqual(self.backup.read_bytes(), original)
+                self.assertEqual(list(self.root.glob("*.tmp")), [])
+
+    def test_failed_backup_publication_keeps_settings_untouched(self) -> None:
+        original = b'{"keep": true}\n'
+        self.settings.write_bytes(original)
+        result = self._run_helper(
+            backup=self.backup,
+            prologue=(
+                "import os\n"
+                "def fail_link(*args):\n"
+                "    raise OSError('backup unavailable')\n"
+                "os.link = fail_link\n"
+            ),
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("backup unavailable", result.stderr)
+        self.assertEqual(self.settings.read_bytes(), original)
+        self.assertEqual(list(self.root.iterdir()), [self.settings])
+
     def test_backup_replaces_preexisting_symlink_instead_of_following_it(self) -> None:
         self.settings.write_text(
             json.dumps({"env": {"ANTHROPIC_AUTH_TOKEN": ROTATED_KEY}}) + "\n",
@@ -179,6 +250,59 @@ class ClaudeCodeEmbeddedMergeHelperTestCase(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(list(self.root.glob("*.tmp")), [])
         self.assertIn(ROTATED_KEY, self.settings.read_text(encoding="utf-8"))
+
+    def test_failed_settings_staging_does_not_create_backup(self) -> None:
+        original = json.dumps({"env": {"ANTHROPIC_AUTH_TOKEN": ROTATED_KEY}}) + "\n"
+        self.settings.write_text(original, encoding="utf-8")
+        scenarios = (
+            (
+                "dump",
+                "import json\n"
+                "def _fail(*a, **kw):\n"
+                "    raise OSError('simulated staging write failure')\n"
+                "json.dump = _fail\n",
+                "simulated staging write failure",
+            ),
+            (
+                "fsync",
+                "import json, os\n"
+                "_real_dump, _real_fsync, _dumped = json.dump, os.fsync, False\n"
+                "def _spy_dump(*a, **kw):\n"
+                "    global _dumped; _dumped = True; return _real_dump(*a, **kw)\n"
+                "def _fail_fsync(fd):\n"
+                "    if _dumped: raise OSError('simulated fsync failure')\n"
+                "    return _real_fsync(fd)\n"
+                "json.dump, os.fsync = _spy_dump, _fail_fsync\n",
+                "simulated fsync failure",
+            ),
+        )
+        for label, prologue, expected_err in scenarios:
+            with self.subTest(stage=label):
+                result = self._run_helper(backup=self.backup, prologue=prologue)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected_err, result.stderr)
+                self.assertNotIn("Existing settings backed up", result.stdout)
+                self.assertEqual(self.settings.read_text(encoding="utf-8"), original)
+                self.assertEqual(list(self.root.iterdir()), [self.settings])
+
+    def test_backup_publishes_after_staging_and_before_replace(self) -> None:
+        original = json.dumps({"env": {"ANTHROPIC_AUTH_TOKEN": ROTATED_KEY}}) + "\n"
+        self.settings.write_text(original, encoding="utf-8")
+        events_log = self.root / "events.json"
+        prologue = (
+            "import atexit, json, os\n"
+            "_ev, _dump, _link, _rep = [], json.dump, os.link, os.replace\n"
+            "json.dump = lambda *a, **kw: (_ev.append('dump'), _dump(*a, **kw))[1]\n"
+            "os.link = lambda *a, **kw: (_ev.append('backup'), _link(*a, **kw))[1]\n"
+            "os.replace = lambda *a, **kw: (_ev.append('replace'), _rep(*a, **kw))[1]\n"
+            f"atexit.register(lambda: open({str(events_log)!r}, 'w').write(json.dumps(_ev)))\n"
+        )
+        result = self._run_helper(backup=self.backup, prologue=prologue)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            json.loads(events_log.read_text(encoding="utf-8")),
+            ["dump", "backup", "replace"],
+        )
 
     @unittest.skipUnless(os.name == "posix", "POSIX file modes are required")
     def test_fresh_settings_and_backup_are_0600_from_creation_before_write(self) -> None:

@@ -56,6 +56,16 @@ class HermesAutostashTests(unittest.TestCase):
         self.git("stash", "push", "-m", "user-owned stash")
         return self.git("rev-parse", "refs/stash")
 
+    def dirty_submodule(self) -> Path:
+        # Use the seed commit as a local submodule. Only the child worktree
+        # changes, so status sees it but the parent's stash push saves nothing.
+        self.git("-c", "protocol.file.allow=always", "submodule", "add", str(self.remote), "child")
+        self.git("commit", "-m", "add local submodule")
+        self.git("push", "origin", "main")
+        child_file = self.checkout / "child" / "local.txt"
+        child_file.write_text("child edit\n", encoding="utf-8")
+        return child_file
+
     def run_update(self, wrapper: str = "") -> subprocess.CompletedProcess[str]:
         source = SCRIPT.read_text(encoding="utf-8")
         function = re.search(r"^clone_repo\(\) \{.*?^\}", source, re.M | re.S)
@@ -106,6 +116,60 @@ class HermesAutostashTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_customizations_restored()
         self.assertEqual(self.git("stash", "list", "--format=%H"), previous)
+
+    def test_restore_keeps_a_version_present_only_in_the_index(self) -> None:
+        previous = self.existing_stash()
+        local = self.checkout / "local.txt"
+        original = local.read_bytes()
+        local.write_text("staged customization\n", encoding="utf-8")
+        self.git("add", "local.txt")
+        staged = self.git("rev-parse", ":local.txt")
+        local.write_bytes(original)
+
+        result = self.run_update()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.git("rev-parse", ":local.txt"), staged)
+        self.assertEqual(local.read_bytes(), original)
+        self.assertEqual(self.git("stash", "list", "--format=%H"), previous)
+
+    def test_conflicting_staged_edit_keeps_the_autostash(self) -> None:
+        local = self.checkout / "local.txt"
+        self.git("switch", "-c", "upstream")
+        local.write_text("upstream change\n", encoding="utf-8")
+        self.git("commit", "-am", "update upstream")
+        self.git("push", "origin", "HEAD:main")
+        self.git("switch", "main")
+        local.write_text("staged customization\n", encoding="utf-8")
+        self.git("add", "local.txt")
+        local.write_text("committed\n", encoding="utf-8")
+
+        result = self.run_update()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("restoring local changes failed", result.stdout)
+        self.assertEqual(self.git("show", "refs/stash^2:local.txt"), "staged customization")
+        saved = self.git("rev-parse", "refs/stash")
+        self.assertIn(f"git stash apply --index {saved}", result.stdout)
+
+    def test_dirty_submodule_without_a_stash_does_not_abort_update(self) -> None:
+        child_file = self.dirty_submodule()
+        result = self.run_update()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Repository ready", result.stdout)
+        self.assertEqual(child_file.read_text(encoding="utf-8"), "child edit\n")
+        self.assertEqual(self.git("stash", "list"), "")
+
+    def test_dirty_submodule_does_not_restore_or_drop_a_user_stash(self) -> None:
+        child_file = self.dirty_submodule()
+        previous = self.existing_stash()
+        result = self.run_update()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.git("stash", "list", "--format=%H"), previous)
+        self.assertEqual(
+            (self.checkout / "other.txt").read_text(encoding="utf-8"), "other committed\n"
+        )
+        self.assertEqual(child_file.read_text(encoding="utf-8"), "child edit\n")
 
     def test_newer_unrelated_stash_is_not_dropped(self) -> None:
         previous = self.existing_stash()

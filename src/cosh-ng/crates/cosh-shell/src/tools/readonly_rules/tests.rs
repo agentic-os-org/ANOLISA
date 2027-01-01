@@ -582,9 +582,10 @@ fn new_git_subcommands() {
 #[test]
 fn new_cargo_subcommands() {
     assert!(allowed("cargo --version"));
-    assert!(allowed("cargo tree"));
-    assert!(allowed("cargo tree --depth 3"));
-    assert!(allowed("cargo metadata --no-deps"));
+    assert!(!allowed("cargo tree"));
+    assert!(!allowed("cargo tree --depth 3"));
+    assert!(!allowed("cargo metadata"));
+    assert!(!allowed("cargo metadata --no-deps"));
     assert!(!allowed("cargo build"));
 }
 
@@ -600,14 +601,20 @@ fn new_docker_subcommands() {
 }
 
 #[test]
-fn new_kubectl_subcommands() {
-    assert!(allowed("kubectl get pods"));
-    assert!(allowed("kubectl get pods -n kube-system"));
-    assert!(allowed("kubectl get pods --all-namespaces"));
-    assert!(allowed("kubectl describe pod nginx"));
-    assert!(allowed("kubectl version --client"));
-    assert!(allowed("kubectl top pods"));
-    assert!(!allowed("kubectl delete pod nginx"));
+fn kubectl_cluster_commands_require_approval_for_exec_credentials() {
+    for command in [
+        "kubectl get pods",
+        "kubectl get pods -n kube-system",
+        "kubectl get pods --all-namespaces",
+        "kubectl describe pod nginx",
+        "kubectl version --client",
+        "kubectl version",
+        "kubectl top pods",
+        "kubectl logs nginx",
+        "kubectl delete pod nginx",
+    ] {
+        assert!(!allowed(command), "{command}");
+    }
 }
 
 #[test]

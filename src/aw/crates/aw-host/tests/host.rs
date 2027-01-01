@@ -100,15 +100,54 @@ fn preparation_deduplicates_enabled_providers_and_skips_disabled_references() {
     fixture.assert_reaped();
 }
 
-#[test]
-fn failed_optional_discovery_keeps_the_mandatory_provider() {
-    let fixture = Fixture::new();
+fn mixed_providers(fixture: &Fixture) -> serde_json::Value {
     let mut document = fixture.document();
     document["spec"]["providers"]["optional"] = document["spec"]["providers"]["policy"].clone();
     let after = &mut document["spec"]["events"]["tool.after"]["steps"][0];
     after["provider"] = json!("optional");
     after["assurance"] = json!("best_effort");
     after["on_error"] = json!("report");
+    document
+}
+
+#[test]
+fn optional_observer_needs_no_release_generation_even_when_it_opts_in() {
+    let fixture = Fixture::new();
+    let mut document = mixed_providers(&fixture);
+    let argv = &mut document["spec"]["providers"]["optional"]["transport"]["argv"];
+    let observer = r#"
+import json, sys
+req = json.load(sys.stdin)
+reply = dict(api_version=req["api_version"], request_id=req["request_id"], status="ok")
+if req["method"] == "describe":
+    reply.update(approval_release=True, operations=[
+        dict(name="record", events=["tool.after"], effects=["observe"])])
+elif req["method"] == "invoke":
+    reply.update(input_digest=req["input_digest"], effects=[])
+json.dump(reply, sys.stdout)
+"#;
+    *argv = json!([argv[0], "-I", "-c", observer]);
+    let host = fixture.prepare(&document);
+    assert_eq!(host.steps().len(), 2);
+    assert!(host.steps().iter().any(|step| step.provider == "policy"));
+    assert!(host.policy().providers()["optional"]
+        .description
+        .approval_release());
+    assert!(!host.accepts_approval_release("optional"));
+    let cancelled = AtomicBool::new(false);
+    let value = event("tool.after", "observe");
+    let selected = host
+        .event(value, Instant::now() + TIMEOUT, &cancelled)
+        .unwrap();
+    let invocation = selected.invoke("record").unwrap();
+    assert!(invocation.result.is_ok());
+    assert!(invocation.record.request_id.starts_with("aw-"));
+}
+
+#[test]
+fn failed_optional_discovery_keeps_the_mandatory_provider() {
+    let fixture = Fixture::new();
+    let mut document = mixed_providers(&fixture);
     for command in [
         "/missing-compression-provider",
         "missing-compression-provider",
@@ -316,6 +355,50 @@ fn tool_payloads_and_private_json_preserve_unicode_decimals_and_native_types() {
         );
         fixture.assert_reaped();
     }
+}
+
+#[test]
+fn large_input_omission_requires_all_consumers_to_opt_in() {
+    let fixture = Fixture::new();
+    let mut value = event("tool.after", "observe");
+    value["tool"]["input"] = json!({"text": "界".repeat(90_000)});
+    let cancelled = AtomicBool::new(false);
+    let check =
+        |document: &serde_json::Value, value: &serde_json::Value, expected: &serde_json::Value| {
+            let host = fixture.prepare(document);
+            let selected = host
+                .event(value.clone(), Instant::now() + TIMEOUT, &cancelled)
+                .unwrap();
+            let invocation = selected.invoke("record").unwrap();
+            assert!(invocation.result.is_ok());
+            let observed = fixture.call(&invocation.record.request_id);
+            assert_eq!(
+                observed["request"]["event"],
+                fixture.provider_event(expected)
+            );
+        };
+
+    let mut document = fixture.document();
+    document["spec"]["events"]["tool.after"]["steps"][0]["optional_tool_input"] = json!(true);
+    check(&document, &value, &value);
+
+    document["spec"]["events"]["tool.before"]["enabled"] = json!(false);
+    let mut omitted = value.clone();
+    omitted["tool"]["input"] = json!({"aw_input_omitted":true});
+    check(&document, &value, &omitted);
+
+    let mut exact = value.clone();
+    exact["tool"]["raw_input_json"] = json!(exact["tool"]["input"].to_string());
+    check(&document, &exact, &exact);
+
+    document["spec"]["events"]["tool.after"]["steps"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "id":"required", "operation":"second", "provider":"policy",
+            "effects":["observe"], "on_error":"report"
+        }));
+    check(&document, &value, &value);
 }
 
 #[test]

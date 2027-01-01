@@ -270,7 +270,7 @@ fn redact_text_patterns(text: &str) -> (String, bool) {
     }
     for (pattern, replacement) in [
         (cookie_header_pattern(), "$prefix<redacted>"),
-        (authorization_pattern(), "$prefix$scheme <redacted>"),
+        (authorization_pattern(), "${prefix}${scheme}<redacted>"),
         (bearer_pattern(), "$prefix<redacted>"),
         (url_password_pattern(), "$prefix<redacted>@"),
         (sensitive_flag_pattern(), "$prefix<redacted>"),
@@ -424,6 +424,10 @@ fn redact_message(message: &mut Message) {
         }
     }
 
+    if let Some(reasoning) = &mut message.reasoning_content {
+        *reasoning = redact_text(reasoning);
+    }
+
     if let Some(tool_calls) = &mut message.tool_calls {
         for tool_call in tool_calls {
             tool_call.function.arguments = redact_json_or_text(&tool_call.function.arguments);
@@ -495,7 +499,7 @@ fn authorization_pattern() -> &'static Regex {
     PATTERN.get_or_init(|| {
         // The pattern is a compile-time constant covered by the tests below.
         Regex::new(
-            r"(?i)(?P<prefix>\bauthorization\s*(?::|=)\s*)(?P<scheme>bearer|basic|token)?\s*(?P<value>[^\s,;&]+)",
+            r"(?i)(?P<prefix>\bauthorization\s*(?::|=)\s*)(?P<scheme>(?:bearer|basic|token)\s+)?(?P<value>[^\s,;&]+)",
         )
         .unwrap_or_else(|_| unreachable!("static authorization pattern must compile"))
     })
@@ -565,7 +569,7 @@ fn sensitive_assignment_pattern() -> &'static Regex {
                    access[_-]?token|github[_-]?token|id[_-]?token|
                    password|passphrase|passwd|api[_-]?key|apikey|token|secret)
                 ["']?
-                \s*(?:=|:)\s*
+                \s*(?:\+?=|:)\s*
             )
             (?:
                 "(?:\\(?:\r?\n|[^\r\n])|[^"\\])*(?:"|$)|
@@ -661,6 +665,20 @@ mod tests {
         }
     }
 
+    library_tests! {
+        #[test]
+        fn redacts_shell_append_assignments() {
+            for input in [
+                "API_KEY+=append-secret",
+                "TOKEN+=\"append-secret\"",
+                "PASSWORD+='append-secret'",
+            ] {
+                let redacted = redact_text(input);
+                assert!(!redacted.contains("append-secret"), "{redacted}");
+            }
+        }
+    }
+
     #[test]
     fn redacts_sensitive_json_keys_and_nested_strings() {
         let mut value = json!({
@@ -706,5 +724,25 @@ mod tests {
         let redacted = redact_text(input);
 
         assert_eq!(redacted, "<redacted private key block>' --token <redacted>");
+    }
+
+    library_tests! {
+        #[test]
+        fn authorization_redaction_is_idempotent() {
+            // A loaded session is redacted again and must not change.
+            for (input, expected) in [
+                ("authorization: abc123", "authorization: <redacted>"),
+                ("Authorization = header;", "Authorization = <redacted>;"),
+                ("authorization:abc123", "authorization:<redacted>"),
+                (
+                    "authorization: Bearer abc123",
+                    "authorization: Bearer <redacted>",
+                ),
+            ] {
+                let once = redact_text(input);
+                assert_eq!(once, expected);
+                assert_eq!(redact_text(&once), once);
+            }
+        }
     }
 }

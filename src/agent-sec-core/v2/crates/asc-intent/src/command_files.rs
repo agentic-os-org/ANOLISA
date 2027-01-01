@@ -15,6 +15,29 @@ pub(crate) struct Word {
     redirect: bool,
 }
 
+/// Required literal output paths in a simple shell invocation. This is only
+/// a preflight diagnostic, never a reason to grant additional permissions.
+pub fn required_outputs(command: &str, cwd: &str) -> Vec<String> {
+    let Some(words) = words(command) else {
+        return Vec::new();
+    };
+    words
+        .windows(2)
+        .filter_map(|pair| {
+            let (operator, value) = (&pair[0], &pair[1]);
+            if !operator.redirect
+                || !operator.text.ends_with('>')
+                || value.redirect
+                || value.glob
+                || value.parameter
+            {
+                return None;
+            }
+            path(cwd, &value.text, true)
+        })
+        .collect()
+}
+
 /// Names common external utilities without consulting the daemon's PATH or shell environment.
 /// Other programs and shell constructs stay on the model path.
 pub(crate) fn path_program(words: &[Word]) -> Option<&'static str> {
@@ -365,4 +388,20 @@ fn parameter(chars: &mut Peekable<Chars<'_>>, text: &mut String) -> Option<bool>
         return None;
     }
     Some(false)
+}
+
+#[test]
+fn required_redirects_exclude_ambiguous_shell_expressions() {
+    assert_eq!(
+        required_outputs("echo ok >> 'report log'", "/repo"),
+        ["/repo/report log"]
+    );
+    for command in [
+        "cat src",
+        "echo ok > $OUT",
+        "pwd && echo ok > result",
+        "echo '>' out",
+    ] {
+        assert!(required_outputs(command, "/repo").is_empty());
+    }
 }

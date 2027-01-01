@@ -10,7 +10,7 @@ from aw_sdk import AwError
 from aw_sdk._profile_eval import CallFields
 from aw_sdk._profile_patch import function_code_sha256
 from aw_sdk.sources import SourceDenied, SourceResultWithheld
-from test_profile_source import BLOCK, CONTINUE, MODULE, ProfileFixture
+from profile_fixture import BLOCK, CONTINUE, MODULE, ProfileFixture
 
 
 class McpProfileTests(ProfileFixture):

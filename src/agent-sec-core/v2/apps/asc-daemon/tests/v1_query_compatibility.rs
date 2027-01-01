@@ -121,6 +121,13 @@ async fn v1_envelope_preserves_obs_queries_and_caller_selection() {
     }
     for (method, params) in [
         ("obs.runs.list", json!({})),
+        ("obs.sessions.list", json!({"session_id":" "})),
+        ("obs.runs.list", json!({"session_id":" "})),
+        ("obs.runs.list", json!({"session_id":""})),
+        (
+            "obs.timeline.get",
+            json!({"session_id":"session-1","run_id":""}),
+        ),
         ("obs.timeline.get", json!({"session_id":"session-1"})),
         ("sec.events.get", json!({})),
         ("sec.events.count_by", json!({})),

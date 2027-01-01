@@ -4,6 +4,63 @@ use crate::{KernelLimitation, Mode, Operation, Report};
 use landlock::AccessFs;
 
 #[test]
+fn execution_hint_respects_policy_scope_and_effective_grants() {
+    use std::io;
+    use std::path::Path;
+
+    let source = super::cedar_source(
+        r#"@message("Use the approved tool.")
+        forbid(principal, action == SecCore::Action::"file.exec", resource is SecCore::File)
+        unless { resource.path == "/opt/bin" || resource.path like "/opt/bin/*" };"#
+            .into(),
+    )
+    .unwrap();
+    let mut report = Report::new(Operation::Launch, Mode::Strict);
+    report.handled_access.push("execute");
+    let hint = |path: &str, report: &Report| {
+        let target = Path::new(path);
+        let plan =
+            super::projection::compile(&source, target, 1000, file_access_for_abi(3)).unwrap();
+        let error = io::Error::from(io::ErrorKind::PermissionDenied);
+        super::exec_message(target, &error, report, plan.exec_forbid.as_deref())
+    };
+    let denied = hint("/opt/bin-other/tool", &report);
+    assert!(denied.contains("Cedar explicitly forbids file.exec. Use the approved tool."));
+    let missing = hint("/opt/bin/tool", &report);
+    assert!(missing.contains("No effective file.exec grant"));
+    assert!(!missing.contains("approved tool"));
+    report.projected.push(crate::ProjectedRule {
+        path: "/opt/bin".into(),
+        recursive: true,
+        access: vec!["execute"],
+    });
+    assert!(hint("/opt/bin/tool", &report).contains("interpreter"));
+}
+
+#[test]
+fn inline_input_preserves_comments_and_enforces_the_size_limit() {
+    use std::path::Path;
+
+    let policy = "// comment\npermit (principal, action, resource);";
+    assert_eq!(super::read_policy(Path::new(policy)).unwrap(), policy);
+    for path in [
+        "//etc/policy",
+        "./permit(x)",
+        "forbidden.cedar",
+        "@policies",
+    ] {
+        assert!(!super::inline_policy(path));
+    }
+    let oversized = format!("{{{}}}", " ".repeat(4 * 1024 * 1024));
+    assert!(
+        super::read_policy(Path::new(&oversized))
+            .unwrap_err()
+            .to_string()
+            .contains("4 MiB")
+    );
+}
+
+#[test]
 fn best_effort_accepts_older_abis_and_strict_requires_truncate_support() {
     let strict = Report::new(Operation::Check, Mode::Strict);
     let best_effort = Report::new(Operation::Check, Mode::BestEffort);
@@ -87,7 +144,8 @@ fn kernel_installation_honors_selected_abi_masks() {
                         access,
                     ),
                 ]),
-                &mut [],
+                &BTreeMap::new(),
+                &mut Report::new(Operation::Check, Mode::Strict),
             )
             .unwrap();
             assert!(fs::read(readonly.join("data")).is_ok());

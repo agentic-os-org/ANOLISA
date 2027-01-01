@@ -638,37 +638,41 @@ async fn pii_cli_uses_common_context_envelope_and_keeps_params_trace_free() {
         "agentName": " codex ", "uid": 424_242, "unknown": "PRIVATE_UNKNOWN"
     })
     .to_string();
-    let args: Vec<OsString> = [
-        "--trace-context",
-        &legacy,
-        "--otel-context",
-        &native,
+    let trace = ["--trace-context", &legacy];
+    let globals = [
         "--socket",
         socket.to_str().unwrap(),
-        "scan-pii",
-        "--text",
+        "--timeout-ms",
+        "5000",
         "--otel-context",
-    ]
-    .into_iter()
-    .map(Into::into)
-    .collect();
-    let output = tokio::task::spawn_blocking(move || common::run(&args))
-        .await
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        serde_json::from_slice::<Value>(&output.stdout).unwrap()["verdict"],
-        "pass"
-    );
-    {
-        let wire = requests.lock().unwrap();
+        &native,
+    ];
+    for (first, second, text) in [
+        (&trace[..], &globals[..], "--otel-context"),
+        (&globals[..], &trace[..], "--trace-context"),
+    ] {
+        let args: Vec<OsString> = first
+            .iter()
+            .chain(second)
+            .chain(&["scan-pii", "--text", text])
+            .map(OsString::from)
+            .collect();
+        let output = tokio::task::spawn_blocking(move || common::run(&args))
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap()["verdict"],
+            "pass"
+        );
+        let wire = std::mem::take(&mut *requests.lock().unwrap());
         assert_eq!(wire.len(), 1);
         assert_eq!(wire[0]["method"], "action.pii_scan");
-        assert_eq!(wire[0]["params"]["text"], "--otel-context");
+        assert_eq!(wire[0]["params"]["text"], text);
         assert!(wire[0]["params"].get("traceContext").is_none());
         let carrier = &wire[0]["traceContext"];
         assert_eq!(carrier["version"], 1);

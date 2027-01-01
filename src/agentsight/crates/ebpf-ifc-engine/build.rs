@@ -18,13 +18,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_ARCH");
     println!("cargo:rerun-if-env-changed=ACTPLANE_REBUILD_BPF");
     println!("cargo:rerun-if-changed=build.rs");
-
+    println!("cargo:rerun-if-env-changed=ACTPLANE_PID_TREE_VALIDATION_OBJECT");
     if env::var_os("ACTPLANE_REBUILD_BPF").is_some() {
         for file in [
             "process.bpf.c",
             "target_identity.bpf.c",
             "process.h",
             "file_read_guard.bpf.h",
+            "pid_tree_membership.bpf.h",
             "taint.h",
             "taint_engine.bpf.h",
             "capability.bpf.h",
@@ -45,7 +46,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .args(["-W", "target_identity.bpf.c"])
             .arg(format!("{output}/process.bpf.o"))
             .arg(format!("{output}/target_identity.bpf.o"))
-            .arg("process-inode-only")
+            .args(["process-inode-only", "process-pid-tree"])
             .status()?;
         if !status.success() {
             return Err(format!("BPF rebuild failed for {target_arch}: {status}").into());
@@ -55,10 +56,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "process.bpf.o",
             "process-inode-only.bpf.o",
             "target_identity.bpf.o",
+            "process-pid-tree.bpf.o",
         ] {
             std::fs::copy(manifest.join(&output).join(name), prebuilt.join(name))?;
         }
     }
+
+    let pid_object = env::var_os("ACTPLANE_PID_TREE_VALIDATION_OBJECT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| prebuilt.join("process-pid-tree.bpf.o"));
+    println!("cargo:rerun-if-changed={}", pid_object.display());
+    std::fs::copy(&pid_object, out.join("process-pid-tree.bpf.o"))
+        .map_err(|error| format!("copy {} -> OUT_DIR: {error}", pid_object.display()))?;
 
     // Missing committed artifacts fail closed; never implicitly invoke make
     // (release builders deliberately lack the BPF headers/toolchain).

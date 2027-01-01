@@ -818,6 +818,86 @@ fn schema_no_savings_rolls_back_stash() {
     assert_eq!(store.len(), 0);
 }
 
+fn schema_with_numeric_minimum(literal: &str) -> String {
+    let description = "Preserve the exact measurement and its validation bounds. ".repeat(20);
+    format!(
+        " {{\"function\":{{\"name\":\"measure\",\"description\":\"{description}\",\"parameters\":{{\"type\":\"object\",\"properties\":{{\"amount\":{{\"type\":\"number\",\"minimum\":{literal}}}}}}}}}}}\n"
+    )
+}
+
+#[test]
+fn schema_inexact_numbers_pass_through_without_stash_or_stats() {
+    for literal in ["18446744073709551617", "1.234567890123456789", "1e-400"] {
+        for compression_enabled in [true, false] {
+            let directory = tempfile::tempdir().unwrap();
+            let runtime = TokenlessRuntime::new(RuntimeConfig {
+                data_dir: Some(directory.path().to_path_buf()),
+                stats_enabled: true,
+                compression_enabled,
+                ..RuntimeConfig::default()
+            })
+            .unwrap();
+            let store = SqliteStore::new(directory.path().join("stash.db")).unwrap();
+            let existing = store.stash("earlier schema description").unwrap();
+            let input = schema_with_numeric_minimum(literal);
+            let attribution = Attribution {
+                session_id: Some("numeric-schema".to_string()),
+                ..Attribution::new("numeric-schema")
+            };
+            let result = runtime.compress_schema(&input, &attribution).unwrap();
+
+            assert_eq!(result.disposition, Disposition::Passthrough, "{literal}");
+            assert_eq!(result.output, input, "{literal}");
+            assert_eq!(result.compressed_output, input, "{literal}");
+            assert_eq!(result.before_tokens, result.after_tokens);
+            assert_eq!(store.len(), 1);
+            assert_eq!(
+                store.retrieve(&existing.key).unwrap().as_deref(),
+                Some("earlier schema description")
+            );
+            let recorder = StatsRecorder::new(directory.path().join("stats.db")).unwrap();
+            assert!(
+                recorder
+                    .records_by_session("numeric-schema", None)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+}
+
+#[test]
+fn schema_exact_numeric_bounds_still_compress_and_retrieve() {
+    for literal in ["-9223372036854775808", "18446744073709551615", "1.2500"] {
+        let input = schema_with_numeric_minimum(literal);
+        let store = Arc::new(InMemoryStore::new()) as Arc<dyn StashStore>;
+        let result = compress_schema_with_store(&input, true, Some(&store)).unwrap();
+        assert_eq!(result.disposition, Disposition::Applied, "{literal}");
+        let original: serde_json::Value = serde_json::from_str(&input).unwrap();
+        let output: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(
+            output["function"]["parameters"],
+            original["function"]["parameters"]
+        );
+        let hash = extract_hash(&result.output).unwrap();
+        assert_eq!(
+            store.retrieve(hash).unwrap().unwrap(),
+            original["function"]["description"].as_str().unwrap()
+        );
+    }
+}
+
+#[test]
+fn schema_numeric_preflight_does_not_accept_invalid_json() {
+    let input = r#"{"minimum":1e-400,}"#;
+    let store = Arc::new(InMemoryStore::new()) as Arc<dyn StashStore>;
+    assert!(matches!(
+        compress_schema_with_store(input, true, Some(&store)),
+        Err(RuntimeError::InvalidJson(_))
+    ));
+    assert_eq!(store.len(), 0);
+}
+
 /// State directory whose `stash.db` exists but is not a SQLite database.
 ///
 /// A non-empty file with an invalid header satisfies the shared path
@@ -859,6 +939,7 @@ fn runtime_entry_options() -> EntryOptions {
         search_path_sharing_enabled: config.search_path_sharing_enabled,
         diff_compression_enabled: config.diff_compression_enabled,
         vcs_status_enabled: config.vcs_status_enabled,
+        vcs_log_enabled: config.vcs_log_enabled,
         html_extraction_enabled: config.html_extraction_enabled,
         browser_snapshot_enabled: config.browser_snapshot_enabled,
         mixed_content_enabled: config.mixed_content_enabled,
@@ -876,7 +957,44 @@ fn html_rendering_and_diff_cropping_are_on_by_default() {
     assert!(config.html_extraction_enabled);
     assert!(config.diff_compression_enabled);
     assert!(config.vcs_status_enabled);
+    assert!(config.vcs_log_enabled);
     assert!(config.browser_snapshot_enabled);
+}
+
+#[test]
+fn before_model_preserves_descriptions_within_limits_with_tool_recovery() {
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = TokenlessRuntime::new(RuntimeConfig {
+        data_dir: Some(directory.path().to_path_buf()),
+        stats_enabled: false,
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+    let mut request = long_tool_request();
+    for (func_len, param_len) in [(160, 64), (256, 160)] {
+        request.tools.push(serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": format!("lookup_{func_len}"),
+                "description": "A".repeat(func_len),
+                "parameters": {
+                    "type": "object",
+                    "properties": {"query": {"type": "string", "description": "B".repeat(param_len)}}
+                }
+            }
+        }));
+    }
+
+    let response = runtime
+        .before_model(&request, &ProtocolAttribution::new("runtime-test"))
+        .unwrap();
+    assert_eq!(response.tools[1..], request.tools[1..]);
+    let oversized = response.tools[0]["function"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(oversized.chars().count() <= 256);
+    assert!(oversized.contains("If needed, call tool tokenless_retrieve with hash_or_marker="));
+    assert_eq!(response.visible_markers.len(), 1);
 }
 
 #[test]
@@ -1059,17 +1177,27 @@ fn toon_declines_numbers_it_cannot_retain() {
     assert!(control.applied());
     assert!(control.after_tokens < control.before_tokens);
 
-    // `1e-400` underflows, `1.234567890123456789` rounds and
-    // `18446744073709551617` exceeds `u64`, so the literal scan rejects
-    // all three. `-0.0` and `1e3` survive the scan and are caught only by
-    // the decode round trip: TOON writes them as `0` and `1000`, losing
-    // the sign and the float type.
+    // `1e-400` underflows, `1.234567890123456789` rounds, and the remaining
+    // integer literals exceed `i64`/`u64`. In particular, `serde_json` writes
+    // some out-of-range powers of ten back with the same exact decimal value
+    // (`10^39` becomes `1e39`), so comparing only those values misses the
+    // integer-to-float coercion. `-0.0` and `1e3` survive the scan and are
+    // caught only by the decode round trip: TOON writes them as `0` and
+    // `1000`, losing the sign and the float type.
     for ratio in [
         "1e-400",
+        "-0",
         "-0.0",
         "1e3",
         "1.234567890123456789",
+        "18446744073709551616",
         "18446744073709551617",
+        "18446744073709552000",
+        "100000000000000000000",
+        "1000000000000000000000000000000000000000",
+        "-1000000000000000000000000000000000000000",
+        "-9223372036854775809",
+        "-9223372036854776000",
     ] {
         let input = keyed_records(ratio);
         let result = compress_toon(&input, true, MIN_TOON_CHARS).unwrap();
@@ -1084,6 +1212,47 @@ fn toon_declines_numbers_it_cannot_retain() {
             "ratio {ratio} must not report a candidate"
         );
         assert_eq!(result.before_tokens, result.after_tokens, "ratio {ratio}");
+    }
+}
+
+#[test]
+fn toon_declines_repeated_json_members_even_in_dry_run() {
+    let clean = keyed_records("0.5");
+    assert!(compress_toon(&clean, true, 0).unwrap().applied());
+    let input = clean.replacen(
+        r#""active":true"#,
+        r#""active":false,"\u0061ctive":true"#,
+        1,
+    );
+    for compression_enabled in [false, true] {
+        let result = compress_toon(&input, compression_enabled, 0).unwrap();
+        assert_eq!(result.disposition, Disposition::Passthrough);
+        assert_eq!(result.output, input);
+        assert_eq!(result.compressed_output, input);
+        assert_eq!(result.before_tokens, result.after_tokens);
+    }
+    assert!(matches!(
+        compress_toon(r#"{"code":1,"code":}"#, true, 0),
+        Err(RuntimeError::InvalidJson(_))
+    ));
+}
+
+#[test]
+fn toon_retains_in_range_integer_boundaries() {
+    for literal in [
+        "9007199254740993",
+        "18446744073709551615",
+        "-9223372036854775808",
+    ] {
+        let input = keyed_records(literal);
+        let result = compress_toon(&input, true, MIN_TOON_CHARS).unwrap();
+        assert!(result.applied(), "integer {literal} should still encode");
+        let decoded: serde_json::Value =
+            toon_format::decode_default(&result.output).expect("valid TOON output");
+        assert_eq!(
+            decoded,
+            serde_json::from_str::<serde_json::Value>(&input).unwrap()
+        );
     }
 }
 
@@ -1877,4 +2046,116 @@ no changes added to commit (use \"git add\" and/or \"git commit -a\")
     );
     assert!(gated.applied_operations.is_empty());
     assert_eq!(gated.output, status);
+}
+
+#[test]
+fn runtime_vcs_log_applies_stage2_with_artifact_attribution_and_kill_switch() {
+    let directory = tempfile::tempdir().unwrap();
+    let enabled = TokenlessRuntime::new(RuntimeConfig {
+        data_dir: Some(directory.path().to_path_buf()),
+        stats_enabled: true,
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+    let disabled = TokenlessRuntime::new(RuntimeConfig {
+        data_dir: Some(directory.path().to_path_buf()),
+        stats_enabled: false,
+        vcs_log_enabled: false,
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+
+    let log: String = (0..12)
+        .map(|i| {
+            format!(
+                concat!(
+                    "commit {i:040x}\n",
+                    "Author: Alice Developer <alice@example.com>\n",
+                    "Date:   Tue Dec {day} 14:51:40 2026 +0800\n",
+                    "\n",
+                    "    feat(tokenless): commit summary number {i}\n",
+                    "    \n",
+                    "    Long rationale paragraph explaining the invariants checked by this change\n",
+                    "    and why callers can rely on lossless fallback when recovery is unavailable.\n",
+                    "    \n",
+                    "    Additional verification context covering colored output, CRLF endings,\n",
+                    "    and byte-exact Stash recovery across all supported CLI and SDK adapters.\n",
+                    "    \n",
+                    "    Signed-off-by: Alice Developer <alice@example.com>\n",
+                    "\n",
+                    " crates/tokenless-compressors/src/vcs/log.rs | 40 +++++++++---\n",
+                    " 1 file changed, 30 insertions(+), 10 deletions(-)\n"
+                ),
+                i = i,
+                day = 1 + i,
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let request = PostToolRequest {
+        result_kind: ResultKind::Tool,
+        tool_name: "Bash".to_owned(),
+        content: log.clone(),
+        status: ToolResultStatus::Success,
+        content_origin: ContentOrigin::CommandOutput,
+        command: Some("git log -n 12 --stat".to_owned()),
+        output_optimization: OutputOptimization::None,
+        capabilities: PostToolCapabilities {
+            replace_output: true,
+            recovery: tokenless_protocol::RecoveryMethod::Shell,
+            replace_with_text: true,
+        },
+        exit_code: None,
+        stderr: None,
+        original_command: None,
+        cwd: None,
+    };
+    let attribution = ProtocolAttribution {
+        agent_id: "runtime-test".to_owned(),
+        session_id: Some("vcs-log-runtime".to_owned()),
+        tool_use_id: Some("call-vcs-log".to_owned()),
+    };
+
+    let applied = enabled.post_tool(&request, &attribution).unwrap();
+    assert_eq!(applied.disposition, Disposition::Applied);
+    assert_eq!(
+        applied.content_type,
+        Some(tokenless_protocol::ContentType::VcsLog)
+    );
+    assert_eq!(
+        applied.applied_operations,
+        [AppliedOperation::VcsLogReduction]
+    );
+    assert_eq!(
+        applied.recoverability,
+        tokenless_protocol::Recoverability::Retrievable
+    );
+    assert_eq!(applied.stash_keys.len(), 1);
+    assert!(
+        applied
+            .output
+            .contains("crates/tokenless-compressors/src/vcs/log.rs (40)")
+    );
+    let retrieved = enabled.retrieve(&applied.stash_keys[0]).unwrap();
+    assert_eq!(retrieved, log);
+
+    let db = rusqlite::Connection::open(directory.path().join("stats.db")).unwrap();
+    let kind: String = db
+        .query_row(
+            "SELECT compressor_id FROM compression_artifacts WHERE hash = ?1",
+            [&applied.stash_keys[0]],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(kind, "vcs_log_reduction");
+
+    let gated = disabled.post_tool(&request, &attribution).unwrap();
+    assert_eq!(gated.disposition, Disposition::Passthrough);
+    assert_eq!(
+        gated.content_type,
+        Some(tokenless_protocol::ContentType::PlainText)
+    );
+    assert!(gated.applied_operations.is_empty());
+    assert_eq!(gated.output, log);
 }

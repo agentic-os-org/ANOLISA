@@ -343,6 +343,81 @@ else
     fail "real uninstall stopped working after the dry-run coverage"
 fi
 
+# qodercli lookup in detect.sh, install.sh and uninstall.sh: a versioned CLI
+# under a HOME that contains spaces must be found, an unset HOME must fall back
+# to qodercli on PATH, and uninstall.sh must fail closed when it can neither
+# find qodercli nor inspect the Qoder store. The lookup stub logs every call to
+# $LOOKUP_LOG, so assertions check which binary ran rather than message wording.
+LOOKUP_LOG="$SANDBOX/lookup.log"
+LOOKUP_STUB="$SANDBOX/lookup-stub"
+cat > "$LOOKUP_STUB" <<'STUBEOF'
+#!/usr/bin/env bash
+printf '%s %s\n' "$0" "$*" >> "$LOOKUP_LOG"
+# An empty plugin inventory: nothing is registered.
+if [ "${1:-} ${2:-}" = "plugins list" ] && [ "${3:-}" != "--help" ]; then
+    echo '[]'
+    exit 0
+fi
+case "${1:-} ${2:-}" in
+    "plugins install"|"plugins list"|"plugins uninstall"|"plugins validate") exit 0 ;;
+esac
+exit 2
+STUBEOF
+chmod +x "$LOOKUP_STUB"
+
+SPACED_HOME="$SANDBOX/home with spaces"
+SPACED_CLI="$SPACED_HOME/.qoder/bin/qodercli/qodercli-1.2.3"
+mkdir -p "$(dirname "$SPACED_CLI")"
+cp "$LOOKUP_STUB" "$SPACED_CLI"
+EMPTY_PATH_DIR="$SANDBOX/empty-path"
+PATH_ONLY_DIR="$SANDBOX/path-only"
+mkdir -p "$EMPTY_PATH_DIR" "$PATH_ONLY_DIR"
+cp "$LOOKUP_STUB" "$PATH_ONLY_DIR/qodercli"
+
+# lookup_run <script> <env(1) args...> -- runs a lifecycle script with only the
+# given environment changes; sets lookup_status and lookup_out.
+lookup_run() {
+    local script="$1"
+    shift
+    : > "$LOOKUP_LOG"
+    lookup_status=0
+    # Dry-run mode still resolves and probes qodercli but registers nothing.
+    lookup_out="$(env "$@" LOOKUP_LOG="$LOOKUP_LOG" ANOLISA_DRY_RUN=1 \
+        ANOLISA_ADAPTER_DIR="$ADAPTER_DIR" bash "$script" 2>&1)" || lookup_status=$?
+}
+
+for script_name in detect install uninstall; do
+    script="$ADAPTER_DIR/qoder/scripts/$script_name.sh"
+
+    lookup_run "$script" HOME="$SPACED_HOME" PATH="$EMPTY_PATH_DIR:/usr/bin:/bin"
+    if [ "$lookup_status" -eq 0 ] && grep -qF "$SPACED_CLI plugins" "$LOOKUP_LOG"; then
+        pass "$script_name.sh uses the versioned qodercli under a HOME with spaces"
+    else
+        fail "$script_name.sh missed the versioned qodercli under a HOME with spaces \
+(exit $lookup_status): $lookup_out"
+    fi
+
+    lookup_run "$script" -u HOME PATH="$PATH_ONLY_DIR:/usr/bin:/bin"
+    if [ "$lookup_status" -eq 0 ] && grep -qF "$PATH_ONLY_DIR/qodercli plugins" "$LOOKUP_LOG"; then
+        pass "$script_name.sh falls back to qodercli on PATH when HOME is unset"
+    else
+        fail "$script_name.sh did not fall back to PATH without HOME \
+(exit $lookup_status): $lookup_out"
+    fi
+done
+
+lookup_run "$UNINSTALL_SH" -u HOME PATH="$EMPTY_PATH_DIR:/usr/bin:/bin"
+case "$lookup_out" in
+    *"unbound variable"*|*"nothing to unregister"*)
+        fail "uninstall.sh without HOME or qodercli did not fail closed: $lookup_out" ;;
+    *)
+        if [ "$lookup_status" -ne 0 ]; then
+            pass "uninstall.sh fails closed without HOME or qodercli"
+        else
+            fail "uninstall.sh reported success without HOME or qodercli: $lookup_out"
+        fi ;;
+esac
+
 echo ""
 echo "Qoder adapter tests: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

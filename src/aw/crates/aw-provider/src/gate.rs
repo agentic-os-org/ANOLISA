@@ -34,74 +34,44 @@ pub struct EventGate {
 }
 
 impl EventGate {
+    const fn new(event: &'static str, kind: GateKind) -> Self {
+        Self {
+            event,
+            kind,
+            has_tool_payload: false,
+            allows_native_hook: false,
+        }
+    }
+
+    const fn tool_decision(event: &'static str) -> Self {
+        Self {
+            has_tool_payload: true,
+            ..Self::new(event, GateKind::Decision)
+        }
+    }
+
+    const fn tool_mutation(event: &'static str, slot: MutationSlot) -> Self {
+        Self {
+            event,
+            kind: GateKind::Mutation(slot),
+            has_tool_payload: true,
+            allows_native_hook: true,
+        }
+    }
+
     /// All runtime-admitted semantic Hook gates in canonical configuration order.
     pub const ALL: &'static [Self] = &[
-        Self {
-            event: "session.start",
-            kind: GateKind::Lifecycle,
-            has_tool_payload: false,
-            allows_native_hook: false,
-        },
-        Self {
-            event: "input.submit",
-            kind: GateKind::Decision,
-            has_tool_payload: false,
-            allows_native_hook: false,
-        },
-        Self {
-            event: "tool.before",
-            kind: GateKind::Mutation(MutationSlot::PreToolInput),
-            has_tool_payload: true,
-            allows_native_hook: true,
-        },
-        Self {
-            event: "permission.request",
-            kind: GateKind::Decision,
-            has_tool_payload: true,
-            allows_native_hook: false,
-        },
-        Self {
-            event: "tool.after",
-            kind: GateKind::Mutation(MutationSlot::PostToolResult),
-            has_tool_payload: true,
-            allows_native_hook: true,
-        },
-        Self {
-            event: "compact.before",
-            kind: GateKind::Decision,
-            has_tool_payload: false,
-            allows_native_hook: false,
-        },
-        Self {
-            event: "compact.after",
-            kind: GateKind::Lifecycle,
-            has_tool_payload: false,
-            allows_native_hook: false,
-        },
-        Self {
-            event: "turn.stop",
-            kind: GateKind::Decision,
-            has_tool_payload: false,
-            allows_native_hook: false,
-        },
-        Self {
-            event: "session.end",
-            kind: GateKind::Lifecycle,
-            has_tool_payload: false,
-            allows_native_hook: false,
-        },
-        Self {
-            event: "model.before_request",
-            kind: GateKind::Decision,
-            has_tool_payload: false,
-            allows_native_hook: false,
-        },
-        Self {
-            event: "security.violation",
-            kind: GateKind::Decision,
-            has_tool_payload: true,
-            allows_native_hook: false,
-        },
+        Self::new("session.start", GateKind::Lifecycle),
+        Self::new("input.submit", GateKind::Decision),
+        Self::tool_mutation("tool.before", MutationSlot::PreToolInput),
+        Self::tool_decision("permission.request"),
+        Self::tool_mutation("tool.after", MutationSlot::PostToolResult),
+        Self::new("compact.before", GateKind::Decision),
+        Self::new("compact.after", GateKind::Lifecycle),
+        Self::new("turn.stop", GateKind::Decision),
+        Self::new("session.end", GateKind::Lifecycle),
+        Self::new("model.before_request", GateKind::Decision),
+        Self::tool_decision("security.violation"),
     ];
 
     /// Looks up the runtime gate contract for an implemented semantic Hook name.
@@ -166,8 +136,7 @@ impl EventGate {
         match action {
             "report" => true,
             "block" => self.allows_effect("block"),
-            "withhold_result" => self.mutation_slot() == Some(MutationSlot::PostToolResult),
-            _ => false,
+            _ => self.allows_extra_failure_action(action),
         }
     }
 

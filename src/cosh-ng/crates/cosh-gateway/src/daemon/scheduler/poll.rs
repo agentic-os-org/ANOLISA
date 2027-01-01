@@ -569,47 +569,6 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
         self.finish_suspended_after_input(now_ms)
     }
 
-    fn finish_suspended_after_input(
-        &mut self,
-        now_ms: u64,
-    ) -> Result<SchedulerTick, GatewayDaemonError> {
-        self.require_active_lease_time(now_ms)?;
-        let stopped = self
-            .active
-            .as_mut()
-            .ok_or_else(no_active_run)?
-            .handle
-            .shutdown(CancelReason::RuntimeShutdown)
-            .is_ok();
-        if !stopped {
-            return Err(GatewayDaemonError::Protocol(
-                "Runtime shutdown after input convergence was not acknowledged".to_owned(),
-            ));
-        }
-        let stopped_at_ms = refreshed_now_ms(now_ms)?;
-        self.require_active_lease_time(stopped_at_ms)?;
-        let (actor_id, task_id, lease, binding) = {
-            let active = self.active.as_ref().ok_or_else(no_active_run)?;
-            (
-                active.scheduled.actor.actor_id.clone(),
-                active.scheduled.task_id.clone(),
-                active.lease.clone(),
-                active.binding.clone(),
-            )
-        };
-        self.coordinator
-            .close_runtime_binding(&actor_id, &lease, &binding, stopped_at_ms)?;
-        let task = self.coordinator.store.load_task(&task_id)?;
-        if task.state() != TaskState::Suspended {
-            return Err(GatewayDaemonError::Protocol(
-                "Runtime input convergence did not suspend its Task".to_owned(),
-            ));
-        }
-        self.coordinator.release_lease(&lease, stopped_at_ms)?;
-        self.active.take();
-        Ok(SchedulerTick::Settled(TaskView::from(&task)))
-    }
-
     fn expire_active_provider_approval(
         &mut self,
         approval_id: &ApprovalId,

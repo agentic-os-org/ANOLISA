@@ -2,9 +2,7 @@
 
 use crate::cli::{Exit, Result};
 use std::{
-    fs::OpenOptions,
     io::{Read, Write},
-    os::unix::fs::OpenOptionsExt,
     path::Path,
     time::{Duration, Instant},
 };
@@ -15,10 +13,7 @@ pub(crate) fn run(state: String, request: String, timeout: u64) -> Result<Exit> 
     if !Path::new(&state).is_absolute() || !Path::new(&request).is_absolute() {
         return Err("audit-export requires absolute --state-dir and --request paths".into());
     }
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(request)?;
+    let file = crate::cli::open_record(Path::new(&request))?;
     if !file.metadata()?.is_file() {
         return Err("audit-export request must be a regular file".into());
     }

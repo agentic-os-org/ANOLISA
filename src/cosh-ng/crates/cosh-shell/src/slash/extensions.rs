@@ -609,24 +609,29 @@ fn safe_setting_display(setting: &Value) -> String {
 }
 
 fn format_doctor(data: &Value, i18n: &I18n) -> Vec<String> {
-    let diagnostics = data
-        .get("diagnostics")
-        .and_then(Value::as_array)
-        .map_or(0, Vec::len);
-    let agent_diagnostics = data
-        .get("agent_diagnostics")
-        .and_then(Value::as_array)
-        .map_or(0, Vec::len);
-    let runtime_diagnostics = data
-        .get("runtime_diagnostics")
-        .and_then(Value::as_array)
-        .map_or(0, Vec::len);
-    let total = diagnostics + agent_diagnostics + runtime_diagnostics;
-    vec![tr(
+    let mut entries = Vec::new();
+    for key in ["diagnostics", "agent_diagnostics", "runtime_diagnostics"] {
+        let Some(items) = data.get(key).and_then(Value::as_array) else {
+            continue;
+        };
+        for item in items {
+            entries.push(format!(
+                "  • [{}] {}",
+                field(item, "code"),
+                field(item, "message")
+            ));
+        }
+    }
+    let mut lines = vec![tr(
         i18n,
-        &format!("Extension doctor completed with {total} diagnostic(s)."),
-        &format!("扩展诊断完成，共 {total} 条诊断。"),
-    )]
+        &format!(
+            "Extension doctor completed with {} diagnostic(s).",
+            entries.len()
+        ),
+        &format!("扩展诊断完成，共 {} 条诊断。", entries.len()),
+    )];
+    lines.extend(entries);
+    lines
 }
 
 fn help(i18n: &I18n) -> Vec<String> {

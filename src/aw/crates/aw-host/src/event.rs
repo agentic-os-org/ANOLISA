@@ -17,6 +17,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod budget;
+mod identity;
+mod result;
+pub use result::ResultState;
+
 type ResultProjection = fn(&mut Value) -> Result<(), aw_provider::Error>;
 
 struct BoundContext<'a> {
@@ -33,9 +38,12 @@ pub struct Event<'a> {
     pub(super) host: &'a Host,
     binding: Option<BoundContext<'a>>,
     identity: Option<IdentityContext>,
+    process: Option<&'a (dyn Fn() -> Option<aw_provider::LinuxProcess> + Sync)>,
     pub(super) obligation_audit: Option<&'a (dyn Fn(ObligationUpdate<'_>) -> bool + Sync)>,
     value: Value,
     native_input: Option<Vec<u8>>,
+    incomplete_result: bool,
+    results: result::Chain,
     pub(super) gate: EventGate,
     pub(super) id: String,
     deadline: Instant,
@@ -153,9 +161,12 @@ impl Host {
             host: self,
             binding: None,
             identity: None,
+            process: None,
             obligation_audit: None,
             value,
             native_input,
+            incomplete_result: false,
+            results: result::Chain::default(),
             gate,
             id: identifier()?,
             deadline,
@@ -169,21 +180,6 @@ impl Host {
 }
 
 impl<'a> Event<'a> {
-    /// Attach the admitted instance and task context separately from callback data.
-    ///
-    /// # Errors
-    /// Rejects an already attached context or conflicting instance or task identity.
-    pub fn with_identity(mut self, identity: IdentityContext) -> Result<Self, Error> {
-        let scope = identity.task_id.as_deref().unwrap_or(&identity.instance_id);
-        if self.identity.is_some() || self.value["agent"]["instance_id"] != scope {
-            return Err(Error::Invalid(
-                "authoritative identity does not match event",
-            ));
-        }
-        self.identity = Some(identity);
-        Ok(self)
-    }
-
     /// Attaches authority from the runtime that admitted the event and its owner.
     ///
     /// Local embedders must authenticate session, instance and task ownership
@@ -206,6 +202,12 @@ impl<'a> Event<'a> {
             active,
         });
         Ok(self)
+    }
+
+    /// Mark a partial native result so only selected replacement checks fail.
+    pub fn with_incomplete_result(mut self, incomplete: bool) -> Self {
+        self.incomplete_result = incomplete;
+        self
     }
 
     /// Attach the durable action journal owned by the caller.
@@ -391,49 +393,6 @@ impl<'a> Event<'a> {
             .filter(move |step| step.event == name)
     }
 
-    /// Native callbacks needed to enforce this event or open a shadow-only event.
-    pub fn callback_steps(&self) -> Vec<&AdmittedStep> {
-        aw_core::routes::callback_steps(
-            self.host.configuration().as_value(),
-            self.host.steps(),
-            self.gate.event(),
-        )
-    }
-
-    /// Deferred steps over this event's final retained input or result.
-    pub fn shadow_steps(&self) -> impl Iterator<Item = &AdmittedStep> {
-        self.steps().filter(|step| self.is_shadow(step))
-    }
-
-    /// Whether the step uses deferred shadow evaluation.
-    pub fn is_shadow(&self, step: &AdmittedStep) -> bool {
-        aw_core::routes::is_shadow(self.host.configuration().as_value(), step)
-    }
-
-    /// Evaluate a shadow after the caller has completed the enforcing callbacks.
-    ///
-    /// The local deadline reserves child cleanup within the original event budget.
-    /// The native normalizer can add a bounded candidate result projection to
-    /// the private Provider request after the enforcing path settles.
-    /// # Errors
-    /// Rejects a non-shadow step, an unknown step or a duplicate invocation.
-    pub fn invoke_shadow(
-        &self,
-        step_id: &str,
-        deadline: Instant,
-        project_result: fn(&mut Value) -> Result<(), aw_provider::Error>,
-    ) -> Result<Invocation, Error> {
-        if !self.shadow_steps().any(|step| step.step_id == step_id) {
-            return Err(Error::Invalid("step is not admitted for shadow evaluation"));
-        }
-        self.invoke_with_environment(
-            step_id,
-            None,
-            deadline.min(self.deadline()),
-            Some(project_result),
-        )
-    }
-
     /// Execute one retained step, preserving failure details and its `on_error` action.
     ///
     /// Tool-selector misses retain their claim and return a neutral skipped result.
@@ -471,7 +430,7 @@ impl<'a> Event<'a> {
         &self,
         step_id: &str,
         environment: Option<&BTreeMap<OsString, OsString>>,
-        deadline: Instant,
+        mut deadline: Instant,
         project_result: Option<ResultProjection>,
     ) -> Result<Invocation, Error> {
         let step = self
@@ -480,6 +439,12 @@ impl<'a> Event<'a> {
             .ok_or(Error::Invalid("step was not admitted for this event"))?;
         let configured = step_configuration(self.host.configuration().as_value(), step)?;
         let shadow = configured["mode"] == "shadow";
+        let best_effort = configured["assurance"] == "best_effort";
+        let replaces_result = step.execution.replaces_result()
+            || shadow
+                && configured["effects"]
+                    .as_array()
+                    .is_some_and(|effects| effects.iter().any(|effect| effect == "replace_result"));
         let decision = configured["decision"] == true;
         let mut trace = (shadow || decision).then(|| StepTrace {
             shadow,
@@ -513,30 +478,38 @@ impl<'a> Event<'a> {
             .lock()
             .map_err(|_| Error::Invalid("callback view poisoned"))?
             .clone();
-        let value = callback
-            .as_ref()
-            .map(|(value, _)| value)
-            .unwrap_or(&self.value);
+        let value = callback.as_ref().map_or(&self.value, |(v, _)| v);
         // Missing identity is an invocation failure, never evidence of non-coverage.
         // Native hooks need the same normalized contract as structured Providers.
         let started = Instant::now();
-        let selection = (|| -> Result<bool, Failure> {
+        let withheld = replaces_result && self.results.withheld()?;
+        let mut selection = (|| -> Result<bool, Failure> {
             check(deadline, self.cancelled)?;
-            if callback.is_none() {
-                if self.validated.get().is_none() {
-                    self.host.protocol.validate_event(&self.value)?;
-                    let _ = self.validated.set(());
-                }
-            } else {
+            if callback.is_some() {
                 self.host.protocol.validate_event(value)?;
+            } else if self.validated.get().is_none() {
+                self.host.protocol.validate_event(value)?;
+                let _ = self.validated.set(());
             }
             let selected = step.matches_tool(value);
+            if withheld {
+                return Ok(false);
+            }
+            if selected && replaces_result && self.incomplete_result {
+                return Err(Failure::IncompleteInput);
+            }
             if selected && decision && !shadow {
                 self.check_binding()?;
             }
             check(deadline, self.cancelled)?;
             Ok(selected)
         })();
+        if best_effort && !shadow && matches!(selection, Ok(true)) {
+            deadline = self.best_effort_deadline(value, deadline)?;
+            if let Err(error) = check(deadline, self.cancelled) {
+                selection = Err(error.into());
+            }
+        }
         record.elapsed = started.elapsed();
         let (record, result) = match selection {
             Err(error) => (record, Err(error)),
@@ -555,33 +528,25 @@ impl<'a> Event<'a> {
                     StepExecution::Provider { effects, .. }
                     | StepExecution::Hook { effects, .. } => {
                         let request_id = record.request_id.clone();
-                        let operation =
-                            if let StepExecution::Provider { operation, .. } = &step.execution {
-                                operation.as_str()
-                            } else {
-                                "invoke"
-                            };
-                        // Only steps evaluating a replacement receive a supplied projection.
-                        let mut event = callback
-                            .as_ref()
-                            .map(|(value, _)| value)
-                            .unwrap_or(&self.value)
-                            .clone();
+                        let operation = match &step.execution {
+                            StepExecution::Provider { operation, .. } => operation.as_str(),
+                            _ => "invoke",
+                        };
+                        let mut event = self.host.provider_event(value)?;
+                        if replaces_result || shadow {
+                            self.results.project(&mut event)?;
+                        }
                         if self.gate.event() == "compact.before"
                             && !aw_config::requirements::includes_compaction_context(
                                 self.host.configuration().as_value(),
                                 &step.provider,
                             )
                         {
-                            if let Some(fields) = event.as_object_mut() {
-                                fields.remove("compaction_context");
+                            if let Some(obj) = event.as_object_mut() {
+                                obj.remove("compaction_context");
                             }
                         }
-                        let shadow_result = shadow
-                            && configured["effects"].as_array().is_some_and(|effects| {
-                                effects.iter().any(|effect| effect == "replace_result")
-                            });
-                        if !step.execution.replaces_result() && !shadow_result {
+                        if !replaces_result {
                             if let Some(tool) = event.get_mut("tool").and_then(Value::as_object_mut)
                             {
                                 tool.remove("result_projection");
@@ -591,14 +556,12 @@ impl<'a> Event<'a> {
                             .binding
                             .as_ref()
                             .filter(|_| self.host.sends_binding(step))
-                            .map_or(Value::Null, |binding| {
-                                binding
-                                    .identity
-                                    .envelope(&self.id, &event, self.host.revision())
+                            .map_or(Value::Null, |b| {
+                                b.identity.envelope(&self.id, &event, self.host.revision())
                             });
                         let mut request_identity = Value::Null;
                         let build = |budget_ms| {
-                            if shadow_result {
+                            if shadow && replaces_result {
                                 if let Some(project) = project_result {
                                     project(&mut event)?;
                                 }
@@ -625,24 +588,19 @@ impl<'a> Event<'a> {
                                     aw_provider::Error::Invalid("bound cwd requires UTF-8"),
                                 )?;
                                 value["event"]["cwd"] = Value::from(cwd);
-                                let request = match &self.identity {
-                                    Some(context) => {
-                                        self.host.protocol.bind_runtime_invocation(value, context)
-                                    }
-                                    None => self.host.protocol.bind_invocation(value),
-                                }?;
+                                let request = self.bind_provider(value, provider)?;
                                 if decision {
                                     request_identity = request.as_value()["identity"].clone();
                                 }
                                 Ok(request)
                             }
                         };
+                        let reason_code = match &step.execution {
+                            StepExecution::Hook { reason_code, .. } => reason_code.as_deref(),
+                            _ => None,
+                        };
                         let Exchange { record, result } =
-                            if let StepExecution::Hook { reason_code, .. } = &step.execution {
-                                transport.hook(record, build, reason_code.as_deref())
-                            } else {
-                                transport.exchange(record, build)
-                            };
+                            transport.exchange_with_reason(record, build, reason_code);
                         let result = result.and_then(|reply| match reply {
                             Reply::Invocation(mut outcome) => {
                                 if let Some(trace) = &mut trace {
@@ -687,8 +645,18 @@ impl<'a> Event<'a> {
                     (_, "withhold_result") => FailureAction::WithholdResult,
                     _ => FailureAction::Report,
                 });
+        if replaces_result && !shadow {
+            let projected = value["tool"].get("result_projection").is_some();
+            self.results.settle(
+                best_effort,
+                projected,
+                &step.on_error,
+                &result,
+                failure_action,
+            )?;
+        }
         Ok(Invocation {
-            best_effort: configured["assurance"] == "best_effort",
+            best_effort,
             record,
             result,
             failure_action,

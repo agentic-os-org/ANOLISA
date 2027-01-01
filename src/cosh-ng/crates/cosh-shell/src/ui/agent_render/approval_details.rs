@@ -9,7 +9,10 @@ use ratatui::{
 };
 
 use super::{
-    approval::{approval_content_width, audit_ref_line, audit_ref_rows, wrapped_preview_rows},
+    approval::{
+        approval_content_width, audit_ref_line, audit_ref_rows, sanitize_preview_text,
+        wrapped_preview_rows,
+    },
     buffer_to_lines, buffer_to_styled_lines, RatatuiInlineRenderer,
 };
 
@@ -160,7 +163,7 @@ impl RatatuiInlineRenderer {
             format!(
                 "{}: {}",
                 user_facing_preview_label(&i18n, &model),
-                model.preview
+                sanitize_preview_text(model.preview)
             ),
             i18n.t(crate::MessageId::ApprovalExecutableToolPolicy)
                 .to_string(),
@@ -227,13 +230,10 @@ fn render_approval_details_panel(
     let inner = block.inner(area);
     block.render(area, buffer);
 
-    let preview_rows =
-        wrapped_preview_rows(model.preview, inner.width.saturating_sub(2) as usize, 6);
+    let preview_rows = wrapped_preview_rows(model.preview, inner.width as usize, 6);
     let assessment_rows = model
         .assessment
-        .map(|assessment| {
-            assessment_summary_rows(i18n, assessment, inner.width.saturating_sub(2) as usize)
-        })
+        .map(|assessment| assessment_summary_rows(i18n, assessment, inner.width as usize))
         .unwrap_or_default();
     // Same content width as `approval_details_panel_height`, so a wrapped
     // reference can never exceed its allocated rows.

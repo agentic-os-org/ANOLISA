@@ -225,11 +225,7 @@ pub(crate) fn bytes(path: &Path, limit: u64) -> Result<Vec<u8>> {
     )?;
     let after = file.metadata()?;
     require(
-        before.len() == after.len()
-            && before.mtime() == after.mtime()
-            && before.mtime_nsec() == after.mtime_nsec()
-            && before.ctime() == after.ctime()
-            && before.ctime_nsec() == after.ctime_nsec(),
+        crate::store::filesystem::unchanged(&before, &after),
         format!("package metadata changed while reading: {}", path.display()),
     )?;
     same(path, &after)?;

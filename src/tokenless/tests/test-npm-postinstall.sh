@@ -67,6 +67,8 @@ fi
 
 TEST_DIR="$(mktemp -d)"
 trap 'rm -rf "$TEST_DIR"' EXIT
+# Match Node's physical package path on macOS (/var -> /private/var).
+TEST_DIR="$(CDPATH='' cd "$TEST_DIR" && pwd -P)"
 
 FAKE_VERSION="9.9.9"
 PKG="$TEST_DIR/pkg"
@@ -116,8 +118,8 @@ PLATFORM_PKG="@anolisa/tokenless-${PLATFORM_KEY}"
 mkdir -p "$PKG/scripts" "$PKG/adapters/tokenless/claude-code/scripts" \
          "$PKG/node_modules/$PLATFORM_PKG/bin"
 cp "$POSTINSTALL" "$PKG/scripts/postinstall.js"
-printf '{"name":"anolisa-tokenless","version":"%s","type":"module"}\n' "$FAKE_VERSION" \
-  > "$PKG/package.json"
+printf '{"name":"anolisa-tokenless","version":"%s","type":"module","optionalDependencies":{"%s":"%s"}}\n' \
+  "$FAKE_VERSION" "$PLATFORM_PKG" "$FAKE_VERSION" > "$PKG/package.json"
 printf '{"component":"tokenless","version":"%s"}\n' "$FAKE_VERSION" \
   > "$PKG/adapters/tokenless/manifest.json"
 printf '#!/usr/bin/env bash\n' > "$PKG/adapters/tokenless/claude-code/scripts/install.sh"
@@ -487,5 +489,68 @@ assert_eq "the tokenless launcher targets the installed platform package" \
 assert_eq "the repaired tokenless launcher executes" "$("$PKG/bin/tokenless")" "tokenless"
 run_postinstall dangling-launchers
 assert_eq "rebuilding repaired launchers is idempotent" "$STATUS" "0"
+
+# =============================================================================
+# 10. A payload that is not a regular file is rejected, not linked
+# =============================================================================
+# Runs after scenario 9 so a launcher from a healthy install is already in
+# place: the rejected payload must not keep a stale launcher pointing at it.
+assert_file "a healthy launcher exists before the payload is broken" "$PKG/bin/tokenless"
+NATIVE="$PKG/node_modules/$PLATFORM_PKG/bin/tokenless"
+mv "$NATIVE" "$NATIVE.saved"
+mkdir -p "$NATIVE"
+run_postinstall non-file-payload
+rmdir "$NATIVE"
+mv "$NATIVE.saved" "$NATIVE"
+assert_eq "postinstall fails when a native payload is a directory" "$STATUS" "1"
+assert_contains "says the payload is not a regular file" "$OUT" \
+  "Binary tokenless is not a regular file in $PLATFORM_PKG"
+assert_contains "names the rejected payload path" "$OUT" "$NATIVE"
+assert_contains "fails the install as incomplete" "$OUT" "missing or unusable: tokenless"
+assert_no_file "leaves no launcher for the rejected payload" "$PKG/bin/tokenless"
+assert_no_file "a rejected payload never installs adapters" "$(adapters_of non-file-payload)"
+# A directory makes unlink fail even when running as root.
+mkdir "$PKG/bin/tokenless"
+mv "$NATIVE" "$NATIVE.saved"
+run_postinstall blocked-cleanup
+mv "$NATIVE.saved" "$NATIVE"
+rmdir "$PKG/bin/tokenless"
+assert_eq "blocked cleanup still fails installation" "$STATUS" "1"
+assert_contains "reports the missing payload" "$OUT" "Binary tokenless not found in $PLATFORM_PKG"
+assert_contains "warns about the blocked path" "$OUT" "Could not remove stale launcher $PKG/bin/tokenless"
+assert_contains "keeps the incomplete package summary" "$OUT" "missing or unusable: tokenless"
+assert_no_file "blocked cleanup skips adapters" "$(adapters_of blocked-cleanup)"
+
+run_postinstall non-file-payload-restored
+assert_eq "restoring the payload relinks the launcher" "$STATUS" "0"
+assert_eq "the relinked launcher executes" "$("$PKG/bin/tokenless")" "tokenless"
+
+# =============================================================================
+# 11. Omitting optional dependencies can expose a different release up the tree
+# =============================================================================
+HOISTED="$TEST_DIR/node_modules/$PLATFORM_PKG"
+mkdir -p "$(dirname "$HOISTED")"
+mv "$PKG/node_modules/$PLATFORM_PKG" "$HOISTED"
+mv "$HOISTED/package.json" "$HOISTED/package.json.saved"
+rm -f "$PKG/bin/tokenless"
+printf 'original launcher\n' > "$PKG/bin/tokenless"
+
+# The fallback directory walk can find a payload even without a manifest.
+run_postinstall missing-manifest
+assert_eq "rejects a platform package without a manifest" "$STATUS" "1"
+assert_contains "reports an unverifiable release" "$OUT" "$PLATFORM_PKG@unknown"
+
+printf '{"name":"%s","version":"1.0.0"}\n' "$PLATFORM_PKG" > "$HOISTED/package.json"
+run_postinstall wrong-version
+assert_eq "rejects an unrelated hoisted release" "$STATUS" "1"
+assert_contains "identifies the resolved release" "$OUT" "$PLATFORM_PKG@1.0.0"
+assert_contains "reports the pinned version" "$OUT" "expected $FAKE_VERSION"
+assert_eq "keeps the original launcher" "$(cat "$PKG/bin/tokenless")" "original launcher"
+assert_no_file "a version mismatch skips adapters" "$(adapters_of wrong-version)"
+
+mv "$HOISTED/package.json.saved" "$HOISTED/package.json"
+run_postinstall matching-version
+assert_eq "accepts a matching hoisted release" "$STATUS" "0"
+assert_file "installs adapters for the matching release" "$(adapters_of matching-version)/manifest.json"
 
 echo "npm-postinstall test passed"

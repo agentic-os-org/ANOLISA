@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use thiserror::Error;
 use tokenless_ccr::{SqliteStore, StashStore, extract_hash, is_valid_hash};
-use tokenless_compressors::{JsonCompressionConfig, numbers_are_exact};
+pub use tokenless_compressors::numbers_are_exact;
+use tokenless_compressors::{JsonCompressionConfig, parse_toon_input};
 use tokenless_protocol::{
     AppliedOperation, Attribution as ProtocolAttribution, BeforeModelRequest, BeforeModelResponse,
     ContentOrigin, OutputOptimization, PostToolCapabilities, PostToolRequest, PostToolResponse,
@@ -73,6 +74,8 @@ pub struct RuntimeConfig {
     pub diff_compression_enabled: bool,
     /// Whether command-output English `git status` listings are compacted losslessly. Enabled by default.
     pub vcs_status_enabled: bool,
+    /// Whether command-output `git log` listings are compacted. Enabled by default.
+    pub vcs_log_enabled: bool,
     /// Whether complete HTML documents, and HTML inside JSON string values, are rendered as
     /// Markdown with original recovery. Enabled by default.
     pub html_extraction_enabled: bool,
@@ -97,6 +100,7 @@ impl Default for RuntimeConfig {
             search_path_sharing_enabled: true,
             diff_compression_enabled: true,
             vcs_status_enabled: true,
+            vcs_log_enabled: true,
             html_extraction_enabled: true,
             browser_snapshot_enabled: true,
             mixed_content_enabled: false,
@@ -414,6 +418,7 @@ impl TokenlessRuntime {
             search_path_sharing_enabled: self.config.search_path_sharing_enabled,
             diff_compression_enabled: self.config.diff_compression_enabled,
             vcs_status_enabled: self.config.vcs_status_enabled,
+            vcs_log_enabled: self.config.vcs_log_enabled,
             html_extraction_enabled: self.config.html_extraction_enabled,
             browser_snapshot_enabled: self.config.browser_snapshot_enabled,
             mixed_content_enabled: self.config.mixed_content_enabled,
@@ -452,6 +457,7 @@ impl TokenlessRuntime {
             search_path_sharing_enabled: self.config.search_path_sharing_enabled,
             diff_compression_enabled: self.config.diff_compression_enabled,
             vcs_status_enabled: self.config.vcs_status_enabled,
+            vcs_log_enabled: self.config.vcs_log_enabled,
             html_extraction_enabled: self.config.html_extraction_enabled,
             browser_snapshot_enabled: self.config.browser_snapshot_enabled,
             mixed_content_enabled: self.config.mixed_content_enabled,
@@ -604,6 +610,9 @@ impl TokenlessRuntime {
 
 /// Compress a Function Calling schema or top-level `tools` request using an optional stash store.
 ///
+/// Inputs whose numbers cannot survive parsing exactly pass through unchanged,
+/// without writing descriptions to the stash or predicting compression savings.
+///
 /// # Errors
 ///
 /// Returns [`RuntimeError`] for oversized or invalid JSON input, or if the
@@ -615,6 +624,11 @@ pub fn compress_schema_with_store(
 ) -> Result<CompressResult, RuntimeError> {
     validate_input_size(input)?;
     let value: serde_json::Value = serde_json::from_str(input)?;
+    // Schema recovery stores descriptions, not numeric constraints. Decline
+    // before any stash writes when parsing would change a constraint's value.
+    if !numbers_are_exact(input) {
+        return Ok(compression_passthrough(input, estimate_tokens(input)));
+    }
     let attached_store = if compression_enabled {
         stash_store
     } else {
@@ -720,27 +734,16 @@ pub fn compress_toon(
 ) -> Result<CompressResult, RuntimeError> {
     validate_input_size(input)?;
     let before_tokens = estimate_tokens(input);
-    // Parse before the minimum-length gate: invalid JSON must fail with
-    // `RuntimeError::InvalidJson` (CLI exit code 2) regardless of payload
-    // size. The gate only skips TOON encoding; it never exempts input from
-    // JSON validation.
-    let value: serde_json::Value = serde_json::from_str(input)?;
     // Character count, not byte length: the adapter hooks measure the same
     // threshold in Unicode code points, so CJK payloads gate identically.
     if input.chars().count() < min_toon_chars {
-        return Ok(toon_passthrough(input, before_tokens));
+        // The minimum-length gate skips encoding but still validates JSON.
+        serde_json::from_str::<serde_json::Value>(input)?;
+        return Ok(compression_passthrough(input, before_tokens));
     }
-    // Numeric fidelity gate, first half: decline the payload before encoding
-    // when a source literal cannot survive a `serde_json` round trip
-    // (`1e-400` underflows, `1.234567890123456789` rounds). This is the very
-    // predicate the PostTool JSON domain applies, shared through
-    // `tokenless_compressors` so the two TOON entries cannot drift apart.
-    // TOON spec v4.4 made keyed object maps and nested record arrays short
-    // enough to win the size comparison, so such payloads now reach this
-    // entry where 0.5.0 left them as JSON.
-    if !numbers_are_exact(input) {
-        return Ok(toon_passthrough(input, before_tokens));
-    }
+    let Some(value) = parse_toon_input(input)? else {
+        return Ok(compression_passthrough(input, before_tokens));
+    };
     let compressed_output = toon_format::encode_default(&value)
         .map_err(|error| RuntimeError::ToonEncode(error.to_string()))?
         .trim_end()
@@ -754,7 +757,7 @@ pub fn compress_toon(
         && !toon_format::decode_default::<serde_json::Value>(&compressed_output)
             .is_ok_and(|decoded| decoded == value)
     {
-        return Ok(toon_passthrough(input, before_tokens));
+        return Ok(compression_passthrough(input, before_tokens));
     }
     let after_tokens = estimate_tokens(&compressed_output);
     let disposition = if compressed_output.is_empty() || after_tokens >= before_tokens {
@@ -782,12 +785,8 @@ pub fn compress_toon(
     })
 }
 
-/// Original-text result for a TOON attempt the policy declined to encode.
-///
-/// Both the minimum-length gate and the numeric fidelity gate report
-/// [`Disposition::Passthrough`]; callers that need to tell them apart
-/// compare the payload length against the same `min_toon_chars`.
-fn toon_passthrough(input: &str, before_tokens: usize) -> CompressResult {
+/// Original-text result for a compression attempt the policy declined.
+fn compression_passthrough(input: &str, before_tokens: usize) -> CompressResult {
     CompressResult {
         output: input.to_string(),
         compressed_output: input.to_string(),
@@ -882,6 +881,7 @@ pub fn compress_response_with_store(
             search_path_sharing_enabled: false,
             diff_compression_enabled: false,
             vcs_status_enabled: false,
+            vcs_log_enabled: false,
             html_extraction_enabled: false,
             browser_snapshot_enabled: false,
             stash_enabled: options.stash_enabled,
@@ -1134,6 +1134,7 @@ fn is_stash_producing_operation(operation: AppliedOperation) -> bool {
         | AppliedOperation::BuildLogReduction
         | AppliedOperation::TabularRowReduction
         | AppliedOperation::DiffReduction
+        | AppliedOperation::VcsLogReduction
         | AppliedOperation::HtmlExtraction
         | AppliedOperation::BrowserSnapshotReduction
         | AppliedOperation::JsonRecordReduction

@@ -197,7 +197,7 @@ pub struct JsonlSecurityEventWriter {
 /// `ELOOP`/`ENOTDIR` on a symlinked replacement, so the file that gets written
 /// is the file that was approved. The leaf is then created relative to that
 /// pinned directory, and the fd itself is checked for an alias the path could
-/// not show — see [`refuse_aliased_target`].
+/// not show — see [`validate_events_log_target`].
 ///
 /// The directory components are opened as path anchors rather than for
 /// reading: `O_PATH` asks for no permission on the directory itself, so a
@@ -258,14 +258,14 @@ fn open_events_log(path: &Path) -> std::io::Result<std::fs::File> {
     let file = openat_leaf(
         &dir,
         leaf,
-        libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_NOFOLLOW,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_NOFOLLOW | libc::O_NONBLOCK,
         0o666,
     )?;
-    refuse_aliased_target(&file, path)?;
+    validate_events_log_target(&file, path)?;
     Ok(file)
 }
 
-/// Refuse a target another name reaches too.
+/// Require a regular file with no other links.
 ///
 /// The containment guard compares canonical paths, and a hard link is one
 /// inode with two names: an external name for `<source>/SKILL.md` canonicalizes
@@ -281,10 +281,18 @@ fn open_events_log(path: &Path) -> std::io::Result<std::fs::File> {
 /// exactly the case that is provably disjoint. Failing closed here rejects the
 /// aliased target before the writer thread exists, so not one event is written
 /// through it.
-fn refuse_aliased_target(file: &std::fs::File, path: &Path) -> std::io::Result<()> {
+fn validate_events_log_target(file: &std::fs::File, path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::MetadataExt;
 
-    let links = file.metadata()?.nlink();
+    // A nonblocking open still succeeds for a FIFO with a reader.
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "expected a regular file",
+        ));
+    }
+    let links = metadata.nlink();
     if links > 1 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,

@@ -113,18 +113,14 @@ function buildNode(doc: AtifDocument, path: string[], depth: number): TrajNode {
 
   // Refs that name a session but have no embedded document become external
   // nodes: reachable, but explicitly marked as living outside this page.
-  const embeddedIds = new Set<string>();
-  embedded.forEach((sub, i) => {
-    embeddedIds.add(subagentKey(sub, i));
-    if (sub.trajectory_id) embeddedIds.add(sub.trajectory_id);
-    if (sub.session_id) embeddedIds.add(sub.session_id);
-  });
+  const trajectoryIds = new Set(embedded.map(sub => sub.trajectory_id));
+  const sessionIds = new Set(embedded.map(sub => sub.session_id));
   const externalBySession = new Map<string, TrajNode>();
   for (const ref of collectRefs(doc)) {
     // Match `subagentKey` and `findNodeByRef`: an empty trajectory_id counts as absent.
-    const refId = ref.trajectory_id || ref.session_id;
-    if (!refId || embeddedIds.has(refId)) continue;
     if (!ref.session_id) continue;
+    const refId = ref.trajectory_id || ref.session_id;
+    if (ref.trajectory_id ? trajectoryIds.has(ref.trajectory_id) : sessionIds.has(ref.session_id)) continue;
     const existing = externalBySession.get(ref.session_id);
     if (existing) {
       if (ref.trajectory_id) {

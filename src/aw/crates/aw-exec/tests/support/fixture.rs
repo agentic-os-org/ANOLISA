@@ -149,7 +149,12 @@ impl Process {
     pub fn state(&self) -> Option<char> {
         let contents = match fs::read_to_string(format!("/proc/{}/stat", self.pid)) {
             Ok(contents) => contents,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    || error.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                return None;
+            }
             Err(error) => panic!("cannot inspect owned process {}: {error}", self.pid),
         };
         let fields: Vec<_> = contents

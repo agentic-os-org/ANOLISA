@@ -31,13 +31,17 @@ def handle(request: dict) -> dict:
     if (
         request["method"] != "invoke" or request["operation"] != OPERATION["name"]
         or request["event"]["name"] not in OPERATION["events"]
-        or "block" not in request["allowed_effects"]
     ):
         return {"status": "error", "error_code": "model_policy.unsupported"}
 
     attempt = request["event"]["model_request"]
-    allowed = attempt["model"] in allow.get(attempt["api"], [])
-    effects = [] if allowed else [{"type": "block", "reason_code": "policy_denied"}]
+    denied = attempt["model"] not in allow.get(attempt["api"], [])
+    # A denial is only expressible through `block`, so require that admission
+    # then. An allowed request returns no effect and must also run under an
+    # observe-only step, which admits `observe` alone.
+    if denied and "block" not in request["allowed_effects"]:
+        return {"status": "error", "error_code": "model_policy.unsupported"}
+    effects = [{"type": "block", "reason_code": "policy_denied"}] if denied else []
     return {"input_digest": request["input_digest"], "effects": effects}
 
 

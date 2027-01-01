@@ -22,7 +22,7 @@ fn respond(request: &Value) -> Value {
                 && request["event"]["name"] == "tool.before"
                 && request["allowed_effects"]
                     .as_array()
-                    .is_some_and(|effects| effects.contains(&json!("ask"))) =>
+                    .is_some_and(|effects| effects.iter().any(|effect| effect == "ask")) =>
         {
             reply["input_digest"] = request["input_digest"].clone();
             reply["effects"] = json!([{

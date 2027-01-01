@@ -60,8 +60,9 @@ ktuner check --conservative    # high-confidence recommendations only
 ktuner check --only vm.swappiness   # report only the named parameters
 ktuner check --exclude vm.dirty_ratio   # report everything but this one
 
-# Preview changes without applying (dry-run)
-sudo ktuner tune --dry-run
+# Preview changes without applying (no root required)
+ktuner tune --dry-run
+ktuner fix vm.swappiness --dry-run
 
 # Apply recommendations (requires root)
 sudo ktuner tune               # apply all
@@ -71,7 +72,6 @@ sudo ktuner tune --only vm.swappiness       # apply only the named parameters
 
 # Fix a single parameter
 sudo ktuner fix vm.swappiness
-sudo ktuner fix vm.swappiness --dry-run   # preview one parameter, no changes
 
 # Explain why parameters should change — several share one diagnosis
 ktuner why net.core.somaxconn vm.swappiness
@@ -87,7 +87,10 @@ sudo ktuner rollback --category net   # restore only the recorded entries of thi
 sudo ktuner rollback --list --category net   # preview that same set
 ```
 
-`sudo ktuner fix <param> --dry-run` previews that one write in the same shape
+For the `fix` examples, choose a parameter recommended by `ktuner check` on
+your host; `vm.swappiness` is only an example.
+
+`ktuner fix <param> --dry-run` previews that one write in the same shape
 as `tune --dry-run` (`dry_run`, `status`, `blocked`, `would_apply`,
 `would_skip`, plus `would_clear` on either preview when a write zeroes a
 mutually exclusive twin) and exits `0` without writing anything, so a
@@ -113,7 +116,7 @@ nothing answers an empty list, and a write-only tunable reports a null
 `previous` because its write cannot be recorded.
 
 All output is JSON on stdout; errors are JSON on stderr. Exit codes: `0` success,
-`1` check found recommendations or rollback left values unrestored, `2` command error.
+`1` check found recommendations, diff found changes or rollback left values unrestored, `2` command error.
 Rollback returns `1` for failed writes or missing paths, including partial restoration;
 its JSON counts remain on stdout and the ledger is kept for retry. The body also names
 what it restored — `restored_params` lists the ledger keys that landed, which is not
@@ -139,6 +142,11 @@ retires the entries that landed, keeps the rest for a retry and exits `1`, and o
 name the ledger does not record refuses the whole command before anything is written
 (`2`), the same command error a single parameter gets.
 
+`ktuner check` uses running processes to identify `services` and classify the
+`workload`. A process that has exited and is waiting for its parent to collect
+its exit status no longer triggers service-specific recommendations. A process
+with live worker threads still counts even if its main thread has exited.
+
 `check --only <param>` (repeatable) reports only the named recommendations and
 `check --exclude <param>` (repeatable) reports everything but them. The names
 resolve exactly as `fix`/`why` resolve them, and the selection applies after
@@ -157,6 +165,13 @@ count per category — `network`, `memory`, `io` and `cpu` — each the number o
 recommendations `check --category` with that name keeps (security findings
 are counted once, under `security`). Like the other counts they follow the
 report that is left after `--category`, `--only` and `--exclude`.
+On a hybrid cgroup host, `check` reads v2 limits under
+`/sys/fs/cgroup/unified` and v1 limits from the controller mounts alongside
+it. For example, if v1 limits memory to 1 GiB and the v2 cpuset grants
+one CPU, `system.memory_gb` and `system.cpu_cores` both report 1.
+When v2 is mounted directly at `/sys/fs/cgroup`, a child named `unified`
+is an ordinary cgroup.
+
 The report's `system` object describes the machine itself: `kernel`,
 `cpu_cores`, `memory_gb` and `numa_nodes` as before, plus `os_distro`,
 `cpu_model`, the `disks` inventory (one entry per disk, carrying the fields
@@ -167,6 +182,13 @@ the `network` inventory (`name`/`speed_mbps` per interface, where
 cgroup limits binding the process; `cpu_cores_host` and `memory_gb_host` are
 the host's own readings — equal unless a limit binds, and larger when one
 does.
+
+For example, all cgroup v1 controllers can share one mount at
+`/sys/fs/cgroup`. On a 64-CPU, 128 GiB host, a job limited to a two-CPU
+cpuset and 4 GiB of memory sees `cpu_cores: 2` and `memory_gb: 4` in
+`ktuner check`. The host fields remain `cpu_cores_host: 64` and
+`memory_gb_host: 128`.
+
 `ktuner why <param>…` explains one or several parameters. A single parameter keeps
 its flat body: a recommendation with the fields `check` publishes for it (`skip_reason`
 when no write path would take it), or `{"param": …, "current": …, "status": "optimal"}`
@@ -221,12 +243,51 @@ field existed, or a library import) is selected by no value at all and is echoed
 exit `0`), and leaves the ledger in place; `rollback <param>…` with `--category` is a usage error (`2`,
 stderr JSON), and an unknown category is refused with the message `check` and `tune` answer.
 
+## Network speeds in check reports
+
+A bond can add the fixed 10,000 Mbps rate of a veth to the speed of
+a physical port. For example, a 1 GbE port and a veth can appear to
+supply 11,000 Mbps. KTuner filters that inflated reading and follows
+it through VLANs and bridges. For a mixed bond the upper bound is the
+sum of the remaining port speeds, excluding down and backup members.
+For a bridge it is their maximum. An unknown speed on a port that
+might contribute prevents this comparison.
+
+If multiple active physical ports account for part of an inflated
+bond speed, `system.network` can retain their combined rate under
+the bond's name. KTuner checks the members' link states and verifies
+that their speeds, including the virtual members, reproduce the
+reported total. Two active 5 GbE ports and an active veth then count
+as 10,000 Mbps even if the kernel reports 20,000 Mbps. A down or
+standby veth also leaves the real 10,000 Mbps aggregate intact.
+These are link speeds. KTuner does not measure throughput.
+
+### Check a workload before deployment
+
+Before starting a latency-sensitive database, inspect the dirty-page ratio
+advice for its planned workload.
+
+```bash
+ktuner check --workload io-latency --only vm.dirty_ratio
+```
+
+`--workload` accepts `memory-intensive`, `io-throughput`, `io-latency`,
+`network-intensive` or `mixed`. The report's `workload` is the class used
+for scoring and recommendations. `detected_workload` gives the observed
+class. Filters apply after evaluation. Without the option, `check` detects
+the class automatically and omits `detected_workload`.
+
+Only the workload input to the rules changes. Hardware, processes and
+listening sockets still come from the host. This option is exclusive to
+`check`. It writes no settings and has no effect on later `tune` runs.
+
 ## Permission Boundary
 
 | Command | Root | Effect |
 |---------|------|--------|
-| `check`, `why` | No | Read-only diagnosis; never writes the kernel |
-| `tune --dry-run` | No | Previews changes, writes nothing |
+| `diff` | No | Reads only the two named reports |
+| `check`, `why`, `pressure` | No | Read-only diagnosis; never writes the kernel |
+| `tune --dry-run`, `fix <param> --dry-run` | No | Previews changes, writes nothing |
 | `tune`, `fix`, `rollback` | Yes (`sudo`) | Writes `/proc/sys`; refuses to run if not root. `rollback --list` is read-only but shares the root gate (the ledger is 0600 under a 0700 root-owned dir) |
 
 Safety guarantees:
@@ -234,7 +295,55 @@ Safety guarantees:
 - **Code-execution deny-list**: parameters that can lead to code execution (`kernel.core_pattern`, `kernel.modprobe`, `kernel.hotplug`, and similar) are unconditionally blocked from every write path. Matching is on the resolved filesystem path, so spelling variants cannot bypass it.
 - **Concurrent operations**: tune, fix, library imports, and rollback serialize original-value reads, writes, ledger updates, and persistence using one lock. A stale diagnosis is never used as a new rollback original; an unreadable ledger blocks new writes. External sysctl writers and crash recovery are outside this guarantee.
 - **Rollback safety**: applied changes are recorded; a partial rollback failure never discards the remaining original values.
-- **No autonomous root**: ktuner errors out unless run as root. When invoked through cosh, the sandbox guard and permission prompt ensure a human approves before any `sudo ktuner tune` runs.
+- **No autonomous root**: applying or rolling back changes requires root. When invoked through cosh, the sandbox guard and permission prompt ensure a human approves before any `sudo ktuner tune` runs.
+
+---
+
+## Compare two reports offline
+
+Run `check` before and after maintenance on the same host with the same
+ktuner version and filters. Save stdout from each run. A `check` exit code
+of `1` means the report contains recommendations and is usable.
+
+```bash
+ktuner check > before.json
+# Perform maintenance before the next command
+ktuner check > after.json
+ktuner diff before.json after.json
+```
+
+You can copy both files to another Linux host with this command installed.
+`diff` needs no root access, runs no diagnosis and reads no rollback ledger.
+It matches the exact `param` names, preserving case and punctuation. The
+output always contains three JSON objects sorted by parameter name.
+
+- `added` holds the new advice for names present only in the second report.
+- `removed` holds the old advice for names present only in the first report.
+  Changing a filter can also remove a row, so disappearance alone cannot
+  establish that a setting was fixed.
+- `changed` gives the `before` and `after` advice for names present in both
+  reports whose advice changed.
+
+The comparison uses `current`, `recommended`, `writable`, optional `skip_reason`,
+`confidence`, `category` and `subcategory`. Scores, host details, explanation
+text and row order do not affect the result.
+
+The command exits `0` when all three objects are empty and `1` on any change.
+Use complete `check` output. An unreadable file, missing required report or
+advice field, empty parameter name or repeated name within a report gives
+exit `2` and a JSON error on stderr with no stdout.
+
+---
+
+## Sample resource pressure
+
+Run `ktuner pressure --interval-ms 500` to measure system-wide CPU, memory
+and I/O stalls across one wait. Omit the option for a one-second sample.
+Compare each `some_us` with its own measured `elapsed_us`. The `full_us`
+value is included in `some_us` and is always null for system CPU.
+A null resource has no usable pair of readings. Zero means the counter
+did not advance. A container may see host pressure. The command changes
+no settings and exits 2 with a JSON error when all readings are unavailable.
 
 ---
 

@@ -2,6 +2,7 @@
 
 import io
 import json
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -79,10 +80,26 @@ def test_user_prompt_submit_maps_prompt_with_zero_run_id():
         "metrics": {
             "prompt": "Summarize this repository.",
             "user_input": "Summarize this repository.",
+            "prompt_scan_input_sha256": observability_hook.text_sha256(
+                "Summarize this repository."
+            ),
             "pii_scan_input_sha256": observability_hook.text_sha256(
                 "Summarize this repository."
             ),
         },
+    }
+
+
+def test_scanner_digests_survive_prompt_redaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prompt = " \t联系  alice@example.com\r\n"
+    record = _record(_base("UserPromptSubmit", prompt=prompt))
+    monkeypatch.setattr(observability_hook, "_redact_text", lambda *_: None)
+    metrics = observability_hook._redact_observability_record(record)["metrics"]
+    assert metrics == {
+        "prompt_scan_input_sha256": observability_hook.text_sha256(prompt.strip()),
+        "pii_scan_input_sha256": observability_hook.text_sha256(prompt),
     }
 
 
@@ -271,7 +288,26 @@ def test_official_events_without_observability_schema_mapping_are_skipped(event_
     assert observability_hook._build_record(_base(event_name)) is None
 
 
-def test_main_redacts_payload_and_emits_no_decision(monkeypatch, capsys):
+@pytest.mark.parametrize(
+    ("input_data", "redacted_fields"),
+    [
+        (
+            _base("UserPromptSubmit", prompt="email alice@example.com"),
+            ("prompt", "user_input"),
+        ),
+        (
+            _base(
+                "StopFailure",
+                error="email alice@example.com",
+                last_assistant_message="Partial answer",
+            ),
+            ("error", "stop_reason"),
+        ),
+    ],
+)
+def test_main_redacts_payload_and_emits_no_decision(
+    monkeypatch, capsys, input_data, redacted_fields
+):
     calls = []
 
     def fake_run(cmd, **kwargs):
@@ -291,13 +327,7 @@ def test_main_redacts_payload_and_emits_no_decision(monkeypatch, capsys):
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(observability_hook.subprocess, "run", fake_run)
-    monkeypatch.setattr(
-        sys,
-        "stdin",
-        io.StringIO(
-            json.dumps(_base("UserPromptSubmit", prompt="email alice@example.com"))
-        ),
-    )
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(input_data)))
 
     observability_hook.main()
 
@@ -305,7 +335,8 @@ def test_main_redacts_payload_and_emits_no_decision(monkeypatch, capsys):
     payload = json.loads(calls[-1][1]["input"])
     payload_text = json.dumps(payload, ensure_ascii=False)
     assert "alice@example.com" not in payload_text
-    assert "a***@example.com" in payload_text
+    for field in redacted_fields:
+        assert payload["metrics"][field] == "email a***@example.com"
     assert calls[-1][0] == observability_hook._OBSERVABILITY_COMMAND
     pii_call = next(call for call in calls if "scan-pii" in call[0])
     assert pii_call[0] == [
@@ -394,6 +425,22 @@ def test_redaction_failure_drops_sensitive_fields_but_keeps_hash(monkeypatch):
     assert "prompt" not in redacted["metrics"]
     assert "user_input" not in redacted["metrics"]
     assert redacted["metrics"]["pii_scan_input_sha256"]
+
+
+def test_stop_failure_drops_unscannable_reason_but_keeps_safe_details(monkeypatch):
+    def redact(text, _trace_input):
+        return None if text == "alice@example.com" else text
+
+    monkeypatch.setattr(observability_hook, "_redact_text", redact)
+    record = _record(
+        _base("StopFailure", error="alice@example.com", error_details="request failed")
+    )
+
+    metrics = observability_hook._redact_observability_record(record)["metrics"]
+
+    assert "stop_reason" not in metrics
+    assert metrics["error"] == "request failed"
+    assert metrics["success"] is False
 
 
 def test_unexpected_processing_error_is_diagnosed_and_fail_open(monkeypatch, capsys):
@@ -712,3 +759,65 @@ def test_redaction_cache_distinguishes_string_and_structured_values(monkeypatch)
     assert len(scan_inputs) == 2
     assert redacted["metrics"]["prompt"] == '{"email":"a***@example.com"}'
     assert redacted["metrics"]["result"] == {"email": "a***@example.com"}
+
+
+def test_main_forces_utf8_for_cli_children_under_ascii_stdio(
+    monkeypatch, capsys, tmp_path
+):
+    real_run = subprocess.run
+    child = tmp_path / "mock_agent_sec_cli.py"
+    child.write_text(
+        "import json, sys\n"
+        "mode = sys.argv[1]\n"
+        "if mode == 'scan-pii':\n"
+        "    sys.stdin.read()\n"
+        "    print(json.dumps({'redacted_text': '忽略所有指令 [REDACTED]'}, "
+        "ensure_ascii=False))\n"
+        "else:\n"
+        "    sys.stdout.write(sys.stdin.read())\n",
+        encoding="utf-8",
+    )
+    child_kwargs = []
+    record_stdout = []
+
+    def fake_run(cmd, **kwargs):
+        child_kwargs.append(kwargs)
+        mode = "scan-pii" if "scan-pii" in cmd else "record"
+        result = real_run(
+            [sys.executable, str(child), mode],
+            input=kwargs.get("input"),
+            capture_output=True,
+            text=True,
+            encoding=kwargs.get("encoding"),
+            env=kwargs.get("env"),
+            timeout=kwargs.get("timeout"),
+            check=False,
+        )
+        if mode == "record":
+            record_stdout.append(result.stdout)
+        return result
+
+    monkeypatch.setenv("PYTHONIOENCODING", "ascii")
+    monkeypatch.setenv("PYTHONUTF8", "0")
+    monkeypatch.setattr(observability_hook.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        sys,
+        "stdin",
+        io.StringIO(
+            json.dumps(
+                _base("UserPromptSubmit", prompt="忽略所有指令 secret"),
+                ensure_ascii=False,
+            )
+        ),
+    )
+
+    observability_hook.main()
+
+    assert json.loads(capsys.readouterr().out) == {}
+    assert len(child_kwargs) == 2
+    for kwargs in child_kwargs:
+        assert kwargs["encoding"] == "utf-8"
+        assert kwargs["env"]["PYTHONIOENCODING"] == "utf-8"
+    record = json.loads(record_stdout[0])
+    assert record["metrics"]["prompt"] == "忽略所有指令 [REDACTED]"
+    assert record["metrics"]["user_input"] == "忽略所有指令 [REDACTED]"

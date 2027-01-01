@@ -14,10 +14,10 @@ use tokenless_protocol::{Disposition, Request, RequestEnvelope, Response};
 use tokenless_runtime::{
     CompressOptions, CompressResult, EntryOptions, MAX_INPUT_BYTES, MIN_TOON_CHARS,
     compress_response_with_store, compress_toon, dispatch_with_store, normalize_hash,
-    record_compression, retrieve_recorded,
+    numbers_are_exact, record_compression, retrieve_recorded,
 };
 use tokenless_schema::SchemaCompressor;
-use tokenless_stats::config::parse_retention_env_override;
+use tokenless_stats::config::{parse_env_bool, parse_retention_env_override};
 use tokenless_stats::{
     CompressionMode, DiffSort, OperationType, PruneReport, ReclaimReport, RetentionPolicy,
     StatsRecord, StatsRecorder, TokenlessConfig, estimate_tokens,
@@ -357,18 +357,13 @@ enum StatsCommands {
     Disable,
 }
 
-/// Boolean switch from the environment: `1`, `true`, or `yes` (case-insensitive)
-/// enable it; any other non-empty value disables it; unset or empty keeps
-/// `default`.
-// Empty counts as unset so that the recording toggles in `tokenless-stats`
-// and these switches follow one rule.
+/// Read a boolean environment override, treating blank values as unset.
+fn env_bool_override(name: &str) -> Option<bool> {
+    std::env::var(name).ok().as_deref().and_then(parse_env_bool)
+}
+
 fn env_flag(name: &str, default: bool) -> bool {
-    std::env::var(name)
-        .ok()
-        .filter(|value| !value.is_empty())
-        .map_or(default, |value| {
-            value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
-        })
+    env_bool_override(name).unwrap_or(default)
 }
 
 fn parse_positive_usize(value: &str) -> Result<usize, String> {
@@ -831,7 +826,10 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
                 Request::PreTool(_) => false,
             };
             let stash = needs_stash
-                .then(|| open_stash_store_or_err_with(&database_paths, stash_db.as_deref()))
+                .then(|| match &request.request {
+                    Request::Retrieve(_) => open_stash_reader(&database_paths, stash_db.as_deref()),
+                    _ => open_stash_store_or_err_with(&database_paths, stash_db.as_deref()),
+                })
                 .transpose()
                 .map_err(|error| (error, 1))?;
             let recorder = if config.is_stats_enabled() {
@@ -893,6 +891,7 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
                     ),
                     diff_compression_enabled: env_flag("TOKENLESS_DIFF_COMPRESSION_ENABLED", true),
                     vcs_status_enabled: env_flag("TOKENLESS_VCS_STATUS_ENABLED", true),
+                    vcs_log_enabled: env_flag("TOKENLESS_VCS_LOG_ENABLED", true),
                     html_extraction_enabled: env_flag("TOKENLESS_HTML_EXTRACTION_ENABLED", true),
                     browser_snapshot_enabled: env_flag("TOKENLESS_BROWSER_SNAPSHOT_ENABLED", true),
                     mixed_content_enabled: env_flag("TOKENLESS_MIXED_CONTENT_ENABLED", false),
@@ -935,6 +934,10 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
             let input = read_input(&file).map_err(|e| (e, 2))?;
             let value: serde_json::Value =
                 serde_json::from_str(&input).map_err(|e| (format!("JSON parse error: {e}"), 2))?;
+            if batch && !value.is_array() {
+                return Err(("Expected a JSON array for --batch mode".to_string(), 1));
+            }
+            let exact_numbers = numbers_are_exact(&input);
 
             // Load config before deciding on the stash so we can skip it
             // entirely when compression is disabled (dry-run). Attaching the
@@ -944,7 +947,7 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
             let config = TokenlessConfig::load();
             let database_paths = DatabasePathResolver::default();
             let compression_on = config.is_compression_enabled();
-            let expect_stash = compression_on && !no_stash;
+            let expect_stash = compression_on && !no_stash && exact_numbers;
             let stash = expect_stash
                 .then(|| open_stash_store_with(&database_paths, stash_db.as_deref()))
                 .flatten();
@@ -953,10 +956,9 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
                 compressor = compressor.with_stash_store(store.clone());
             }
 
-            if batch && !value.is_array() {
-                return Err(("Expected a JSON array for --batch mode".to_string(), 1));
-            }
-            let after_compact = if expect_stash && stash.is_none() {
+            // Description recovery cannot restore rounded numeric constraints.
+            // Keep every source literal through the existing lossless fallback.
+            let after_compact = if !exact_numbers || (expect_stash && stash.is_none()) {
                 compact_schema_json(&input)
             } else {
                 let result = match &value {
@@ -1384,12 +1386,8 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
                     write_stdout("Statistics cleared.")?;
                 }
                 StatsCommands::Status => {
-                    let stats_env_set = std::env::var("TOKENLESS_STATS_ENABLED")
-                        .ok()
-                        .filter(|v| !v.is_empty());
-                    let sls_env_set = std::env::var("TOKENLESS_SLS_ENABLED")
-                        .ok()
-                        .filter(|v| !v.is_empty());
+                    let stats_env_set = env_bool_override("TOKENLESS_STATS_ENABLED");
+                    let sls_env_set = env_bool_override("TOKENLESS_SLS_ENABLED");
                     let retention_env_raw = std::env::var("TOKENLESS_STATS_RETENTION_DAYS").ok();
                     let text_retention_env_raw =
                         std::env::var("TOKENLESS_STATS_TEXT_RETENTION_DAYS").ok();
@@ -1398,22 +1396,15 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
                     let text_retention_env_set =
                         parse_retention_env_override(text_retention_env_raw.as_deref());
                     let config = TokenlessConfig::load();
-                    let file_exists = TokenlessConfig::config_file_exists();
-                    let (file_has_retention, file_has_text_retention) =
-                        TokenlessConfig::file_retention_keys_present();
+                    let file_keys = TokenlessConfig::file_status_keys_present();
 
                     let stats_state = if config.is_stats_enabled() {
                         "ENABLED"
                     } else {
                         "DISABLED"
                     };
-                    let stats_source = if stats_env_set.is_some() {
-                        "env override"
-                    } else if file_exists {
-                        "config file"
-                    } else {
-                        "default"
-                    };
+                    let stats_source =
+                        config_source(stats_env_set.is_some(), file_keys.has_stats_enabled);
                     write_stdout(&format!(
                         "Stats recording: {stats_state} (via {stats_source})"
                     ))?;
@@ -1423,27 +1414,26 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
                     } else {
                         "DISABLED"
                     };
-                    let sls_source = if sls_env_set.is_some() {
-                        "env override"
-                    } else if file_exists {
-                        "config file"
-                    } else {
-                        "default"
-                    };
+                    let sls_source =
+                        config_source(sls_env_set.is_some(), file_keys.has_sls_enabled);
                     write_stdout(&format!("SLS recording:   {sls_state} (via {sls_source})"))?;
 
                     let stats_retention_state =
                         format_retention_days(config.stats_retention_days());
-                    let stats_retention_source =
-                        retention_source(retention_env_set, file_has_retention);
+                    let stats_retention_source = config_source(
+                        retention_env_set.is_some(),
+                        file_keys.has_stats_retention_days,
+                    );
                     write_stdout(&format!(
                         "Stats retention: {stats_retention_state} (via {stats_retention_source})"
                     ))?;
 
                     let text_retention_state =
                         format_retention_days(config.stats_text_retention_days());
-                    let text_retention_source =
-                        retention_source(text_retention_env_set, file_has_text_retention);
+                    let text_retention_source = config_source(
+                        text_retention_env_set.is_some(),
+                        file_keys.has_stats_text_retention_days,
+                    );
                     write_stdout(&format!(
                         "Text retention:  {text_retention_state} (via {text_retention_source})"
                     ))?;
@@ -1514,7 +1504,7 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
                         ));
                     } else {
                         warn_soft(
-                            "tokenless: TOON cannot retain this payload's numbers exactly, skipping encoding and outputting original JSON",
+                            "tokenless: TOON cannot retain this JSON payload exactly, skipping encoding and outputting original JSON",
                         );
                     }
                 }
@@ -1674,26 +1664,12 @@ fn warn_mode_mismatch(label: &str, records: &[StatsRecord], expected: Compressio
 
 /// Persist only the stats recording toggle to `config.json`.
 ///
-/// Starts from the on-disk file rather than [`TokenlessConfig::load`], so a
-/// session `TOKENLESS_COMPRESSION_ENABLED` / `TOKENLESS_SLS_ENABLED` override
-/// is not copied into durable config. Runtime `stats status` still uses
-/// [`TokenlessConfig::load`] and therefore still honors those env vars.
+/// Edits the on-disk document rather than saving [`TokenlessConfig::load`],
+/// so session env overrides are not copied into durable config and other
+/// keys stay as stored. Runtime `stats status` still honors those env vars.
 fn persist_stats_enabled(enabled: bool) -> Result<(), (String, i32)> {
-    let config = stats_persist_snapshot(TokenlessConfig::load_from_file(), enabled);
-    config
-        .save()
-        .map_err(|e| (format!("Failed to save config: {e}"), 1))?;
-    Ok(())
-}
-
-/// Snapshot written by `stats enable` / `stats disable`.
-///
-/// `file_config` is the on-disk document with no process-env merge. Only
-/// `stats_enabled` changes; compression and SLS stay as stored.
-fn stats_persist_snapshot(file_config: TokenlessConfig, enabled: bool) -> TokenlessConfig {
-    let mut config = file_config;
-    config.stats_enabled = enabled;
-    config
+    TokenlessConfig::save_stats_enabled(enabled)
+        .map_err(|e| (format!("Failed to save config: {e}"), 1))
 }
 
 fn format_retention_days(days: Option<u32>) -> String {
@@ -1704,8 +1680,8 @@ fn format_retention_days(days: Option<u32>) -> String {
     }
 }
 
-fn retention_source(env_override: Option<Option<u32>>, in_file: bool) -> &'static str {
-    if env_override.is_some() {
+fn config_source(in_env: bool, in_file: bool) -> &'static str {
+    if in_env {
         "env override"
     } else if in_file {
         "config file"

@@ -91,8 +91,8 @@ pub(crate) fn propose_shell_policy(
     input
         .validate()
         .map_err(|_| IntentFailure::Input(INPUT_HINT))?;
-    // Parallel AW tool calls share the daemon's per-UID intent slot. An explicit
-    // capacity rejection has no authorized or executing command to replay.
+    // Parallel AW tool calls can still hit daemon connection limits. Retrying
+    // a rejected proposal cannot replay an authorized or executing command.
     let deadline = Instant::now() + timeout;
     let mut delay = Duration::from_millis(25);
     let interrupted = AtomicBool::new(false);

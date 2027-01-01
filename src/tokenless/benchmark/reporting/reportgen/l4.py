@@ -5,10 +5,29 @@
 import hashlib
 import json
 import re
+from codecs import BOM_UTF8
 from datetime import datetime
 from pathlib import Path
 
-from .model import ReportError, Row, count, digest, number, read_json
+from .model import ReportError, Row, count, digest, json_input_bytes, number, read_json
+
+
+def valid_end_time(value: object) -> bool:
+    # Keep in sync with analyze_solve_rate.py. Check the hour and offset
+    # before fromisoformat normalizes 24:00 (Python 3.14+) or offset minutes.
+    if not isinstance(value, str) or not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ](?:[01][0-9]|2[0-3]):[0-9]{2}:[0-9]{2}"
+        r"(?:\.[0-9]+)?(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])?",
+        value,
+    ):
+        return False
+    try:
+        # Only the calendar and clock need parsing. This also works before
+        # Python 3.11, which rejects Z and some fractional precisions.
+        datetime.fromisoformat(value[:19])
+    except ValueError:
+        return False
+    return True
 
 
 def selected_ids(arm):
@@ -25,35 +44,57 @@ def selected_ids(arm):
                 raise ReportError("L4 选定任务集缺失、重复或格式错误")
             return set(ids), (
                 doc.get("attempt_complete") is True
-                or (path.name == "run_metadata.json" and bool(doc.get("ended_at")))
+                if path.name == "selection.json"
+                else valid_end_time(doc.get("ended_at"))
             )
     return None, False
 
 
 def read_predictions(path):
     if not path.is_file():
-        return {}, None
+        return set(), None, None
     try:
+        # .eval-complete 绑定评分器收到的原始预测文件，独立于采集窗口的去重规则。
         raw = path.read_bytes()
         doc = json.loads(raw)
     except (OSError, ValueError) as error:
         raise ReportError("L4 predictions 无法读取或解析") from error
     if not isinstance(doc, (dict, list)):
         raise ReportError("L4 predictions 必须是对象或数组")
-    return doc, hashlib.sha256(raw).hexdigest()
+    # 这里只核对提交身份，空补丁的判定交给官方评分。
+    submitted = set()
+    for key, record in doc.items() if isinstance(doc, dict) else enumerate(doc):
+        if not isinstance(record, dict):
+            raise ReportError("L4 predictions 记录必须是对象")
+        nested = record.get("instance_id")
+        if isinstance(doc, dict):
+            iid = nested if isinstance(nested, str) and nested else key
+        else:
+            iid = nested
+        if not isinstance(iid, str) or not iid.strip():
+            raise ReportError("L4 predictions 任务 ID 缺失或格式错误")
+        if iid in submitted:
+            raise ReportError(f"L4 predictions 任务 ID 重复或冲突: {iid}")
+        submitted.add(iid)
+    # 评分绑定原始字节。窗口去重只忽略开头的一个 UTF-8 BOM，两者使用同一次读取。
+    score_hash = hashlib.sha256(raw).hexdigest()
+    window_hash = score_hash
+    if raw.startswith(BOM_UTF8):
+        payload = memoryview(raw)[len(BOM_UTF8) :]
+        window_hash = hashlib.sha256(payload).hexdigest()
+    return submitted, score_hash, window_hash
 
 
-def verified_score(root, repeat, arm, selected, predictions_hash=None):
+def verified_score(root, repeat, arm, selected, submitted, predictions_hash):
     evaluation = root / "eval" / f"repeat-{repeat}-arm-{arm.name.split('-', 1)[1]}"
     marker = evaluation / ".eval-complete"
-    predictions = arm / "run" / "preds.json"
-    if not marker.is_file() or not predictions.is_file():
+    if not marker.is_file() or predictions_hash is None:
         return None
     completed = marker.read_text(encoding="utf-8").split()
     if (
         len(completed) != 2
         or not re.fullmatch(r"[A-Za-z0-9_-]+", completed[1])
-        or completed[0] != (predictions_hash or read_predictions(predictions)[1])
+        or completed[0] != predictions_hash
     ):
         return None
     matches = list((evaluation / "evaluate").glob(f"*.{completed[1]}.json"))
@@ -69,6 +110,23 @@ def verified_score(root, repeat, arm, selected, predictions_hash=None):
         or not set(resolved) <= selected
     ):
         raise ReportError("L4 评分任务与选定任务集不一致")
+    if not set(resolved) <= submitted:
+        if selected is not None and not submitted <= selected:
+            raise ReportError("L4 predictions 包含选定任务集之外的任务")
+        raise ReportError("L4 评分将未提交预测的任务标记为已解决")
+    error_ids = report.get("error_ids") or []
+    if (
+        not isinstance(error_ids, list)
+        or not all(isinstance(iid, str) and iid for iid in error_ids)
+        or len(set(error_ids)) != len(error_ids)
+    ):
+        raise ReportError("L4 评分报告 error_ids 格式错误")
+    if not set(error_ids) <= selected:
+        raise ReportError("L4 评分报告 error_ids 与选定任务集不一致")
+    if set(error_ids) & set(resolved):
+        raise ReportError("L4 评分报告 resolved_ids 与 error_ids 冲突")
+    if set(error_ids) & submitted:
+        return None
     return sorted(resolved)
 
 
@@ -85,17 +143,32 @@ def usage(arm, selected=None):
         or not selected <= set(instances)
     ):
         return None, None, "选定任务的实例计量缺失"
+    disagreeing = set()
+    if "totals" in report:
+        report_totals = report["totals"]
+        if not isinstance(report_totals, dict):
+            return None, None, "计量字段缺失或非法，不作为零费用"
+        if "instances_with_disagreeing_aggregate" in report_totals:
+            disputed = report_totals["instances_with_disagreeing_aggregate"]
+            if not isinstance(disputed, list) or not all(
+                isinstance(iid, str) and iid for iid in disputed
+            ):
+                return None, None, "计量字段缺失或非法，不作为零费用"
+            disagreeing = set(disputed)
     totals = {
         "input_tokens": 0,
         "cache_read_tokens": 0,
         "output_tokens": 0,
         "requests": 0,
     }
-    for iid in selected:
+    for iid in sorted(selected):
         instance = instances[iid]
         if not isinstance(instance, dict):
             return None, None, "计量字段缺失或非法，不作为零费用"
-        if instance.get("aggregate_agrees") is False:
+        aggregate_agrees = instance.get("aggregate_agrees")
+        if aggregate_agrees is not None and not isinstance(aggregate_agrees, bool):
+            return None, None, "aggregate_agrees 字段非法，计量不可用"
+        if aggregate_agrees is False or iid in disagreeing:
             return None, None, "逐回合计量与总量不一致"
         for field in totals:
             value = count(instance.get(field))
@@ -114,23 +187,37 @@ def usage(arm, selected=None):
     )
 
 
-def input_window_hash(arm, locator=None):
-    fingerprints = {}
+def input_window_hash(arm, locator=None, *, predictions_hash):
+    # A later read could label the verified score with a replacement patch.
+    # None records that predictions were absent when we checked the score.
+    fingerprints = {"run/preds.json": predictions_hash}
     for relative in (
         "selection.json",
         "run/run_metadata.json",
-        "run/preds.json",
         "report.json",
         "tool-results.json",
     ):
         path = arm / relative
         fingerprints[relative] = (
-            hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+            hashlib.sha256(json_input_bytes(path)).hexdigest() if path.is_file() else None
         )
     if not any(fingerprints.values()):
         prefix = f"L4 {locator}" if locator is not None else "L4 arm 目录"
         raise ReportError(f"{prefix}没有已识别的采集证据")
     return digest(json.dumps(fingerprints, sort_keys=True))
+
+
+def _duration_timestamp(value: str) -> datetime:
+    if isinstance(value, str) and value.endswith("z"):
+        value = value[:-1] + "Z"
+    instant = datetime.fromisoformat(value)
+    # fromisoformat checks the total offset but carries +00:60 into +01:00.
+    # Check the original minute and second fields before subtracting instants.
+    if instant.tzinfo is not None and not re.search(
+        r"(?:Z|[+-][0-9]{2}(?::?[0-5][0-9]){0,2}(?:[.,][0-9]+)?)\Z", value
+    ):
+        raise ValueError("invalid UTC offset")
+    return instant
 
 
 def load(path, input_index=1):
@@ -159,10 +246,12 @@ def load(path, input_index=1):
                 side = "baseline" if letter == "a" else "tokenless" if letter == "b" else "headroom"
                 selected, finished = selected_ids(arm)
                 preds = arm / "run" / "preds.json"
-                prediction_doc, predictions_hash = read_predictions(preds)
-                resolved_ids = verified_score(root, repeat, arm, selected, predictions_hash)
+                submitted_ids, predictions_hash, window_preds_hash = read_predictions(preds)
+                resolved_ids = verified_score(
+                    root, repeat, arm, selected, submitted_ids, predictions_hash
+                )
                 resolved = len(resolved_ids) if resolved_ids is not None else None
-                submitted = len(prediction_doc) if preds.is_file() or finished else None
+                submitted = len(submitted_ids) if predictions_hash is not None or finished else None
                 no_predictions = finished and submitted == 0
                 if resolved is None and no_predictions and selected is not None:
                     resolved = 0
@@ -174,11 +263,13 @@ def load(path, input_index=1):
                 if meta.get("started_at") and meta.get("ended_at"):
                     try:
                         duration = (
-                            datetime.fromisoformat(meta["ended_at"])
-                            - datetime.fromisoformat(meta["started_at"])
+                            _duration_timestamp(meta["ended_at"])
+                            - _duration_timestamp(meta["started_at"])
                         ).total_seconds()
                     except (ValueError, TypeError) as error:
                         raise ReportError("L4 时间记录不可解析") from error
+                    if duration < 0:
+                        duration = None
                 capture_path = arm / "tool-results.json"
                 capture = read_json(capture_path) if capture_path.is_file() else {}
                 run_id = meta.get("run_id")
@@ -195,7 +286,9 @@ def load(path, input_index=1):
                     else f"重复目录 {repeat_index}"
                 )
                 locator = f"输入 {input_index}/运行根 {root_index}/{repeat_label}/arm-{letter} "
-                window_hash = input_window_hash(arm, locator)
+                window_hash = input_window_hash(
+                    arm, locator, predictions_hash=window_preds_hash
+                )
                 identity = run_id if identified else "input-window:" + window_hash
                 row = Row(
                     "l4",
@@ -239,7 +332,9 @@ def load(path, input_index=1):
                 ]
                 if not identified:
                     row.notes.append("运行标识未记录；仅作本次输入定位，不能跨采集关联")
-                    row.notes.append("输入标识由采集证据原始字节摘要派生；不是生产端记录的运行标识")
+                    row.notes.append(
+                        "输入标识由采集证据的字节摘要派生（忽略开头的单个 UTF-8 BOM），仅用于定位输入窗口"
+                    )
                 if count(meta.get("run_count")) is not None and meta["run_count"] > 1:
                     row.notes.append("该输入目录合并了多次运行；本行是累计窗口，不是单次运行")
                 if row.task["status"] == "unscored":

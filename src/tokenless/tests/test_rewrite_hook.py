@@ -50,7 +50,8 @@ def post_tool_payload(call_id: str) -> dict:
         "tool_name": "Bash",
         "tool_response": {
             "stdout": json.dumps({"output": "x" * 400}),
-            "stderr": "warning",
+            # Qoder only replaces Bash dicts when stderr is empty.
+            "stderr": "",
             "exit_code": 0,
         },
     }
@@ -121,6 +122,37 @@ class PreToolContractTest(unittest.TestCase):
                 self.assertEqual(result.envelope, {})
                 self.assertEqual(result.spawns, [corpus.PRE_TOOL_COMMAND])
 
+    def test_invalid_protocol_responses_fail_open(self) -> None:
+        expected_warnings = {
+            "invalid_array": "tokenless compress returned malformed output",
+            "string_protocol_version": (
+                "tokenless compress returned an unsupported protocol version"
+            ),
+            "mismatched_operation": (
+                "tokenless compress returned a mismatched operation"
+            ),
+            "missing_result": (
+                "tokenless compress returned a malformed operation result"
+            ),
+            "non_object_result": (
+                "tokenless compress returned a malformed operation result"
+            ),
+        }
+        for behavior, warning in expected_warnings.items():
+            with self.subTest(behavior=behavior):
+                result = self.run_case(behavior)
+                self.assertEqual(result.envelope, {})
+                self.assertEqual(result.spawns, [corpus.PRE_TOOL_COMMAND])
+                self.assertEqual(len(result.requests), 1)
+                request = result.requests[0]
+                self.assertEqual(request["operation"], "pre_tool")
+                self.assertEqual(
+                    request["input"]["arguments"],
+                    {"command": "grep error log", "timeout": 30},
+                )
+                self.assertEqual(request["input"]["command_field"], "command")
+                self.assertIn(warning, result.proc.stderr)
+
     def test_missing_binary_and_missing_call_id_do_not_spawn(self) -> None:
         self.assertEqual(self.run_case(None).envelope, {})
         missing_id = self.run_case("applied", call_id="")
@@ -185,7 +217,7 @@ class HookLifecycleStateTest(unittest.TestCase):
             second["hookSpecificOutput"]["updatedToolOutput"],
             {
                 "stdout": json.dumps({"output": "x" * 20}, separators=(",", ":")),
-                "stderr": "warning",
+                "stderr": "",
                 "exit_code": 0,
             },
         )

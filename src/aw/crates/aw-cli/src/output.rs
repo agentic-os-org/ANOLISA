@@ -52,6 +52,8 @@ pub(crate) enum Outcome {
         changed: bool,
     },
     ConfigurationChecked {
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        schema_only: bool,
         policy_update_scope: bool,
         config_revision: String,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -66,6 +68,9 @@ pub(crate) enum Outcome {
         provider_versions: std::collections::BTreeMap<String, String>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         projected_out_steps: Vec<projection::ProjectedOutStep>,
+    },
+    InstalledCapabilityDeclarations {
+        providers: Vec<aw_package::capabilities::Provider>,
     },
     PackagesListed {
         inventory: aw_package::database::Inventory,
@@ -208,6 +213,36 @@ struct Failure {
     diagnostic: Diagnostic,
 }
 
+impl From<aw_package::Error> for Failure {
+    fn from(error: aw_package::Error) -> Self {
+        Self {
+            diagnostic: Diagnostic::from(&error),
+            human: error.to_string(),
+        }
+    }
+}
+
+impl Failure {
+    fn fixed(code: ErrorCode, message: &'static str) -> Self {
+        Self {
+            human: message.into(),
+            diagnostic: Diagnostic {
+                code,
+                message,
+                recovery_path: None,
+            },
+        }
+    }
+}
+
+pub(crate) fn capability_recovery(options: Options) -> crate::cli::Result<crate::cli::Exit> {
+    let failure = Failure::fixed(
+        ErrorCode::NeedsRecovery,
+        "Pause package writes and run aw recover with the same scope",
+    );
+    complete_result("list", options, Err(failure), None)
+}
+
 pub(crate) enum NotConfirmed {
     Required,
     Declined,
@@ -239,72 +274,13 @@ pub(crate) fn unconfirmed(
     complete_result(
         "uninstall",
         options,
-        Err(Failure {
-            human: message.into(),
-            diagnostic: Diagnostic {
-                code,
-                message,
-                recovery_path: None,
-            },
-        }),
+        Err(Failure::fixed(code, message)),
         None,
     )?;
     Ok(crate::cli::Exit::Code(exit))
 }
 
-fn human_with(outcome: &Outcome, options: &Options) -> std::io::Result<()> {
-    if matches!(
-        outcome,
-        Outcome::PackagePlanned { .. } | Outcome::PackageRecovered { .. }
-    ) {
-        return plans::human(outcome, options);
-    }
-    if matches!(
-        outcome,
-        Outcome::PackagesListed { .. } | Outcome::PackageFilesChecked { .. }
-    ) {
-        return queries::human(outcome, options);
-    }
-    if options.quiet {
-        return Ok(());
-    }
-    let mut stdout = std::io::stdout().lock();
-    let summary = match outcome {
-        Outcome::Installed { prefix } => format!(
-            "Installed verified packages in {}",
-            terminal::escape(&prefix.to_string_lossy())
-        ),
-        Outcome::Configured {
-            config,
-            provider_template,
-        } => format!(
-            "Created {}; Provider template: {}",
-            terminal::escape(&config.to_string_lossy()),
-            terminal::escape(provider_template)
-        ),
-        Outcome::Uninstalled { .. } => {
-            "Removed package records and verified files; external configuration and state retained"
-                .into()
-        }
-        Outcome::ConfigurationEdited { changed: true } => "Updated configuration".into(),
-        Outcome::ConfigurationEdited { changed: false } => "Configuration unchanged".into(),
-        Outcome::ConfigurationChecked {
-            policy_update_scope: false,
-            ..
-        } => "configuration valid".into(),
-        Outcome::ConfigurationChecked {
-            policy_update_scope: true,
-            ..
-        } => "policy update scope valid; runtime activation is not checked".into(),
-        Outcome::PackagesListed { .. } | Outcome::PackageFilesChecked { .. } => {
-            return queries::human(outcome, options);
-        }
-        Outcome::PackagePlanned { .. } | Outcome::PackageRecovered { .. } => {
-            return plans::human(outcome, options)
-        }
-    };
-    let colored = terminal::use_color(options.color, stdout.is_terminal());
-    writeln!(stdout, "{}", terminal::styled(&summary, colored, false))?;
+fn kept_paths(outcome: &Outcome, stdout: &mut impl Write) -> std::io::Result<()> {
     if let Outcome::Uninstalled { preserved } = outcome {
         for file in preserved {
             writeln!(
@@ -315,6 +291,55 @@ fn human_with(outcome: &Outcome, options: &Options) -> std::io::Result<()> {
             )?;
         }
     }
+    Ok(())
+}
+
+fn human_with(outcome: &Outcome, options: &Options) -> std::io::Result<()> {
+    let (summary, detail): (String, &str) = match outcome {
+        Outcome::PackagePlanned { .. } | Outcome::PackageRecovered { .. } => {
+            return plans::human(outcome, options)
+        }
+        Outcome::InstalledCapabilityDeclarations { .. }
+        | Outcome::PackagesListed { .. }
+        | Outcome::PackageFilesChecked { .. } => {
+            return queries::human(outcome, options)
+        }
+        _ if options.quiet => return kept_paths(outcome, &mut std::io::stdout().lock()),
+        Outcome::Installed { prefix } => (
+            format!("Installed verified packages in {}", terminal::escape(&prefix.to_string_lossy())),
+            "Package files and database records were published; no runtime activation was requested.",
+        ),
+        Outcome::Configured { config, provider_template } => (
+            format!("Created {}; Provider template: {}", terminal::escape(&config.to_string_lossy()), terminal::escape(provider_template)),
+            "Configuration was created offline; no service reload was requested.",
+        ),
+        Outcome::Uninstalled { .. } => (
+            "Removed package records and verified files; external configuration and state retained".into(),
+            "Verified selected files were removed; retained paths are no longer package-owned.",
+        ),
+        Outcome::ConfigurationEdited { changed: true } => (
+            "Updated configuration".into(),
+            "A validated configuration was published; no runtime reload was requested.",
+        ),
+        Outcome::ConfigurationEdited { changed: false } => (
+            "Configuration unchanged".into(),
+            "Configuration bytes and inode were retained; no runtime reload was requested.",
+        ),
+        Outcome::ConfigurationChecked { schema_only, policy_update_scope, .. } => {
+            let summary = if *schema_only {
+                "schema-only check passed (missing deployment binding). Cross-references and capabilities were not checked."
+            } else if *policy_update_scope {
+                "policy update scope valid; runtime activation is not checked"
+            } else {
+                "configuration valid"
+            };
+            (summary.into(), "Configuration validation completed offline; no runtime activation was checked.")
+        }
+    };
+    let mut stdout = std::io::stdout().lock();
+    let colored = terminal::use_color(options.color, stdout.is_terminal());
+    writeln!(stdout, "{}", terminal::styled(&summary, colored, false))?;
+    kept_paths(outcome, &mut stdout)?;
     if let Outcome::ConfigurationChecked {
         projected_out_steps,
         ..
@@ -323,32 +348,6 @@ fn human_with(outcome: &Outcome, options: &Options) -> std::io::Result<()> {
         projection::human(projected_out_steps, &mut stdout)?;
     }
     if options.verbose {
-        let detail = match outcome {
-            Outcome::Installed { .. } => {
-                "Package files and database records were published; no runtime activation was requested."
-            }
-            Outcome::Configured { .. } => {
-                "Configuration was created offline; no service reload was requested."
-            }
-            Outcome::Uninstalled { .. } => {
-                "Verified selected files were removed; retained paths are no longer package-owned."
-            }
-            Outcome::ConfigurationEdited { changed: true } => {
-                "A validated configuration was published; no runtime reload was requested."
-            }
-            Outcome::ConfigurationEdited { changed: false } => {
-                "Configuration bytes and inode were retained; no runtime reload was requested."
-            }
-            Outcome::ConfigurationChecked { .. } => {
-                "Configuration validation completed offline; no runtime activation was checked."
-            }
-            Outcome::PackagesListed { .. } | Outcome::PackageFilesChecked { .. } => {
-                "Installed-package records were read without changing files."
-            }
-            Outcome::PackagePlanned { .. } | Outcome::PackageRecovered { .. } => {
-                unreachable!("package plans and recovery use their own presentation above")
-            }
-        };
         writeln!(std::io::stderr().lock(), "{detail}")?;
     }
     Ok(())
@@ -379,15 +378,7 @@ pub(crate) fn complete(
     options: Options,
     result: aw_package::Result<Outcome>,
 ) -> crate::cli::Result<crate::cli::Exit> {
-    complete_result(
-        command,
-        options,
-        result.map_err(|error| Failure {
-            diagnostic: Diagnostic::from(&error),
-            human: error.to_string(),
-        }),
-        None,
-    )
+    complete_result(command, options, result.map_err(Failure::from), None)
 }
 
 pub(crate) fn complete_validation(
@@ -453,10 +444,7 @@ pub(crate) fn complete_mutation(
         Err(failure) => complete_result(
             command,
             options,
-            Err(Failure {
-                diagnostic: Diagnostic::from(&failure.error),
-                human: failure.error.to_string(),
-            }),
+            Err(Failure::from(failure.error)),
             Some(&failure.report),
         ),
     }
@@ -498,22 +486,15 @@ fn complete_result(
             };
             let unhealthy = problem.is_some();
             if options.json {
-                let result = if let Some(error) = problem {
-                    if matches!(outcome, Outcome::PackageRecovered { .. }) {
-                        ResultView::RecoveryPartial {
-                            error,
-                            result: &outcome,
-                        }
-                    } else {
-                        ResultView::CheckFailed {
-                            error,
-                            result: &outcome,
-                        }
+                let result = &outcome;
+                let view = match problem {
+                    Some(error) if matches!(result, Outcome::PackageRecovered { .. }) => {
+                        ResultView::RecoveryPartial { error, result }
                     }
-                } else {
-                    ResultView::Succeeded { result: &outcome }
+                    Some(error) => ResultView::CheckFailed { error, result },
+                    None => ResultView::Succeeded { result },
                 };
-                json(command, result, mutation)?;
+                json(command, view, mutation)?;
             } else {
                 human_with(&outcome, &options)?;
             }

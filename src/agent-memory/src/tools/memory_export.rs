@@ -82,15 +82,17 @@ impl Default for ExportFilter {
 /// Read fields for filtering, and return a separate body only if the flat AMA
 /// map can represent the header. Otherwise export the original Markdown whole.
 pub(crate) fn parse_frontmatter(content: &str) -> (HashMap<String, String>, Option<&str>) {
-    let mut fm = HashMap::new();
-
     // Shared fence rule: a closing fence that ends the file (no trailing
     // newline) still closes the block, so such a file no longer exports with
     // an empty frontmatter map (GH-3580).
     let Some((fm_str, body)) = super::frontmatter::split(content) else {
-        return (fm, None);
+        return (HashMap::new(), None);
     };
+    parse_fields(fm_str, body)
+}
 
+fn parse_fields<'a>(fm_str: &str, body: &'a str) -> (HashMap<String, String>, Option<&'a str>) {
+    let mut fm = HashMap::new();
     const ITEM: &str = "  - ";
     let mut lines = fm_str.lines().peekable();
     let mut items = Vec::new();
@@ -190,14 +192,26 @@ pub fn memory_export(svc: &MemoryService, filter: &ExportFilter) -> Result<Strin
         let mut content = std::fs::read_to_string(path)
             .map_err(|e| export_io_error(svc, &rel_path, "cannot read", e))?;
 
-        let (frontmatter, body) = parse_frontmatter(&content);
+        let is_task = rel_path.starts_with("tasks/");
+        let (frontmatter, body) = if is_task {
+            // Preserve the existing export behavior for other Markdown under
+            // tasks/, including files whose closing fence ends at EOF.
+            match super::frontmatter::split_task(&content) {
+                Some((header, body)) => parse_fields(header, body),
+                None => parse_frontmatter(&content),
+            }
+        } else {
+            parse_frontmatter(&content)
+        };
 
         // Apply category filter
         if let Some(ref cat) = filter.category {
-            let entry_cat = frontmatter.get("category").cloned().unwrap_or_default();
-            // Also check path-based category (facts/<category>/...)
-            let path_cat = rel_path.split('/').nth(1).unwrap_or("").to_string();
-            if &entry_cat != cat && &path_cat != cat {
+            // Only facts/<category>/... encodes a category in the path.
+            let path_cat = rel_path
+                .strip_prefix("facts/")
+                .and_then(|path| path.split_once('/'))
+                .map(|(category, _)| category);
+            if frontmatter.get("category") != Some(cat) && path_cat != Some(cat.as_str()) {
                 continue;
             }
         }
@@ -210,7 +224,7 @@ pub fn memory_export(svc: &MemoryService, filter: &ExportFilter) -> Result<Strin
             }
         }
 
-        let entries = if rel_path.starts_with("tasks/") {
+        let entries = if is_task {
             &mut tasks
         } else {
             if let Some(cat) = frontmatter.get("category") {
@@ -321,11 +335,7 @@ mod tests {
         assert_eq!(body, Some("body\r\n"));
     }
 
-    #[test]
-    fn export_keeps_frontmatter_of_a_file_ending_at_its_fence() {
-        // GH-3580: such a file used to export with an empty frontmatter map,
-        // so the AMA archive lost id/category/source and a category filter
-        // silently skipped the entry.
+    fn setup() -> (tempfile::TempDir, MemoryService) {
         let tmp = tempfile::tempdir().unwrap();
         let mut config = crate::config::AppConfig::default();
         config.memory.paths.base_dir = tmp.path().to_string_lossy().to_string();
@@ -334,6 +344,47 @@ mod tests {
         config.memory.mount.strategy = crate::mount::MountStrategyKind::Userland;
         config.memory.session.base_dir = tmp.path().join("sessions").to_string_lossy().to_string();
         let svc = MemoryService::new(config).unwrap();
+        (tmp, svc)
+    }
+
+    #[test]
+    fn category_filter_uses_only_fact_directories_and_explicit_metadata() {
+        let (_tmp, svc) = setup();
+        svc.write("facts/lesson/one.md", "fact", false).unwrap();
+        svc.write("notes/lesson/two.md", "unrelated", false)
+            .unwrap();
+        svc.write(
+            "notes/other/three.md",
+            "---\ncategory: lesson\n---\nmanual",
+            false,
+        )
+        .unwrap();
+        let filter = ExportFilter {
+            category: Some("lesson".into()),
+            ..Default::default()
+        };
+        let archive: serde_json::Value =
+            serde_json::from_str(&memory_export(&svc, &filter).unwrap()).unwrap();
+        let mut paths: Vec<_> = archive["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["path"].as_str().unwrap())
+            .collect();
+        paths.sort_unstable();
+        assert_eq!(paths, ["facts/lesson/one.md", "notes/other/three.md"]);
+        assert_eq!(archive["total_memories"], 2);
+
+        let all = memory_export(&svc, &ExportFilter::default()).unwrap();
+        assert!(all.contains("notes/lesson/two.md"));
+    }
+
+    #[test]
+    fn export_keeps_frontmatter_of_a_file_ending_at_its_fence() {
+        // GH-3580: such a file used to export with an empty frontmatter map,
+        // so the AMA archive lost id/category/source and a category filter
+        // silently skipped the entry.
+        let (_tmp, svc) = setup();
         svc.write(
             "notes/fenced.md",
             "---\nid: abc123\ncategory: lesson\nsource: manual-observe\n---",

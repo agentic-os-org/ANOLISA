@@ -34,19 +34,12 @@ fn status(client: &Client) -> Value {
 #[test]
 fn cancellation_before_open_is_idempotent_and_scoped_to_the_native_correlation() {
     let fixture = Fixture::new();
-    let service = Running::start(&fixture, &fixture.document());
-    let binding = fixture.bind(&service.client);
+    let (service, binding) = fixture.start_bound();
     let value = event(&binding, "tool.before", "allow");
     for _ in 0..2 {
-        service
-            .client
-            .call(cancel(&binding, &value), Instant::now() + TIMEOUT)
-            .unwrap();
+        service.call(cancel(&binding, &value)).unwrap();
     }
-    assert!(service
-        .client
-        .call(open(&binding, &value), Instant::now() + TIMEOUT)
-        .is_err());
+    assert!(service.call(open(&binding, &value)).is_err());
     assert_eq!(status(&service.client)["events"], 0);
     let other_binding = fixture.bind(&service.client);
     let mut other_session = value.clone();
@@ -60,18 +53,10 @@ fn cancellation_before_open_is_idempotent_and_scoped_to_the_native_correlation()
         ),
     ];
     for (binding, value) in others {
-        let handle: EventHandle = serde_json::from_value(
-            service
-                .client
-                .call(open(binding, &value), Instant::now() + TIMEOUT)
-                .unwrap(),
-        )
-        .unwrap();
+        let handle: EventHandle =
+            serde_json::from_value(service.call(open(binding, &value)).unwrap()).unwrap();
         assert_eq!(handle.instance_id, binding.instance_id);
-        service
-            .client
-            .call(cancel(binding, &value), Instant::now() + TIMEOUT)
-            .unwrap();
+        service.call(cancel(binding, &value)).unwrap();
     }
     assert_eq!(status(&service.client)["events"], 0);
 }
@@ -94,35 +79,18 @@ fn cancelling_nonfinal_events_releases_capacity_without_renewing_their_claims() 
         for number in 0..34 {
             let mut value = event(&binding, name, "allow");
             value["tool"]["call_id"] = json!(format!("cancel-{number}"));
-            let handle: EventHandle = serde_json::from_value(
-                service
-                    .client
-                    .call(open(&binding, &value), Instant::now() + TIMEOUT)
-                    .unwrap(),
-            )
-            .unwrap();
+            let handle: EventHandle =
+                serde_json::from_value(service.call(open(&binding, &value)).unwrap()).unwrap();
             let step = if name == "tool.before" {
                 "check"
             } else {
                 "record"
             };
-            assert_eq!(
-                service
-                    .client
-                    .call(invoke(&handle, step), Instant::now() + TIMEOUT)
-                    .unwrap()["status"],
-                "ok"
-            );
-            service
-                .client
-                .call(cancel(&binding, &value), Instant::now() + TIMEOUT)
-                .unwrap();
+            assert_eq!(service.call(invoke(&handle, step)).unwrap()["status"], "ok");
+            service.call(cancel(&binding, &value)).unwrap();
             assert_eq!(status(&service.client)["events"], 0);
             assert_eq!(audit(&service.client, &handle.event_id)["terminal"], true);
-            assert!(service
-                .client
-                .call(open(&binding, &value), Instant::now() + TIMEOUT)
-                .is_err());
+            assert!(service.call(open(&binding, &value)).is_err());
         }
     }
     fixture.assert_reaped();
@@ -136,13 +104,8 @@ fn cancellation_joins_inflight_provider_before_acknowledging_close() {
     let service = Running::start(&fixture, &document);
     let binding = fixture.bind(&service.client);
     let value = event(&binding, "tool.before", "wait");
-    let handle: EventHandle = serde_json::from_value(
-        service
-            .client
-            .call(open(&binding, &value), Instant::now() + TIMEOUT)
-            .unwrap(),
-    )
-    .unwrap();
+    let handle: EventHandle =
+        serde_json::from_value(service.call(open(&binding, &value)).unwrap()).unwrap();
     let client = service.client.clone();
     let running =
         thread::spawn(move || client.call(invoke(&handle, "check"), Instant::now() + TIMEOUT));

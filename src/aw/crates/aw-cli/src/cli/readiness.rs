@@ -5,7 +5,6 @@ use aw_exec::CommandSpec;
 use serde_json::Value;
 use std::{
     io,
-    os::unix::fs::MetadataExt,
     process::ExitStatus,
     sync::{
         atomic::{AtomicBool, AtomicI32, Ordering},
@@ -129,10 +128,7 @@ pub(super) fn matching_receipt(
         Err(error) => return Err(error.into()),
     };
     // A receipt is same-user installation evidence, not a privileged attestation.
-    if !metadata.is_file()
-        || metadata.mode() & 0o7777 != 0o600
-        || metadata.uid() != unsafe { libc::geteuid() }
-    {
+    if !super::private_regular_file(&metadata) {
         return Err("unsafe native startup receipt".into());
     }
     let value: Value = serde_json::from_slice(&read_file(path, 4096)?)?;

@@ -26,7 +26,7 @@ Python hook integrations keep host protocol rules in
 `adapters/tokenless/<host>/hook_adapter.py`: payload parsing, capability checks,
 and replacement envelopes belong to that host. For example, Cosh-NG serializes
 shell replacements as text, Claude Code preserves structured slots, QwenWork
-replaces single-stream shell `stdout` as text while preserving non-shell
+replaces eligible native shell slots as text while preserving non-shell
 structured MCP slots, and Qoder preserves its native Bash stdout object. `common/hooks` contains
 Protocol v2 transport, normalized result transformations, and lifecycle state.
 Its historical command files remain bootstrap entrypoints; host selection lives
@@ -78,9 +78,23 @@ that parser for `command_output` searches and routes them, like the native `Grep
 `SearchResultsCompressor`. Its unified entry recognizes numbered path matches and path lists;
 format recognition and savings checks stay inside the compressor. Disabled search compression
 or no candidate returns the original, including with `force_json`, without trying another domain.
-Qoder's native Bash adapter replaces only a string `stdout`, even when it is short or empty or
-`stderr` is larger. A missing or non-string `stdout` disables replacement. Rewrapping preserves
-every other field.
+Qoder's native Bash adapter selects string `stdout` (including short or empty values)
+and keeps object replacement only when `kind` is absent or `"completed"`, `stderr` is
+empty, and no auxiliary or failure field (`returnCodeInterpretation`,
+`staleReadFileStateHint`, `persistedOutput`, `persistedOutputPath`,
+`persistedOutputSize`, `backgroundTaskId`, `errorMessage`, `signal`, `error`,
+`interrupted`, `timedOut`, `isError`, `isImage`, or multimodal blocks) is set, because
+`qodercli` extracts only `stdout` from an object `updatedToolOutput` while CodeMode expects
+`toolUseResult` to remain a completed object. A missing or non-string `stdout`, non-empty
+`stderr`, or any of those fields disables replacement. Clean replacements rewrap the
+object preserving every other field. Qoder's `PowerShell` renders eligible replacements as
+plain text (`stdout:`, `stderr:`, and any `returnCodeInterpretation`) when net benefit
+holds while failing open on nonzero exit codes (using the same envelope, nested `process`,
+and payload sources as `result_utils.extract_exit_code`) and the same auxiliary/failure
+blockers, lazy `mcp_call` keeps bare names under the `mcp__` namespace on `api_response`,
+and text-only MCP content-block arrays return raw JSON arrays with bare omission notices
+wrapped as text blocks. Both Qoder and QwenWork omit `suppressOutput` from `PostToolUse`
+responses.
 
 This protection covers the complete output of any compound command containing a recognized
 search. For example, `grep -q needle Cargo.toml && cargo build` also keeps its build log
@@ -107,9 +121,12 @@ retain raw tool values for UI and business logic and pass only copied, final mod
 On macOS, QwenWork registers PostToolUse and a PreToolUse hook for recovery commands.
 PostTool normalizes recognized
 workspace Shell MCP names to `Bash` and unwraps an exact single plain text block.
-Unknown block arrays pass through. Native Bash replaces only single-stream
-`stdout` in the host's text slot and passes through multi-stream, failed, or
-unfamiliar shell envelopes. The adapter checks net savings on the delivered text.
+Unknown block arrays pass through. Native Bash selects the dominant string stream (`stdout` or `stderr`) in the
+host's text slot and composes any non-empty sibling stream or non-zero exit
+code, without rejecting extra host metadata or telemetry keys. It passes
+through interrupted, signal-terminated (`signal` non-null), image,
+error-flagged, multimodal, conflicting-exit-code, or non-string-stream shell
+envelopes. The adapter checks net savings on the delivered text.
 
 PostTool uses the configured Tokenless data directory and can run the bundled
 binary. For standalone recovery commands on macOS, PreTool supplies the bundled

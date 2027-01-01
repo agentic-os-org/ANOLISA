@@ -1,16 +1,30 @@
+import { readFileSync } from "node:fs";
 import { describe, it, expect } from "vitest";
 import { registerTools } from "../tool-registry.js";
+import { WS_CKPT_TOOL_NAMES } from "../whitelist.js";
 import type { OpenClawPluginApi } from "../../types-shim.js";
 
 type Registered = Record<string, unknown> | ((context: unknown) => Record<string, unknown>);
 
-function registeredTool(name: string): Record<string, any> {
+function registeredTools(): Map<string, Registered> {
   const tools = new Map<string, Registered>();
   const api = {
     registerTool: (tool: Registered, opts: { name: string }) => tools.set(opts.name, tool),
   } as unknown as OpenClawPluginApi;
   registerTools(api);
-  const registration = tools.get(name);
+  return tools;
+}
+
+it("declares the registered and allowlisted tools in the OpenClaw manifest", () => {
+  const path = new URL("../../openclaw.plugin.json", import.meta.url);
+  const manifest = JSON.parse(readFileSync(path, "utf8"));
+  const registered = [...registeredTools().keys()].sort();
+  expect(manifest.contracts?.tools?.sort()).toEqual(registered);
+  expect([...WS_CKPT_TOOL_NAMES].sort()).toEqual(registered);
+});
+
+function registeredTool(name: string): Record<string, any> {
+  const registration = registeredTools().get(name);
   expect(registration, `${name} not registered`).toBeDefined();
   return (typeof registration === "function" ? registration({}) : registration) as Record<string, any>;
 }

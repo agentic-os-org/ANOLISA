@@ -124,7 +124,7 @@ class ScopeTests(GateFixture):
         head = self.commit("src/aw/crates/aw-adapter/native/codex/setup.mjs", "setup")
         event = {"pull_request": {"base": {"sha": base}, "head": {"sha": head}}}
         self.assertEqual(gate.scope("pull_request", event, head, self.root),
-                         gate.Scope(True, False, "codex,pi,qoder_sdk"))
+                         gate.Scope(True, False, "codex,pi,qoder_sdk", ws_ckpt=False))
         push = {"before": base, "after": head}
         self.assertEqual(gate.scope("push", push, head, self.root).adapters, "all")
         self.commit("src/aw/crates/aw-core/src/lib.rs", "shared")
@@ -233,6 +233,7 @@ class GateTests(GateFixture):
             "aw-provider-sec-core": self.root.parents[1] / "providers/agent-sec-core",
             "aw-provider-ask": self.root.parents[1] / "providers/ask",
             "aw-provider-tokenless": self.root.parents[1] / "providers/tokenless",
+            "aw-provider-ws-ckpt": self.root.parents[1] / "providers/ws-ckpt",
         }
         local_directories = provider_directories
         packages = []
@@ -273,6 +274,10 @@ class GateTests(GateFixture):
             (
                 "aw-provider-tokenless", self.root.parents[1] / "providers/tokenless",
                 ["aw-exec", "aw-provider", "serde", "serde_json", "thiserror", "tempfile", "libc", "shlex", "aw-provider-sec-core"],
+            ),
+            (
+                "aw-provider-ws-ckpt", self.root.parents[1] / "providers/ws-ckpt",
+                ["aw-provider", "libc", "serde", "serde_json", "sha2", "tempfile", "tokio"],
             ),
             ("aw-adapter", self.root / "crates/aw-adapter",
              ["aw-config", "aw-contracts", "aw-core", "aw-exec", "aw-provider", "serde_json", "reqwest"]),

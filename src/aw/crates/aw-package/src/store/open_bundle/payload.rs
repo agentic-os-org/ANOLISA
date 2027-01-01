@@ -76,11 +76,7 @@ fn check(path: &Path, expected: &Payload, budget: &mut u64) -> Result<Option<Str
     }
     let after = file.metadata()?;
     require(
-        before.len() == after.len()
-            && before.mtime() == after.mtime()
-            && before.mtime_nsec() == after.mtime_nsec()
-            && before.ctime() == after.ctime()
-            && before.ctime_nsec() == after.ctime_nsec(),
+        crate::store::filesystem::unchanged(&before, &after),
         format!(
             "package file changed during verification: {}",
             path.display()

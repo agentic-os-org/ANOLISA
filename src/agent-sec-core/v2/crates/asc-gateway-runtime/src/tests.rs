@@ -90,6 +90,7 @@ struct HostLog {
     moves: Vec<u32>,
     rules: Vec<String>,
     operations: Vec<&'static str>,
+    scope_removals: Vec<String>,
     failed_operation: Option<&'static str>,
     changed_on_attach: Option<u32>,
     failed_attach: Option<u32>,
@@ -236,7 +237,12 @@ impl Host for FakeHost {
         }
         Ok(())
     }
-    fn remove_scope(&self, _: &str) -> Result<(), GatewayError> {
+    fn remove_scope(&self, scope: &str) -> Result<(), GatewayError> {
+        let mut log = self.log();
+        log.scope_removals.push(scope.to_owned());
+        if log.failed_operation == Some("remove scope") {
+            return Err(GatewayError::unavailable("cannot remove scope"));
+        }
         Ok(())
     }
     fn process_tree(&self, root: u32) -> Result<Vec<ProcessIdentity>, GatewayError> {
@@ -591,7 +597,7 @@ impl Fixture {
             )
             .unwrap()
             .into_iter()
-            .filter(|receipt| receipt.spec.scope.process.pid == pid)
+            .filter(|receipt| receipt.spec.scope.instance.process().unwrap().pid == pid)
             .map(|receipt| {
                 self.transition(&receipt.spec, BindingStatus::Applying);
                 receipt.spec.clone()
@@ -879,7 +885,7 @@ fn version_two_root_only_attachments_load_and_all_shared_paths_are_validated() {
     assert_eq!(
         serde_json::to_value(&state.scopes[&id].bindings[&binding.binding_id]).unwrap(),
         serde_json::json!({
-            "process": binding.scope.process,
+            "process": binding.scope.instance.process().unwrap(),
             "cgroup": primary,
             "sharedCgroups": []
         })
@@ -895,7 +901,7 @@ fn version_two_root_only_attachments_load_and_all_shared_paths_are_validated() {
             assert_eq!(
                 serde_json::to_value(&state.scopes[&id].bindings[&binding.binding_id]).unwrap(),
                 serde_json::json!({
-                    "process": binding.scope.process,
+                    "process": binding.scope.instance.process().unwrap(),
                     "cgroup": primary,
                     "sharedCgroups": [shared]
                 })
@@ -994,6 +1000,35 @@ fn initialization_failure_attempts_all_fences_and_reports_each_cleanup_failure()
         assert!(!diagnostic.contains(REAL));
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn system_file_rejects_extra_bytes_even_when_metadata_reports_zero() {
+    // procfs gives a deterministic short size without racing a concurrent append.
+    let path = Path::new("/proc/version");
+    assert_eq!(fs::metadata(path).unwrap().len(), 0);
+    let error = crate::files::read_system_file(path, 8).unwrap_err();
+    assert_eq!(error.kind(), GatewayErrorKind::Internal);
+    assert!(error.to_string().contains("exceeds 8 bytes"));
+}
+
+#[test]
+fn system_file_accepts_a_link_to_an_exact_size_bundle() {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = dir.path().join("bundle.pem");
+    let link = dir.path().join("system.pem");
+    symlink(&bundle, &link).unwrap();
+    assert!(crate::files::read_system_file(&link, 4).unwrap().is_none());
+    fs::write(&bundle, b"CA\r\n").unwrap();
+    fs::set_permissions(&bundle, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        crate::files::read_system_file(&link, 4).unwrap().unwrap(),
+        b"CA\r\n"
+    );
+    assert!(crate::files::read_system_file(&link, 3).is_err());
+    assert!(crate::files::read_limited(&link, 4).is_err());
+}
+
 #[test]
 fn preparation_is_durable_without_pid_or_proxy_and_public_ca_requires_ready_generation() {
     let fixture = Fixture::new();
@@ -1224,7 +1259,15 @@ fn translated_network_content_and_source_identity_are_fenced_before_attachment()
             "host" => input.network.rules[0].matcher.host = "other.example.com".into(),
             "header" => input.network.rules[0].header = "X-Api-Key".into(),
             "revision" => input.source.binding_revision = Revision::new(2).unwrap(),
-            "process" => input.source.scope.process.start_time += 1,
+            "process" => {
+                input
+                    .source
+                    .scope
+                    .instance
+                    .process_mut()
+                    .unwrap()
+                    .start_time += 1;
+            }
             _ => unreachable!(),
         }
         let mut tampered = plan.clone();

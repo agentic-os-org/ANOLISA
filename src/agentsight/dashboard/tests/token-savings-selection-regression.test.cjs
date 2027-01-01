@@ -898,13 +898,16 @@ test('unknown backend optimization categories render safely in breakdown and det
   }
 });
 
-test('non-finite, negative, zero, overflowing, and inverted URL start/end params fall back safely', () => {
+test('non-finite, negative, fractional, non-decimal, zero, overflowing, and inverted URL start/end params fall back safely', () => {
   const before = Date.now();
   for (const query of [
     'start=Infinity&end=-Infinity',
     'start=-1000&end=0',
     'start=NaN&end=1e309',
     'start=1e305&end=1e20',
+    'start=1.0000001&end=2',
+    'start=0x10&end=0x20',
+    'start=1e3&end=1e6',
     'start=9223372036855&end=0.5',
     'start=1700086400000&end=1700000000000',
     'start=NaN&end=1000',

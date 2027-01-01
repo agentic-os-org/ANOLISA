@@ -522,7 +522,7 @@ fn eval_swappiness_at(
             1,
             "数据库/缓存场景，swap 会导致严重的延迟抖动，建议几乎禁用",
         )
-    } else if info.memory_total_gb >= 64 {
+    } else if info.memory_at_least_gb(64) {
         (
             10,
             "大内存机器（≥64GB）通常不需要积极 swap，降低可减少不必要的页面换出",
@@ -655,7 +655,7 @@ fn eval_dirty_ratio(
     // rules (eval_dirty_bytes / eval_dirty_background_bytes, which require
     // >=64GB); cap the percentage-based advice to <64GB so no host ever gets
     // both a *_ratio and a *_bytes recommendation for the same dimension.
-    if !is_latency_sensitive || info.memory_total_gb >= 64 {
+    if !is_latency_sensitive || info.memory_at_least_gb(64) {
         return 2;
     }
 
@@ -2000,12 +2000,15 @@ fn eval_nf_conntrack_max(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> u
     if !info.has_conntrack() {
         return 1;
     }
-    let path = if info.param_exists("/proc/sys/net/netfilter/nf_conntrack_max") {
-        "/proc/sys/net/netfilter/nf_conntrack_max"
+    let (path, param) = if info.param_exists("/proc/sys/net/netfilter/nf_conntrack_max") {
+        (
+            "/proc/sys/net/netfilter/nf_conntrack_max",
+            "net.netfilter.nf_conntrack_max",
+        )
     } else {
-        "/proc/sys/net/nf_conntrack_max"
+        ("/proc/sys/net/nf_conntrack_max", "net.nf_conntrack_max")
     };
-    eval_nf_conntrack_max_at(info, recs, path)
+    eval_nf_conntrack_max_at(info, recs, path, param)
 }
 
 /// Path-injectable form of [`eval_nf_conntrack_max`] (the `eval_*_at` idiom)
@@ -2021,20 +2024,21 @@ fn eval_nf_conntrack_max_at(
     info: &SystemInfo,
     recs: &mut Vec<Recommendation>,
     path: &str,
+    param: &str,
 ) -> usize {
     let Some(current) = read_switch(path) else {
         return 1;
     };
-    let recommended = if info.memory_total_gb >= 128 {
+    let recommended = if info.memory_at_least_gb(128) {
         2097152
-    } else if info.memory_total_gb >= 32 {
+    } else if info.memory_at_least_gb(32) {
         1048576
     } else {
         262144
     };
     if current < recommended {
         recs.push(Recommendation {
-            param: "net.netfilter.nf_conntrack_max".to_string(),
+            param: param.to_string(),
             current_value: current.to_string(),
             recommended_value: recommended.to_string(),
             reason: format!(
@@ -2322,7 +2326,14 @@ fn eval_zone_reclaim_mode(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> 
 }
 
 fn eval_vfs_cache_pressure(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
-    let path = "/proc/sys/vm/vfs_cache_pressure";
+    eval_vfs_cache_pressure_at(info, recs, "/proc/sys/vm/vfs_cache_pressure")
+}
+
+fn eval_vfs_cache_pressure_at(
+    info: &SystemInfo,
+    recs: &mut Vec<Recommendation>,
+    path: &str,
+) -> usize {
     if !info.param_exists(path) {
         return 1;
     }
@@ -2371,11 +2382,23 @@ fn eval_vfs_cache_pressure(info: &SystemInfo, recs: &mut Vec<Recommendation>) ->
         return 1;
     }
     let current = read_sysctl_u64(path);
-    if current > 60 {
+    // Older kernels use a fixed scale of 100. An unreadable or invalid
+    // scale is not evidence for a particular pressure. Never suggest zero.
+    let denom = Path::new(path).with_file_name("vfs_cache_pressure_denom");
+    let scale = match std::fs::read_to_string(denom) {
+        Ok(raw) => match raw.trim().parse::<u64>() {
+            Ok(n) if n >= 2 => n,
+            _ => return 1,
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 100,
+        Err(_) => return 1,
+    };
+    // Compare against 60% without truncating the ratio or overflowing u64.
+    if u128::from(current) * 5 > u128::from(scale) * 3 {
         recs.push(Recommendation {
             param: "vm.vfs_cache_pressure".to_string(),
             current_value: current.to_string(),
-            recommended_value: "50".to_string(),
+            recommended_value: (scale / 2).to_string(),
             reason: "数据库/缓存场景降低 VFS 缓存回收压力，保留更多 dentry/inode 缓存减少查找开销"
                 .to_string(),
             confidence: Confidence::Medium,
@@ -2406,7 +2429,7 @@ fn eval_watermark_scale_factor_at(
     if !info.param_exists(path) {
         return 1;
     }
-    if info.memory_total_gb < 32 {
+    if !info.memory_at_least_gb(32) {
         return 1;
     }
     let Some(current) = read_switch(path) else {
@@ -3744,6 +3767,13 @@ fn dir_has_bond(dir: &std::path::Path) -> bool {
         for e in entries.filter_map(|e| e.ok()) {
             let name = e.file_name();
             if name == *"bonding_masters" {
+                // A master can have any name. Its presence in the list is
+                // enough even when /proc/net/bonding is unavailable.
+                if std::fs::read(e.path())
+                    .is_ok_and(|names| names.iter().any(|b| !b.is_ascii_whitespace()))
+                {
+                    return true;
+                }
                 continue;
             }
             if name.to_string_lossy().starts_with("bond") {
@@ -4057,9 +4087,9 @@ fn eval_tcp_max_orphans_at(
     let Some(current) = read_switch(path) else {
         return 1;
     };
-    let recommended = if info.memory_total_gb >= 128 {
+    let recommended = if info.memory_at_least_gb(128) {
         262144
-    } else if info.memory_total_gb >= 32 {
+    } else if info.memory_at_least_gb(32) {
         131072
     } else {
         65536
@@ -4169,7 +4199,7 @@ fn eval_nr_hugepages_at(
         return 1;
     }
     let recommended = quarter_memory_hugepages(info.memory_total_gb, hugepage_kb);
-    if read_switch(path) == Some(0) && info.memory_total_gb >= 16 && recommended > 0 {
+    if read_switch(path) == Some(0) && info.memory_at_least_gb(16) && recommended > 0 {
         recs.push(Recommendation {
             param: "vm.nr_hugepages".to_string(),
             current_value: "0".to_string(),
@@ -4884,7 +4914,7 @@ fn eval_dirty_background_ratio_at(
     }
     // >=64GB hosts use dirty_background_bytes instead (mutually exclusive with
     // the ratio form in the kernel); avoid recommending both.
-    if info.memory_total_gb >= 64 {
+    if info.memory_at_least_gb(64) {
         return 1;
     }
     let current = info.sysctl.dirty_background_ratio;
@@ -5892,7 +5922,7 @@ fn eval_dirty_bytes_at(
     if !info.param_exists(path) {
         return 1;
     }
-    if info.memory_total_gb < 64 {
+    if !info.memory_at_least_gb(64) {
         return 1;
     }
     let Some(current) = read_switch(path) else {
@@ -6123,6 +6153,31 @@ const SYS_DEV_BLOCK: &str = "/sys/dev/block";
 /// Root of the block-device tree a stacked swap device's members are listed in.
 const SYS_CLASS_BLOCK: &str = "/sys/class/block";
 
+fn decode_swap_escape(digits: &[u8]) -> Option<u8> {
+    if !digits.iter().all(|digit| (b'0'..=b'7').contains(digit)) {
+        return None;
+    }
+    let text = std::str::from_utf8(digits).ok()?;
+    u8::from_str_radix(text, 8).ok()
+}
+
+fn decode_swap_path(path: &[u8]) -> Vec<u8> {
+    let mut decoded = Vec::with_capacity(path.len());
+    let mut index = 0;
+    while index < path.len() {
+        if path[index] == b'\\' && index + 3 < path.len() {
+            if let Some(value) = decode_swap_escape(&path[index + 1..index + 4]) {
+                decoded.push(value);
+                index += 4;
+                continue;
+            }
+        }
+        decoded.push(path[index]);
+        index += 1;
+    }
+    decoded
+}
+
 /// Whether a swap area listed in `/proc/swaps` sits on a rotational disk this
 /// host reported, i.e. the advice's "on an SSD" premise is provably false for
 /// the area it sizes.
@@ -6134,14 +6189,12 @@ const SYS_CLASS_BLOCK: &str = "/sys/class/block";
 /// (`bd_link_disk_holder()`, v6.6 block/holder.c:33-48: "from holders
 /// directory of the @bdev to the holder @disk", `/sys/block/dm-0/slaves/sda`
 /// and `/sys/block/sda/holders/dm-0`), and the area's I/O goes to that disk,
-/// so it inherits its medium. The holder link is on the whole disk only while
-/// the mapper node claims the disk itself, so a device the inventory cannot
-/// attribute — a mapper node over a partition (the usual LVM layout, a
-/// physical volume on `sda2`), or one stacked on another mapper node — is
-/// followed down its own `slaves` directory instead: the same call links the
-/// holder's `slaves` to each member under the member's own name, a partition
-/// included (v6.6 block/holder.c:103), until a member the inventory backs is
-/// reached. The members' media come from the inventory rather than from the
+/// so it inherits its medium. A mapper can also claim a partition of another
+/// disk. Only that partition records the holder, so a whole SSD in the
+/// inventory cannot rule out an HDD. Follow the mapper's `slaves` even
+/// after finding an SSD. The same call links each member under its own name,
+/// including partitions (v6.6 block/holder.c:103).
+/// The members' media come from the inventory rather than from the
 /// stacked device's own `rotational`, which a mapper node derives from its
 /// members' flags (v6.6 drivers/md/dm-table.c:1821 and :1984-1987) and would
 /// therefore read a virtual disk that reports rotational=1 as an HDD.
@@ -6173,15 +6226,16 @@ fn swap_on_a_rotational_disk_at(
         return false;
     };
     content.split(|&byte| byte == b'\n').skip(1).any(|line| {
-        let Some(area) = line.split(|byte: &u8| byte.is_ascii_whitespace()).next() else {
+        let Some(field) = line.split(|&byte| byte == b' ' || byte == b'\t').next() else {
             return false;
         };
+        let area = decode_swap_path(field);
         match area.strip_prefix(b"/dev/") {
             Some(name) => device_on_a_rotational_disk(info, name, sys_class_block, STACK_DEPTH)
                 .unwrap_or(false),
             None => swap_file_on_a_rotational_disk(
                 info,
-                Path::new(OsStr::from_bytes(area)),
+                Path::new(OsStr::from_bytes(&area)),
                 sys_dev_block,
                 sys_class_block,
             ),
@@ -6195,7 +6249,7 @@ fn swap_on_a_rotational_disk_at(
 const STACK_DEPTH: usize = 8;
 
 /// Whether the block device `name` sits on a rotational disk of the inventory:
-/// the disks that back it by name or as a holder, or, when none does, the
+/// the disks that back it by name or as a holder, and the
 /// disks under the members its `slaves` directory lists, `depth` levels down.
 /// `None` when no inventory disk is reached that way — a zram node, a member
 /// the inventory does not list, a tree that cannot be read — so the caller
@@ -6206,18 +6260,25 @@ fn device_on_a_rotational_disk(
     sys_class_block: &Path,
     depth: usize,
 ) -> Option<bool> {
-    let mut backing = info
+    let mut resolved = None;
+    for disk in info
         .disks
         .iter()
         .filter(|disk| disk_backs_the_device(disk, name))
-        .peekable();
-    if backing.peek().is_some() {
-        return Some(backing.any(|disk| disk.disk_type == DiskType::HDD));
+    {
+        if disk.disk_type == DiskType::HDD {
+            return Some(true);
+        }
+        // Keep this evidence if the remaining members cannot be resolved.
+        resolved = Some(false);
     }
-    let depth = depth.checked_sub(1)?;
-    let members =
-        std::fs::read_dir(sys_class_block.join(OsStr::from_bytes(name)).join("slaves")).ok()?;
-    let mut resolved = None;
+    let Some(depth) = depth.checked_sub(1) else {
+        return resolved;
+    };
+    let slaves = sys_class_block.join(OsStr::from_bytes(name)).join("slaves");
+    let Ok(members) = std::fs::read_dir(slaves) else {
+        return resolved;
+    };
     for member in members.filter_map(|member| member.ok()) {
         match device_on_a_rotational_disk(
             info,
@@ -7179,7 +7240,7 @@ fn eval_admin_reserve_kbytes_at(
     if !info.param_exists(path) {
         return 1;
     }
-    if info.memory_total_gb < 64 {
+    if !info.memory_at_least_gb(64) {
         return 1;
     }
     // A host the overcommit_memory rule moves off strict mode in the same plan
@@ -7402,7 +7463,7 @@ fn eval_laptop_mode_at(info: &SystemInfo, recs: &mut Vec<Recommendation>, path: 
     }
     if let Some(rec) = laptop_mode_recommendation(
         read_sysctl_i64(path),
-        info.memory_total_gb,
+        info.memory_at_least_gb(16),
         &info.kernel_version,
     ) {
         recs.push(rec);
@@ -7441,13 +7502,13 @@ fn eval_laptop_mode_at(info: &SystemInfo, recs: &mut Vec<Recommendation>, path: 
 /// about.
 fn laptop_mode_recommendation(
     current: i64,
-    memory_total_gb: u64,
+    at_least_16gb: bool,
     kernel_version: &str,
 ) -> Option<Recommendation> {
     if kernel_at_least(kernel_version, 7, 0) {
         return None;
     }
-    if current == 0 || memory_total_gb < 16 {
+    if current == 0 || !at_least_16gb {
         return None;
     }
     Some(Recommendation {
@@ -7869,7 +7930,7 @@ fn eval_dirty_background_bytes_at(
     if !std::path::Path::new(path).exists() {
         return 1;
     }
-    if info.memory_total_gb < 64 {
+    if !info.memory_at_least_gb(64) {
         return 1;
     }
     let Some(bytes) = read_switch(path) else {
@@ -7880,7 +7941,11 @@ fn eval_dirty_background_bytes_at(
     } else {
         0
     };
-    let dirty_bytes = read_sysctl_u64(dirty_bytes_path);
+    // A zero selects the planned dirty limit. Guessing it on a failed read
+    // can put the background target above an existing byte limit.
+    let Some(dirty_bytes) = read_switch(dirty_bytes_path) else {
+        return 1;
+    };
     dirty_background_bytes_recommendation(info.memory_total_gb, bytes, ratio, dirty_bytes, recs);
     1
 }
@@ -8758,7 +8823,7 @@ fn eval_extfrag_threshold(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> 
     if !std::path::Path::new(path).exists() {
         return 1;
     }
-    if info.memory_total_gb < 32 {
+    if !info.memory_at_least_gb(32) {
         return 1;
     }
     let current = read_sysctl_u64(path);
@@ -8887,7 +8952,7 @@ fn eval_user_reserve_kbytes_at(
     if !info.param_exists(path) {
         return 1;
     }
-    if info.memory_total_gb < 64 {
+    if !info.memory_at_least_gb(64) {
         return 1;
     }
     // A host the overcommit_memory rule moves off strict mode in the same plan
@@ -9039,7 +9104,7 @@ fn eval_shmmni_at(info: &SystemInfo, recs: &mut Vec<Recommendation>, path: &str)
     // comms are role-suffixed ("postgres: writer") and collectors are not
     // the database — is_database_present already encodes both.
     let has_db = is_database_present(info);
-    if !has_db && info.memory_total_gb < 128 {
+    if !has_db && !info.memory_at_least_gb(128) {
         return 1;
     }
     let Some(current) = read_switch(path) else {
@@ -9267,7 +9332,7 @@ fn eval_percpu_pagelist_high_fraction_at(
     recs: &mut Vec<Recommendation>,
     path: &str,
 ) -> usize {
-    if info.memory_total_gb < 64 {
+    if !info.memory_at_least_gb(64) {
         return 1;
     }
     if read_switch(path) == Some(0) {
@@ -11184,7 +11249,7 @@ fn eval_min_slab_ratio_at(
     if !info.param_exists(path) {
         return 1;
     }
-    if info.memory_total_gb < 64 {
+    if !info.memory_at_least_gb(64) {
         return 1;
     }
     if read_sysctl_u64(zone_reclaim_path) == 0 {
@@ -11866,7 +11931,7 @@ fn eval_compact_unevictable_at(
     path: &str,
     version_path: &str,
 ) -> usize {
-    if info.memory_total_gb < 64 {
+    if !info.memory_at_least_gb(64) {
         return 1;
     }
     // 0 is a PREEMPT_RT build's deliberate default, not an unset switch.
@@ -13391,6 +13456,21 @@ mod tests {
     }
 
     #[test]
+    fn arp_tuning_guard_recognizes_listed_bonds_without_a_name_prefix() {
+        let net = NetDir::new(&["uplink0/", "eth0/", "eth1/"]);
+        let list = net.0.join("bonding_masters");
+        std::fs::write(&list, b"uplink0\n").unwrap();
+        assert!(arp_tuning_skipped(3, dir_has_bond(&net.0)));
+
+        // Kernel interface names are byte strings. No decoding is needed
+        // to distinguish a populated list from an empty one.
+        std::fs::write(&list, b"nic\xff\n").unwrap();
+        assert!(dir_has_bond(&net.0));
+        std::fs::write(&list, b"\n").unwrap();
+        assert!(!dir_has_bond(&net.0));
+    }
+
+    #[test]
     fn dir_has_bond_detects_real_bond_interfaces() {
         let dir = NetDir::new(&["bonding_masters", "bond0/", "eth0/"]);
         assert!(dir_has_bond(&dir.0));
@@ -14132,6 +14212,7 @@ mod tests {
             numa_nodes: 1,
             memory_total_gb: 64,
             memory_gb_host: 64,
+            memtotal_kb: None,
             disks: vec![DiskInfo {
                 name: "nvme0n1".to_string(),
                 disk_type: DiskType::NVMe,
@@ -14320,6 +14401,36 @@ mod tests {
     }
 
     #[test]
+    fn vfs_cache_pressure_tracks_the_kernel_scale() {
+        let (_, path, _) = zero_switch_paths("vfs_scale", b"100\n");
+        let denom = path.with_file_name("vfs_cache_pressure_denom");
+        let info = info_with_processes(&["postgres"]);
+        let advice = |value: u64| {
+            std::fs::write(&path, value.to_string()).unwrap();
+            let mut recs = Vec::new();
+            eval_vfs_cache_pressure_at(&info, &mut recs, path.to_str().unwrap());
+            recs.pop().map(|r| r.recommended_value)
+        };
+        assert_eq!(advice(100).as_deref(), Some("50"));
+        for scale in [100u64, 1000, 101, u64::MAX] {
+            std::fs::write(&denom, scale.to_string()).unwrap();
+            assert_eq!(advice(scale / 2), None);
+            let cutoff = (u128::from(scale) * 3 / 5) as u64;
+            assert_eq!(advice(cutoff), None);
+            assert_eq!(advice(cutoff + 1), Some((scale / 2).to_string()));
+            assert_eq!(advice(scale), Some((scale / 2).to_string()));
+        }
+        for invalid in ["0", "1", "invalid", ""] {
+            std::fs::write(&denom, invalid).unwrap();
+            assert_eq!(advice(100), None);
+        }
+        std::fs::remove_file(&denom).unwrap();
+        std::fs::create_dir(&denom).unwrap();
+        assert_eq!(advice(100), None);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn test_vfs_cache_pressure_covers_the_whole_service_gate() {
         // The whole gate list, not only the names a fix touched: the gate
         // forgot mongod (in every sibling db list), mariadbd (added to the
@@ -14334,6 +14445,7 @@ mod tests {
         // OLTP database the sibling gates count that this list skipped, the
         // gap issue #7426 names. Every service the rule accepts must trigger
         // the recommendation, and a build job must not.
+        let (_, path, _) = zero_switch_paths("vfs_services", b"100\n");
         for name in [
             "postgres",
             "mysqld",
@@ -14357,7 +14469,8 @@ mod tests {
             info.processes = vec![ProcessInfo {
                 name: name.to_string(),
             }];
-            let recs = evaluate(&info).unwrap().recommendations;
+            let mut recs = Vec::new();
+            eval_vfs_cache_pressure_at(&info, &mut recs, path.to_str().unwrap());
             let rec = recs
                 .iter()
                 .find(|r| r.param == "vm.vfs_cache_pressure")
@@ -14368,11 +14481,13 @@ mod tests {
         info.processes = vec![ProcessInfo {
             name: "make".to_string(),
         }];
-        let recs = evaluate(&info).unwrap().recommendations;
+        let mut recs = Vec::new();
+        eval_vfs_cache_pressure_at(&info, &mut recs, path.to_str().unwrap());
         assert!(
             recs.iter().all(|r| r.param != "vm.vfs_cache_pressure"),
             "a build job is not a database or cache"
         );
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -15837,6 +15952,36 @@ mod tests {
     }
 
     #[test]
+    fn dirty_background_bytes_requires_a_known_dirty_limit() {
+        let (zero, capped, unreadable) = zero_switch_paths("dirty_limit", b"67108864\n");
+        let ratio = zero.with_file_name("dirty_background_ratio");
+        std::fs::write(&ratio, b"10\n").unwrap();
+        let info = make_test_info();
+        let advice = |limit: &std::path::Path| {
+            let mut recs = Vec::new();
+            eval_dirty_background_bytes_at(
+                &info,
+                &mut recs,
+                zero.to_str().unwrap(),
+                ratio.to_str().unwrap(),
+                limit.to_str().unwrap(),
+            );
+            recs
+        };
+
+        // Only the foreground limit varies. The background setting stays readable.
+        assert_eq!(advice(&zero)[0].recommended_value, "134217728");
+        assert_eq!(advice(&capped)[0].recommended_value, "33554432");
+        for limit in unreadable {
+            assert!(
+                advice(&limit).is_empty(),
+                "unknown limit {}",
+                limit.display()
+            );
+        }
+    }
+
+    #[test]
     fn dirty_background_bytes_advice_needs_a_readable_switch() {
         // The rule fires on the value 0 — the background threshold is a
         // percentage — and read_sysctl_u64 maps an unreadable or unparseable
@@ -16400,7 +16545,12 @@ mod tests {
         info.memory_total_gb = 16;
         let advice = |path: &std::path::Path| {
             let mut recs = Vec::new();
-            eval_nf_conntrack_max_at(&info, &mut recs, path.to_str().unwrap());
+            eval_nf_conntrack_max_at(
+                &info,
+                &mut recs,
+                path.to_str().unwrap(),
+                "net.netfilter.nf_conntrack_max",
+            );
             recs
         };
 
@@ -16415,6 +16565,30 @@ mod tests {
                 path.display()
             );
         }
+    }
+
+    #[test]
+    fn nf_conntrack_max_legacy_path_reports_legacy_param() {
+        let dir = std::env::temp_dir().join(format!(
+            "ktuner_conntrack_legacy_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = dir.join("nf_conntrack_max");
+        std::fs::write(&legacy, b"65536\n").unwrap();
+        let mut info = make_test_info();
+        info.memory_total_gb = 16;
+        let mut recs = Vec::new();
+        eval_nf_conntrack_max_at(
+            &info,
+            &mut recs,
+            legacy.to_str().unwrap(),
+            "net.nf_conntrack_max",
+        );
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].param, "net.nf_conntrack_max");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -20475,6 +20649,16 @@ mod tests {
     }
 
     #[test]
+    fn page_cluster_decodes_escaped_swap_file_paths() {
+        assert_eq!(decode_swap_path(b"/data/a\\040b"), b"/data/a b");
+        assert_eq!(decode_swap_path(b"/data/a\\011b"), b"/data/a\tb");
+        assert_eq!(decode_swap_path(b"/data/a\\012b"), b"/data/a\nb");
+        assert_eq!(decode_swap_path(b"/data/a\\134b"), b"/data/a\\b");
+        assert_eq!(decode_swap_path(b"/data/a\r\x0cb"), b"/data/a\r\x0cb");
+        assert_eq!(decode_swap_path(b"/data/plain"), b"/data/plain");
+    }
+
+    #[test]
     fn page_cluster_resolves_a_swap_files_medium_through_its_device() {
         // A file-backed area prints a path, not a device name, so the
         // whole-disk inventory has nothing to match and its medium used to be
@@ -20588,6 +20772,8 @@ mod tests {
         for (device, members) in [
             ("dm-1", &["sdb2"][..]),
             ("dm-2", &["dm-1"][..]),
+            ("dm-3", &["vda", "sdb2"][..]),
+            ("dm-4", &["vda", "nvme0n1p3"][..]),
             ("dm-5", &["vda2"][..]),
             ("dm-6", &["nvme0n1p3"][..]),
             ("dm-7", &[][..]),
@@ -20613,6 +20799,21 @@ mod tests {
             info.disks.push(disk);
         }
 
+        // Only the whole SSD records these holders in the inventory.
+        // The HDD's link lives on its partition.
+        let ssd = info.disks.iter_mut().find(|d| d.name == "vda").unwrap();
+        ssd.holders = vec!["dm-3".into(), "dm-4".into()];
+        // A known SSD must still win over a mapper's own rotational flag
+        // when the walk stops or the member directory is unavailable.
+        assert_eq!(
+            device_on_a_rotational_disk(&info, b"dm-3", &class, 0),
+            Some(false)
+        );
+        assert_eq!(
+            device_on_a_rotational_disk(&info, b"dm-3", &dir.join("missing"), STACK_DEPTH),
+            Some(false)
+        );
+
         let gate = |area: &str| {
             let swaps = dir.join("swaps");
             std::fs::write(
@@ -20633,6 +20834,8 @@ mod tests {
         for (area, expected, why) in [
             ("/dev/dm-1", true, "an LV on a rotational disk's partition"),
             ("/dev/dm-2", true, "a mapper node stacked on that LV"),
+            ("/dev/dm-3", true, "a whole SSD and an HDD partition"),
+            ("/dev/dm-4", false, "a whole SSD and an NVMe partition"),
             (
                 "/dev/dm-5",
                 false,
@@ -22575,20 +22778,20 @@ mod tests {
     #[test]
     fn laptop_mode_recommendation_gates_on_kernel_version() {
         // Through 6.19 the knob still defers writeback, so the advice holds.
-        let rec = laptop_mode_recommendation(5, 64, "6.19.0")
+        let rec = laptop_mode_recommendation(5, true, "6.19.0")
             .expect("pre-7.0 kernels still consume the vm.laptop_mode knob");
         assert_eq!(rec.current_value, "5");
         assert_eq!(rec.recommended_value, "0");
         assert_eq!(rec.category, Category::Performance);
-        assert!(laptop_mode_recommendation(5, 64, "5.15.0-microsoft-standard-WSL2").is_some());
+        assert!(laptop_mode_recommendation(5, true, "5.15.0-microsoft-standard-WSL2").is_some());
         // 7.0 removed laptop mode (commit 64dd89ae01f2): the sysctl survives
         // only as a deprecated write-without-effect knob, so the advice would
         // promise less write delay that can no longer happen.
-        assert!(laptop_mode_recommendation(5, 64, "7.0.0").is_none());
-        assert!(laptop_mode_recommendation(5, 64, "7.3.0-rc6").is_none());
+        assert!(laptop_mode_recommendation(5, true, "7.0.0").is_none());
+        assert!(laptop_mode_recommendation(5, true, "7.3.0-rc6").is_none());
         // Already off, or not a big-memory host: no advice on any version.
-        assert!(laptop_mode_recommendation(0, 64, "6.19.0").is_none());
-        assert!(laptop_mode_recommendation(5, 8, "6.19.0").is_none());
+        assert!(laptop_mode_recommendation(0, true, "6.19.0").is_none());
+        assert!(laptop_mode_recommendation(5, false, "6.19.0").is_none());
     }
 
     #[test]
@@ -28906,5 +29109,106 @@ mod tests {
         assert_eq!(advice(&v4, &v6), 1, "above 80 the delay is excessive");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The tiers the rules name ("大内存机器（≥64GB）") must count the hosts
+    /// they are written for, although MemTotal sits a few percent under the
+    /// installed size: a 64 GiB x86-64 server reports `MemTotal: 65113764 kB`,
+    /// 62.1 GiB, floored to 62.
+    #[test]
+    fn memory_tiers_count_hosts_by_their_memtotal() {
+        let host = |kb: u64| {
+            let mut info = info_with_processes(&[]);
+            info.memory_total_gb = kb / 1024 / 1024;
+            info.memory_gb_host = info.memory_total_gb;
+            info.memtotal_kb = Some(kb);
+            info
+        };
+        let swappiness = |info: &SystemInfo| {
+            let mut recs = Vec::new();
+            swappiness_on_a_swap_host(info, &WorkloadType::Mixed, &mut recs);
+            recs.into_iter()
+                .find(|r| r.param == "vm.swappiness")
+                .map(|r| r.recommended_value)
+        };
+        let host64 = host(65_113_764);
+        assert_eq!(host64.memory_total_gb, 62);
+        assert_eq!(
+            swappiness(&host64).as_deref(),
+            Some("10"),
+            "a 64 GiB host gets the >=64GB swappiness advice"
+        );
+        // A 61 GiB VM stays below the tier even read at the most it can show,
+        // the installed size less only the struct page array (1/64).
+        let host61 = host(61 * 1024 * 1024 * 63 / 64);
+        assert_eq!(host61.memory_total_gb, 60);
+        assert_ne!(swappiness(&host61).as_deref(), Some("10"));
+
+        let dir = std::env::temp_dir().join(format!(
+            "ktuner_memory_tiers_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conntrack = dir.join("nf_conntrack_max");
+        std::fs::write(&conntrack, b"262144\n").unwrap();
+        let host32 = host(32_542_992);
+        assert_eq!(host32.memory_total_gb, 31);
+        let mut recs = Vec::new();
+        eval_nf_conntrack_max_at(
+            &host32,
+            &mut recs,
+            conntrack.to_str().unwrap(),
+            "net.netfilter.nf_conntrack_max",
+        );
+        let rec = recs
+            .iter()
+            .find(|r| r.param == "net.netfilter.nf_conntrack_max")
+            .expect("a 32 GiB host is sized by the >=32GB tier");
+        assert_eq!(rec.recommended_value, "1048576");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn memory_tier_allowance_covers_only_the_kernel_reserve() {
+        use crate::detect::memtotal_in_class;
+        // MemTotal of hosts with the tier's installed size (about 97%).
+        for (kb, class) in [
+            (16_273_899, 16),
+            (32_542_992, 32),
+            (65_113_764, 64),
+            (131_072_000, 128),
+        ] {
+            assert!(memtotal_in_class(kb, class), "{kb} kB in {class}");
+        }
+        // Common smaller sizes, in quarter GiB, at the most MemTotal they can
+        // show: the installed size less only the struct page array (1/64).
+        let best = |quarters: u64| quarters * 256 * 1024 * 63 / 64;
+        for (quarters, class) in [
+            (61 * 4, 64),
+            (60 * 4, 64),
+            (56 * 4, 64),
+            (48 * 4, 64),
+            (122 * 4, 128),
+            (120 * 4, 128),
+            (96 * 4, 128),
+            (30 * 4, 32),
+            (61, 16), // 15.25 GiB
+            (15 * 4, 16),
+        ] {
+            assert!(
+                !memtotal_in_class(best(quarters), class),
+                "{quarters}/4 GiB not in {class}"
+            );
+        }
+        // A binding cgroup limit carries no MemTotal: 62 GiB of limit on a
+        // bigger host is not a 64 GiB tier, 64 GiB is.
+        let mut limited = info_with_processes(&[]);
+        limited.memory_gb_host = 256;
+        limited.memory_total_gb = 62;
+        limited.memtotal_kb = None;
+        assert!(!limited.memory_at_least_gb(64));
+        limited.memory_total_gb = 64;
+        assert!(limited.memory_at_least_gb(64));
     }
 }

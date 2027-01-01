@@ -1,6 +1,6 @@
 //! FUSE metadata callbacks: `lookup`, `getattr`, `access`, `statfs`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use fuser::{FUSE_ROOT_ID, FileType, ReplyAttr, ReplyEmpty, ReplyEntry, ReplyStatfs, Request};
@@ -14,6 +14,77 @@ use crate::security::{SkillEventKind, lifecycle::is_reserved_lifecycle_name};
 use crate::sys::errno;
 
 impl SkillFs {
+    // Linux shares dentries and inode attributes across callers. A positive
+    // reply that depends on the caller must expire before the next request.
+    fn skill_meta_attr_ttl(&self, path_type: &PathType, req: &Request) -> Option<Duration> {
+        match self.is_trusted_skill_meta_access(path_type, req) {
+            Some(false) => None,
+            Some(true) => Some(Duration::ZERO),
+            None => Some(Duration::from_secs(1)),
+        }
+    }
+
+    fn skill_dir_attr_ttl(&self, skill_name: &str, req: &Request) -> Option<Duration> {
+        let (_, resolution, live_dir) = self.resolve_skill_open_pinned(skill_name);
+        if matches!(resolution, ReadResolution::Hidden)
+            && !self.is_post_publish_grace_allowed_in(skill_name, live_dir.as_deref(), None)
+        {
+            return self
+                .evaluate_trusted_writer(req)
+                .is_allowed()
+                .then_some(Duration::ZERO);
+        }
+        Some(Duration::from_secs(1))
+    }
+
+    fn nested_skill_dir_attr(
+        &self,
+        path_type: &PathType,
+        req: &Request,
+    ) -> Option<(PathBuf, Duration)> {
+        let PathType::NestedSkillDir {
+            category,
+            skill_name,
+        } = path_type
+        else {
+            return None;
+        };
+        let live = || self.hermes_skill_physical_dir(category, skill_name);
+        if let Some(allowed) = self.is_trusted_skill_meta_access(path_type, req) {
+            return allowed.then(|| (live(), Duration::ZERO));
+        }
+        // Resolve once so the directory and its TTL use the same activation.
+        if let Some(dir) = self.hermes_nested_skill_read_dir(category, skill_name) {
+            return Some((dir, Duration::from_secs(1)));
+        }
+        let id = Self::hermes_skill_id(category, skill_name);
+        if self.is_staging_skill_root(&id) || self.is_pending_install(&id) {
+            return Some((live(), Duration::from_secs(1)));
+        }
+        self.evaluate_trusted_writer(req)
+            .is_allowed()
+            .then(|| (live(), Duration::ZERO))
+    }
+
+    pub(super) fn mutation_attr_ttl(&self, path_type: &PathType) -> Duration {
+        if Self::skill_meta_components(path_type).is_some() {
+            return Duration::ZERO;
+        }
+        let hidden = match path_type {
+            PathType::SkillDir { skill_name } => self.should_reject_hidden_write(skill_name, None),
+            PathType::NestedSkillDir {
+                category,
+                skill_name,
+            } => self.should_reject_hermes_nested_hidden_write(category, skill_name, None),
+            _ => false,
+        };
+        if hidden {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(1)
+        }
+    }
+
     pub(in crate::fs) fn lookup_impl(
         &mut self,
         _req: &Request,
@@ -26,6 +97,26 @@ impl SkillFs {
             return;
         };
         debug!(parent, ?name, "lookup");
+        if (self.package_only && path_str == "/.skillfs-inbox")
+            || self.projected_inbox_name(&path_str).is_some()
+        {
+            return reply.error(libc::ENOENT);
+        }
+        if let Some(key) = self.package_path(&path_str) {
+            if name == crate::security::SKILL_META_DIR
+                && !self.should_show_skill_meta_in_listing(&path_str, _req)
+            {
+                return reply.error(libc::ENOENT);
+            }
+            return match self.package_attr(key) {
+                Ok(mut attr) => {
+                    attr.ino = self.inodes.allocate(&path_str, attr.kind, parent);
+                    self.inodes.remember(attr.ino);
+                    reply.entry(&Duration::ZERO, &attr, 0);
+                }
+                Err(e) => reply.error(e),
+            };
+        }
         let path = Path::new(&path_str);
         let path_type = self.parse_fuse_path(path);
 
@@ -81,21 +172,13 @@ impl SkillFs {
                 // whitelisted files within the grace window.
                 // Trusted writers can traverse hidden skill dirs so
                 // exact-path `.skill-meta` access works.
-                let (_, resolution, live_dir) = self.resolve_skill_open_pinned(&skill_name);
-                if matches!(resolution, ReadResolution::Hidden)
-                    && !self.is_post_publish_grace_allowed_in(
-                        &skill_name,
-                        live_dir.as_deref(),
-                        None,
-                    )
-                    && !self.evaluate_trusted_writer(_req).is_allowed()
-                {
+                let Some(ttl) = self.skill_dir_attr_ttl(&skill_name, _req) else {
                     // A direct lookup of a ledger-hidden skill is a real
                     // security denial (best-effort runtime metric).
                     self.metric_policy_denied();
                     reply.error(libc::ENOENT);
                     return;
-                }
+                };
                 let exists = skill_name == "skill-discover" || {
                     let store = self.store.read();
                     store.get(&skill_name).is_some()
@@ -105,7 +188,7 @@ impl SkillFs {
                     self.inodes.remember(ino);
                     let mut attr = self.dir_attr();
                     attr.ino = ino;
-                    reply.entry(&Duration::from_secs(1), &attr, 0);
+                    reply.entry(&ttl, &attr, 0);
                 } else {
                     reply.error(libc::ENOENT);
                 }
@@ -153,6 +236,13 @@ impl SkillFs {
                 skill_name,
                 relative_path,
             } => {
+                // Hermes exposes only the generated SKILL.md under virtual discovery.
+                if self.package_only
+                    || (self.skill_layout == crate::SkillLayout::Hermes
+                        && is_skill_discover_path(&skill_name))
+                {
+                    return reply.error(libc::ENOENT);
+                }
                 // S3: lifecycle namespaces are hidden — every descendant
                 // of a reserved root is treated as if it does not exist,
                 // even if it is physically present in the source tree.
@@ -178,7 +268,7 @@ impl SkillFs {
                                 let ino = self.inodes.allocate(&path_str, attr.kind, parent);
                                 self.inodes.remember(ino);
                                 attr.ino = ino;
-                                reply.entry(&Duration::from_secs(1), &attr, 0);
+                                reply.entry(&Duration::ZERO, &attr, 0);
                             }
                             Err(e) => reply.error(errno(&e)),
                         }
@@ -249,38 +339,31 @@ impl SkillFs {
                 }
             }
             PathType::InboxPassthrough {
-                skill_name,
-                relative_path,
+                ref skill_name,
+                ref relative_path,
             } => {
-                if !Self::is_inbox_skill_name_allowed(&skill_name) {
-                    reply.error(libc::ENOENT);
-                    return;
+                if !Self::is_inbox_skill_name_allowed(skill_name) {
+                    return reply.error(libc::ENOENT);
                 }
-                let ipt = PathType::InboxPassthrough {
-                    skill_name: skill_name.clone(),
-                    relative_path: relative_path.clone(),
+                let Some(ttl) = self.skill_meta_attr_ttl(&path_type, _req) else {
+                    return reply.error(libc::ENOENT);
                 };
-                if self.is_trusted_skill_meta_access(&ipt, _req) == Some(false) {
-                    reply.error(libc::ENOENT);
-                    return;
-                }
-                let physical = self.inbox_skill_dir(&skill_name).join(&relative_path);
+                let physical = self.inbox_skill_dir(skill_name).join(relative_path);
                 match self.backing_metadata(&physical) {
                     Ok(meta) => {
                         let mut attr = file_attr_from_metadata(&meta);
                         let ino = self.inodes.allocate(&path_str, attr.kind, parent);
                         self.inodes.remember(ino);
                         attr.ino = ino;
-                        reply.entry(&Duration::from_secs(1), &attr, 0);
+                        reply.entry(&ttl, &attr, 0);
                     }
                     Err(e) => reply.error(errno(&e)),
                 }
             }
             PathType::HermesMeta { ref name } => {
-                if self.is_trusted_skill_meta_access(&path_type, _req) == Some(false) {
-                    reply.error(libc::ENOENT);
-                    return;
-                }
+                let Some(ttl) = self.skill_meta_attr_ttl(&path_type, _req) else {
+                    return reply.error(libc::ENOENT);
+                };
                 let physical = self.source_base().join(name);
                 match self.backing_metadata(&physical) {
                     Ok(meta) => {
@@ -288,7 +371,7 @@ impl SkillFs {
                         let ino = self.inodes.allocate(&path_str, attr.kind, parent);
                         self.inodes.remember(ino);
                         attr.ino = ino;
-                        reply.entry(&Duration::from_secs(1), &attr, 0);
+                        reply.entry(&ttl, &attr, 0);
                     }
                     Err(e) => reply.error(errno(&e)),
                 }
@@ -301,10 +384,9 @@ impl SkillFs {
                 ref name,
                 ref relative_path,
             } => {
-                if self.is_trusted_skill_meta_access(&path_type, _req) == Some(false) {
-                    reply.error(libc::ENOENT);
-                    return;
-                }
+                let Some(ttl) = self.skill_meta_attr_ttl(&path_type, _req) else {
+                    return reply.error(libc::ENOENT);
+                };
                 let physical = self.source_base().join(name).join(relative_path);
                 match self.backing_metadata(&physical) {
                     Ok(meta) => {
@@ -312,50 +394,36 @@ impl SkillFs {
                         let ino = self.inodes.allocate(&path_str, attr.kind, parent);
                         self.inodes.remember(ino);
                         attr.ino = ino;
-                        reply.entry(&Duration::from_secs(1), &attr, 0);
+                        reply.entry(&ttl, &attr, 0);
                     }
                     Err(e) => reply.error(errno(&e)),
                 }
             }
-            PathType::CategoryDir { category } => {
-                let physical = self.source_base().join(&category);
+            PathType::CategoryDir { ref category } => {
+                let Some(ttl) = self.skill_meta_attr_ttl(&path_type, _req) else {
+                    return reply.error(libc::ENOENT);
+                };
+                let physical = self.source_base().join(category);
                 if self.backing_metadata(&physical).is_ok_and(|m| m.is_dir()) {
                     let ino = self.inodes.allocate(&path_str, FileType::Directory, parent);
                     self.inodes.remember(ino);
                     let mut attr = self.dir_attr();
                     attr.ino = ino;
-                    reply.entry(&Duration::from_secs(1), &attr, 0);
+                    reply.entry(&ttl, &attr, 0);
                 } else {
                     reply.error(libc::ENOENT);
                 }
             }
-            PathType::NestedSkillDir {
-                ref category,
-                ref skill_name,
-            } => {
-                // H3: staging and pending install bypass for nested
-                // skill lookup.
-                let nested_id = Self::hermes_skill_id(category, skill_name);
-                if !self.is_staging_skill_root(&nested_id)
-                    && !self.is_pending_install(&nested_id)
-                    && matches!(
-                        self.resolve_hermes_nested_read(category, skill_name),
-                        crate::fs::read_resolution::ReadResolution::Hidden
-                    )
-                    && !self.evaluate_trusted_writer(_req).is_allowed()
-                {
-                    reply.error(libc::ENOENT);
-                    return;
-                }
-                let physical = self
-                    .hermes_nested_skill_read_dir(category, skill_name)
-                    .unwrap_or_else(|| self.source_base().join(category).join(skill_name));
+            PathType::NestedSkillDir { .. } => {
+                let Some((physical, ttl)) = self.nested_skill_dir_attr(&path_type, _req) else {
+                    return reply.error(libc::ENOENT);
+                };
                 if self.backing_metadata(&physical).is_ok_and(|m| m.is_dir()) {
                     let ino = self.inodes.allocate(&path_str, FileType::Directory, parent);
                     self.inodes.remember(ino);
                     let mut attr = self.dir_attr();
                     attr.ino = ino;
-                    reply.entry(&Duration::from_secs(1), &attr, 0);
+                    reply.entry(&ttl, &attr, 0);
                 } else {
                     reply.error(libc::ENOENT);
                 }
@@ -423,7 +491,7 @@ impl SkillFs {
                                 let ino = self.inodes.allocate(&path_str, attr.kind, parent);
                                 self.inodes.remember(ino);
                                 attr.ino = ino;
-                                reply.entry(&Duration::from_secs(1), &attr, 0);
+                                reply.entry(&Duration::ZERO, &attr, 0);
                             }
                             Err(e) => reply.error(errno(&e)),
                         }
@@ -515,6 +583,25 @@ impl SkillFs {
             }
         };
 
+        if let Some(key) = self.package_path(&path) {
+            // A vanished document can still have readers that fstat before
+            // reading. Keep lookup and new opens tied to the live package.
+            let attr = match self.package_attr(key) {
+                Err(libc::ENOENT) => self
+                    .handles
+                    .captured_size(ino, fh)
+                    .map(|size| self.virtual_file_attr(size))
+                    .ok_or(libc::ENOENT),
+                result => result,
+            };
+            return match attr {
+                Ok(mut attr) => {
+                    attr.ino = ino;
+                    reply.attr(&Duration::ZERO, &attr);
+                }
+                Err(e) => reply.error(e),
+            };
+        }
         let path_type = self.parse_fuse_path(Path::new(&path));
 
         match path_type {
@@ -537,19 +624,11 @@ impl SkillFs {
                     }
                     return;
                 }
-                let (_, resolution, live_dir) = self.resolve_skill_open_pinned(&skill_name);
-                if matches!(resolution, ReadResolution::Hidden)
-                    && !self.is_post_publish_grace_allowed_in(
-                        &skill_name,
-                        live_dir.as_deref(),
-                        None,
-                    )
-                    && !self.evaluate_trusted_writer(_req).is_allowed()
-                {
+                let Some(ttl) = self.skill_dir_attr_ttl(&skill_name, _req) else {
                     reply.error(libc::ENOENT);
                     return;
-                }
-                reply.attr(&Duration::from_secs(1), &self.dir_attr());
+                };
+                reply.attr(&ttl, &self.dir_attr());
             }
             PathType::SkillMd { skill_name } => {
                 // I2: staging roots serve SKILL.md as a raw physical file.
@@ -594,7 +673,7 @@ impl SkillFs {
                             Ok(meta) => {
                                 let mut attr = file_attr_from_metadata(&meta);
                                 attr.ino = ino;
-                                reply.attr(&Duration::from_secs(1), &attr);
+                                reply.attr(&Duration::ZERO, &attr);
                             }
                             Err(e) => reply.error(errno(&e)),
                         }
@@ -651,42 +730,35 @@ impl SkillFs {
                 }
             }
             PathType::InboxPassthrough {
-                skill_name,
-                relative_path,
+                ref skill_name,
+                ref relative_path,
             } => {
-                if !Self::is_inbox_skill_name_allowed(&skill_name) {
-                    reply.error(libc::ENOENT);
-                    return;
+                if !Self::is_inbox_skill_name_allowed(skill_name) {
+                    return reply.error(libc::ENOENT);
                 }
-                let ipt = PathType::InboxPassthrough {
-                    skill_name: skill_name.clone(),
-                    relative_path: relative_path.clone(),
+                let Some(ttl) = self.skill_meta_attr_ttl(&path_type, _req) else {
+                    return reply.error(libc::ENOENT);
                 };
-                if self.is_trusted_skill_meta_access(&ipt, _req) == Some(false) {
-                    reply.error(libc::ENOENT);
-                    return;
-                }
-                let physical = self.inbox_skill_dir(&skill_name).join(&relative_path);
+                let physical = self.inbox_skill_dir(skill_name).join(relative_path);
                 match self.backing_metadata(&physical) {
                     Ok(meta) => {
                         let mut attr = file_attr_from_metadata(&meta);
                         attr.ino = ino;
-                        reply.attr(&Duration::from_secs(1), &attr);
+                        reply.attr(&ttl, &attr);
                     }
                     Err(e) => reply.error(errno(&e)),
                 }
             }
-            PathType::HermesMeta { ref name } => {
-                if self.is_trusted_skill_meta_access(&path_type, _req) == Some(false) {
-                    reply.error(libc::ENOENT);
-                    return;
-                }
+            PathType::HermesMeta { ref name } | PathType::CategoryDir { category: ref name } => {
+                let Some(ttl) = self.skill_meta_attr_ttl(&path_type, _req) else {
+                    return reply.error(libc::ENOENT);
+                };
                 let physical = self.source_base().join(name);
                 match self.backing_metadata(&physical) {
                     Ok(meta) => {
                         let mut attr = file_attr_from_metadata(&meta);
                         attr.ino = ino;
-                        reply.attr(&Duration::from_secs(1), &attr);
+                        reply.attr(&ttl, &attr);
                     }
                     Err(e) => reply.error(errno(&e)),
                 }
@@ -699,54 +771,28 @@ impl SkillFs {
                 ref name,
                 ref relative_path,
             } => {
-                if self.is_trusted_skill_meta_access(&path_type, _req) == Some(false) {
-                    reply.error(libc::ENOENT);
-                    return;
-                }
+                let Some(ttl) = self.skill_meta_attr_ttl(&path_type, _req) else {
+                    return reply.error(libc::ENOENT);
+                };
                 let physical = self.source_base().join(name).join(relative_path);
                 match self.backing_metadata(&physical) {
                     Ok(meta) => {
                         let mut attr = file_attr_from_metadata(&meta);
                         attr.ino = ino;
-                        reply.attr(&Duration::from_secs(1), &attr);
+                        reply.attr(&ttl, &attr);
                     }
                     Err(e) => reply.error(errno(&e)),
                 }
             }
-            PathType::CategoryDir { category } => {
-                let physical = self.source_base().join(&category);
+            PathType::NestedSkillDir { .. } => {
+                let Some((physical, ttl)) = self.nested_skill_dir_attr(&path_type, _req) else {
+                    return reply.error(libc::ENOENT);
+                };
                 match self.backing_metadata(&physical) {
                     Ok(meta) => {
                         let mut attr = file_attr_from_metadata(&meta);
                         attr.ino = ino;
-                        reply.attr(&Duration::from_secs(1), &attr);
-                    }
-                    Err(e) => reply.error(errno(&e)),
-                }
-            }
-            PathType::NestedSkillDir {
-                ref category,
-                ref skill_name,
-            } => {
-                let nid = Self::hermes_skill_id(category, skill_name);
-                if !self.is_staging_skill_root(&nid)
-                    && !self.is_pending_install(&nid)
-                    && matches!(
-                        self.resolve_hermes_nested_read(category, skill_name),
-                        crate::fs::read_resolution::ReadResolution::Hidden
-                    )
-                {
-                    reply.error(libc::ENOENT);
-                    return;
-                }
-                let physical = self
-                    .hermes_nested_skill_read_dir(category, skill_name)
-                    .unwrap_or_else(|| self.source_base().join(category).join(skill_name));
-                match self.backing_metadata(&physical) {
-                    Ok(meta) => {
-                        let mut attr = file_attr_from_metadata(&meta);
-                        attr.ino = ino;
-                        reply.attr(&Duration::from_secs(1), &attr);
+                        reply.attr(&ttl, &attr);
                     }
                     Err(e) => reply.error(errno(&e)),
                 }
@@ -804,7 +850,7 @@ impl SkillFs {
                             Ok(meta) => {
                                 let mut attr = file_attr_from_metadata(&meta);
                                 attr.ino = ino;
-                                reply.attr(&Duration::from_secs(1), &attr);
+                                reply.attr(&Duration::ZERO, &attr);
                             }
                             Err(e) => reply.error(errno(&e)),
                         }
@@ -962,6 +1008,16 @@ impl SkillFs {
             None => return reply.error(libc::ENOENT),
         };
 
+        if let Some(key) = self.package_path(&path) {
+            return match self.package_attr(key) {
+                Err(e) => reply.error(e),
+                Ok(_) if mask & libc::W_OK != 0 => reply.error(libc::EROFS),
+                Ok(attr) if mask & libc::X_OK != 0 && attr.perm & 0o111 == 0 => {
+                    reply.error(libc::EACCES)
+                }
+                Ok(_) => reply.ok(),
+            };
+        }
         let path_type = self.parse_fuse_path(Path::new(&path));
 
         match path_type {
@@ -1166,6 +1222,7 @@ impl SkillFs {
                 let live_path = self.source_base().join(category).join(skill_name);
                 let read_path = match self.nested_access_read_path(category, skill_name, None) {
                     Some(path) => path,
+                    None if self.evaluate_trusted_writer(req).is_allowed() => live_path.clone(),
                     None => return reply.error(libc::ENOENT),
                 };
                 let result = self.check_activated_access_result(&read_path, &live_path, mask, req);

@@ -1,4 +1,8 @@
-"""Regression tests for post-edit-format's stdin path extraction."""
+"""Regression tests for post-edit-format's stdin path extraction.
+
+Run locally only: the AgentSight CI workflows collect pytest scripts/tests,
+not this develop-skills test file.
+"""
 
 import importlib.util
 from pathlib import Path
@@ -36,3 +40,29 @@ def test_top_level_file_path():
 
 def test_plain_text_still_falls_back_to_lines():
     assert extract_paths("/repo/a.py\n\n/repo/b.py\n") == ["/repo/a.py", "/repo/b.py"]
+
+
+def test_hook_payload_with_non_string_paths_is_ignored():
+    assert extract_paths('{"tool_input":{"file_path":["/repo/a.py"]}}') == []
+    assert extract_paths('{"tool_input":{"file_path":123}}') == []
+    assert extract_paths('{"tool_input":{"file_path":""}}') == []
+
+
+def test_oversized_integer_payload_falls_back_to_lines(monkeypatch):
+    raw = '{"tool_input":{"file_path":"/repo/a.py"},"n":' + "9" * 5000 + "}"
+
+    def raise_value_error(_raw):
+        raise ValueError("Exceeds the limit for integer string conversion")
+
+    monkeypatch.setattr(_module.json, "loads", raise_value_error)
+    assert extract_paths(raw) == [raw]
+
+
+def test_deeply_nested_payload_falls_back_to_lines(monkeypatch):
+    raw = "[" * 20000 + "]" * 20000
+
+    def raise_recursion_error(_raw):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(_module.json, "loads", raise_recursion_error)
+    assert extract_paths(raw) == [raw]

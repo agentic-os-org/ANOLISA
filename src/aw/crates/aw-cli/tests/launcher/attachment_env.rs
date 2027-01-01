@@ -1,9 +1,9 @@
 //! Initial procfs environment cannot prove profiles selected later by native dotenv.
 
-use super::super::super::support::{Fixture, Process, Service};
-use super::super::{app_command, install_entrypoint, success, wait, QWENPAW_PROCESSES};
+use super::super::super::support::{Fixture, Process};
+use super::super::{install_entrypoint, success, wait, QWENPAW_PROCESSES};
 use serde_json::{json, Value};
-use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+use std::{fs, path::Path};
 
 #[derive(Clone, Copy)]
 enum Scenario {
@@ -19,50 +19,10 @@ enum Scenario {
 fn check(scenario: Scenario) {
     let _apps = QWENPAW_PROCESSES.lock().unwrap();
     let fixture = Fixture::new();
-    let home = fixture.root.join("home");
-    let profile = home.join(".qwenpaw");
-    fs::create_dir(&profile).unwrap();
-    fs::set_permissions(&profile, fs::Permissions::from_mode(0o700)).unwrap();
-    fs::write(profile.join("config.json"), b"{}").unwrap();
-    let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/launcher");
-    fs::copy(
-        sources.join("attach_app.py"),
-        fixture.root.join("fake qwenpaw"),
-    )
-    .unwrap();
-    fs::set_permissions(
-        fixture.root.join("fake qwenpaw"),
-        fs::Permissions::from_mode(0o700),
-    )
-    .unwrap();
-    let port = || {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-    };
-    let selected_port = port();
-    let mut document = fixture.document();
-    document["spec"]["agents"]["qoder"] = json!({"adapter":"qwenpaw",
-        "argv":[fixture.root.join("fake qwenpaw"),"app","--host","127.0.0.1",
-        "--port",selected_port.to_string()]});
-    let service = Service::start(&fixture, &document);
-    let mut command = app_command(&fixture);
-    command
-        .args(["app", "--host", "127.0.0.1", "--port"])
-        .arg(selected_port.to_string())
-        .current_dir(&fixture.root)
-        .env("HOME", &home)
-        .env("QWENPAW_WORKING_DIR", &profile)
-        .env("FAKE_ROOT", &fixture.root)
-        .env_remove("AW_NATIVE_CONFIG");
-    let _native = Process::spawn(&fixture, command);
-    let pid = wait(&fixture.root.join("native-pid.json"))
-        .as_u64()
-        .unwrap() as u32;
+    let (service, _native, pid, profile) = super::start_app(&fixture, ".qwenpaw");
     let identity = aw_service::ProcessIdentity::read(pid).unwrap();
-
+    let home = fixture.root.join("home");
+    let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/launcher");
     let peer_root = fixture.root.join("peer");
     let peer_home = peer_root.join("home");
     let independent = peer_home.join(".qwenpaw");
@@ -85,26 +45,12 @@ fn check(scenario: Scenario) {
         )
         .unwrap();
     }
-    let mut command = std::process::Command::new(&fixture.python);
+    let mut command = super::peer_command(&fixture, &peer_root, &peer_home);
     command
-        .args([
-            "-u",
-            "-m",
-            "qwenpaw",
-            "app",
-            "--host",
-            "127.0.0.1",
-            "--port",
-        ])
-        .arg(port().to_string())
-        .current_dir(&peer_root)
-        .env("HOME", &peer_home)
-        .env("FAKE_ROOT", &peer_root)
         .env("FAKE_APP_SOURCE", fixture.root.join("fake qwenpaw"))
         .env_remove("QWENPAW_WORKING_DIR")
         .env_remove("QWENPAW_RUNTIME_ID")
-        .env_remove("FAKE_REMOVE_DOTENV")
-        .env_remove("AW_NATIVE_CONFIG");
+        .env_remove("FAKE_REMOVE_DOTENV");
     match scenario {
         Scenario::Explicit => {
             command.env("QWENPAW_WORKING_DIR", &independent);

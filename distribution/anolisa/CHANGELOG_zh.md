@@ -9,6 +9,68 @@
 
 ## [未发布]
 
+## [0.5.3] - 2026-12-23
+
+### 变更
+
+- 组件目录中的 agent-memory 更新至 `0.2.18`、AgentSight 更新至 `0.19.0`、
+  os-skills 更新至 `0.9.1`、SkillFS 更新至 `0.7.1`、Tokenless 更新至 `0.9.11`、
+  ws-ckpt 更新至 `0.8.1`。
+
+### 修复
+
+- 即使未检测到 RPM，`anolisa doctor <component>` 也会报告被隔离的记录。
+  `repair` 和 `forget` 优先匹配记录原名，再查找软件包别名。重试命令会保留
+  系统安装时自定义的 `--prefix`（[#14717](https://github.com/agentic-os-org/ANOLISA/pull/14717)）。
+- 仅缺少默认组件时，`anolisa update --check --motd` 不再显示登录提示。
+  有可用更新或需要校准 RPM 状态时，如果检查失败或缺少默认组件，登录提示会
+  引导用户查看完整报告（[#14716](https://github.com/agentic-os-org/ANOLISA/pull/14716)）。
+- `anolisa telemetry status` 和 `anolisa register status` 遵循 `--quiet`，
+  同时保留 JSON 输出。注册状态的 JSON 响应前不再夹杂服务状态信息
+  （[#14712](https://github.com/agentic-os-org/ANOLISA/pull/14712)）。
+- 在 Linux 上初始化遥测时，恢复非 root 组件对已有共享操作日志的写权限。
+  初始化会保留日志内容，并拒绝符号链接和具有多个硬链接的文件
+  （[#14713](https://github.com/agentic-os-org/ANOLISA/pull/14713)）。
+
+## [0.5.2] - 2026-12-20
+
+### 升级说明
+
+如果你通过快速安装脚本安装了 0.5.1 或更早版本，请重新运行一次
+`curl -fsSL https://get.agentic-os.sh | bash` 完成升级。如果之前自定义了安装目录，
+请先导出与安装时相同的 `ANOLISA_INSTALL_DIR`。旧版更新器会保留旧的组件配置。
+升级到 0.5.2 后，后续升级可直接使用 `anolisa update self`（[#13901](https://github.com/agentic-os-org/ANOLISA/pull/13901)）。
+
+### 新增
+
+- 随包提供更小的 `anolisa-telemetry`，后台上传遥测数据时无需将完整的 CLI
+  常驻内存（[#13051](https://github.com/agentic-os-org/ANOLISA/pull/13051)）。
+
+### 变更
+
+- 将组件目录更新到 AgentSight `0.18.1`、sec-core `1.5.0`、SkillFS `0.7.0`、
+  Tokenless `0.9.10` 和 ws-ckpt `0.8.0`。
+- Tokenless 适配器支持从 `0.3.0-rc.3` 开始的 DSH 0.3 配置（[#13771](https://github.com/agentic-os-org/ANOLISA/pull/13771)）。
+  ws-ckpt 适配器要求 OpenClaw `2026.4.24` 或更高版本，启用时会授予钩子访问会话的权限（[#12118](https://github.com/agentic-os-org/ANOLISA/pull/12118)）。
+- 启用 Tokenless 时拒绝覆盖非托管的 QwenPaw 插件或符号链接。请在受管运行环境之外启用适配器。
+  如果旧插件目录缺少管理标记，请先检查并移走该目录，重新启用后重启 QwenPaw。
+  禁用时可清理失效的安装记录，同时保留无关插件（[#11576](https://github.com/agentic-os-org/ANOLISA/pull/11576)、[#13867](https://github.com/agentic-os-org/ANOLISA/pull/13867)）。
+
+### 修复
+
+- 自更新时同步替换 CLI、遥测程序和 `share/anolisa/components/` 下的组件配置。
+  如果替换失败，自动回滚（[#13901](https://github.com/agentic-os-org/ANOLISA/pull/13901)）。
+- 重启 AgentSight 和 ws-ckpt 时一并重启对应版本的 `-core` RPM 所属服务，
+  并报告 RPM 依赖查询失败（[#10231](https://github.com/agentic-os-org/ANOLISA/pull/10231)）。
+- 用 `anolisa status` 按完整名称查询本地已安装组件时无需下载索引。
+  状态文件无法访问时会给出提示，`anolisa doctor` 输出的恢复命令会保留
+  `--prefix`（[#11126](https://github.com/agentic-os-org/ANOLISA/pull/11126)、[#10997](https://github.com/agentic-os-org/ANOLISA/pull/10997)、[#10937](https://github.com/agentic-os-org/ANOLISA/pull/10937)）。
+- `anolisa logs` 正确识别位置参数，`anolisa bug --limit` 按时间戳选取最新事件。
+  两条命令都会报告集中日志访问错误（[#10798](https://github.com/agentic-os-org/ANOLISA/pull/10798)、[#10943](https://github.com/agentic-os-org/ANOLISA/pull/10943)、[#10951](https://github.com/agentic-os-org/ANOLISA/pull/10951)）。
+- 限制主机环境探测耗时。`--quiet` 会隐藏 `env` 的摘要并保留 JSON 输出（[#10996](https://github.com/agentic-os-org/ANOLISA/pull/10996)、[#10956](https://github.com/agentic-os-org/ANOLISA/pull/10956)）。
+- 构建时的源码目录不可访问时仍可完成首次配置。列出可用的 raw 版本时保持顺序稳定，
+  迁移旧版状态时保留已有备份（[#13798](https://github.com/agentic-os-org/ANOLISA/pull/13798)、[#10954](https://github.com/agentic-os-org/ANOLISA/pull/10954)、[#12518](https://github.com/agentic-os-org/ANOLISA/pull/12518)）。
+
 ## [0.5.1] - 2026-12-09
 
 ### 变更

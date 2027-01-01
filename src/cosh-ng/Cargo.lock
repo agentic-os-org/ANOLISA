@@ -706,6 +706,7 @@ dependencies = [
  "cosh-platform",
  "cosh-types",
  "dirs",
+ "encoding_rs",
  "fs2",
  "futures",
  "glob",

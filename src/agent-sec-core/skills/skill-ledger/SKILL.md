@@ -166,7 +166,7 @@ agent-sec-cli skill-ledger check --all
 agent-sec-cli skill-ledger show <SKILL_DIR>
 ```
 
-`show` 会输出 latest、active、target、userDecision、message、findings 和 root/active 一致性。状态查看只需要 `check`；风险暴露审查必须使用 `show`。
+`show` 会输出 latest、active、target、userDecision、message、findings 和 root/active 一致性；顶层 `userDecision` 反映当前生效快照所属版本的决策，`latest.userDecision` 才是最新版本的字段。状态查看只需要 `check`；风险暴露审查必须使用 `show`。
 
 状态含义：
 
@@ -213,10 +213,14 @@ agent-sec-cli skill-ledger decide <SKILL_DIR> --clear
 | action | 语义 |
 | --- | --- |
 | `allow` | 允许当前具体版本，不继承到未来版本 |
-| `always_allow` | 允许当前及未来版本，直到用户主动改为其它决策或清除 |
+| `always_allow` | 允许当前具体版本，并仅在后续版本属于干净 `drifted` 更新且以最高可信工件为父时继承；`tampered` 恢复或跨过无效/缺失版本产物时不继承 |
 | `block` | 完全隐藏当前 skill，不继承到未来新版本 |
 | `rollback` | 回退到指定 snapshot，恢复到根目录后生成新版本，并记录回退来源 |
-| `--clear` | 清除 latest manifest 上的用户决策，恢复全局 activation 行为 |
+| `--clear` | 只清除 latest manifest 自己的用户决策并重新选择生效快照；不创建新版本，不修改较早版本的签名决策 |
+
+`--clear` 后若较早可信版本仍持有有效决策（如 `always_allow`），resolver 可继续让该旧 snapshot 生效，latest 的内容并未因此获准。例如 `v000001` 为 `always_allow`、`v000002` 干净更新继承了该决策；对 `v000002` 执行 `--clear` 后，`latestVersionId` 仍为 `v000002`、`latest.userDecision` 为 `null`，但 `activeVersionId` 可以是 `v000001`，顶层 `userDecision` 反映 `v000001` 的授权。只有当没有仍有效的旧决策时，才回到全局 `pass_warn_only` activation 行为。
+
+这与 #12904 的损坏或删除恢复场景不同：恢复遇到 `tampered`、无效或缺失版本产物时不继承 `always_allow`，新版本会清空 `userDecision`；activation 也不会跨过无效版本复用更早版本的授权，而是按 `pass_warn_only` 重新选择（可能没有 active，没有可信 fallback 时使用 pending review stub）。
 
 `rollback` 不写 `--version` 时默认选择当前真实 active version；如果当前只有 pending review stub 或 hidden，没有真实 active version，应报告错误并要求用户显式指定版本。
 

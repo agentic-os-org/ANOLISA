@@ -46,7 +46,7 @@ use crate::storage::{
     ApprovalRecord, ApprovalState, BrokeredRequestRecord, BrokeredRuntimeDispatchKind,
     BrokeredRuntimeDispatchRecord, BrokeredRuntimeDispatchState, ExecutionCompletion, LeaseClaim,
     LeaseCommand, LedgerCommand, LedgerOutcome, OutboxClaim, OutboxIntent,
-    ProviderPermissionDispatchDecision, ProviderPermissionDispatchState,
+    ProviderPermissionDispatchDecision, ProviderPermissionDispatchState, RunLeaseRecord,
     RuntimeInputDispatchRecord, RuntimeInputDispatchState, RuntimeInputRequestRecord,
     RuntimeInputRequestState, SqliteTaskStore, StoreError, TaskCommit,
 };

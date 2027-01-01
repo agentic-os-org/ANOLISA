@@ -665,15 +665,16 @@ def test_fallback_mode_does_not_match_pii_scan_by_raw_text_prefix_or_suffix() ->
     assert result == []
 
 
-def test_fallback_mode_matches_pii_scan_by_request_text_hash() -> None:
+@pytest.mark.parametrize("category", ["pii_scan", "prompt_scan"])
+def test_fallback_mode_matches_by_request_text_hash(category: str) -> None:
     prompt = "联系我 alice@example.com"
     text_sha256 = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
     reader = _FakeReader(
         [
             _Candidate(
                 _event(
-                    event_id="pii-hash",
-                    category="pii_scan",
+                    event_id="matching-hash",
+                    category=category,
                     run_id=None,
                     tool_call_id=None,
                     details={"request": {"text_sha256": text_sha256}},
@@ -704,8 +705,48 @@ def test_fallback_mode_matches_pii_scan_by_request_text_hash() -> None:
         )
     )
 
-    assert [item.event.event_id for item in result] == ["pii-hash"]
+    assert [item.event.event_id for item in result] == ["matching-hash"]
     assert result[0].match_reason == "field+time"
+
+
+@pytest.mark.parametrize("redacted", [False, True])
+def test_zero_run_prompt_and_pii_use_distinct_scan_inputs(redacted: bool) -> None:
+    prompt = " \t联系  alice@example.com\r\n"
+    trimmed = hashlib.sha256(prompt.strip().encode()).hexdigest()
+    original = hashlib.sha256(prompt.encode()).hexdigest()
+    metrics = {"prompt": prompt, "pii_scan_input_sha256": original}
+    if redacted:
+        metrics.update(prompt="[REDACTED]", prompt_scan_input_sha256=trimmed)
+    record = _record(
+        hook="before_agent_run",
+        run_id=ZERO_RUN_ID,
+        tool_call_id=None,
+        observed_at_epoch=100.0,
+        metrics=metrics,
+    )
+    # The closer candidates have the other scanner's digest.
+    candidates = [
+        _Candidate(
+            _event(
+                event_id=name,
+                category=category,
+                run_id=None,
+                tool_call_id=None,
+                details={"request": {"text_sha256": digest}},
+            ),
+            timestamp_epoch=timestamp,
+        )
+        for name, category, digest, timestamp in (
+            ("wrong-prompt", "prompt_scan", original, 100.0),
+            ("wrong-pii", "pii_scan", trimmed, 100.0),
+            ("prompt", "prompt_scan", trimmed, 99.5),
+            ("pii", "pii_scan", original, 99.5),
+        )
+    ]
+    service = SecurityCorrelationService(_FakeReader(candidates))
+    expected = [[("prompt", "field+time"), ("pii", "field+time")]]
+    assert _result_signatures([service.find_correlated(record)]) == expected
+    assert _result_signatures(service.find_correlated_many([record])) == expected
 
 
 def test_before_agent_run_fallback_matches_pii_scan_by_input_hash() -> None:

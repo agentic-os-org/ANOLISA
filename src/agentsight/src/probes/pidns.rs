@@ -106,7 +106,7 @@ fn decide(root_ino: Option<u64>, root_is_default: bool, self_ino: Option<u64>) -
 ///
 /// Split out from [`proc_root_is_init_pidns`] so the comparison is testable
 /// without depending on which namespace the test runner happens to be in.
-fn is_init_pidns_ino(ino: u64) -> bool {
+pub(super) fn is_init_pidns_ino(ino: u64) -> bool {
     ino == PROC_PID_INIT_INO
 }
 

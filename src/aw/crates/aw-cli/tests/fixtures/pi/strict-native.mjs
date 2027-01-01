@@ -9,7 +9,7 @@ import { createSession as nativeSession } from './submission-native.mjs';
 const secret = 'PRIVATE_OUTPUT_SECRET';
 const observed = [];
 const root = process.env.PI_TEST_ROOT;
-const socket = join(root, 'state', 'aw.sock');
+const socket = join(root, 'state', 'io.sock');
 const offline = socket + '.offline';
 let executions = 0;
 function mutateDuringScan(result, mode) {

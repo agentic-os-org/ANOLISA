@@ -48,7 +48,8 @@ class ResidentClaude:
             descriptor_file=descriptor_file,
             requires_service=True,
         )
-        if on_approval_requested is not None and wiring.get("model_transport", "relay") != "relay":
+        transport = wiring.get("model_transport", "relay")
+        if on_approval_requested is not None and transport != "relay":
             raise ValueError("Claude approvals require the resident Messages relay")
         worker = cls(
             endpoint=wiring["endpoint"],
@@ -60,7 +61,7 @@ class ResidentClaude:
             reconnect_ms=reconnect_ms,
             on_approval_requested=on_approval_requested,
         )
-        worker._model_transport = wiring.get("model_transport", "relay")
+        worker._model_transport = transport
         worker._http_hosts = wiring.get("allow_plaintext_http_hosts", [])
         return worker
 
@@ -108,11 +109,14 @@ class ResidentClaude:
         if self.pid != os.getpid():
             raise RuntimeError("Create the Claude worker after fork")
 
-    def listen(self, *, automatic: bool = False) -> None:
-        """Publish cooperative readiness for the aw connect command."""
+    def _check_open(self) -> None:
         self._check_owner()
         if self._closing is not None:
             raise RuntimeError("Claude worker is closed")
+
+    def listen(self, *, automatic: bool = False) -> None:
+        """Publish cooperative readiness for the aw connect command."""
+        self._check_open()
         self.instance.listen(automatic=automatic)
 
     def create_client(self, options: "ClaudeAgentOptions") -> "ManagedClient | DetachedClient":
@@ -121,32 +125,21 @@ class ResidentClaude:
         from aw_sdk_claude._native.aw_sdk_scope import SdkScope
         from aw_sdk_claude.optional import OptionalToolClient, optional_tools
 
-        self._check_owner()
-        if self._closing is not None:
-            raise RuntimeError("Claude worker is closed")
-
-        def check_open() -> None:
-            self._check_owner()
-            if self._closing is not None:
-                raise RuntimeError("Claude worker is closed")
-
-        if self.instance.availability == "native_fallback" and self.instance.state != "ready":
-            native = DetachedClient(options, check_open)
-            self._clients.add(native)
-            return native
-        if (self.instance.availability == "native_fallback" and self.instance.connection
-                and optional_tools(self.instance.connection["routes"])):
-            native = OptionalToolClient(options, check_open, self.instance)
-            self._clients.add(native)
-            return native
-        client = ManagedClient(
-            options,
-            model_transport=self._model_transport,
-            allow_plaintext_http_hosts=self._http_hosts,
-            scope_factory=lambda install: SdkScope(
-                self.instance, self.attach_timeout_ms, install, before_open=check_open
-            ),
-        )
+        self._check_open()
+        optional = self.instance.availability == "native_fallback"
+        if optional and self.instance.state != "ready":
+            client = DetachedClient(options, self._check_open)
+        elif optional and self.instance.connection and optional_tools(self.instance.connection["routes"]):
+            client = OptionalToolClient(options, self._check_open, self.instance)
+        else:
+            client = ManagedClient(
+                options,
+                model_transport=self._model_transport,
+                allow_plaintext_http_hosts=self._http_hosts,
+                scope_factory=lambda install: SdkScope(
+                    self.instance, self.attach_timeout_ms, install, before_open=self._check_open
+                ),
+            )
         self._clients.add(client)
         return client
 

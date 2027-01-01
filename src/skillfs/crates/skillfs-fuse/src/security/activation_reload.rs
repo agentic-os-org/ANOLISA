@@ -11,14 +11,14 @@
 //! captured *before* the notify is sent. The baseline records both the
 //! `activation.json` file mtime and the skill directory ctime (which
 //! `lsetxattr` updates on Linux). The poll considers the activation
-//! "fresh" when *either* timestamp advances, so both the A2
-//! xattr-primary path and the json-fallback path are covered.
+//! "fresh" when either timestamp changes, appears, or disappears.
 //!
 //! * Fresh artifact, changed target → update resolver and stop.
 //! * Fresh artifact, same target → stop (`Unchanged`); daemon
 //!   re-confirmed the decision.
 //! * Stale freshness (daemon hasn't written yet) → keep polling.
-//! * I/O error (file not yet created) → keep polling.
+//! * I/O error during initial creation or after a successful stat → retry.
+//! * Activation removed without a valid xattr → fail-safe hidden.
 //! * Parse / validation error on a fresh artifact → fail-safe hidden.
 //! * Timeout → keep current mapping and log a warning.
 //!
@@ -167,16 +167,20 @@ impl ActivationReloadController {
         self.resolver.skill_dir_under(&self.source_root, skill_name)
     }
 
-    fn publish_in_dir(&self, skill_name: &str, skill_dir: &Path, target: ActiveTarget) -> bool {
+    fn publish_in_dir(
+        &self,
+        skill_name: &str,
+        skill_dir: &Path,
+        target: ActiveTarget,
+    ) -> Option<u64> {
         // Serialize the check and publication with other reloads. A reload
-        // for the new owner cannot publish between this check and set().
-        // skill_dir() releases the store read lock before set() runs.
+        // for the new owner cannot publish between this check and the write.
+        // skill_dir() releases the store read lock before the write.
         let _publication = self.publication.lock();
         if self.skill_dir(skill_name) != skill_dir {
-            return false;
+            return None;
         }
-        self.resolver.set(skill_name, target);
-        true
+        Some(self.resolver.set_with_revision(skill_name, target))
     }
 
     pub fn resolver(&self) -> &Arc<ActiveSkillResolver> {
@@ -204,30 +208,45 @@ impl ActivationReloadController {
         skill_name: &str,
         skill_dir: &Path,
     ) -> ReloadOutcome {
+        self.reload_skill_once_in_dir_with_revision(skill_name, skill_dir)
+            .0
+    }
+
+    pub(super) fn reload_skill_once_in_dir_with_revision(
+        &self,
+        skill_name: &str,
+        skill_dir: &Path,
+    ) -> (ReloadOutcome, Option<u64>) {
         match load_activation_prefer_xattr(skill_dir) {
             Ok(target) => {
-                if !self.publish_in_dir(skill_name, skill_dir, target.clone()) {
-                    return ReloadOutcome::Unchanged;
-                }
+                let Some(revision) = self.publish_in_dir(skill_name, skill_dir, target.clone())
+                else {
+                    return (ReloadOutcome::Unchanged, None);
+                };
                 debug!(
                     skill = %skill_name,
                     target = %target.as_label(),
                     "activation reload: updated"
                 );
-                ReloadOutcome::Updated(target)
+                (ReloadOutcome::Updated(target), Some(revision))
             }
             Err(e) => {
-                if !self.publish_in_dir(skill_name, skill_dir, fail_safe_hidden(&e)) {
-                    return ReloadOutcome::Unchanged;
-                }
+                let Some(revision) =
+                    self.publish_in_dir(skill_name, skill_dir, fail_safe_hidden(&e))
+                else {
+                    return (ReloadOutcome::Unchanged, None);
+                };
                 warn!(
                     skill = %skill_name,
                     error = %e,
                     "activation reload: fail-safe hidden"
                 );
-                ReloadOutcome::FailSafeHidden {
-                    reason: e.to_string(),
-                }
+                (
+                    ReloadOutcome::FailSafeHidden {
+                        reason: e.to_string(),
+                    },
+                    Some(revision),
+                )
             }
         }
     }
@@ -267,8 +286,7 @@ impl ActivationReloadController {
         ActivationFreshness::snapshot(&skill_dir)
     }
 
-    /// Poll activation for `skill_name` until the activation artifact
-    /// is freshly written by the daemon, or timeout expires.
+    /// Poll activation for `skill_name` until it changes or the timeout expires.
     ///
     /// The caller supplies a freshness baseline taken *before* the
     /// daemon receives the notify. The poll checks both
@@ -283,8 +301,9 @@ impl ActivationReloadController {
     /// * **Fresh write, target unchanged** → return `Unchanged`
     ///   immediately. The daemon re-confirmed the same decision.
     /// * **Stale freshness** (daemon hasn't written yet) → keep polling.
-    /// * **I/O error on a fresh artifact** (race: stat'd then removed)
-    ///   → keep polling.
+    /// * **I/O error** → retry if the file was present at stat time or
+    ///   the directory exists and the first file may still be pending.
+    /// * **Activation removed without a valid xattr** → fail-safe hidden.
     /// * **Parse / validation error on a fresh artifact** → fail-safe
     ///   hidden immediately.
     /// * **Directory ownership changed** → keep current mapping, return
@@ -310,7 +329,10 @@ impl ActivationReloadController {
                 match load_activation_prefer_xattr(skill_dir) {
                     Ok(target) => {
                         if !targets_equal(baseline.as_ref(), &target) {
-                            if !self.publish_in_dir(skill_name, skill_dir, target.clone()) {
+                            if self
+                                .publish_in_dir(skill_name, skill_dir, target.clone())
+                                .is_none()
+                            {
                                 return ReloadOutcome::Unchanged;
                             }
                             info!(
@@ -326,11 +348,19 @@ impl ActivationReloadController {
                         );
                         return ReloadOutcome::Unchanged;
                     }
-                    Err(ActivationError::Io(_)) => {
-                        // Race: stat'd but removed before read.
+                    Err(ActivationError::Io(_))
+                        if current.json_mtime.is_some()
+                            || (baseline_freshness.json_mtime.is_none()
+                                && current.dir_ctime.is_some()) =>
+                    {
+                        // The file can vanish after stat, or the directory can
+                        // change before the daemon writes its first activation.
                     }
                     Err(e) => {
-                        if !self.publish_in_dir(skill_name, skill_dir, fail_safe_hidden(&e)) {
+                        if self
+                            .publish_in_dir(skill_name, skill_dir, fail_safe_hidden(&e))
+                            .is_none()
+                        {
                             return ReloadOutcome::Unchanged;
                         }
                         warn!(
@@ -393,9 +423,7 @@ fn targets_equal(baseline: Option<&ActiveTarget>, new: &ActiveTarget) -> bool {
 /// * `dir_ctime` — skill directory ctime. Advances when an xattr is
 ///   set on the directory (`lsetxattr` updates `st_ctime` on Linux).
 ///
-/// The poll considers the activation "fresh" when *either* timestamp
-/// has advanced past the baseline, so both the xattr-primary and
-/// json-fallback paths are covered.
+/// A missing timestamp records that the metadata was unavailable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivationFreshness {
     skill_dir: PathBuf,
@@ -425,23 +453,16 @@ impl ActivationFreshness {
         &self.skill_dir
     }
 
-    /// Whether freshness has yet to advance for this directory.
+    /// Whether the sample shows no change for this directory.
     pub fn is_stale_compared_to(&self, current: &ActivationFreshness) -> bool {
         !self.has_advanced(current)
     }
 
+    /// Return true if either timestamp changed for the same directory.
+    /// This includes removal, creation, and replacement with an older file.
     pub fn has_advanced(&self, current: &ActivationFreshness) -> bool {
         self.skill_dir == current.skill_dir
-            && (time_advanced(&self.json_mtime, &current.json_mtime)
-                || time_advanced(&self.dir_ctime, &current.dir_ctime))
-    }
-}
-
-fn time_advanced(baseline: &Option<SystemTime>, current: &Option<SystemTime>) -> bool {
-    match (baseline, current) {
-        (None, Some(_)) => true,
-        (Some(b), Some(c)) => c > b,
-        _ => false,
+            && (self.json_mtime != current.json_mtime || self.dir_ctime != current.dir_ctime)
     }
 }
 
@@ -830,6 +851,87 @@ mod tests {
     }
 
     #[test]
+    fn freshness_detects_activation_removal_recreation_and_rollback() {
+        let missing = ActivationFreshness {
+            skill_dir: PathBuf::from("alpha"),
+            json_mtime: None,
+            dir_ctime: Some(SystemTime::UNIX_EPOCH),
+        };
+        let present = ActivationFreshness {
+            json_mtime: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1)),
+            ..missing.clone()
+        };
+        let older = ActivationFreshness {
+            json_mtime: Some(SystemTime::UNIX_EPOCH),
+            ..missing.clone()
+        };
+
+        assert!(present.has_advanced(&missing));
+        assert!(!missing.has_advanced(&missing));
+        assert!(missing.has_advanced(&present));
+        assert!(present.has_advanced(&older));
+    }
+
+    #[test]
+    fn poll_reload_hides_snapshot_on_activation_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_skill_with_snapshot(dir.path(), "alpha", "v000001");
+        setup_skill_with_activation(
+            dir.path(),
+            "alpha",
+            r#"{"schemaVersion": 1, "target": ".skill-meta/versions/v000001.snapshot"}"#,
+        );
+        let resolver = Arc::new(ActiveSkillResolver::new(dir.path()));
+        // A zero timeout allows only the first poll to resolve the removal.
+        let ctrl = ActivationReloadController::new(
+            dir.path(),
+            resolver.clone(),
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+        ctrl.reload_skill_once("alpha");
+        assert!(matches!(
+            resolver.get("alpha"),
+            Some(ActiveTarget::Snapshot { .. })
+        ));
+
+        let baseline = ctrl.snapshot_freshness("alpha");
+        std::fs::remove_file(baseline.skill_dir().join(ACTIVATION_FILE)).unwrap();
+        assert!(matches!(
+            ctrl.poll_reload_skill("alpha", baseline),
+            ReloadOutcome::FailSafeHidden { .. }
+        ));
+        assert!(matches!(
+            resolver.get("alpha"),
+            Some(ActiveTarget::Hidden { .. })
+        ));
+    }
+
+    #[test]
+    fn poll_reload_hides_when_skill_directory_disappears_without_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill = dir.path().join("alpha");
+        std::fs::create_dir(&skill).unwrap();
+        let resolver = Arc::new(ActiveSkillResolver::new(dir.path()));
+        let ctrl = ActivationReloadController::new(
+            dir.path(),
+            resolver.clone(),
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+        let baseline = ctrl.snapshot_freshness("alpha");
+        std::fs::remove_dir(skill).unwrap();
+        assert!(matches!(
+            ctrl.poll_reload_skill("alpha", baseline),
+            ReloadOutcome::FailSafeHidden { .. }
+        ));
+        assert!(matches!(
+            resolver.get("alpha"),
+            Some(ActiveTarget::Hidden { .. })
+        ));
+    }
+
+    #[test]
     fn poll_reload_timeout_when_file_missing() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("alpha")).unwrap();
@@ -922,8 +1024,6 @@ mod tests {
     #[test]
     fn poll_reload_no_baseline_file_created_during_poll() {
         let dir = tempfile::tempdir().unwrap();
-        setup_skill_with_snapshot(dir.path(), "alpha", "v000001");
-        std::fs::create_dir_all(dir.path().join("alpha/.skill-meta")).unwrap();
 
         let resolver = Arc::new(ActiveSkillResolver::new(dir.path()));
         let dir_path = dir.path().to_path_buf();
@@ -937,6 +1037,10 @@ mod tests {
         // No activation file yet — json_mtime is None.
         let baseline_freshness = ctrl.snapshot_freshness("alpha");
         assert!(baseline_freshness.json_mtime.is_none());
+
+        // The directory appears before the first activation file.
+        setup_skill_with_snapshot(dir.path(), "alpha", "v000001");
+        assert!(baseline_freshness.has_advanced(&ctrl.snapshot_freshness("alpha")));
 
         let writer = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(60));

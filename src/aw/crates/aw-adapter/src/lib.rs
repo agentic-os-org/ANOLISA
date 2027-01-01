@@ -12,6 +12,7 @@ pub mod completion;
 pub mod configuration;
 pub mod deployment;
 pub mod projection;
+mod publication;
 mod qoder;
 pub mod reload;
 pub mod startup;
@@ -44,6 +45,12 @@ pub enum Error {
     /// Native input or configuration violates the selected integration contract.
     #[error("{0}")]
     Invalid(String),
+    /// The native settings already contain the requested attachment.
+    #[error("native attachment already installed")]
+    AlreadyInstalled,
+    /// Native settings were published, but a subsequent check or sync failed.
+    #[error(transparent)]
+    AfterPublication(Box<Error>),
     /// An audited Provider execution failed under a blocking pre-tool policy.
     #[error("step execution failed; query the instance audit for metadata")]
     ProviderCheckFailed,

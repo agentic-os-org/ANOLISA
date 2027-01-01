@@ -519,10 +519,8 @@ pub fn validate_authorization_url(
     let mut scopes: Vec<&str> = scope.split_whitespace().collect();
     scopes.sort_unstable();
     scopes.dedup();
-    for required in ["aliuid", "openid", "profile"] {
-        if !scopes.contains(&required) {
-            return Err(OAuthError::InvalidAuthorizationUrl);
-        }
+    if scopes != ["aliuid", "openid", "profile"] {
+        return Err(OAuthError::InvalidAuthorizationUrl);
     }
     Ok(client_id.to_owned())
 }
@@ -792,6 +790,7 @@ mod tests {
             ("scope", "openid aliuid"),
             ("scope", "openid profile"),
             ("scope", "aliuid profile"),
+            ("scope", "aliuid openid profile admin"),
             ("client_id", ""),
         ] {
             let url = authorization_url(&[(key, value)]);

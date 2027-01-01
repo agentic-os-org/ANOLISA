@@ -23,6 +23,12 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+          sparse-checkout: |
+            /src/os-skills/
+            /.github/actions/build-os-skills-prebuilt/
+            /.github/actions/prebuilt-rust-common/
+            /LICENSE
+          sparse-checkout-cone-mode: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'

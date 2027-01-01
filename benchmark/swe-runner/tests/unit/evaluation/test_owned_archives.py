@@ -68,7 +68,7 @@ def test_directory_members_keep_contents_and_normalized_owners(tmp_path: Path) -
 
     _copy_to_container_normalized_owner(container, source, PurePosixPath("/testbed/copied"))
 
-    container.exec_run.assert_called_once_with("mkdir -p /testbed")
+    container.exec_run.assert_called_once_with(["mkdir", "-p", "--", "/testbed"])
     destination, archive_bytes = container.put_archive.call_args.args
     assert destination == "/testbed"
     with tarfile.open(fileobj=BytesIO(archive_bytes)) as archive:

@@ -286,7 +286,7 @@ tokenless stats summary \
 - **收益高**：返回大量统一结构记录的工具（列表、表格、搜索结果），含大量格式空白或重复结构开销的 JSON，或描述冗长的 Schema。
 - **收益中等**：Shell 输出只有超过 Layer 2 阈值（字符串 65,536 字符、数组头部窗口 128 项、深度 8）的部分才会被截断；未超过时，改变 Payload 的主要是无损格式压紧和记录缩减（至少 33 条记录的对象数组）。
 - **收益接近零**：短于 200 字符最小门禁的响应；已足够紧凑、没有冗余的 JSON；任何没有变小的输入（尺寸保护会保留原文）。
-- **不参与压缩**：内容读取类工具输出（Read/Glob/Grep 及别名，原生 Grep 的搜索路径共享窄例外除外）和文件内容类结果。构建/测试日志、CSV/TSV 表格和受支持的 API 搜索结果列表有各自的压缩器；Git Diff 压缩在输出可文本替换时默认开启（`TOKENLESS_DIFF_COMPRESSION_ENABLED=0` 关闭）：Stage 1 无需恢复即可无损剥离无歧义外围展示 ANSI（外围清理后仍含残余 SGR 的带色 Git Diff——含默认 `+` sign-split 帧——在无恢复时整份原样透传），Stage 2 则需 Stash 恢复能力以裁剪未变更上下文并清理全 hunk 一致的 Git `+` sign-split；来自命令输出的标准英文 `git status` 默认启用 Stage 1 无损压紧且无需 Stash 与恢复能力（`TOKENLESS_VCS_STATUS_ENABLED=0` 关闭并将 wire 标签回退为 `plain_text`）；来自命令输出或 API 响应的完整 HTML 文档默认转写为 Markdown，`TOKENLESS_HTML_EXTRACTION_ENABLED=0` 关闭；来自命令输出或 API 响应的 Playwright MCP 无障碍快照默认无损重编码为 TSV 记录表，`TOKENLESS_BROWSER_SNAPSHOT_ENABLED=0` 关闭（chrome-devtools-mcp uid 快照仅识别、原文直通）；混合工具输出通过 `TOKENLESS_MIXED_CONTENT_ENABLED` 显式开启 typed-region 压缩；其他纯文本、Stack Trace 和源码目前原样透传。
+- **不参与压缩**：内容读取类工具输出（Read/Glob/Grep 及别名，原生 Grep 的搜索路径共享窄例外除外）和文件内容类结果。构建/测试日志、CSV/TSV 表格和受支持的 API 搜索结果列表有各自的压缩器；Git Diff 压缩在输出可文本替换时默认开启（`TOKENLESS_DIFF_COMPRESSION_ENABLED=0` 关闭）：Stage 1 无需恢复即可无损剥离无歧义外围展示 ANSI（外围清理后仍含残余 SGR 的带色 Git Diff——含默认 `+` sign-split 帧——在无恢复时整份原样透传），Stage 2 则需 Stash 恢复能力以裁剪未变更上下文并清理全 hunk 一致的 Git `+` sign-split；来自命令输出的标准英文 `git status` 默认启用 Stage 1 无损压紧且无需 Stash 与恢复能力（`TOKENLESS_VCS_STATUS_ENABLED=0` 关闭并将 wire 标签回退为 `plain_text`）；来自命令输出的标准 `git log` / `git show --stat` 默认启用两阶段压缩（`TOKENLESS_VCS_LOG_ENABLED=0` 关闭并将 wire 标签回退为 `plain_text`）：中小型日志（`<= 10` 条 commit 或 Stage 1 `< 1,500` Token）或无恢复宿主走零 Stash 无损 Stage 1，大型日志且相对 Stage 1 净多省 `>= 500` Token 时进单 Key Stash Stage 2 折叠散文正文并保留完整 SHA、`Merge:` 父提交、主题、关键 trailer 与全部文件名；来自命令输出或 API 响应的完整 HTML 文档默认转写为 Markdown，`TOKENLESS_HTML_EXTRACTION_ENABLED=0` 关闭；来自命令输出或 API 响应的 Playwright MCP 无障碍快照默认无损重编码为 TSV 记录表，`TOKENLESS_BROWSER_SNAPSHOT_ENABLED=0` 关闭（chrome-devtools-mcp uid 快照仅识别、原文直通）；混合工具输出通过 `TOKENLESS_MIXED_CONTENT_ENABLED` 显式开启 typed-region 压缩；其他纯文本、Stack Trace 和源码目前原样透传。
 
 参考数字总是属于测量时的确切 commit——可复现负载、当前快照及其限制见上文[运行仓库参考负载](#运行仓库参考负载)。实际会话收益还需乘以工具 Payload 占会话总 Token 的比例，见[正确解释节省率](#正确解释节省率)。完整触发规则见[用户手册 · 压缩的触发条件与阈值](index.md#压缩的触发条件与阈值)。
 
@@ -313,6 +313,7 @@ SLS 是独立的外部采集通道，不是 AgentSight 读取本地统计的前�
 - Tokenless 只在目标文件已经存在时追加；不存在时静默跳过。
 - 文件由 ANOLISA SLS/Logtail 设施创建、轮转和删除。
 - SLS 记录只包含度量与标识，不包含压缩前后的原文。
+- 每条记录带 `tokenless.compression.mode`：输出压缩结果时为 `active`；输出原文、节省量只是预测值时为 `dry-run`。统计节省总量时应像 `stats summary` 一样排除 `dry-run` 记录。该字段出现之前写入的旧记录没有这个键，缺失时应按 `active` 处理，不要直接丢弃该行，以免少算历史节省量。
 - 当 Agent 宿主或 Adapter 向 Tokenless 的运行环境注入 W3C `traceparent` 时，记录还会带上 `tokenless.trace_id` 和 `tokenless.span_id`，AgentLoop 这类可观测后端因此可以把节省量归因到产生它的 trace。该变量不会被自动写入 —— OpenTelemetry 只在进程内 carrier 中保存 active span —— 因此启动方没有注入可用 trace context 时这两个字段不会出现。
 - 随包提供的 RTK 统计写入器只把 `rewrite-command` 记录写入本地 SQLite，不会调用 SLS Writer。
 

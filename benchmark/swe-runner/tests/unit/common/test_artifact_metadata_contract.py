@@ -15,6 +15,7 @@
 """Compatibility contract for generic and adapter-specific artifact metadata."""
 
 from types import MappingProxyType
+from typing import Any
 
 import pytest
 from pydantic import ValidationError
@@ -66,6 +67,25 @@ def test_updates_preserve_concrete_type_and_ignore_none(model: ArtifactType, kno
 
 
 @pytest.mark.parametrize(("model", "known"), MODEL_CASES)
+def test_updates_ignore_non_strings_before_serialization(model: ArtifactType, known: str) -> None:
+    original = model.from_metadata({known: "current", "plugin": "keep"})
+    invalid: dict[str, Any] = {known: 123, "plugin": {"bad": "value"}, "added": False}
+    updated = original.with_updates(**invalid)
+    restored = model.model_validate_json(updated.model_dump_json())
+    assert restored.to_metadata() == updated.to_metadata() == original.to_metadata()
+    assert getattr(updated, known) == "current"
+
+
+@pytest.mark.parametrize(("model", "known"), MODEL_CASES)
+def test_clearing_known_field_drops_stale_overflow(model: ArtifactType, known: str) -> None:
+    original = model(**{known: "current"}, extra_metadata={known: "old", "plugin": "keep"})
+    cleared = original.with_updates(**{known: ""})
+    assert cleared.to_metadata() == {"plugin": "keep"}
+    assert cleared.extra_metadata == {"plugin": "keep"}
+    assert original.extra_metadata == {known: "old", "plugin": "keep"}
+
+
+@pytest.mark.parametrize(("model", "known"), MODEL_CASES)
 def test_pydantic_json_and_validation_contract_are_preserved(model: ArtifactType, known: str) -> None:
     artifact = model.from_metadata({known: "known-value", "extra_metadata": "literal-key", "custom": "keep"})
     restored = model.model_validate_json(artifact.model_dump_json())
@@ -100,3 +120,21 @@ def test_merge_keeps_cross_model_data_and_existing_last_value_precedence() -> No
         "openclaw_profile": "profile",
         "custom": "after",
     }
+
+
+@pytest.mark.parametrize(("model", "known"), MODEL_CASES)
+def test_extra_updates_survive_round_trip_without_mutating_source(model: ArtifactType, known: str) -> None:
+    original = model.from_metadata({known: "before", "plugin": "old", "preserved": "yes"})
+    updated = original.with_updates(**{known: "after", "plugin": "new", "added": "", "preserved": None})
+    expected = {known: "after", "plugin": "new", "added": "", "preserved": "yes"}
+    assert updated.to_metadata() == expected
+    assert model.from_metadata(updated.to_metadata()).to_metadata() == expected
+    assert original.to_metadata() == {known: "before", "plugin": "old", "preserved": "yes"}
+
+
+@pytest.mark.parametrize(("model", "known"), MODEL_CASES)
+def test_literal_extra_metadata_update_keeps_the_mapping(model: ArtifactType, known: str) -> None:
+    original = model.from_metadata({known: "value"})
+    updated = original.with_updates(extra_metadata="literal")
+    assert updated.to_metadata() == {known: "value", "extra_metadata": "literal"}
+    assert original.extra_metadata == {}

@@ -54,12 +54,7 @@ fn configured_shutdown_grace_reaches_the_foreground_launcher() {
 }
 
 fn update(fixture: &Fixture) -> Output {
-    let mut command = fixture.command();
-    command
-        .args(["update", "--config"])
-        .arg(fixture.root.join("aw.json"))
-        .args(["--agent", "qoder"]);
-    fixture.run(command)
+    fixture.run(fixture.agent_command("update", "qoder"))
 }
 
 fn denial(document: &mut Value, label: &str) {
@@ -446,6 +441,134 @@ fn mutable_config_connection_rejects_stale_identity_and_unsafe_receipts() {
     fs::remove_file(&path).unwrap();
     fs::rename(backup, &path).unwrap();
     success(update(&fixture));
+    success(install(&fixture, pid, true));
+}
+
+#[test]
+fn full_configuration_rejects_explicit_bindings_before_launch_or_discovery() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let fixture = Fixture::new();
+    fixture.save(&fixture.document());
+    let config = fixture.root.join("aw.json");
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    symlink("missing.json", fixture.root.join("broken.json")).unwrap();
+    let pid = std::process::id().to_string();
+    for args in [
+        &["config", "validate"][..],
+        &["config", "show"],
+        &["plan", "--agent", "qoder"],
+        &["run", "--agent", "qoder"],
+        &["update", "--agent", "qoder"],
+        &["connect", "--sdk-instance", "probe"],
+        &["connect", "--sdk-pid", &pid],
+    ] {
+        let mut command = fixture.command();
+        command
+            .args(args)
+            .arg("--config")
+            .arg(&config)
+            .args(["--binding", "broken.json"]);
+        let output = fixture.run(command);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {error}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert!(
+            error.contains("--binding requires an aw/v1alpha2 short policy"),
+            "{args:?}: {error}"
+        );
+    }
+    assert!(!fixture.root.join("started-one").exists());
+    assert!(!fixture.root.join("state").exists());
+}
+
+#[test]
+fn service_commands_resolve_an_explicit_short_policy_binding() {
+    let fixture = Fixture::new();
+    let deployment = json!({
+        "apiVersion": "aw-deployment/v1alpha1",
+        "configuration": fixture.document(),
+        "capabilities": {},
+    });
+    fs::create_dir(fixture.root.join("bindings")).unwrap();
+    let binding = fixture.root.join("bindings/custom.json");
+    fs::write(&binding, serde_json::to_vec(&deployment).unwrap()).unwrap();
+    for policy in ["policy.yaml", "aw.yaml"] {
+        fs::write(
+            fixture.root.join(policy),
+            "apiVersion: aw/v1alpha2\nproviders: {}\n",
+        )
+        .unwrap();
+        for action in ["status", "stop"] {
+            let mut command = fixture.command();
+            command.args(["service", action, "--binding"]).arg(&binding);
+            if policy != "aw.yaml" {
+                command.args(["--config", policy]);
+            }
+            let output = fixture.run(command);
+            let error = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(output.status.code(), Some(1), "{error}");
+            assert!(error.contains("service_unavailable"), "{error}");
+            assert!(!fixture.root.join("state").exists());
+        }
+    }
+    fixture.save(&fixture.document());
+    for (config, candidate, expected) in [
+        ("aw.json", "aw.yaml", "service_unavailable"),
+        ("aw.yaml", "aw.json", "service_unavailable"),
+        ("aw.json", "aw.json", "--binding requires an aw/v1alpha2"),
+    ] {
+        let mut command = fixture.command();
+        command
+            .args(["update", "--agent", "qoder", "--config", config])
+            .args(["--policy", candidate, "--binding"])
+            .arg(&binding);
+        let output = fixture.run(command);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{error}");
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+#[test]
+fn service_binding_must_match_the_policy_and_recorded_service() {
+    let fixture = Fixture::new();
+    let mut other = fixture.document();
+    other["spec"]["daemon"]["state_dir"] = json!(fixture.root.join("other"));
+    let deployment = json!({
+        "apiVersion": "aw-deployment/v1alpha1",
+        "configuration": other,
+        "capabilities": {},
+    });
+    fs::write(fixture.root.join("other.json"), deployment.to_string()).unwrap();
+    let service = Service::start(&fixture, &fixture.document());
+    let reject = |config: &[&str], message: &str| {
+        for args in [
+            &["service", "status"][..],
+            &["service", "stop"],
+            &["connect", "--sdk-instance", "probe"],
+        ] {
+            let mut command = fixture.command();
+            command
+                .args(args)
+                .args(["--binding", "other.json"])
+                .args(config);
+            let output = fixture.run(command);
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{error}");
+            assert!(error.contains(message), "{error}");
+        }
+    };
+    fs::copy(fixture.root.join("aw.json"), fixture.root.join("aw.yaml")).unwrap();
+    reject(&[], "--binding requires an aw/v1alpha2");
+    let (_native, pid) = native(&fixture);
+    success(install(&fixture, pid, false));
+    let config = ["--config", "aw.json"];
+    reject(&config, "--binding requires an aw/v1alpha2");
+    fixture.save(&json!({"apiVersion":"aw/v1alpha2","providers":{}}));
+    reject(&config, "does not match the recorded AW service");
+    assert_eq!(service.status()["bindings"], 1);
+    fixture.save(&fixture.document());
     success(install(&fixture, pid, true));
 }
 

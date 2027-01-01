@@ -107,6 +107,21 @@ test('legacy final requests bind identities, replays and failure to checked text
   await assert.rejects(failureGate(JSON.stringify(failed)), /result envelope/);
   delete failed.messages[3].is_error;
   await assert.rejects(failureGate(JSON.stringify(failed)), /error state/);
+  let reads = 0, checks = 0;
+  const recovering = createQoderGate(
+    () => ++reads === 1 ? {} : { call: { ...native, is_error: true } },
+    async () => { checks++; return true; },
+  );
+  assert.equal(result(await recovering(JSON.stringify(failed))), withheld);
+  assert.equal(reads, 2);
+  assert.equal(checks, 0);
+  let current = { call: { ...native, is_error: true } };
+  const revoked = createQoderGate(() => current, async () => {
+    current = {};
+    return true;
+  });
+  failed.messages[3].is_error = true;
+  assert.equal(result(await revoked(JSON.stringify(failed))), withheld);
   const controller = new AbortController();
   controller.abort(Error('cancelled'));
   await assert.rejects(gate(request('SECRET'), controller.signal), /cancelled/);

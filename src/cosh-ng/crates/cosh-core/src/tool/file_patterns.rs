@@ -5,6 +5,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use glob::{MatchOptions, Pattern};
+use globset::GlobBuilder;
 
 use super::workspace_fs::{WorkspaceBatchNode, WorkspaceFs, WorkspaceNode, WorkspacePathNode};
 
@@ -67,11 +68,10 @@ pub(super) fn expand_file_patterns(
                     }
                 }
             }
-        } else if pattern.chars().any(is_glob_char) {
+        } else if is_glob(pattern) {
             let (base, suffix) = split_path_pattern(pattern);
             let base = if base.is_empty() { "." } else { base };
-            let matcher = Pattern::new(&suffix)
-                .map_err(|error| format!("invalid glob pattern '{pattern}': {error}"))?;
+            let matcher = compile_matcher(&suffix, pattern)?;
             let directory = match workspace.try_open_node(cwd, base)? {
                 Some(WorkspaceNode::Directory(directory)) => directory,
                 Some(WorkspaceNode::File(file)) => {
@@ -79,10 +79,7 @@ pub(super) fn expand_file_patterns(
                 }
                 None => continue,
             };
-            let options = match_options();
-            let walked = workspace.walk_files(directory, max_matches, |path| {
-                matcher.matches_path_with(path, options)
-            })?;
+            let walked = workspace.walk_files(directory, max_matches, |path| matcher(path))?;
             truncated |= walked.truncated;
             for file in walked.files {
                 if insert_match(&mut matches, file.display_path, Ok(file.file), max_matches) {
@@ -146,11 +143,10 @@ pub(super) fn expand_file_paths(
                     error,
                 } => skipped.push(format!("{}: {error}", display_path.display())),
             }
-        } else if pattern.chars().any(is_glob_char) {
+        } else if is_glob(pattern) {
             let (base, suffix) = split_path_pattern(pattern);
             let base = if base.is_empty() { "." } else { base };
-            let matcher = Pattern::new(&suffix)
-                .map_err(|error| format!("invalid glob pattern '{pattern}': {error}"))?;
+            let matcher = compile_matcher(&suffix, pattern)?;
             let directory = match workspace.try_open_path_node(cwd, base)? {
                 Some(WorkspacePathNode::Directory(directory)) => directory,
                 Some(WorkspacePathNode::File(path)) => {
@@ -165,10 +161,7 @@ pub(super) fn expand_file_paths(
                 }
                 None => continue,
             };
-            let options = match_options();
-            let walked = workspace.walk_file_paths(directory, max_matches, |path| {
-                matcher.matches_path_with(path, options)
-            })?;
+            let walked = workspace.walk_file_paths(directory, max_matches, |path| matcher(path))?;
             truncated |= walked.truncated;
             for path in walked.paths {
                 if insert_path_match(&mut matches, path, max_matches) {
@@ -176,6 +169,8 @@ pub(super) fn expand_file_paths(
                     break;
                 }
             }
+        } else {
+            skipped.push(format!("{pattern}: not found"));
         }
         if truncated {
             break;
@@ -193,18 +188,27 @@ pub(super) fn expand_file_paths(
     })
 }
 
+fn is_glob(text: &str) -> bool {
+    text.chars().any(is_glob_char) || has_brace_alternation(text)
+}
+
 fn is_glob_char(character: char) -> bool {
     matches!(character, '*' | '?' | '[' | ']')
+}
+
+/// `{a,b}`. Braces without a comma stay literal, as they do in a shell.
+fn has_brace_alternation(text: &str) -> bool {
+    text.split('{').skip(1).any(|rest| {
+        rest.split_once('}')
+            .is_some_and(|(group, _)| group.contains(','))
+    })
 }
 
 /// Splits a pattern into its literal base and glob suffix.
 fn split_path_pattern(pattern: &str) -> (&str, String) {
     let separator = std::path::MAIN_SEPARATOR;
     let separator_len = separator.len_utf8();
-    let Some(glob_index) = pattern
-        .split(separator)
-        .position(|segment| segment.chars().any(is_glob_char))
-    else {
+    let Some(glob_index) = pattern.split(separator).position(is_glob) else {
         return (pattern, String::new());
     };
     if glob_index == 0 {
@@ -231,6 +235,28 @@ fn match_options() -> MatchOptions {
         require_literal_separator: false,
         require_literal_leading_dot: false,
     }
+}
+
+type PathMatcher = Box<dyn Fn(&Path) -> bool>;
+
+/// `glob::Pattern` has no brace alternation, so those patterns use globset,
+/// as the grep tool's include filter does.
+fn compile_matcher(suffix: &str, pattern: &str) -> Result<PathMatcher, String> {
+    let invalid =
+        |error: &dyn std::fmt::Display| format!("invalid glob pattern '{pattern}': {error}");
+    let options = match_options();
+    if has_brace_alternation(suffix) {
+        let matcher = GlobBuilder::new(suffix)
+            .case_insensitive(!options.case_sensitive)
+            .build()
+            .map_err(|error| invalid(&error))?
+            .compile_matcher();
+        return Ok(Box::new(move |path| matcher.is_match(path)));
+    }
+    let matcher = Pattern::new(suffix).map_err(|error| invalid(&error))?;
+    Ok(Box::new(move |path| {
+        matcher.matches_path_with(path, options)
+    }))
 }
 
 fn insert_match(
@@ -432,5 +458,31 @@ mod tests {
 
         assert_eq!(matches.files.len(), 2);
         assert!(matches.truncated);
+    }
+
+    #[test]
+    fn expands_brace_alternation_and_keeps_other_braces_literal() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        for name in ["src/a.rs", "docs/b.md", "docs/c.txt", "{{name}}/d.py"] {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "x").unwrap();
+        }
+        let workspace = WorkspaceFs::new(root).unwrap();
+
+        for (pattern, expected) in [
+            ("{src,docs}/*", 3),
+            ("docs/{b.md,c.txt}", 2),
+            ("**/*.{rs,md}", 2),
+            ("{{name}}/*.py", 1),
+            ("{{name}}/{d,e}.py", 1),
+        ] {
+            let patterns = [pattern.to_string()];
+            let paths = expand_file_paths(&patterns, root, &workspace, 10).unwrap();
+            assert_eq!(paths.paths.len(), expected, "glob {pattern}");
+            let files = expand(&patterns, root, root, 10).unwrap();
+            assert_eq!(files.files.len(), expected, "read_many_files {pattern}");
+        }
     }
 }

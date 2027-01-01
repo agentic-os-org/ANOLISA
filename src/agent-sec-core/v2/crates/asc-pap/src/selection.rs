@@ -2,10 +2,11 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use asc_policy_cedar::deployment::DeploymentSelector;
+use asc_foundation_types::ResourceId;
+use asc_policy_cedar::deployment::{DeploymentSelector, StatementTarget};
 use asc_policy_cedar::selection::{Select, Selection, ValidatedPolicy, ValidatedStatement};
 use asc_policy_types::authoring::PolicySource;
-use asc_policy_types::cedar::AuthorizationPolicy;
+use asc_policy_types::cedar::{AuthorizationPolicy, CedarPolicySource};
 use asc_policy_types::policy::{DeploymentBackend, PreparedPolicy};
 use sha2::{Digest, Sha256};
 
@@ -38,8 +39,7 @@ impl ConsumerPolicySet {
                     .zip(parsed)
                     .flat_map(move |(schema, parsed)| {
                         parsed
-                            .statements
-                            .iter()
+                            .statements()
                             .zip(selections)
                             .map(move |(rule, selection)| {
                                 (
@@ -80,7 +80,7 @@ impl ConsumerPolicySet {
         authorization_digest(&policies)
     }
 
-    pub(super) fn policy(&self, index: usize) -> Option<(&ValidatedPolicy, &[Selection])> {
+    pub(super) fn policy(&self, index: usize) -> Option<(&CachedPolicy, &[Selection])> {
         Some((
             self.sources.parsed[index].as_deref()?,
             &self.selections[index],
@@ -104,7 +104,7 @@ impl ConsumerPolicySet {
                     selections.push(rows);
                     continue;
                 }
-                for rule in &parsed.statements {
+                for rule in parsed.statements() {
                     rows.push(select(&ValidatedStatement {
                         policy_id: &policy.policy_id,
                         revision: policy.revision,
@@ -129,49 +129,155 @@ pub(super) fn authorization_digest(policies: &[AuthorizationPolicy]) -> Result<S
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
+// SDK source locations can retain the whole input, including sibling statements.
+// This owner tracks storage lifetime only. Selection and receipts always use the
+// identity of the policy containing the statement.
+struct CachedStatement {
+    owner: ResourceId,
+    rule: StatementTarget,
+}
+
+pub(super) struct CachedPolicy {
+    statements: Vec<Arc<CachedStatement>>,
+    request_eligible: Result<bool, String>,
+}
+
+impl CachedPolicy {
+    pub(super) fn statements(&self) -> impl Iterator<Item = &StatementTarget> {
+        self.statements.iter().map(|entry| &entry.rule)
+    }
+
+    // An unchanged borrower may have lost the policy that supplied a shared
+    // rule. Once another current source has supplied a replacement, remap
+    // the references without parsing the remaining borrowers again.
+    fn rebind(&self, pool: &StatementPool) -> Option<Self> {
+        let statements = self
+            .statements
+            .iter()
+            .map(|entry| pool.get(&statement_key(&entry.rule)).cloned())
+            .collect::<Option<_>>()?;
+        Some(Self {
+            statements,
+            request_eligible: self.request_eligible.clone(),
+        })
+    }
+
+    fn parse(
+        policy: &PreparedPolicy,
+        source: &CedarPolicySource,
+        pool: &mut StatementPool,
+    ) -> Result<Self, PapError> {
+        let validated = ValidatedPolicy::parse(source).map_err(|e| {
+            PapError::InvalidCedar(format!(
+                "{} revision {}: {}",
+                policy.policy_id,
+                policy.revision.get(),
+                e.diagnostic()
+            ))
+        })?;
+        // Collecting in place can retain the much larger input allocation
+        // for a vector containing only pointers.
+        let mut statements = Vec::with_capacity(validated.statements.len());
+        for rule in validated.statements {
+            let entry = pool.entry(statement_key(&rule)).or_insert_with(|| {
+                Arc::new(CachedStatement {
+                    owner: policy.policy_id.clone(),
+                    rule,
+                })
+            });
+            statements.push(Arc::clone(entry));
+        }
+        Ok(Self {
+            statements,
+            request_eligible: validated.request_eligible,
+        })
+    }
+}
+
+// Admission checks the single embedded schema. Match the complete original
+// statement, including annotations, and its local ID. Drop the temporary index
+// and its text keys as soon as this snapshot has been assembled.
+type StatementPool = BTreeMap<(String, String), Arc<CachedStatement>>;
+type Unchanged<'a> = BTreeMap<&'a ResourceId, &'a Arc<CachedPolicy>>;
+
+fn statement_key(rule: &StatementTarget) -> (String, String) {
+    (rule.id.clone(), rule.cedar())
+}
+
+fn seed_pool(unchanged: &Unchanged<'_>) -> StatementPool {
+    // Reused policies may follow new ones in snapshot order.
+    let mut pool = StatementPool::new();
+    for policy in unchanged.values() {
+        for entry in &policy.statements {
+            if unchanged.contains_key(&entry.owner) {
+                pool.entry(statement_key(&entry.rule))
+                    .or_insert_with(|| Arc::clone(entry));
+            }
+        }
+    }
+    pool
+}
+
 pub(super) struct Sources {
     generation: u64,
     pub(super) policies: Arc<Vec<PreparedPolicy>>,
-    parsed: Vec<Option<Arc<ValidatedPolicy>>>,
+    parsed: Vec<Option<Arc<CachedPolicy>>>,
 }
 
 impl Sources {
-    fn parse(snapshot: PolicySnapshot, other: Option<&Self>) -> Result<Self, PapError> {
-        let parsed = snapshot
-            .policies
-            .iter()
-            .map(|policy| {
-                let PolicySource::Cedar(source) = &policy.template else {
-                    return Ok(None);
-                };
-                if let Some(shared) = other.and_then(|shared| {
-                    let i = shared
-                        .policies
-                        .binary_search_by(|p| p.policy_id.cmp(&policy.policy_id))
-                        .ok()?;
-                    (shared.policies[i].revision == policy.revision)
-                        .then(|| shared.parsed[i].clone())
-                        .flatten()
-                }) {
-                    return Ok(Some(shared));
-                }
-                ValidatedPolicy::parse(source)
-                    .map(|p| Some(Arc::new(p)))
-                    .map_err(|e| {
-                        PapError::InvalidCedar(format!(
-                            "{} revision {}: {}",
-                            policy.policy_id,
-                            policy.revision.get(),
-                            e.diagnostic()
-                        ))
-                    })
-            })
-            .collect::<Result<_, _>>()?;
-        Ok(Self {
+    fn load(snapshot: PolicySnapshot, other: Option<&Arc<Self>>) -> Result<Arc<Self>, PapError> {
+        // Both repository reads must first pass their own admission limits.
+        if let Some(other) = other
+            .filter(|s| s.generation == snapshot.generation && *s.policies == snapshot.policies)
+        {
+            return Ok(Arc::clone(other));
+        }
+
+        let unchanged = other.map_or_else(BTreeMap::new, |s| s.unchanged(&snapshot.policies));
+        let mut pool = None;
+        let mut parsed = Vec::with_capacity(snapshot.policies.len());
+        for policy in &snapshot.policies {
+            let PolicySource::Cedar(source) = &policy.template else {
+                parsed.push(None);
+                continue;
+            };
+            let previous = unchanged.get(&policy.policy_id).copied();
+            if let Some(previous) = previous
+                && previous
+                    .statements
+                    .iter()
+                    .all(|entry| unchanged.contains_key(&entry.owner))
+            {
+                parsed.push(Some(Arc::clone(previous)));
+                continue;
+            }
+            let pool = pool.get_or_insert_with(|| seed_pool(&unchanged));
+            let cached = match previous.and_then(|p| p.rebind(pool)) {
+                Some(rebound) => rebound,
+                None => CachedPolicy::parse(policy, source, pool)?,
+            };
+            parsed.push(Some(Arc::new(cached)));
+        }
+        Ok(Arc::new(Self {
             generation: snapshot.generation,
             policies: Arc::new(snapshot.policies),
             parsed,
-        })
+        }))
+    }
+
+    fn unchanged(&self, policies: &[PreparedPolicy]) -> Unchanged<'_> {
+        policies
+            .iter()
+            .filter_map(|policy| {
+                let i = self
+                    .policies
+                    .binary_search_by(|p| p.policy_id.cmp(&policy.policy_id))
+                    .ok()?;
+                let original = &self.policies[i];
+                let parsed = self.parsed[i].as_ref()?;
+                (original == policy).then_some((&original.policy_id, parsed))
+            })
+            .collect()
     }
 }
 
@@ -200,7 +306,7 @@ impl SelectionCache {
             return Ok(sources.clone());
         }
         let snapshot = repo.policy_snapshot(kind)?;
-        let sources = Arc::new(Sources::parse(snapshot, slots[1 - index].as_deref())?);
+        let sources = Sources::load(snapshot, slots[1 - index].as_ref())?;
         slots[index] = Some(sources.clone());
         Ok(sources)
     }
@@ -231,7 +337,7 @@ impl SelectionCache {
             generation: 0,
             policies,
         };
-        Self::default().deployment_views(&Arc::new(Sources::parse(snapshot, None)?), selectors)
+        Self::default().deployment_views(&Sources::load(snapshot, None)?, selectors)
     }
 
     fn deployment_views(
@@ -280,3 +386,6 @@ impl SelectionCache {
         Ok(view)
     }
 }
+
+#[cfg(test)]
+mod tests;

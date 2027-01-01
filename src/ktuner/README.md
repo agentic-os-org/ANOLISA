@@ -9,6 +9,9 @@ Disk `rq_affinity` advice respects `threadirqs` boot parameters and PREEMPT_RT. 
 ## Usage
 
 ```bash
+# Measure selected metrics without applying changes
+ktuner bench syscall memory-bandwidth
+
 # Diagnose — output score + recommendations, with the host details
 ktuner check
 ktuner check --category net
@@ -17,8 +20,14 @@ ktuner check --conservative    # high-confidence only
 ktuner check --only vm.swappiness   # report only the named parameters
 ktuner check --exclude vm.dirty_ratio   # report everything but this one
 
+# Compare two saved check reports offline without root
+ktuner diff before.json after.json
+
+# Preview changes without applying (no root required)
+ktuner tune --dry-run
+ktuner fix vm.swappiness --dry-run
+
 # Apply recommendations (requires root)
-sudo ktuner tune --dry-run     # preview, no changes
 sudo ktuner tune               # apply all
 sudo ktuner tune --conservative
 sudo ktuner tune --category net --category mem   # apply only these categories
@@ -27,7 +36,9 @@ sudo ktuner tune --only vm.swappiness   # apply only the named parameters
 
 # Fix a single parameter (requires root)
 sudo ktuner fix <param>        # e.g. sudo ktuner fix vm.swappiness
-sudo ktuner fix <param> --dry-run   # preview one parameter, no changes
+
+# List disk queue readings without running a diagnosis
+ktuner disks
 
 # Explain why one or more parameters should change (one diagnosis per run)
 ktuner why <param> [<param>…]  # e.g. ktuner why net.core.somaxconn vm.swappiness
@@ -57,6 +68,8 @@ Object keys are emitted in alphabetical order. Read fields by name rather than r
 | 1    | check: has recommendations (not an error, system can be improved); tune: recommendations exist but none are applicable here (status "blocked", e.g. read-only /proc/sys in a container); rollback: restoration incomplete |
 | 2    | Error (details in stderr JSON) |
 
+For `diff`, `0` means no recommendation changes, `1` means changes and `2` means an input error.
+
 `rollback` returns `0` when all recorded values are restored (an empty ledger
 is a successful no-op), `1` when any value failed, its path was missing, or a
 cleanup could not be removed — a persisted config file or the ledger itself —
@@ -65,6 +78,46 @@ keeps its JSON counts on stdout and preserves the ledger for retry; a persisted
 file that survived the cleanup counts as a failure there, because it re-applies
 the tuned values on the next boot, and a ledger that survived keeps
 `rollback --list` reporting the entries of a restore that already ran.
+
+### bench output
+
+`ktuner bench <metric>...` works without root. It validates the entire list
+before running any measurement. Each distinct metric runs once, in order of
+first appearance. Even one metric returns a `benchmarks` array. For example,
+`ktuner bench syscall memory-bandwidth syscall` can produce the following
+report. Values vary by host and load.
+
+```json
+{
+  "benchmarks": [
+    { "metric": "syscall", "unit": "ns/call", "value": 110.829128 },
+    { "metric": "memory-bandwidth", "unit": "GB/s", "value": 42.69567672075365 }
+  ]
+}
+```
+
+| Metric | Unit | Workload |
+| --- | --- | --- |
+| `syscall` | ns/call | Call `getpid` |
+| `context-switch` | μs/RTT | Exchange bytes over a Unix socket pair |
+| `memory-bandwidth` | GB/s | Scan a 64 MiB buffer |
+| `memory-latency` | ns/access | Follow a shuffled chain in memory |
+| `io-latency` | μs/write | Write 4 KiB blocks synchronously to a temporary file |
+| `io-throughput` | MiB/s | Write a 128 MiB temporary file and sync it |
+| `network-latency` | μs/RTT | Open a TCP listener on `127.0.0.1` and measure round trips |
+
+Disk tests prefer the working directory, then `/var/tmp` or `/tmp`.
+A missing or unknown metric or a measurement error exits with code 2,
+writes a JSON error to stderr and leaves stdout empty. This command makes
+no tuning changes or rollback decisions.
+
+Before starting a service, use `--workload` to assess the planned load.
+The report uses `workload` for the selected class and `detected_workload`
+for the observed class. Only the read-only `check` command accepts this option.
+
+```bash
+ktuner check --workload io-latency --only vm.dirty_ratio
+```
 
 ### check output
 
@@ -209,6 +262,57 @@ An inert name is echoed instead of failing the run:
 ```json
 {"counts": {"cpu": 0, "high_confidence": 0, "io": 0, "memory": 0, "network": 0, "performance": 0, "security": 0, "writable": 0}, "environment": "物理机/虚拟机", "predicted_score": 30, "recommendations": [], "score": 30, "services": [], "system": {"cpu_cores": 12, "cpu_cores_host": 12, "cpu_model": "AMD Ryzen 9 7945HX with Radeon Graphics", "disks": [{"available_schedulers": ["none", "mq-deadline", "kyber"], "hidden": false, "holders": [], "name": "sdd", "nr_requests": 950, "read_ahead_kb": 128, "rq_affinity": 1, "scheduler": "none", "type": "HDD"}, {"available_schedulers": ["none", "mq-deadline", "kyber"], "hidden": false, "holders": [], "name": "sdb", "nr_requests": 950, "read_ahead_kb": 128, "rq_affinity": 1, "scheduler": "none", "type": "HDD"}], "kernel": "6.6.87.2-microsoft-standard-WSL2", "memory_gb": 11, "memory_gb_host": 11, "network": [{"name": "eth0", "speed_mbps": 10000}], "numa_nodes": 1, "os_distro": "Ubuntu 24.04.3 LTS"}, "total_checked": 208, "unmatched_only": ["no_such_ktuner_param"], "workload": "mixed"}
 ```
+
+### diff output
+
+`ktuner diff before.json after.json` compares recommendations by exact parameter
+name. The `added` and `removed` objects contain the respective advice. Each
+entry in `changed` has `before` and `after` values. The command exits `0` if all
+three objects are empty, `1` if any contains changes and `2` on input errors. Use the
+same filters for both runs. See the [comparison guide](../../docs/user-guide/en/ktuner/index.md).
+
+### disks output
+
+Run `ktuner disks` without root to collect the disk inventory alone. The
+command skips process discovery, rule evaluation and the rollback ledger.
+It prints a JSON object with one `disks` array sorted by device name. Each
+row uses the fields of `check`'s `system.disks` array.
+
+For `nr_requests`, `read_ahead_kb` and `rq_affinity`, a measured zero is
+`0`. A missing, unreadable or malformed value is `null`. Existing `check`
+reports still use `0` in that case.
+
+A readable block directory with no matching devices returns `{"disks":[]}`
+and exit code 0. If the directory cannot be listed completely, the command
+exits with code 2 and writes a JSON error to stderr.
+
+### pressure output
+
+Measure recent CPU, memory and I/O stalls without root access or tuning writes.
+
+```bash
+ktuner pressure
+ktuner pressure --interval-ms 500
+```
+
+The command reads Linux [Pressure Stall Information](https://docs.kernel.org/accounting/psi.html)
+twice, with one wait of `interval_ms` milliseconds (default 1000, minimum 1).
+The scope is the system visible through `/proc/pressure`. A container may see
+host pressure here. The sample does not affect the check score.
+
+For example, an I/O reading of `{"elapsed_us":500120,"some_us":8200,"full_us":1300}`
+means at least one task waited for I/O for 8,200 microseconds during the
+measured interval. The 1,300 microseconds when all active tasks waited
+are already part of that time.
+
+The JSON contains `scope` (`system`), `interval_ms` and one reading each for
+`cpu`, `memory` and `io`. Each reading uses its own monotonic elapsed time and
+the change in cumulative stall counters. A missing or decreasing `some`
+counter makes that reading `null`. A missing or decreasing `full` counter
+makes only `full_us` null. System CPU full pressure is undefined, so its
+`full_us` is always null. Zero means no recorded increase. Exit 0 requires
+at least one usable reading. With none, the command prints a JSON error on
+stderr and exits 2.
 
 ### why output
 
@@ -534,6 +638,14 @@ JSON), never a silent success. `status` classifies this attempt
 (`Full` / `Partial` / `Nothing`), not whether the ledger is now empty. Plain
 `ktuner rollback` and `ktuner rollback --list` are unchanged.
 
+Changing `block/<disk>/scheduler` can reset the same queue's `nr_requests`.
+KTuner saves the original depth with the scheduler when available.
+Rollback verifies the original scheduler before restoring that depth. A
+failed restore leaves the record for retry. The snapshot never becomes a
+boot setting. If you also tuned `nr_requests` explicitly, rollback selects
+or excludes both records together and counts both on success. Older records
+without a saved depth restore only what they recorded.
+
 Two or more parameters undo a multi-parameter tuning in one run: the whole batch
 happens under one ledger lock, and the persisted file is regenerated once from
 the entries that remain, not once per parameter. The body keeps the aggregate
@@ -732,7 +844,7 @@ Network `net.ipv4.conf` and `net.ipv6.conf` names preserve interface case and li
 - **Runtime-dangerous knobs**: knobs unsafe to change on a live host (`vm.nr_hugepages`) are refused at the same write choke point, for every caller — tune leaves them out of the plan (named in `would_skip` as `runtime_dangerous`), fix refuses them with the advice to persist, and a library import cannot apply them either. Slash/dot spellings of the same knob are both caught.
 - **Concurrent operations**: tune, fix, library imports, and rollback share a lock through original-value reads, writes, recording, and persistence. Originals are read after locking; an unreadable ledger blocks new writes. This coordinates KTuner operations, not external sysctl writers or crash recovery.
 - **Rollback safety**: Partial failures preserve the rollback ledger; originals are never lost.
-- **No autonomous root**: ktuner checks `euid == 0` and errors out if not root. cosh's sandbox-guard + permission prompt ensure the human approves before any `sudo ktuner tune` executes.
+- **No autonomous root**: applying or rolling back changes requires root. cosh's sandbox-guard + permission prompt ensure the human approves before any `sudo ktuner tune` executes.
 
 ## Installation
 

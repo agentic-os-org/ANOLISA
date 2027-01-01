@@ -180,19 +180,19 @@ enum MarkdownLine {
 
 fn lines_from_markdown(text: &str) -> Vec<MarkdownLine> {
     let mut lines = Vec::new();
-    let raw_lines = text.trim().lines().collect::<Vec<_>>();
+    let raw_lines = trim_outer_blank(text).lines().collect::<Vec<_>>();
     let mut idx = 0;
 
     while idx < raw_lines.len() {
         let raw = raw_lines[idx];
         let line = raw.trim_end();
-        if let Some(language) = code_fence_language(line) {
+        if let Some((opening, language)) = code_fence_opening(line) {
             if !lines.last().is_none_or(markdown_line_is_empty) {
                 lines.push(MarkdownLine::Text(inline_text("")));
             }
             let mut code_lines = Vec::new();
             idx += 1;
-            while idx < raw_lines.len() && code_fence_language(raw_lines[idx]).is_none() {
+            while idx < raw_lines.len() && !is_closing_code_fence(raw_lines[idx], opening) {
                 code_lines.push(raw_lines[idx].trim_end().to_string());
                 idx += 1;
             }
@@ -212,7 +212,15 @@ fn lines_from_markdown(text: &str) -> Vec<MarkdownLine> {
             continue;
         }
 
-        if is_indented_code_line(line) {
+        // Blank lines may separate a nested item from its parent. A stream
+        // flushes list items one by one, so the parent can also be in an
+        // earlier fragment.
+        let nested_item = list_item(line).is_some()
+            && lines
+                .iter()
+                .rfind(|line| !markdown_line_is_empty(line))
+                .is_none_or(|last| matches!(last, MarkdownLine::ListItem { .. }));
+        if is_indented_code_line(line) && !nested_item {
             if !lines.last().is_none_or(markdown_line_is_empty) {
                 lines.push(MarkdownLine::Text(inline_text("")));
             }
@@ -298,6 +306,23 @@ fn lines_from_markdown(text: &str) -> Vec<MarkdownLine> {
     }
 }
 
+/// Trims like `str::trim` but keeps the indentation of a leading code fence
+/// or list item, which a stream can flush as a fragment of its own. The
+/// closing fence is measured against it, and it is the item's nesting level.
+fn trim_outer_blank(text: &str) -> &str {
+    let text = text.trim_end();
+    let body = text.trim_start();
+    let line_start = text[..text.len() - body.len()]
+        .rfind('\n')
+        .map_or(0, |newline| newline + 1);
+    let first_line = text[line_start..].lines().next().unwrap_or_default();
+    if code_fence_opening(first_line).is_some() || list_item(first_line).is_some() {
+        &text[line_start..]
+    } else {
+        body
+    }
+}
+
 pub(super) fn is_table_row(line: &str) -> bool {
     let trimmed = line.trim();
     trimmed.starts_with('|') && trimmed.ends_with('|') && trimmed.matches('|').count() >= 2
@@ -308,13 +333,18 @@ pub(super) fn is_table_separator_row(line: &str) -> bool {
         return false;
     }
 
-    split_table_cells(line.trim().trim_matches('|'))
+    split_table_cells(table_row_body(line))
         .into_iter()
         .all(|cell| is_table_separator_cell(cell.trim()))
 }
 
 fn markdown_table_at(raw_lines: &[&str], start: usize) -> Option<(Vec<Vec<String>>, usize)> {
     if !is_table_row(raw_lines.get(start)?) || !is_table_separator_row(raw_lines.get(start + 1)?) {
+        return None;
+    }
+    // GFM requires the header and delimiter rows to have the same number
+    // of cells; a mismatched pair is plain text, not a table.
+    if table_cells(raw_lines[start]).len() != table_cells(raw_lines[start + 1]).len() {
         return None;
     }
 
@@ -331,41 +361,61 @@ fn is_table_separator_cell(cell: &str) -> bool {
     let cell = cell.trim();
     let cell = cell.strip_prefix(':').unwrap_or(cell);
     let cell = cell.strip_suffix(':').unwrap_or(cell);
-    cell.len() >= 3 && cell.chars().all(|ch| ch == '-')
+    !cell.is_empty() && cell.chars().all(|ch| ch == '-')
+}
+
+/// The row without its outer pipes. Only one pipe comes off each end, so an
+/// empty first or last cell written without spaces (||beta|, |alpha||)
+/// survives as a cell instead of shifting the row's columns.
+fn table_row_body(line: &str) -> &str {
+    let line = line.trim();
+    let line = line.strip_prefix('|').unwrap_or(line);
+    line.strip_suffix('|').unwrap_or(line)
 }
 
 fn table_cells(line: &str) -> Vec<String> {
-    split_table_cells(line.trim().trim_matches('|'))
+    split_table_cells(table_row_body(line))
         .into_iter()
-        .map(|cell| clean_inline_markdown(cell.trim()))
+        .map(|cell| clean_inline_markdown(&unescape_punctuation(cell.trim())))
         .collect()
 }
 
+/// Splits a row at its pipes. `\|` is a literal pipe, also inside a code span;
+/// every other backslash stays in the cell.
 fn split_table_cells(line: &str) -> Vec<String> {
     let mut cells = Vec::new();
     let mut current = String::new();
-    let mut escaped = false;
-    for ch in line.chars() {
-        if escaped {
-            current.push(ch);
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if ch == '|' {
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && chars.next_if_eq(&'|').is_some() {
+            current.push('|');
+        } else if ch == '|' {
             cells.push(std::mem::take(&mut current));
         } else {
             current.push(ch);
         }
     }
-    if escaped {
-        current.push('\\');
-    }
     cells.push(current);
     cells
+}
+
+/// Drops a backslash that escapes punctuation. Inside a code span and before
+/// any other character, as in `C:\Users`, a backslash is literal.
+fn unescape_punctuation(cell: &str) -> String {
+    let mut text = String::with_capacity(cell.len());
+    let mut in_code = false;
+    let mut chars = cell.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && !in_code {
+            text.push(chars.next_if(char::is_ascii_punctuation).unwrap_or(ch));
+            continue;
+        }
+        if ch == '`' {
+            in_code = !in_code;
+        }
+        text.push(ch);
+    }
+    text
 }
 
 fn markdown_line_is_empty(line: &MarkdownLine) -> bool {
@@ -458,7 +508,7 @@ fn block_quote_item(line: &str) -> Option<String> {
 }
 
 fn starts_markdown_block(line: &str) -> bool {
-    code_fence_language(line).is_some()
+    code_fence_opening(line).is_some()
         || is_indented_code_line(line)
         || is_table_row(line)
         || block_quote_item(line).is_some()
@@ -492,8 +542,83 @@ fn heading(line: &str) -> Option<(usize, &str)> {
     }
 }
 
-fn code_fence_language(line: &str) -> Option<String> {
-    line.trim_start()
-        .strip_prefix("```")
-        .map(|language| language.trim().to_string())
+/// Opening code fence: its backtick count and the columns it is indented by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CodeFence {
+    backticks: usize,
+    indent: usize,
+}
+
+pub(super) fn code_fence_opening(line: &str) -> Option<(CodeFence, String)> {
+    let trimmed = line.trim_start();
+    let backticks = trimmed.bytes().take_while(|byte| *byte == b'`').count();
+    if backticks < 3 {
+        return None;
+    }
+    let rest = &trimmed[backticks..];
+    if rest.contains('`') {
+        return None;
+    }
+    let fence = CodeFence {
+        backticks,
+        indent: indent_columns(line),
+    };
+    Some((fence, rest.trim().to_string()))
+}
+
+pub(super) fn is_closing_code_fence(line: &str, opening: CodeFence) -> bool {
+    // A fence inside a list item is indented with it, so the limit of three
+    // extra columns counts from the opening fence.
+    if indent_columns(line) > opening.indent + 3 {
+        return false;
+    }
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    let backticks = trimmed.bytes().take_while(|byte| *byte == b'`').count();
+    backticks >= opening.backticks && trimmed[backticks..].trim().is_empty()
+}
+
+/// Width of the leading whitespace, with tab stops every four columns.
+fn indent_columns(line: &str) -> usize {
+    let mut columns = 0;
+    for byte in line.bytes() {
+        match byte {
+            b' ' => columns += 1,
+            b'\t' => columns += 4 - columns % 4,
+            _ => break,
+        }
+    }
+    columns
+}
+
+pub(super) fn markdown_fence_state(text: &str) -> (bool, Option<usize>) {
+    let mut open_fence: Option<CodeFence> = None;
+    let mut offset = 0usize;
+    let mut prev_ended_with_newline = false;
+    let mut last_blank_split = None;
+
+    for chunk in text.split_inclusive('\n') {
+        let line = chunk.strip_suffix('\n').unwrap_or(chunk);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let next_offset = offset + chunk.len();
+
+        match open_fence {
+            None => {
+                if let Some((fence, _)) = code_fence_opening(line) {
+                    open_fence = Some(fence);
+                } else if prev_ended_with_newline && line.is_empty() && chunk.ends_with('\n') {
+                    last_blank_split = Some(next_offset);
+                }
+            }
+            Some(fence) => {
+                if is_closing_code_fence(line, fence) {
+                    open_fence = None;
+                }
+            }
+        }
+
+        prev_ended_with_newline = chunk.ends_with('\n');
+        offset = next_offset;
+    }
+
+    (open_fence.is_some(), last_blank_split)
 }

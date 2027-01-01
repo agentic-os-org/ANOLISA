@@ -27,6 +27,7 @@ use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::provider::ToolDeclaration;
 use crate::skill::{SkillConfig, SkillManager};
@@ -276,6 +277,8 @@ impl ToolContext {
 pub struct ToolResult {
     pub output: String,
     pub is_error: bool,
+    /// Numeric process status, independent of capture and other tool errors.
+    pub exit_code: Option<i32>,
 }
 
 impl ToolResult {
@@ -283,6 +286,7 @@ impl ToolResult {
         Self {
             output: output.into(),
             is_error: false,
+            exit_code: None,
         }
     }
 
@@ -290,6 +294,7 @@ impl ToolResult {
         Self {
             output: output.into(),
             is_error: true,
+            exit_code: None,
         }
     }
 }
@@ -329,6 +334,19 @@ impl ToolRegistry {
         self.tools.get(name).map(|t| t.as_ref())
     }
 
+    /// Maps a name sent back by the provider to the registered tool name.
+    pub(crate) fn resolve_declared_name(&self, name: String) -> String {
+        let mut keys = self
+            .tools
+            .keys()
+            .filter(|key| provider_tool_name(key) == name);
+        // Two tools can share a declared name; run neither rather than guess.
+        match (keys.next(), keys.next()) {
+            (Some(key), None) => key.clone(),
+            _ => name,
+        }
+    }
+
     /// Returns whether a tool name has already been registered.
     pub fn contains(&self, name: &str) -> bool {
         self.tools.contains_key(name)
@@ -352,6 +370,7 @@ impl ToolRegistry {
         if selection == "default" {
             return Ok(());
         }
+        let selection = if selection == "empty" { "" } else { selection };
 
         let selected: std::collections::HashSet<_> = selection
             .split(',')
@@ -492,7 +511,7 @@ impl ToolRegistry {
             .tools
             .values()
             .map(|t| ToolDeclaration {
-                name: t.name().to_string(),
+                name: provider_tool_name(t.name()),
                 description: t.description().to_string(),
                 parameters: t.parameters_schema(),
             })
@@ -503,6 +522,29 @@ impl ToolRegistry {
         decls.sort_by(|a, b| a.name.cmp(&b.name));
         decls
     }
+}
+
+/// Providers accept only `[a-zA-Z0-9_-]{1,64}` as a function name, while
+/// extension MCP tools are registered as `<extension>/mcp/<server>/<tool>`.
+/// A changed name ends in a hash of the original, so `a.b` and `a_b` differ.
+/// A valid name that already has such an ending is changed too. An unchanged
+/// name therefore never equals a changed one.
+pub(crate) fn provider_tool_name(name: &str) -> String {
+    let safe = mcp::sanitize_identifier(name);
+    if safe == name && safe.len() <= mcp::MAX_TOOL_NAME_LEN && !has_hash_suffix(name) {
+        return safe;
+    }
+    let digest = Sha256::digest(name.as_bytes());
+    let suffix = format!("_{}", hex::encode(&digest[..8]));
+    // Keep the tail: it carries the tool name.
+    let start = (safe.len() + suffix.len()).saturating_sub(mcp::MAX_TOOL_NAME_LEN);
+    format!("{}{suffix}", &safe[start..])
+}
+
+fn has_hash_suffix(name: &str) -> bool {
+    name.rsplit_once('_').is_some_and(|(_, hash)| {
+        hash.len() == 16 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 #[cfg(test)]
@@ -579,6 +621,18 @@ mod tests {
         registry
             .retain_selected_tools("")
             .expect("empty selection is valid");
+
+        assert!(registry.names().is_empty());
+        assert!(registry.declarations().is_empty());
+    }
+
+    #[test]
+    fn empty_keyword_tool_selection_removes_builtin_and_pseudo_tools() {
+        let mut registry = ToolRegistry::with_defaults_for_test();
+
+        registry
+            .retain_selected_tools("empty")
+            .expect("empty keyword is valid");
 
         assert!(registry.names().is_empty());
         assert!(registry.declarations().is_empty());

@@ -470,6 +470,12 @@ impl SkillFs {
         !self.is_post_publish_grace_allowed_in(skill_name, live_dir.as_deref(), relative_path)
     }
 
+    /// A category or ordinary file can share a name with a secondary Skill.
+    pub(super) fn hermes_leaf_hidden_from_view(&self, name: &str, physical: &Path) -> bool {
+        (name.starts_with('.') || self.hermes_secondary_only.contains(name))
+            && skillfs_core::store::has_regular_skill_md(physical)
+    }
+
     /// Whether a top-level Hermes root entry must be hidden from the ordinary
     /// view.
     ///
@@ -486,30 +492,17 @@ impl SkillFs {
         physical: &std::path::Path,
     ) -> bool {
         use crate::fs::read_resolution::ReadResolution;
-        if is_reserved_lifecycle_name(name) {
-            return true;
-        }
-        if let Some(ref matcher) = self.staging_matcher {
-            if matcher.is_staging_root(name) {
-                return true;
-            }
-        }
-        // The store loader skips dot-prefixed directories, so they are never
-        // managed Skills and the flat `/skills` listing cannot surface them.
-        // A hidden directory that carries SKILL.md would otherwise parse as
-        // a top-level skill and be listed while the store holds no entry for
-        // it (non-in-place reads answer ENOENT). Hide it like the flat
-        // listing does; plain dot content and management paths (`.hub`,
-        // `.bundled_manifest`, …) keep their existing rules.
-        if name.starts_with('.')
-            && !is_hermes_management_path(name)
-            && skillfs_core::store::has_regular_skill_md(physical)
+        if name == crate::security::SKILL_META_DIR
+            || is_skill_discover_path(name)
+            || is_reserved_lifecycle_name(name)
+            || self.is_staging_skill_root(name)
         {
             return true;
         }
-        self.active_resolver.is_some()
-            && skillfs_core::store::has_regular_skill_md(physical)
-            && matches!(self.resolve_skill_read(name), ReadResolution::Hidden)
+        !is_hermes_management_path(name) && self.hermes_leaf_hidden_from_view(name, physical)
+            || self.active_resolver.is_some()
+                && skillfs_core::store::has_regular_skill_md(physical)
+                && matches!(self.resolve_skill_read(name), ReadResolution::Hidden)
     }
 
     /// Hidden-write gate for a Hermes nested path (`category/skill/...`).

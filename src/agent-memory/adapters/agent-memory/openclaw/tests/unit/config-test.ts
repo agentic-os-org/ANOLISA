@@ -165,6 +165,27 @@ describe("normalizePositiveInt", () => {
     assert.equal(normalizePositiveInt("2048", 42), 2048);
   });
 
+  it("accepts surrounding whitespace around an integer string", () => {
+    assert.equal(normalizePositiveInt("  2048  ", 42), 2048);
+  });
+
+  it("falls back when a numeric string has a trailing unit or junk", () => {
+    for (const value of ["16MiB", "2048bytes", "12.5", "1e3", "12 34"]) {
+      assert.equal(
+        normalizePositiveInt(value, 42),
+        42,
+        `${JSON.stringify(value)} must not be partially parsed`,
+      );
+    }
+  });
+
+  it("still accepts large whole integer strings within numeric bounds", () => {
+    assert.equal(
+      normalizePositiveInt("9007199254740992", 42, Number.MAX_VALUE),
+      9007199254740992,
+    );
+  });
+
   it("floors fractional values", () => {
     assert.equal(normalizePositiveInt(2048.9, 42), 2048);
   });

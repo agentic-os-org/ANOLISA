@@ -32,7 +32,14 @@ Two units are installed:
 | Unit | Role |
 |---|---|
 | `agentsight.service` | Runs `/usr/bin/agentsight-start`, which supervises `agentsight trace` and `agentsight serve --host 0.0.0.0` |
-| `agentsight-enforcer.service` | Optional ActPlane enforcement daemon; pulled in by the main unit and required for the Risk Enforcement page |
+| `agentsight-enforcer.service` | Optional ActPlane enforcement daemon; requested by the main unit and required for the Risk Enforcement page |
+
+On Linux 7.0.x, the packaged launcher skips the enforcer because its eBPF programs can be rejected by
+that kernel's verifier. `trace` and `serve` still start normally. No enforcer-backed security auditing or
+blocking is available in this mode. A direct systemd start of the enforcer also skips it and logs the
+reason; starting the unit successfully does not mean the enforcer is running. On other kernel versions,
+the default roles and startup ordering are unchanged. Genuine enforcer failures are limited to three
+start attempts in five minutes; this limit does not apply to the observability unit.
 
 What the packaged unit gives you:
 
@@ -59,12 +66,28 @@ security group before exposing the host.
 
 ### Enable system-level file deletion protection
 
+These instructions do not apply on Linux 7.0.x, where the packaged launcher skips the enforcer.
+
 The packaged enforcer unit defaults to `ACTPLANE_PINNED_PROFILE=credential-exfiltration`.
 It retains credential-to-network blocking but does not reserve the write-rule hooks needed
 for file deletion protection. Even with BPF-LSM active, `ready=true` does not imply
 `capabilities.file_delete_guard=true`. When protection is unavailable, the startup log
 reports the requested profile and activation requirements. SecCore continues to reject
 Apply with `AGENTSIGHT_FILE_DELETE_GUARD_UNAVAILABLE`; it does not silently allow it.
+
+For a dedicated cgroup file guard, set `ACTPLANE_PINNED_PROFILE=cgroup-only` to skip
+the PID engine and its BPF maps. Supply a private `AGENTSIGHT_CGROUP_CONFIG`.
+Use `--no-default-features --features cgroup-file-guard` when building
+`agentsight-enforcer` to omit PID objects from the binary. This build requires
+the cgroup-only profile. A build with `actplane,cgroup-file-guard` also supports
+the profile. The holder and worker stay active. Keep a separate service for
+PID policies and credential-to-network blocking if you need those protections.
+
+To reduce the enforcer binary size, replace `--release` with
+`--profile enforcer-compact` in the Cargo build command for `agentsight-enforcer`.
+Keep the same features. Cargo writes the binary to
+`target/enforcer-compact/agentsight-enforcer` by default. Link-time optimization
+can increase build time.
 
 Before activation, verify that `/sys/kernel/security/lsm` lists `bpf`. The enforcer and
 its target may share either the host's initial PID namespace or a container's default PID
@@ -257,12 +280,13 @@ lands; it is not available yet — keep `hostPID: true` until then.
 
 ## macOS
 
-macOS builds contain no eBPF. Two commands exist:
+macOS builds contain no eBPF. The following commands are available.
 
 | Command | Behaviour on macOS |
 |---|---|
-| `agentsight trace` | Trajectory collector only: scans local Agent JSONL session files, converts them to ATIF v1.7, stores them in `trajectories.db` |
+| `agentsight trace` | Optionally samples process resources and scans local Agent JSONL session files, converts them to ATIF v1.7, stores them in `trajectories.db` |
 | `agentsight serve` | Dashboard and trajectory viewer over that database |
+| `agentsight check-writes` | Checks one local file for repeated truncation and refill |
 
 ```bash
 cd src/agentsight && make build-mac
@@ -270,7 +294,7 @@ cd src/agentsight && make build-mac
 ./target/release/agentsight serve     # terminal 2
 ```
 
-`--db` and `--config` are Linux-only, and Token/audit/interruption commands are unavailable.
+Pass the same `--config` to trace and serve for resource monitoring, and Token/audit/interruption commands are unavailable.
 
 ## Upgrade
 

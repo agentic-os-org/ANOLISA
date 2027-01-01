@@ -718,8 +718,19 @@ mod tests {
             telemetry::TelemetryCommands::Upload { loop_flag: false },
             telemetry::TelemetryCommands::Upload { loop_flag: true },
             telemetry::TelemetryCommands::Init,
-            telemetry::TelemetryCommands::Prepare { no_service: false },
-            telemetry::TelemetryCommands::Prepare { no_service: true },
+            telemetry::TelemetryCommands::Prepare {
+                no_service: false,
+                no_enable: false,
+            },
+            telemetry::TelemetryCommands::Prepare {
+                no_service: true,
+                no_enable: false,
+            },
+            // The write-only repair form stays a root-gated mutation.
+            telemetry::TelemetryCommands::Prepare {
+                no_service: false,
+                no_enable: true,
+            },
         ];
 
         for command in commands {

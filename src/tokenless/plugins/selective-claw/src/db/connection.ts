@@ -23,7 +23,12 @@ function configureConnection(db: DatabaseSync): void {
 export function createConnection(dbPath: string): DatabaseSync {
   ensureDbDirectory(dbPath);
   const db = new DatabaseSync(dbPath);
-  configureConnection(db);
+  try {
+    configureConnection(db);
+  } catch (err) {
+    closeConnection(db);
+    throw err;
+  }
   return db;
 }
 

@@ -22,6 +22,15 @@ use std::{
 // MiB for its request envelope. Native event and document limits stay separate.
 pub(crate) const MAX_FRAME: usize = 2 * aw_config::MAX_DOCUMENT_BYTES + 1024 * 1024;
 const MAX_DEPTH: usize = 40;
+// A callback can carry both a full native byte array and a normalized event.
+// Count the array itself. A dense event such as [0,0,...] needs at least
+// two bytes per additional value, including separators or container syntax.
+const MAX_NATIVE_ARRAY_VALUES: usize = aw_provider::MAX_MESSAGE_BYTES + 1;
+const MAX_EVENT_JSON_VALUES: usize = aw_provider::MAX_MESSAGE_BYTES / 2 + 1;
+// Allow for the RPC envelope, environment and diagnostics in the same frame.
+const MAX_ENVELOPE_VALUES: usize = 65_536;
+const MAX_JSON_VALUES: usize =
+    MAX_NATIVE_ARRAY_VALUES + MAX_EVENT_JSON_VALUES + MAX_ENVELOPE_VALUES;
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -124,11 +133,15 @@ pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
     if bytes.len() > MAX_FRAME {
         return Err(invalid("JSON message exceeds size limit"));
     }
-    check_integer_range(bytes)?;
+    check_tokens(bytes)?;
     let mut decoder = serde_json::Deserializer::from_slice(bytes);
-    let value = Checked(0)
-        .deserialize(&mut decoder)
-        .map_err(|_| invalid("expected bounded JSON without duplicate fields"))?;
+    let mut remaining = MAX_JSON_VALUES;
+    let value = Checked {
+        depth: 0,
+        remaining: &mut remaining,
+    }
+    .deserialize(&mut decoder)
+    .map_err(|_| invalid("expected bounded JSON without duplicate fields"))?;
     decoder
         .end()
         .map_err(|_| invalid("unexpected trailing JSON data"))?;
@@ -140,11 +153,23 @@ pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
 /// connections are still shed; the absolute limit bounds the whole window to
 /// the protocol's maximum remaining call deadline. Decoding is bounded by the
 /// frame size limit, not by when the bytes happened to arrive.
+#[cfg(test)]
 pub(crate) fn read_initial<T: DeserializeOwned>(
     stream: &UnixStream,
     stall: Duration,
     limit: Instant,
 ) -> io::Result<T> {
+    decode(&read_initial_frame(stream, stall, limit)?)
+}
+
+/// Read the complete initial frame without decoding it. An error here means the
+/// peer cannot be answered (oversized prefix, short read, stall or deadline); a
+/// complete frame that later fails to decode still has a peer waiting for a reply.
+pub(crate) fn read_initial_frame(
+    stream: &UnixStream,
+    stall: Duration,
+    limit: Instant,
+) -> io::Result<Vec<u8>> {
     if stall.is_zero() || stall > Duration::from_secs(60) {
         return Err(invalid("socket stall budget must be within 1..60000 ms"));
     }
@@ -156,7 +181,7 @@ pub(crate) fn read_initial<T: DeserializeOwned>(
     }
     let mut bytes = vec![0; length];
     transfer_stalled(stream, &mut bytes, stall, limit)?;
-    decode(&bytes)
+    Ok(bytes)
 }
 
 /// Progress on a legal frame resets the stall budget: a connection that stops
@@ -404,17 +429,33 @@ pub(crate) fn connect(path: &Path, deadline: Instant) -> io::Result<UnixStream> 
     }
 }
 
-struct Checked(usize);
+struct Checked<'a> {
+    depth: usize,
+    remaining: &'a mut usize,
+}
 
-impl<'de> DeserializeSeed<'de> for Checked {
+impl Checked<'_> {
+    fn child(&mut self) -> Checked<'_> {
+        Checked {
+            depth: self.depth + 1,
+            remaining: self.remaining,
+        }
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for Checked<'_> {
     type Value = Value;
 
     fn deserialize<D: de::Deserializer<'de>>(self, decoder: D) -> Result<Value, D::Error> {
+        *self.remaining = self
+            .remaining
+            .checked_sub(1)
+            .ok_or_else(|| de::Error::custom("JSON value limit"))?;
         decoder.deserialize_any(self)
     }
 }
 
-impl<'de> Visitor<'de> for Checked {
+impl<'de> Visitor<'de> for Checked<'_> {
     type Value = Value;
 
     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
@@ -447,19 +488,19 @@ impl<'de> Visitor<'de> for Checked {
             .ok_or_else(|| de::Error::custom("non-finite number"))
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<Value, A::Error> {
-        if self.0 >= MAX_DEPTH {
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut sequence: A) -> Result<Value, A::Error> {
+        if self.depth >= MAX_DEPTH {
             return Err(de::Error::custom("JSON nesting limit"));
         }
         let mut values = Vec::new();
-        while let Some(value) = sequence.next_element_seed(Checked(self.0 + 1))? {
+        while let Some(value) = sequence.next_element_seed(self.child())? {
             values.push(value);
         }
         Ok(Value::Array(values))
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
-        if self.0 >= MAX_DEPTH {
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Value, A::Error> {
+        if self.depth >= MAX_DEPTH {
             return Err(de::Error::custom("JSON nesting limit"));
         }
         let mut values = Map::new();
@@ -467,18 +508,29 @@ impl<'de> Visitor<'de> for Checked {
             if values.contains_key(&key) {
                 return Err(de::Error::custom("duplicate JSON field"));
             }
-            values.insert(key, map.next_value_seed(Checked(self.0 + 1))?);
+            values.insert(key, map.next_value_seed(self.child())?);
         }
         Ok(Value::Object(values))
     }
 }
 
-fn check_integer_range(bytes: &[u8]) -> io::Result<()> {
+fn check_tokens(bytes: &[u8]) -> io::Result<()> {
     // Match the Provider boundary: overflowing integer tokens cannot silently
     // become rounded floats; numeric-looking strings remain opaque.
     let mut index = 0;
+    let mut commas = 0;
     while index < bytes.len() {
         match bytes[index] {
+            b',' => {
+                // Reject very wide frames before allocating a tree. A comma implies
+                // a container, its first value and one more value per separator.
+                // Checked accounts for every value, including nested containers.
+                commas += 1;
+                if commas + 2 > MAX_JSON_VALUES {
+                    return Err(invalid("JSON value limit"));
+                }
+                index += 1;
+            }
             b'"' => {
                 index += 1;
                 while index < bytes.len() && bytes[index] != b'"' {
@@ -513,6 +565,61 @@ fn check_integer_range(bytes: &[u8]) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn open_hook_event_accepts_dense_event_and_full_native_input_together() {
+    use crate::{Identity, Operation, Request, VERSION};
+
+    let limit = aw_provider::MAX_MESSAGE_BYTES;
+    let mut event = serde_json::json!({
+        "name": "tool.before",
+        "agent": {"adapter": "qoder", "binding_id": "qoder", "instance_id": "instance"},
+        "session_id": "session",
+        "tool": {"name": "test", "native_name": "test", "call_id": "call",
+                 "input": {"items": []}, "result": null},
+        "native": {},
+    });
+    let count = (limit - serde_json::to_vec(&event).unwrap().len()) / 2;
+    event["tool"]["input"]["items"] = Value::Array(vec![Value::from(0); count]);
+    let mut native_input = serde_json::to_vec(&event["tool"]["input"]).unwrap();
+    assert!((limit - 2..=limit).contains(&serde_json::to_vec(&event).unwrap().len()));
+    native_input.resize(limit, b' ');
+    let request = Request {
+        api_version: VERSION.into(),
+        identity: Some(Identity {
+            generation: "generation".into(),
+            config_revision: "revision".into(),
+        }),
+        deadline_ns: 1,
+        operation: Operation::OpenHookEvent {
+            instance_id: "instance".into(),
+            event,
+            native_input,
+        },
+    };
+    let frame = serde_json::to_vec(&request).unwrap();
+    assert!(frame.len() < MAX_FRAME);
+    let decoded = decode::<Request>(&frame).unwrap();
+    assert_eq!(serde_json::to_vec(&decoded).unwrap(), frame);
+}
+
+#[test]
+fn json_value_budget_spans_all_containers_and_scalars() {
+    // The root, two arrays and the null consume four values. Quoted commas
+    // must not trigger the early rejection at the exact limit.
+    let zeros = "0,".repeat(MAX_JSON_VALUES - 4);
+    let at_limit = format!(r#"{{"a":[{zeros}null],"b,,,":[]}}"#);
+    assert!(decode::<de::IgnoredAny>(at_limit.as_bytes()).is_ok());
+    let over_limit = format!(r#"{{"a":[{zeros}null],"b,,,":[true]}}"#);
+    let wide = format!("[{}0]", "0,".repeat(MAX_JSON_VALUES - 1));
+    assert!(check_tokens(over_limit.as_bytes()).is_ok());
+    assert!(check_tokens(wide.as_bytes()).is_err());
+    for frame in [over_limit, wide] {
+        assert!(frame.len() < MAX_FRAME);
+        let error = decode::<de::IgnoredAny>(frame.as_bytes()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
 }
 
 #[cfg(test)]

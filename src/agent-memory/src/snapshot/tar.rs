@@ -391,7 +391,9 @@ pub fn list_tarballs(mount: &MountPoint) -> Result<Vec<SnapshotInfo>> {
             continue;
         }
         if let Ok(info) = read_sidecar(&path) {
-            if validate_snapshot_id(&info.id).is_err() {
+            if path.file_stem() != Some(std::ffi::OsStr::new(&info.id))
+                || validate_snapshot_id(&info.id).is_err()
+            {
                 continue;
             }
             let archive_rel = snapshots_rel.join(format!("{}.tar.gz", info.id));
@@ -568,6 +570,19 @@ pub fn restore_tarball(mount: &MountPoint, id: &str) -> Result<()> {
     let mut rollbacks: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
     let mut applied: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
 
+    // Capture this before moving any entries. Older snapshots can lack
+    // the live repository's .anolisa/ rule or contain outdated rules.
+    let keep_ignore = mount
+        .root
+        .join(".git")
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_dir())
+        && mount
+            .root
+            .join(".gitignore")
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file());
+
     let restore_result: Result<()> = (|| {
         // 2a. Move every non-meta top-level entry aside.
         for entry in std::fs::read_dir(&mount.root)? {
@@ -581,6 +596,9 @@ pub fn restore_tarball(mount: &MountPoint, id: &str) -> Result<()> {
             if name.to_string_lossy().starts_with(&rollback_prefix) {
                 continue;
             }
+            if keep_ignore && name == ".gitignore" {
+                continue;
+            }
             let original = entry.path();
             let rolled = rollback_dir.join(&name);
             rename_preserving_directory_mode(&original, &rolled)?;
@@ -591,6 +609,9 @@ pub fn restore_tarball(mount: &MountPoint, id: &str) -> Result<()> {
         for entry in std::fs::read_dir(&staging)? {
             let entry = entry?;
             let from = entry.path();
+            if keep_ignore && entry.file_name() == ".gitignore" {
+                continue;
+            }
             let to = mount.root.join(entry.file_name());
             rename_preserving_directory_mode(&from, &to)?;
             applied.push((from, to));

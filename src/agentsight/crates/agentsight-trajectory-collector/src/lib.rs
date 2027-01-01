@@ -49,7 +49,8 @@ pub struct CollectorConfig {
 
 /// Scan-convert-persist loop; returns when `stop` is cleared.
 ///
-/// Runs one scan immediately, then sleeps `scan_interval_secs` between rounds
+/// Runs scans while `stop` is `true` (returning without scanning if `stop` is
+/// already `false` on entry), sleeping `scan_interval_secs` between rounds
 /// (checking `stop` every second). Database lifecycle is owned by the caller's
 /// maintenance worker.
 pub fn run_collector_loop(
@@ -62,9 +63,7 @@ pub fn run_collector_loop(
         config.scan_interval_secs
     );
 
-    // Single exit point: the loop always exits via the `sleep_or_stop` check,
-    // avoiding split semantics between the while-condition and the helper.
-    loop {
+    while stop.load(Ordering::SeqCst) {
         scan_once(&store, config);
         if !sleep_or_stop(stop, config.scan_interval_secs) {
             break;
@@ -350,22 +349,46 @@ fn last_activity(trajectory: &agentsight_atif::AtifTrajectory) -> Option<String>
     })
 }
 
-/// Sleep `interval_secs` in 1s slices; returns `false` as soon as `stop` is
-/// cleared (mirrors the main crate's `utils::thread::sleep_or_stop`).
+/// Sleep up to `interval_secs` in 1s slices, checking `stop` before each sleep
+/// and before returning (`interval_secs == 0` returns `stop`'s current value).
 fn sleep_or_stop(stop: &AtomicBool, interval_secs: u64) -> bool {
     for _ in 0..interval_secs {
-        std::thread::sleep(Duration::from_secs(1));
         if !stop.load(Ordering::SeqCst) {
             return false;
         }
+        std::thread::sleep(Duration::from_secs(1));
     }
-    true
+    stop.load(Ordering::SeqCst)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn zero_interval_still_observes_shutdown() {
+        assert!(!sleep_or_stop(&AtomicBool::new(false), 0));
+        assert!(sleep_or_stop(&AtomicBool::new(true), 0));
+    }
+
+    #[test]
+    fn stopped_collector_does_not_ingest_another_round() {
+        let base = tmp_dir("already-stopped");
+        let projects = base.join("projects");
+        write_session(&projects);
+        let store = Arc::new(TrajectoryStore::new_with_path(&base.join("t.db")).unwrap());
+        let config = CollectorConfig {
+            scan_interval_secs: 0,
+            scan_dirs: Some(vec![projects]),
+            maintenance: TrajectoryMaintenancePolicy {
+                retention_days: 0,
+                ..Default::default()
+            },
+        };
+        run_collector_loop(store.clone(), &config, &AtomicBool::new(false));
+        assert_eq!(store.count().unwrap(), 0);
+    }
 
     const UUID_A: &str = "be0aa488-4e56-4604-bdf0-e12cc387392d";
 

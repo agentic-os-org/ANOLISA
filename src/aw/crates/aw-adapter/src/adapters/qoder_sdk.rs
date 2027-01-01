@@ -9,7 +9,7 @@ use crate::{
 };
 use aw_core::admission::{AdapterCapabilities, AdmittedStep};
 use serde_json::{json, Value};
-use std::{fs, path::PathBuf, time::Duration};
+use std::path::PathBuf;
 
 pub(crate) mod approval;
 mod assets;
@@ -248,10 +248,11 @@ impl PreparedLaunch for Prepared {
         } else {
             super::sdk_tools::routes(&self.input.document, context.steps, "qoder-sdk")?
         };
-        let token = fs::read_to_string("/proc/sys/kernel/random/uuid")?
-            .trim()
-            .to_owned();
-        let ready = context.files.directory().join("qoder-sdk-ready.json");
+        let readiness = Readiness::for_hooks(
+            context.files.directory().join("qoder-sdk-ready.json"),
+            "qoder-sdk",
+            hooks.len(),
+        )?;
         let bridge = context.files.write(
             "qoder-sdk.mjs",
             include_bytes!("../../native/qoder-sdk/bridge.mjs"),
@@ -345,7 +346,7 @@ impl PreparedLaunch for Prepared {
                 "reloadable":self.input.options.reloadable, "resident":!self.input.options.reloadable && final_profile.is_none(),
                 "resident_policy_reload": !self.input.options.reloadable && final_profile.is_none(),
                 "final_profile": final_profile, "final_enforcing": super::claude_final::enforcing(&hooks),
-                "cwd":self.input.command.cwd, "ready_path":ready, "ready_token":token, "hooks":hooks
+                "cwd":self.input.command.cwd, "ready_path":readiness.path, "ready_token":readiness.token, "hooks":hooks
             }))?,
         )?;
         let mut command = self.input.command.clone();
@@ -371,13 +372,7 @@ impl PreparedLaunch for Prepared {
             command,
             provider_environment,
             events,
-            readiness: Some(Readiness {
-                path: ready,
-                token,
-                adapter: "qoder-sdk".into(),
-                hooks: hooks.len(),
-                timeout: Duration::from_secs(30),
-            }),
+            readiness: Some(readiness),
         })
     }
 }

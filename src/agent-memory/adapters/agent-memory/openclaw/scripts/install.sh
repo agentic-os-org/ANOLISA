@@ -13,12 +13,6 @@ COMPONENT="${ANOLISA_COMPONENT:-agent-memory}"
 # Fall back to the directory containing manifest.json.
 PLUGIN_DIR="${ANOLISA_ADAPTER_DIR:-$(cd "$(dirname "$0")/../.." && pwd)}/openclaw"
 
-OPENCLAW_HOME="${OPENCLAW_HOME:-$HOME/.openclaw}"
-OPENCLAW_STATE_DIR="${OPENCLAW_STATE_DIR:-$OPENCLAW_HOME}"
-OPENCLAW_STATE_DIR="${OPENCLAW_STATE_DIR%/}"
-OPENCLAW_HOME="${OPENCLAW_HOME%/}"
-OPENCLAW_BIN="${OPENCLAW_BIN:-openclaw}"
-
 # Normalize the consent switch with the same systemd-style token table as
 # the Rust side's env_bool() (src/config.rs): only leading/trailing
 # whitespace is trimmed — deleting interior whitespace would normalize
@@ -26,8 +20,8 @@ OPENCLAW_BIN="${OPENCLAW_BIN:-openclaw}"
 # accepts (the documented default); every other value, including
 # whitespace-only, aborts with rc=2 before any CLI call — the operator
 # must never believe they have withheld consent while the script accepts
-# it. This runs before every early exit (missing CLI, missing dist) so a
-# bad value is reported unconditionally.
+# it. This runs before every early exit (missing HOME/state dir, missing
+# CLI, missing dist) so a bad value is reported unconditionally.
 ACCEPT_CAPABILITIES=1
 _consent="${AGENT_MEMORY_ACCEPT_CAPABILITIES-}"
 if [ -n "$_consent" ]; then
@@ -41,6 +35,19 @@ if [ -n "$_consent" ]; then
             exit 2 ;;
     esac
 fi
+
+if [ -z "${OPENCLAW_STATE_DIR:-}" ]; then
+    if [ -n "${OPENCLAW_HOME:-}" ]; then
+        OPENCLAW_STATE_DIR="$OPENCLAW_HOME"
+    elif [ -n "${HOME:-}" ]; then
+        OPENCLAW_STATE_DIR="$HOME/.openclaw"
+    else
+        echo "[${COMPONENT}] ERROR: HOME is unset and neither OPENCLAW_STATE_DIR nor OPENCLAW_HOME was provided." >&2
+        exit 1
+    fi
+fi
+OPENCLAW_STATE_DIR="${OPENCLAW_STATE_DIR%/}"
+OPENCLAW_BIN="${OPENCLAW_BIN:-openclaw}"
 
 echo "[${COMPONENT}] Installing ${AGENT} plugin..."
 
@@ -231,15 +238,25 @@ if [ "${ANOLISA_DRY_RUN:-0}" = "1" ]; then
     exit 0
 fi
 INSTALL_RC=0
+TEE_RC=0
 if [ "$CONSENT_WITHHELD" = "1" ]; then
     INSTALL_LOG="$(mktemp -t agent-memory-openclaw-install.XXXXXX)"
     trap 'rm -f "$INSTALL_LOG"' EXIT
-    "${INSTALL_CMD[@]}" 2>&1 | tee "$INSTALL_LOG" || INSTALL_RC=${PIPESTATUS[0]}
+    set +e
+    "${INSTALL_CMD[@]}" 2>&1 | tee "$INSTALL_LOG"
+    INSTALL_STATUS=("${PIPESTATUS[@]}")
+    set -e
+    INSTALL_RC="${INSTALL_STATUS[0]}"
+    TEE_RC="${INSTALL_STATUS[1]:-0}"
 else
     INSTALL_LOG=""
     "${INSTALL_CMD[@]}" || INSTALL_RC=$?
 fi
 if [ "$INSTALL_RC" -ne 0 ]; then
+    if [ "$CONSENT_WITHHELD" = "1" ] && [ "$TEE_RC" -ne 0 ]; then
+        echo "[${COMPONENT}] ERROR: openclaw CLI install failed (rc=${INSTALL_RC}) and could not capture the complete installer output (tee rc=${TEE_RC})." >&2
+        exit 1
+    fi
     # Attribute the failure to the withheld consent only when OpenClaw's
     # output carries the documented consent-rejection phrase ("Plugin "…"
     # requires capability consent. …"); permissions, a broken manifest, or
@@ -299,11 +316,17 @@ fi
 # OpenClaw 2026.6.11 requires non-bundled plugins to explicitly opt-in
 # to conversation hooks (agent_end, before_prompt_build, etc.). Without
 # this setting the hooks are silently blocked and auto-capture /
-# auto-recall never fire (#1460).
+# auto-recall never fire (#1460). Run this even if tee failed so a successful
+# host install is never left with conversation hooks blocked.
 env -u OPENCLAW_HOME OPENCLAW_STATE_DIR="$OPENCLAW_STATE_DIR" "$OPENCLAW_BIN" config set \
     "plugins.entries.memory-anolisa.hooks.allowConversationAccess" true || {
     echo "[${COMPONENT}] WARNING: failed to set allowConversationAccess — auto-capture/auto-recall hooks may be blocked." >&2
 }
+
+if [ "$CONSENT_WITHHELD" = "1" ] && [ "$TEE_RC" -ne 0 ]; then
+    echo "[${COMPONENT}] ERROR: could not capture the complete OpenClaw install output (tee rc=${TEE_RC})." >&2
+    exit 1
+fi
 
 echo "[${COMPONENT}] ${AGENT} plugin installed via openclaw CLI."
 echo "[${COMPONENT}] Run '${OPENCLAW_BIN} gateway restart' to activate."

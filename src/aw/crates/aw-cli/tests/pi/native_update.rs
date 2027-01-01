@@ -1,6 +1,22 @@
 //! Native application startup retains task snapshots across explicit updates.
 use super::*;
 
+fn native_start(fixture: &Fixture, document: &Value) -> (Service, Command) {
+    fs::write(fixture.root.join("aw.yaml"), document.to_string()).unwrap();
+    let service = Service::start(fixture, document);
+    let mut command = Command::new(
+        document["spec"]["agents"]["pi"]["argv"][0]
+            .as_str()
+            .unwrap(),
+    );
+    command
+        .arg(fixture.root.join("native-start.mjs"))
+        .current_dir(&fixture.root)
+        .env("HOME", fixture.root.join("home"))
+        .env("AW_TEST_EXECUTABLE", env!("CARGO_BIN_EXE_aw"));
+    (service, command)
+}
+
 #[test]
 fn native_entrypoints_preserve_configured_application_arguments() {
     for entrypoint in ["run", "runWorker"] {
@@ -44,18 +60,7 @@ export async function createSession({sdk,args}) {
             format!("{factory}\n{execute}\n"),
         )
         .unwrap();
-        fs::write(fixture.root.join("aw.yaml"), document.to_string()).unwrap();
-        let service = Service::start(&fixture, &document);
-        let mut command = Command::new(
-            document["spec"]["agents"]["pi"]["argv"][0]
-                .as_str()
-                .unwrap(),
-        );
-        command
-            .arg(fixture.root.join("native-start.mjs"))
-            .current_dir(&fixture.root)
-            .env("HOME", fixture.root.join("home"))
-            .env("AW_TEST_EXECUTABLE", env!("CARGO_BIN_EXE_aw"));
+        let (service, command) = native_start(&fixture, &document);
         let output = fixture.run(command);
         assert!(
             output.status.success(),
@@ -89,20 +94,10 @@ fn native_start_rechecks_packages_before_application_import() {
             "import {writeFileSync} from 'node:fs'; writeFileSync('business-imported', 'true');",
         )
         .unwrap();
-        fs::write(fixture.root.join("aw.yaml"), document.to_string()).unwrap();
-        let service = Service::start(&fixture, &document);
-        let mut command = Command::new(
-            document["spec"]["agents"]["pi"]["argv"][0]
-                .as_str()
-                .unwrap(),
-        );
+        let (service, mut command) = native_start(&fixture, &document);
         command
-            .arg(fixture.root.join("native-start.mjs"))
-            .current_dir(&fixture.root)
-            .env("HOME", fixture.root.join("home"))
             .env("FAKE_ROOT", &fixture.root)
-            .env("PI_MUTATE_PACKAGE", package)
-            .env("AW_TEST_EXECUTABLE", env!("CARGO_BIN_EXE_aw"));
+            .env("PI_MUTATE_PACKAGE", package);
         let output = fixture.run(command);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{package}: {stderr}");
@@ -196,20 +191,10 @@ fn native_updates(sdk: &str, core: &str, admit_strict: bool, has_seam: bool) {
         "steps":[{"id":"first","provider":"submit","operation":"submit",
           "effects":["observe","block"],"on_error":"block"}]});
     fs::write(fixture.root.join("deny.json"), deny.to_string()).unwrap();
-    fs::write(fixture.root.join("aw.yaml"), document.to_string()).unwrap();
-    let service = Service::start(&fixture, &document);
-    let mut command = Command::new(
-        document["spec"]["agents"]["pi"]["argv"][0]
-            .as_str()
-            .unwrap(),
-    );
+    let (service, mut command) = native_start(&fixture, &document);
     command
-        .arg(fixture.root.join("native-start.mjs"))
-        .current_dir(&fixture.root)
-        .env("HOME", fixture.root.join("home"))
         .env("FAKE_ROOT", &fixture.root)
-        .env("PI_REJECT_STRICT", if admit_strict { "0" } else { "1" })
-        .env("AW_TEST_EXECUTABLE", env!("CARGO_BIN_EXE_aw"));
+        .env("PI_REJECT_STRICT", if admit_strict { "0" } else { "1" });
     let output = fixture.run(command);
     if !has_seam {
         let stderr = String::from_utf8_lossy(&output.stderr);

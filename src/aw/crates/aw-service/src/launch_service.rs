@@ -15,8 +15,11 @@ use std::{
     path::{Path, PathBuf},
     process::Child,
     sync::atomic::{AtomicBool, Ordering},
-    time::Instant,
+    time::{Duration, Instant},
 };
+
+/// Time allowed for an unready child to exit after SIGTERM.
+pub const TERMINATION_GRACE: Duration = Duration::from_secs(2);
 
 /// Validated service locations and the exact configuration revision they select.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +35,11 @@ pub struct ServicePaths {
 }
 
 impl ServicePaths {
+    /// Whether the configuration permits starting a missing service.
+    pub fn on_demand(&self) -> bool {
+        self.on_demand
+    }
+
     /// Socket path to give to Agent-side SDK and Hook clients.
     pub fn semantic_socket(&self) -> PathBuf {
         aw_config::service_paths::semantic_socket(&self.socket)
@@ -216,9 +224,8 @@ pub fn ensure_service_cancellable(
     let paths = resolve(bytes, runtime.as_deref().map(Path::new))?;
     process::remaining(deadline)?;
     if !paths.on_demand {
-        files::check_parent(&paths.state_dir)?;
-        files::check_private_directory(&paths.state_dir)?;
-        return existing(paths, deadline);
+        let (client, pid) = probe_service(&paths, deadline)?;
+        return Ok(reused(paths, client, pid));
     }
     if let Some(namespace) = &paths.namespace {
         files::private_directory(namespace)?;
@@ -263,9 +270,25 @@ fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
-fn existing(paths: ServicePaths, deadline: Instant) -> Result<EnsuredService> {
-    let (client, pid) = connect(&paths, deadline)?;
-    Ok(reused(paths, client, pid))
+/// Verify an existing service without creating files or starting a process.
+///
+/// # Errors
+/// Rejects unsafe paths, an unavailable service, or a status that does not
+/// match the requested deployment.
+pub fn probe_service(paths: &ServicePaths, deadline: Instant) -> Result<(Client, u32)> {
+    if paths.on_demand {
+        if let Some(namespace) = &paths.namespace {
+            files::check_private_directory(namespace)?;
+        }
+    }
+    files::check_parent(&paths.state_dir)?;
+    files::check_private_directory(&paths.state_dir)?;
+    let _lock = if paths.on_demand {
+        files::lock_existing(&paths.state_dir, deadline)?
+    } else {
+        None
+    };
+    connect(paths, deadline)
 }
 
 fn reused(paths: ServicePaths, client: Client, pid: u32) -> EnsuredService {
@@ -310,7 +333,7 @@ fn absolute(path: &Path) -> Result<()> {
 }
 
 /// Literal `aw service serve` arguments; no shell expansion or original config path is used.
-fn arguments(paths: &ServicePaths, snapshot: &Path) -> [OsString; 6] {
+fn arguments(paths: &ServicePaths, snapshot: &Path) -> [OsString; 7] {
     [
         "service".into(),
         "serve".into(),
@@ -318,5 +341,6 @@ fn arguments(paths: &ServicePaths, snapshot: &Path) -> [OsString; 6] {
         snapshot.into(),
         "--state-dir".into(),
         paths.state_dir.clone().into(),
+        "--detach-on-ready".into(),
     ]
 }

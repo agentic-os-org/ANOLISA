@@ -51,6 +51,7 @@ def test_interleaved_messages_keep_separate_cache_counters(tmp_path: Path) -> No
         ],
     )
     steps = batch_analyze.jsonl_to_atif(path)["steps"]
+    assert len(steps) == 3
     assert [step.get("metrics") for step in steps if "metrics" in step] == [
         {"prompt_tokens": 17},
         {"prompt_tokens": 20, "cached_tokens": 0},
@@ -73,9 +74,26 @@ def test_independent_usage_stays_per_record(tmp_path: Path, agent: str, identity
     steps = batch_analyze.jsonl_to_atif(path)["steps"]
     assert [step["metrics"] for step in steps] == [
         {"prompt_tokens": 120, "cached_tokens": 20},
+        {"extra": {"cache_creation_input_tokens": 5}},
         {"completion_tokens": 9},
     ]
-    assert [step["step_id"] for step in steps] == [1, 2]
+    assert [step["step_id"] for step in steps] == [1, 2, 3]
+
+
+def test_claude_merges_cache_only_snapshots_once_without_input(tmp_path: Path) -> None:
+    path = write_session(
+        tmp_path,
+        [
+            record([], {"cache_creation_input_tokens": 500}),
+            record([], {"cache_creation_input_tokens": 0}),
+            record([], {"output_tokens": 9}),
+        ],
+    )
+    (step,) = batch_analyze.jsonl_to_atif(path)["steps"]
+    assert step["metrics"] == {
+        "completion_tokens": 9,
+        "extra": {"cache_creation_input_tokens": 0},
+    }
 
 
 TIMESTAMP = "2026-01-01T00:00:01.123Z"

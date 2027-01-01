@@ -7,6 +7,9 @@ from urllib.request import urlopen
 from aw_sdk import AwError, Instance
 from aw_sdk.sources import LanguageSource
 
+# Registration and Scope opening can each discover two Providers with 2 s deadlines.
+RPC_TIMEOUT_MS = 5000
+
 
 async def main() -> None:
     capabilities = {
@@ -27,6 +30,7 @@ async def main() -> None:
     instance = Instance(
         endpoint=sys.argv[1],
         target="app",
+        timeout_ms=RPC_TIMEOUT_MS,
         availability="required",
         capabilities=capabilities,
         install=lambda routes: all(
@@ -128,6 +132,7 @@ async def main() -> None:
     inflated = Instance(
         endpoint=sys.argv[1],
         target="app",
+        timeout_ms=RPC_TIMEOUT_MS,
         availability="required",
         capabilities=capabilities,
         install=lambda _: True,
@@ -135,8 +140,8 @@ async def main() -> None:
     try:
         try:
             await inflated.connect()
-        except AwError:
-            pass
+        except AwError as error:
+            assert error.code == "binding_preflight", error
         else:
             raise AssertionError("unsupported effect accepted")
     finally:

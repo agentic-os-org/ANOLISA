@@ -265,11 +265,12 @@ async def main():
             if action != "close":
                 return await original_command(scope, action, *args, **kwargs)
             displaced = ROOT / "withheld.sock"
-            SOCKET.rename(displaced)
+            semantic = ROOT / "state/io.sock"
+            semantic.rename(displaced)
             try:
                 response = await original_command(scope, action, *args, **kwargs)
             finally:
-                displaced.rename(SOCKET)
+                displaced.rename(semantic)
             assert response[0] != 0, response
             failed_closes.append(scope)
             return response

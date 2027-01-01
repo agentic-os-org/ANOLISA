@@ -118,7 +118,7 @@ def _single_record(agent: str, capability: str, env: dict[str, str] | None = Non
 def test_query_all_includes_the_cosh_sandbox_capability() -> None:
     records = query_capabilities(env={})
 
-    assert len(records) == 31
+    assert len(records) == 32
     assert {record.agent for record in records} == {
         "qoder",
         "qwen",
@@ -134,6 +134,7 @@ def test_query_all_includes_the_cosh_sandbox_capability() -> None:
         "skill-ledger",
         "observability",
         "sandbox",
+        "intent-drift",
     }
 
 
@@ -171,6 +172,7 @@ def test_cosh_sandbox_view_matches_hook_switch(monkeypatch, raw, expected):
         name,
         "AGENT_SEC_COSH_SANDBOX_PERMISSION_SOURCE",
         "AGENT_SEC_COSH_SANDBOX_RUNTIME_PERMISSIONS",
+        "AGENT_SEC_COSH_SANDBOX_APPROVAL_MODE",
     }
     assert record.mode == (
         "blocked" if expected == "invalid" else "all-shell" if expected else "dangerous"
@@ -179,6 +181,26 @@ def test_cosh_sandbox_view_matches_hook_switch(monkeypatch, raw, expected):
     assert [
         item.agent for item in query_capabilities(capability="sandbox", env={})
     ] == ["cosh"]
+
+
+@pytest.mark.parametrize("mode", [None, "manual", "auto", "shadow", "AUTO"])
+def test_guardian_mode_matches_hook(monkeypatch, mode):
+    helper = load_standalone_hook(
+        "guardian_config_view",
+        _SEC_CORE_ROOT / "cosh-extension/hooks/sandbox_authorization.py",
+    )
+    name = helper.APPROVAL_ENV
+    monkeypatch.delenv(name, raising=False)
+    if mode is not None:
+        monkeypatch.setenv(name, mode)
+    record = _single_record("cosh", "sandbox", dict(os.environ))
+    assert record.env[name]["default"] == "manual"
+    if mode == "AUTO":
+        with pytest.raises(ValueError):
+            helper.guardian_mode()
+        assert record.env[name]["effective"] == mode
+    else:
+        assert record.env[name]["effective"] == helper.guardian_mode()
 
 
 @pytest.mark.parametrize("source", [None, "command", " COMMAND ", ""])
@@ -857,3 +879,45 @@ def test_cosh_skill_ledger_view_reports_query_timeout() -> None:
     record = _single_record("cosh", "skill-ledger")
     # The environment view does not include the host manifest's init + show deadline.
     assert record.timeout == "5"
+
+
+@pytest.mark.parametrize(
+    "mode,audit,content,enabled,expected",
+    [
+        ("", "0", "1", "disabled", "-"),
+        ("observe", "", "0", "enabled", "observe"),
+        ("block", "1", "1", "enabled", "block"),
+        ("", "1", "1", "enabled", "-"),
+        (" BLOCK ", "true", " 1", "disabled", "-"),
+        ("deny", "1", "true", "enabled", "-"),
+    ],
+)
+def test_cosh_intent_drift_contract(mode, audit, content, enabled, expected):
+    env = {
+        "ASC_INTENT_DRIFT_MODE": mode,
+        "ASC_INTENT_DRIFT_AUDIT": audit,
+        "ASC_INTENT_DRIFT_INCLUDE_CONTENT": content,
+    }
+    (record,) = query_capabilities(capability="intent-drift", env=env)
+    assert record.agent == "cosh"
+    assert record.effective == enabled and record.mode == expected
+    assert record.env["ASC_INTENT_DRIFT_AUDIT"]["effective"] == (audit == "1")
+    assert record.env["ASC_INTENT_DRIFT_INCLUDE_CONTENT"]["effective"] == (
+        content == "1"
+    )
+    manifest = json.loads(
+        (_SEC_CORE_ROOT / "cosh-extension/cosh-extension.json").read_text()
+    )
+    hooks = {
+        event: (hook["name"], hook["timeout"])
+        for event, groups in manifest["hooks"].items()
+        for group in groups
+        for hook in group["hooks"]
+        if hook["command"].removesuffix(" --turn").endswith("/intent_drift_hook.py")
+    }
+    assert set(record.hooks) == set(hooks)
+    for event in record.hooks:
+        if event in ("UserPromptSubmit", "PreToolUse"):
+            assert hooks[event] == ("intent-drift", int(record.timeout) * 1000)
+        else:
+            assert hooks[event] == ("intent-trajectory", 1000)

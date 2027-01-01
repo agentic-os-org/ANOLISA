@@ -23,8 +23,8 @@ Tool Ready 在产品范围内硬关闭，不属于该 API。
 
 Python Hook 的宿主协议规则放在各自的
 `adapters/tokenless/<host>/hook_adapter.py`：输入解析、能力检查和返回信封由该宿主负责。
-例如 Cosh-NG 将 Shell 替换结果序列化为文本，Claude Code 保留结构化字段，千问办公将单流
-Shell 的 `stdout` 替换为文本并保留非 Shell 的结构化 MCP 字段，
+例如 Cosh-NG 将 Shell 替换结果序列化为文本，Claude Code 保留结构化字段，千问办公将符合条件的原生
+Shell 槽位替换为文本并保留非 Shell 的结构化 MCP 字段，
 Qoder 保留原生 Bash 的 stdout 对象。`common/hooks` 负责 Protocol v2 通信、归一化结果的
 通用转换和生命周期状态。原有命令文件保留为启动入口，宿主选择位于
 `adapters/tokenless/hook_dispatch.py`。Cosh 扩展随包携带自己的适配器，独立复制的千问办公
@@ -63,9 +63,20 @@ PreTool 使用与 `find` 相同的直接调用及内置 Wrapper 识别规则，�
 前缀不在此识别范围。PostTool 复用该解析器识别 `command_output` 来源的搜索，
 与原生 `Grep` 工具一样，只调用 `SearchResultsCompressor`。统一入口识别带路径和行号的
 匹配记录及纯路径列表，格式识别和收益判断都保留在压缩器内部。关闭搜索压缩或没有候选时
-原样返回，即使设置 `force_json` 也不尝试其他领域压缩器。Qoder 原生 Bash Adapter 只替换
-字符串 `stdout`，即使它较短、为空或 `stderr` 更长。`stdout` 缺失或不是字符串时禁用替换。
-回填结果时保留其他所有字段。
+原样返回，即使设置 `force_json` 也不尝试其他领域压缩器。Qoder 原生 Bash Adapter 仅选择字符串 `stdout`（包括较短或为空的值），且仅在 `kind`
+缺失或为 `"completed"`、`stderr` 为空且不存在辅助或失败字段（`returnCodeInterpretation`、
+`staleReadFileStateHint`、`persistedOutput`、`persistedOutputPath`、`persistedOutputSize`、
+`backgroundTaskId`、`errorMessage`、`signal`、`error`、
+`interrupted`、`timedOut`、`isError`、`isImage` 或多模态内容块）时启用对象替换：
+`qodercli` 收到对象形式的 `updatedToolOutput` 时只取 `stdout`，而 CodeMode 要求
+`toolUseResult` 维持 completed 对象。`stdout` 缺失或非字符串、`stderr` 非空或出现上述
+字段时均禁用替换；满足条件时回填对象并保留其他字段。Qoder `PowerShell` 在满足净收益时
+将符合条件的输出渲染为纯文本（`stdout:`、`stderr:` 及可选 `returnCodeInterpretation`），
+并对非零退出码（与 `result_utils.extract_exit_code` 同源，覆盖信封、嵌套 `process` 与顶层载荷）
+及上述辅助/失败字段保持透传；懒加载 `mcp_call` 对无
+`server_name` 的裸工具名统一保留 `mcp__` 前缀以维持 `api_response` 路由；
+纯文本 MCP 内容块数组在包装裸省略提示为文本块后直接返回原始 JSON 数组。Qoder 与千问办公
+均不在 `PostToolUse` 响应中输出 `suppressOutput`。
 
 此保护覆盖包含已识别搜索的复合命令的完整输出。例如，`grep -q needle Cargo.toml && cargo build`
 也会保留完整构建日志，因为 Hook 不提供各子命令的输出边界。在能保证搜索匹配完整的混合输出
@@ -86,8 +97,9 @@ SDK 不保存进程级“当前 Session”。`before_model` 返回精确的可�
 
 macOS 千问办公注册 PostToolUse 和仅用于恢复的 PreToolUse。PostTool 将识别到的工作区
 Shell MCP 名称统一为 `Bash`。
-仅解包恰好一个普通文本块，未知块数组直接透传。原生 Bash 仅将单流 `stdout` 替换进宿主
-文本槽，对多流、失败或未知 Shell 包装保持透传，并按最终交付文本核验净节省。
+仅解包恰好一个普通文本块，未知块数组直接透传。原生 Bash 在宿主文本槽中选取主字符串流（`stdout` 或 `stderr`）并组合非空同级流与非零退出码，
+不再因额外的宿主元数据或遥测字段拒压；对被中断、信号终止（`signal` 非空）、图片、报错标记、
+多模态、退出码冲突或非字符串流的 Shell 信封保持透传，并按最终交付文本核验净节省。
 
 PostTool 使用配置的 Tokenless 数据目录，可以调用插件自带的二进制。macOS 上，PreTool 为独立的
 恢复命令提供插件自带的可执行文件和相同的数据目录，其他命令保持透传。此路径不可用时，

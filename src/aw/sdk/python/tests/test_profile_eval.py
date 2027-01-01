@@ -22,51 +22,7 @@ from aw_sdk._profile_eval import (
     parse_profiles,
     version_matches,
 )
-
-
-def target(
-    module: str = "profile_demo",
-    qualname: str = "run",
-    *,
-    call: str = "sync",
-    hooks: dict[str, Any] | None = None,
-    fields: dict[str, Any] | None = None,
-    **extra: Any,
-) -> dict[str, Any]:
-    return {
-        "id": qualname,
-        "module": module,
-        "qualname": qualname,
-        "call": call,
-        "hooks": {"session.start": capability()} if hooks is None else hooks,
-        "fields": {} if fields is None else fields,
-        **extra,
-    }
-
-
-def capability(
-    *effects: str, actions: tuple[str, ...] = (), mode: str = "observe"
-) -> dict:
-    return {
-        "mode": mode,
-        "effects": ["observe", *effects],
-        "failure_actions": list(actions),
-    }
-
-
-def document(*targets: dict[str, Any], origin: str = "builtin") -> dict[str, Any]:
-    return {
-        "version": "aw-instrumentation-profile/v1alpha1",
-        "id": "test.python-profile",
-        "origin": origin,
-        "runtime": "python",
-        "package": {"name": "profile-demo", "versions": ">=1.2,<2"},
-        "targets": list(targets),
-    }
-
-
-def field(path: str, codec: str = "text") -> dict[str, str]:
-    return {"from": path, "codec": codec}
+from profile_fixture import capability, document, field, target
 
 
 class ProfileContractTests(unittest.TestCase):

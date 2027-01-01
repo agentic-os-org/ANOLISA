@@ -10,7 +10,7 @@ use crate::{
 use aw_core::admission::{AdapterCapabilities as Capabilities, AdmittedStep};
 use aw_core::routes::PreparedRoutes;
 use serde_json::{json, Value};
-use std::{ffi::OsStr, fs, time::Duration};
+use std::{ffi::OsStr, fs};
 
 pub(crate) struct DeepSeek;
 
@@ -246,16 +246,17 @@ impl PreparedLaunch for Prepared {
     fn configure(&mut self, context: &LaunchContext<'_>) -> Result<LaunchPlan> {
         let prepared = routes(&self.input.document, &self.input.target, context.steps)?;
         let (events, hooks) = super::sdk_tools::convert_routes(&prepared);
-        let token = fs::read_to_string("/proc/sys/kernel/random/uuid")?
-            .trim()
-            .to_owned();
-        let ready = context.files.directory().join("deepseek-ready.json");
+        let readiness = Readiness::for_hooks(
+            context.files.directory().join("deepseek-ready.json"),
+            "deepseek-harness",
+            hooks.len(),
+        )?;
         let result_gate =
             self.version == RESULT_GATE_RELEASE && steps_need_result_gate(context.steps);
         let config = context.files.write("deepseek-hooks.json", &serde_json::to_vec(&json!({
             "executable":context.executable, "binding":context.binding_path,
             "explicit_hooks":prepared.explicit_hooks(),
-            "result_gate":result_gate, "ready_path":ready, "ready_token":token, "hooks":hooks,
+            "result_gate":result_gate, "ready_path":readiness.path, "ready_token":readiness.token, "hooks":hooks,
             "replacement_step":events.get("tool.after").and_then(|route| route.replacement_step.as_ref())
         }))?)?;
         let plugin = context.files.write(
@@ -336,13 +337,7 @@ impl PreparedLaunch for Prepared {
             provider_environment,
             command,
             events,
-            readiness: Some(Readiness {
-                path: ready,
-                token,
-                adapter: "deepseek-harness".into(),
-                hooks: hooks.len(),
-                timeout: Duration::from_secs(30),
-            }),
+            readiness: Some(readiness),
         })
     }
 }

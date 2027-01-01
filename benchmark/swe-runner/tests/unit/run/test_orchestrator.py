@@ -20,15 +20,19 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 from swe_runner.agents.cosh.adapter import CoshAdapter
 from swe_runner.agents.lifecycle import PreparedAgentRun
 from swe_runner.agents.openclaw.adapter import OpenClawAdapter
-from swe_runner.common.models import AgentConfig, AgentResult, Settings, SWEInstance
+from swe_runner.common.models import AgentConfig, AgentResult, InstanceResult, Settings, SWEInstance
 from swe_runner.run.execution.orchestrator import Orchestrator
 
 SAMPLE_DIFF = "diff --git a/foo.py b/foo.py\n--- a/foo.py\n+++ b/foo.py\n@@ -1 +1 @@\n-old\n+new\n"
@@ -536,6 +540,29 @@ def test_run_batch_skips_attempted(tmp_path: Path) -> None:
     assert "instance-2" in preds
 
 
+def test_run_batch_skips_lifecycle_when_all_instances_are_resumed(tmp_path: Path) -> None:
+    agent = FakeAdapter(output=SAMPLE_DIFF)
+    orchestrator = Orchestrator(agent)
+    instances = [make_instance("instance-resumed")]
+
+    with (
+        patch("swe_runner.agents.cosh.adapter.DockerManager") as mock_docker_manager,
+        patch("swe_runner.run.workspace.patches.extract_patch", return_value=SAMPLE_DIFF),
+        patch.object(agent, "prepare_batch", wraps=agent.prepare_batch) as mock_prepare,
+        patch.object(agent, "post_batch", wraps=agent.post_batch) as mock_post,
+    ):
+        make_mock_docker(mock_docker_manager)
+        results = orchestrator.run_batch(instances, tmp_path)
+        assert [result.success for result in results] == [True]
+        mock_prepare.assert_called_once()
+        mock_post.assert_called_once_with()
+
+        assert orchestrator.run_batch(instances, tmp_path) == []
+
+    assert mock_prepare.call_count == mock_post.call_count == 1
+    mock_docker_manager.assert_called_once()
+
+
 def test_run_batch_redo_flag(tmp_path: Path) -> None:
     """With redo=True, all instances are rerun even if result files exist."""
     results_dir = tmp_path / "results"
@@ -548,7 +575,7 @@ def test_run_batch_redo_flag(tmp_path: Path) -> None:
                 "error": None,
                 "duration_seconds": 10.0,
                 "patch_produced": True,
-                "agent_name": "old",
+                "agent_name": "fake",
             }
         )
     )
@@ -567,6 +594,41 @@ def test_run_batch_redo_flag(tmp_path: Path) -> None:
     assert len(results) == 3
     assert all(r.success for r in results)
     assert mock_docker_manager.call_count == 3
+
+
+@pytest.mark.parametrize("error_type", [RuntimeError, KeyboardInterrupt])
+def test_run_batch_cleans_up_when_preparation_fails(tmp_path: Path, error_type: type[BaseException]) -> None:
+    agent = FakeAdapter()
+    orchestrator = Orchestrator(agent)
+
+    with (
+        patch.object(agent, "prepare_batch", side_effect=error_type("batch preparation failed")),
+        patch.object(agent, "post_batch") as mock_post,
+        patch.object(orchestrator, "run_single") as mock_run_single,
+        pytest.raises(error_type, match="batch preparation failed"),
+    ):
+        orchestrator.run_batch([make_instance("inst-0")], tmp_path)
+
+    mock_run_single.assert_not_called()
+    mock_post.assert_called_once_with()
+
+
+def test_run_batch_cleans_up_when_progress_start_fails(tmp_path: Path) -> None:
+    agent = FakeAdapter()
+    lifecycle = Mock()
+    lifecycle.start_progress.side_effect = OSError("progress startup failed")
+    orchestrator = Orchestrator(agent, progress_factory=lifecycle.start_progress)
+
+    with (
+        patch.object(agent, "prepare_batch", lifecycle.prepare_batch),
+        patch.object(agent, "post_batch", lifecycle.post_batch),
+        patch.object(orchestrator, "run_single") as mock_run_single,
+        pytest.raises(OSError, match="progress startup failed"),
+    ):
+        orchestrator.run_batch([make_instance("inst-0")], tmp_path)
+
+    assert [name for name, _, _ in lifecycle.mock_calls] == ["prepare_batch", "start_progress", "post_batch"]
+    mock_run_single.assert_not_called()
 
 
 def test_run_batch_openclaw_cleans_local_sandbox_on_failure(tmp_path: Path) -> None:
@@ -601,3 +663,93 @@ def test_run_batch_openclaw_cleans_local_sandbox_on_failure(tmp_path: Path) -> N
     sandbox_manager = mock_sandbox_manager_cls.return_value
     sandbox_manager.configure.assert_called_once()
     sandbox_manager.remove_agent_containers.assert_called_once_with("instance-openclaw")
+
+
+def _ok_result(instance: SWEInstance) -> InstanceResult:
+    agent_result = AgentResult(raw_output="ok", patch=None, success=True, duration_seconds=0.1)
+    return InstanceResult(instance=instance, prediction=None, agent_result=agent_result, success=True)
+
+
+def _tracking_executor(shutdown_calls: list[tuple[bool, bool]], release: threading.Event) -> type[ThreadPoolExecutor]:
+    class TrackingExecutor(ThreadPoolExecutor):
+        def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+            shutdown_calls.append((wait, cancel_futures))
+            release.set()
+            super().shutdown(wait=wait, cancel_futures=cancel_futures)
+
+    return TrackingExecutor
+
+
+def test_run_batch_cancels_queued_instances_on_interrupt(tmp_path: Path) -> None:
+    started: list[str] = []
+    shutdown_calls: list[tuple[bool, bool]] = []
+    first_started, release_first, first_finished = threading.Event(), threading.Event(), threading.Event()
+    agent = FakeAdapter(output=SAMPLE_DIFF)
+    orchestrator = Orchestrator(agent, Settings(agent=AgentConfig(name="fake", workers=1)))
+
+    def blocking_single(instance: SWEInstance, _output_dir: Path) -> InstanceResult:
+        started.append(instance.instance_id)
+        first_started.set()
+        assert release_first.wait(timeout=5)
+        first_finished.set()
+        return _ok_result(instance)
+
+    def interrupt_wait(_futures: list[object]) -> object:
+        assert first_started.wait(timeout=5)
+        raise KeyboardInterrupt
+
+    exec_cls = _tracking_executor(shutdown_calls, release_first)
+    with (
+        patch.object(agent, "post_batch") as mock_post,
+        patch.object(orchestrator, "run_single", side_effect=blocking_single),
+        patch("swe_runner.run.execution.orchestrator.ThreadPoolExecutor", exec_cls),
+        patch("swe_runner.run.execution.orchestrator.as_completed", side_effect=interrupt_wait),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        orchestrator.run_batch([make_instance(f"inst-{i}") for i in range(3)], tmp_path)
+
+    assert shutdown_calls == [(True, True)] and first_finished.is_set() and started == ["inst-0"]
+    mock_post.assert_called_once_with()
+
+
+def test_run_batch_concurrent_worker_error_skips_unstarted_instances(tmp_path: Path) -> None:
+    started: list[str] = []
+    shutdown_calls: list[tuple[bool, bool]] = []
+    lock, both_running, release_second = threading.Lock(), threading.Barrier(2, timeout=5), threading.Event()
+    agent = FakeAdapter(output=SAMPLE_DIFF)
+    completed: list[InstanceResult] = []
+    orchestrator = Orchestrator(agent, Settings(agent=AgentConfig(name="fake", workers=2)), on_result=completed.append)
+
+    def fake_run_single(instance: SWEInstance, _output_dir: Path) -> InstanceResult:
+        with lock:
+            started.append(instance.instance_id)
+        if instance.instance_id in {"inst-0", "inst-1"}:
+            both_running.wait()
+        if instance.instance_id == "inst-0":
+            raise RuntimeError("storage write failed")
+        assert release_second.wait(timeout=5)
+        return _ok_result(instance)
+
+    exec_cls = _tracking_executor(shutdown_calls, release_second)
+    with (
+        patch.object(agent, "post_batch") as mock_post,
+        patch.object(orchestrator, "run_single", side_effect=fake_run_single),
+        patch("swe_runner.run.execution.orchestrator.ThreadPoolExecutor", exec_cls),
+        pytest.raises(RuntimeError, match="storage write failed"),
+    ):
+        orchestrator.run_batch([make_instance(f"inst-{i}") for i in range(4)], tmp_path)
+
+    assert shutdown_calls == [(True, True)] and set(started) == {"inst-0", "inst-1"}
+    assert [result.instance.instance_id for result in completed] == ["inst-1"]
+    mock_post.assert_called_once_with()
+
+
+def test_run_batch_progress_escapes_instance_id(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    orchestrator = Orchestrator(FakeAdapter(output=SAMPLE_DIFF))
+    instance = make_instance("case\nnext")
+    with patch.object(orchestrator, "run_single", return_value=_ok_result(instance)):
+        orchestrator.run_batch([instance], tmp_path)
+
+    captured = capsys.readouterr()
+    assert "case\\x0anext" in captured.out
+    assert "case\nnext" not in captured.out

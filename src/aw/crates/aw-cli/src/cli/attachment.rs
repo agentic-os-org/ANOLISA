@@ -68,10 +68,7 @@ fn claim(path: &Path, create: bool) -> Result<File> {
     }
     let metadata = file.metadata()?;
     let current = fs::symlink_metadata(path)?;
-    // SAFETY: the descriptor is owned here and geteuid only reads user identity.
-    if !metadata.is_file()
-        || metadata.uid() != unsafe { libc::geteuid() }
-        || metadata.mode() & 0o7777 != 0o600
+    if !super::private_regular_file(&metadata)
         || metadata.nlink() != 1
         || metadata.dev() != current.dev()
         || metadata.ino() != current.ino()
@@ -89,11 +86,7 @@ pub(super) fn install(args: &Arguments) -> Result<Exit> {
         &["--config", "--agent", "--binding", "--pid", "--remove"],
         false,
     )?;
-    let bytes = crate::configuration::load(
-        Path::new(args.required("--config")?),
-        args.flags.get("--binding").map(Path::new),
-    )?
-    .bytes;
+    let bytes = super::state_paths::launch(args)?;
     let config = aw_config::Validator::new()?.parse(&bytes)?;
     let target = args.required("--agent")?;
     let agent = &config.as_value()["spec"]["agents"][target];

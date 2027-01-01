@@ -505,11 +505,11 @@ fn snapshot_activation_transforms_snapshot_never_live_source() {
         OsTarget::Alinux,
         |src| {
             seed_skill(src, "web", live);
-            write_snapshot(src, "web", "v000002", UBUNTU_SKILL_MD);
+            write_snapshot(src, "web", "v000002.snapshot", UBUNTU_SKILL_MD);
         },
         |root| {
             let r = ActiveSkillResolver::new(root.to_path_buf());
-            r.set_from_resolve(&fallback_result("web", "v000002"))
+            r.set_from_resolve(&fallback_result("web", "v000002.snapshot"))
                 .unwrap();
             Some(Arc::new(r))
         },
@@ -527,7 +527,7 @@ fn snapshot_activation_transforms_snapshot_never_live_source() {
         mount
             .source
             .path()
-            .join("web/.skill-meta/versions/v000002/SKILL.md"),
+            .join("web/.skill-meta/versions/v000002.snapshot/SKILL.md"),
     )
     .unwrap();
     assert_eq!(snap, UBUNTU_SKILL_MD);

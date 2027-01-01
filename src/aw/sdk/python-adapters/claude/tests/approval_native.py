@@ -1,15 +1,33 @@
 """Verify single-use approvals with installed wheels, a loopback model, and real AW."""
 
+import json
+import sys
+
+# Scope preparation starts a fresh interpreter for each Provider request.
+if __name__ == "__main__" and sys.argv[1:] == ["--provider"]:
+    request = json.load(sys.stdin)
+    reply = {k: request[k] for k in ("api_version", "request_id")}
+    reply["status"] = "ok"
+    if request["method"] == "describe":
+        reply["operations"] = [
+            {"name": "confirm", "events": ["tool.before"], "effects": ["ask"]}
+        ]
+    elif request["method"] == "invoke":
+        reply["input_digest"] = request["input_digest"]
+        reply["effects"] = [
+            {"type": "ask", "reason_code": "confirm_tool", "text": "Review this call"}
+        ]
+    print(json.dumps(reply))
+    raise SystemExit(0)
+
 import argparse
 import asyncio
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import json
 import os
 from pathlib import Path
 import signal
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -128,6 +146,7 @@ async def worker(root, event):
 
     resident = ResidentClaude.from_config(str(root / "aw.json"), descriptor_file=str(root / "descriptor"),
                                            on_approval_requested=presenter)
+    resident.instance.timeout_ms = 5000
     resident.listen()
     (root / "application-started").touch()
 
@@ -210,18 +229,6 @@ async def unattended(root):
         await worker.close()
 
 
-def provider():
-    request = json.load(sys.stdin)
-    reply = {k: request[k] for k in ("api_version", "request_id")}
-    reply["status"] = "ok"
-    if request["method"] == "describe":
-        reply["operations"] = [{"name": "confirm", "events": ["tool.before"], "effects": ["ask"]}]
-    elif request["method"] == "invoke":
-        reply.update(input_digest=request["input_digest"], effects=[
-            {"type": "ask", "reason_code": "confirm_tool", "text": "Review this call"}])
-    print(json.dumps(reply))
-
-
 def run(root, aw, event, environment):
     config = root / "aw.json"
     doc = json.loads((AW_ROOT / "sdk/tests/fixtures/deployment.json").read_text())["configuration"]
@@ -235,7 +242,7 @@ def run(root, aw, event, environment):
                           "effects": ["ask"], "on_error": "block"}]
         spec["providers"] = {"p": {"protocol": "aw-provider/v1alpha2", "transport": {
             "type": "stdio", "location": "agent", "argv": [sys.executable, __file__, "--provider"]},
-            "timeout_ms": 1000, "max_output_bytes": 4096, "config": {}}}
+            "timeout_ms": 3000, "max_output_bytes": 4096, "config": {}}}
     config.write_text(json.dumps(doc))
     config.chmod(0o600)
 
@@ -279,11 +286,8 @@ if __name__ == "__main__":
     parser.add_argument("--worker", type=Path)
     parser.add_argument("--unattended", type=Path)
     parser.add_argument("--event", choices=["permission.request", "tool.before"])
-    parser.add_argument("--provider", action="store_true")
     args = parser.parse_args()
-    if args.provider:
-        provider()
-    elif args.unattended:
+    if args.unattended:
         asyncio.run(unattended(args.unattended))
     elif args.worker:
         asyncio.run(worker(args.worker, args.event))

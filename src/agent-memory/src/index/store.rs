@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -362,19 +363,14 @@ impl BM25Store {
         self.search_scoped(query, top_k, exclude_cold, None, None)
     }
 
-    /// Search with optional agent scope filter.
-    /// `agent_scope` can be:
-    /// - None: return all results (shared mode, default)
-    /// - Some("isolated:<agent_id>"): only results tagged with this agent_id
-    /// - Some("filter:<agent_id>"): results tagged with this agent_id plus
-    ///   any unscoped (agent_id IS NULL) memories
+    /// Search with an optional, case-sensitive agent scope.
+    /// - `None` or `Some("shared")` searches all agents.
+    /// - `isolated:<id>` matches only that exact agent ID.
+    /// - `filter:<id>` also includes untagged rows (SQL NULL).
     ///
-    /// Returns `InvalidArgument` when the scope prefix is recognised but the
-    /// agent_id contains characters that would let it escape the parameterised
-    /// binding path (`'`, `"`, `;`, `\`, `/`, control bytes). Callers must
-    /// surface the error rather than silently falling back to shared mode,
-    /// otherwise a misconfigured `MCP_CLIENT_NAME` would silently widen the
-    /// visibility domain.
+    /// An empty ID matches an empty client name. An empty scope, an unknown
+    /// spelling or an ID containing quotes, semicolons, path separators or
+    /// control characters returns `InvalidArgument`.
     ///
     /// `category` restricts results to one fact category and is applied **in
     /// SQL, before `LIMIT`**, on every bm25 path — the MATCH query, its
@@ -392,6 +388,7 @@ impl BM25Store {
         agent_scope: Option<&str>,
         category: Option<&str>,
     ) -> Result<Vec<SearchHit>> {
+        let scope = resolve_agent_scope(agent_scope)?;
         if query.trim().is_empty() {
             return Err(MemoryError::InvalidArgument("empty search query".into()));
         }
@@ -407,7 +404,9 @@ impl BM25Store {
         };
         let superseded_filter = "AND f.is_superseded = 0";
 
-        let scope = resolve_agent_scope(agent_scope)?;
+        if top_k == 0 {
+            return Ok(Vec::new());
+        }
 
         // The FTS5 `trigram` tokenizer emits one token per 3-character
         // window. A query term shorter than 3 chars (common for CJK words
@@ -442,109 +441,73 @@ impl BM25Store {
         let category_slot = if agent_param.is_some() { "?4" } else { "?3" };
         let (category_filter, category_param) = category_filter_sql(category, category_slot);
 
-        // Join with files to get mtime for time decay.
+        // Only a constant time boost preserves the FTS5 ordering. Otherwise
+        // stream all eligible matches without sorting by the wrong score.
+        let rerank = self.time_decay_alpha != 0.0 && self.time_decay_lambda != 0.0;
+        let (order, limit) = if rerank {
+            ("", usize::MAX)
+        } else {
+            ("ORDER BY rank, f.path", top_k)
+        };
         let sql = format!(
             r#"
             SELECT f.path,
                    snippet(files_fts, 1, '«', '»', '…', 16) AS snip,
                    bm25(files_fts) AS rank,
-                   body,
                    f.mtime_ms
             FROM files_fts
             JOIN files f ON f.rowid = files_fts.rowid
             WHERE files_fts MATCH ?1 {cold_filter} {superseded_filter} {agent_filter}
                   {category_filter}
-            ORDER BY rank
+            {order}
             LIMIT ?2
         "#
         );
-        let bind = match_bind(&match_query, top_k, &agent_param, &category_param);
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows: Vec<(String, String, f64, String, i64)> = stmt
-            .query_map(rusqlite::params_from_iter(bind.iter()), |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, f64>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, i64>(4)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-
-        // OR fallback: FTS5 implicit-AND semantics return 0 results
-        // when any single query term is absent from the corpus.
-        // Natural-language prompts (e.g. auto-recall queries) routinely
-        // contain common words ("What", "is", "Answer") that don't
-        // appear in any memory file, causing every AND query to fail.
-        // When the AND path returns nothing and we have multiple tokens,
-        // retry with OR-joined quoted tokens so partial matches still
-        // surface.
-        let rows: Vec<(String, String, f64, String, i64)> = if rows.is_empty() && tokens.len() > 1 {
-            let or_q = literal_fts_query(&tokens, " OR ");
-            let or_sql = format!(
-                r#"
-                SELECT f.path,
-                       snippet(files_fts, 1, '«', '»', '…', 16) AS snip,
-                       bm25(files_fts) AS rank,
-                       body,
-                       f.mtime_ms
-                FROM files_fts
-                JOIN files f ON f.rowid = files_fts.rowid
-                WHERE files_fts MATCH ?1 {cold_filter} {superseded_filter} {agent_filter}
-                      {category_filter}
-                ORDER BY rank
-                LIMIT ?2
-                "#
-            );
-            let or_bind = match_bind(&or_q, top_k, &agent_param, &category_param);
-            let mut or_stmt = self.conn.prepare(&or_sql)?;
-            or_stmt
-                .query_map(rusqlite::params_from_iter(or_bind.iter()), |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, f64>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, i64>(4)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        } else {
-            rows
+        let now_ms = Utc::now().timestamp_millis();
+        let best_first = |a: &SearchHit, b: &SearchHit| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.path.cmp(&b.path))
         };
-        let mut out: Vec<SearchHit> = rows
-            .into_iter()
-            .map(|(path, snippet, bm25_score, _body, mtime_ms)| {
-                let decay = time_decay(mtime_ms, self.time_decay_lambda);
-                // FTS5's `bm25()` is negative and *more negative is a better
-                // match* — which is why the SQL above orders by `rank`
-                // ascending to keep the best `top_k` rows. Negate it so
-                // `SearchHit::score` means "higher is better" like the two
-                // sibling scorers (`search_like`, `search_vec`) and so the
-                // additive recency boost lifts a good match instead of being
-                // subtracted from it: sorted descending, the raw value ranked
-                // the weakest matched row first and handed
-                // `search_hybrid_inner`'s RRF the BM25 ranks in reverse. FTS5
-                // clamps a negative IDF to ~0, so relevance is never below
-                // zero on this path.
-                let relevance = -bm25_score;
-                let adjusted_score = relevance + self.time_decay_alpha * decay;
-                let suspicious =
-                    crate::safety::looks_like_prompt_injection(&strip_snippet_markers(&snippet));
-                SearchHit {
-                    path,
-                    snippet,
-                    score: adjusted_score,
-                    suspicious,
+        let mut search = |query: &str| -> Result<Vec<SearchHit>> {
+            let bind = match_bind(query, limit, &agent_param, &category_param);
+            let mut rows = stmt.query(rusqlite::params_from_iter(bind.iter()))?;
+            let mut hits = Vec::new();
+            while let Some(row) = rows.next()? {
+                // FTS5 ranks stronger matches more negatively. SearchHit scores
+                // are higher-is-better, including the additive recency boost.
+                let relevance = -row.get::<_, f64>(2)?;
+                let decay = time_decay_at(row.get(3)?, self.time_decay_lambda, now_ms);
+                hits.push(SearchHit {
+                    path: row.get(0)?,
+                    snippet: row.get(1)?,
+                    score: relevance + self.time_decay_alpha * decay,
+                    suspicious: false,
+                });
+                // Bound retained candidates just as in vector search.
+                if hits.len() == top_k.saturating_mul(2) {
+                    hits.select_nth_unstable_by(top_k, best_first);
+                    hits.truncate(top_k);
                 }
-            })
-            .collect();
+            }
+            Ok(hits)
+        };
 
-        // Best match first — `score` is "higher is better" on every path.
-        out.sort_by(|a, b| b.score.total_cmp(&a.score));
-
-        Ok(out)
+        let mut hits = search(&match_query)?;
+        // Fall back to partial matches only when no row matches all terms.
+        if hits.is_empty() && tokens.len() > 1 {
+            hits = search(&literal_fts_query(&tokens, " OR "))?;
+        }
+        if rerank {
+            hits.sort_unstable_by(best_first);
+            hits.truncate(top_k);
+        }
+        for hit in &mut hits {
+            hit.suspicious =
+                crate::safety::looks_like_prompt_injection(&strip_snippet_markers(&hit.snippet));
+        }
+        Ok(hits)
     }
 
     /// LIKE-based substring fallback for queries that the trigram tokenizer
@@ -557,15 +520,15 @@ impl BM25Store {
     /// backslash-escaped so they match literally. Scoring is a coarse
     /// term-frequency sum plus time decay — no BM25 is available off the
     /// MATCH path, but recall (not ranking) is the goal. `category` is applied
-    /// here too, so the LIKE fallback filters before its `LIMIT` exactly like
-    /// the MATCH path does.
+    /// here too, so the LIKE fallback filters before Rust scoring and before
+    /// the OR retry's pool `LIMIT`.
     fn search_like(
         &self,
         tokens: &[&str],
         top_k: usize,
         cold_filter: &str,
         superseded_filter: &str,
-        scope: &AgentScope,
+        scope: &AgentScope<'_>,
         category: Option<&str>,
     ) -> Result<Vec<SearchHit>> {
         if tokens.is_empty() {
@@ -573,6 +536,9 @@ impl BM25Store {
         }
         let (agent_filter, agent_param) = agent_scope_sql_like(scope);
         let (category_filter, category_param) = category_filter_sql(category, "?");
+        // Read the clock once per scan so a slow full AND scan cannot make a
+        // newer row look older merely because its turn came later.
+        let now_ms = Utc::now().timestamp_millis();
 
         let run_query =
             |joiner: &str, pool: usize, rank_matches: bool| -> Result<Vec<(String, String, i64)>> {
@@ -598,11 +564,16 @@ impl BM25Store {
                         .join(" + ");
                     format!("ORDER BY ({match_sum}) DESC")
                 } else {
-                    // No SQL ORDER BY on the AND path: the LIKE path has no
-                    // rank, and ordering by mtime would discard high-frequency
-                    // old documents before Rust scoring.
+                    // No SQL ORDER BY or LIMIT on the AND path: the LIKE path
+                    // has no rank, and ordering or limiting by arbitrary row
+                    // order would discard high-frequency old documents before
+                    // Rust scoring sees them.
                     String::new()
                 };
+                // The AND path must hand every match to Rust so term frequency
+                // can rank the full candidate set before `top_k` truncation.
+                // Only the ranked OR retry keeps a SQL-side pool bound.
+                let limit_clause = if rank_matches { "LIMIT ?" } else { "" };
 
                 // Parenthesise the LIKE clause so OR-joined terms don't bind
                 // looser than the trailing AND filters.
@@ -614,7 +585,7 @@ impl BM25Store {
                 WHERE ({like_clause}) {cold_filter} {superseded_filter} {agent_filter}
                       {category_filter}
                 {order_clause}
-                LIMIT ?
+                {limit_clause}
                 "#
                 );
 
@@ -635,8 +606,8 @@ impl BM25Store {
                     for s in &like_patterns {
                         bind.push(rusqlite::types::Value::Text(s.clone()));
                     }
+                    bind.push(rusqlite::types::Value::Integer(sqlite_limit(pool.max(1))));
                 }
-                bind.push(rusqlite::types::Value::Integer(pool.max(1) as i64));
 
                 let mut stmt = self.conn.prepare(&sql)?;
                 let rows = stmt.query_map(rusqlite::params_from_iter(bind.iter()), |row| {
@@ -649,7 +620,8 @@ impl BM25Store {
                 Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
             };
 
-        let rows = run_query(" AND ", top_k * 4, false)?;
+        let pool_size = top_k.saturating_mul(4);
+        let rows = run_query(" AND ", pool_size, false)?;
         // OR fallback mirroring the BM25 MATCH path: AND semantics return
         // zero rows when any single token is absent from the corpus, which
         // is routine for auto-recall keyword queries carrying filler tokens
@@ -659,7 +631,7 @@ impl BM25Store {
         // at least 50 rows (the `detect_conflicts_like` precedent) so the
         // Rust scorer sees a broad candidate set.
         let rows = if rows.is_empty() && tokens.len() > 1 {
-            run_query(" OR ", (top_k * 4).max(50), true)?
+            run_query(" OR ", pool_size.max(50), true)?
         } else {
             rows
         };
@@ -691,7 +663,7 @@ impl BM25Store {
                 .iter()
                 .map(|t| body_lower.matches(&t.to_lowercase()).count() as f64)
                 .sum();
-            let decay = time_decay(mtime_ms, self.time_decay_lambda);
+            let decay = time_decay_at(mtime_ms, self.time_decay_lambda, now_ms);
             out.push(SearchHit {
                 path,
                 snippet,
@@ -730,14 +702,15 @@ impl BM25Store {
                  AND mtime_ms < ?1 AND is_cold = 0",
             )?;
             let rows = stmt.query_map(params![cutoff_ms], |r| r.get::<_, String>(0))?;
-            rows.flatten().collect()
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
         };
 
-        // Mark them as cold.
+        // A failed update must roll back earlier cold marks, otherwise the
+        // caller sees success and an inflated count after a partial compaction.
         {
             let mut stmt = tx.prepare("UPDATE files SET is_cold = 1 WHERE path = ?1")?;
             for path in &cold_paths {
-                let _ = stmt.execute(params![path]);
+                stmt.execute(params![path])?;
             }
         }
 
@@ -915,7 +888,8 @@ impl BM25Store {
     /// are filtered before ranking so they never consume the `top_k` budget.
     /// Vector rows without a matching `files` entry remain eligible.
     pub fn search_vec(&self, query_vec: &[f32], top_k: usize) -> Result<Vec<(String, f64)>> {
-        self.search_vec_with_cold(query_vec, top_k, self.exclude_cold_on_search)
+        let now_ms = Utc::now().timestamp_millis();
+        self.search_vec_with_cold(query_vec, top_k, self.exclude_cold_on_search, now_ms)
     }
 
     // Keep this override private: vector searches use the store default,
@@ -926,6 +900,7 @@ impl BM25Store {
         query_vec: &[f32],
         top_k: usize,
         exclude_cold: bool,
+        now_ms: i64,
     ) -> Result<Vec<(String, f64)>> {
         let q_norm = l2_normalise(query_vec);
 
@@ -945,8 +920,14 @@ impl BM25Store {
             ))
         })?;
 
-        let mut scores: Vec<(String, f64)> = Vec::new();
-        for row in rows {
+        // Partitioning can reorder tied scores. Record their original scan
+        // positions and use them as the last ranking key.
+        let best_first = |a: &(usize, String, f64), b: &(usize, String, f64)| {
+            b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0))
+        };
+        let mut scores = Vec::new();
+        let mut cutoff = None;
+        for (position, row) in rows.enumerate() {
             let (path, blob, mtime_opt) = row?;
             let stored = blob_to_f32(&blob);
             if stored.len() != q_norm.len() {
@@ -958,16 +939,26 @@ impl BM25Store {
                 tracing::debug!("skipping non-finite similarity for {path}: {similarity}");
                 continue;
             }
-            let decay = time_decay(mtime_opt.unwrap_or(0), self.time_decay_lambda);
+            let decay = time_decay_at(mtime_opt.unwrap_or(0), self.time_decay_lambda, now_ms);
             let adjusted = similarity * (1.0 + self.time_decay_alpha * decay);
-            scores.push((path, adjusted));
+            // Row decoding must still report errors when top_k is zero.
+            if top_k == 0 || cutoff.is_some_and(|score| adjusted.total_cmp(&score).is_le()) {
+                continue;
+            }
+            scores.push((position, path, adjusted));
+            if scores.len() == top_k.saturating_mul(2) {
+                let (_, last, _) = scores.select_nth_unstable_by(top_k - 1, best_first);
+                cutoff = Some(last.2);
+                scores.truncate(top_k);
+            }
         }
 
-        // total_cmp is well-defined and gives a deterministic order even for
-        // edge-case values (subnormals, -0.0).
-        scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+        scores.sort_unstable_by(best_first);
         scores.truncate(top_k);
-        Ok(scores)
+        Ok(scores
+            .into_iter()
+            .map(|(_, path, score)| (path, score))
+            .collect())
     }
 
     /// Hybrid search: combines BM25 keyword ranking with vector cosine
@@ -981,7 +972,7 @@ impl BM25Store {
         query_vec: &[f32],
         top_k: usize,
     ) -> Result<Vec<SearchHit>> {
-        self.search_hybrid_inner(query, query_vec, top_k, self.exclude_cold_on_search)
+        self.search_hybrid_with_cold(query, query_vec, top_k, self.exclude_cold_on_search)
     }
 
     /// Hybrid search with explicit cold control.
@@ -992,7 +983,9 @@ impl BM25Store {
         top_k: usize,
         exclude_cold: bool,
     ) -> Result<Vec<SearchHit>> {
-        self.search_hybrid_inner(query, query_vec, top_k, exclude_cold)
+        // Use one reference time for the vector scan and rank fusion.
+        let now_ms = Utc::now().timestamp_millis();
+        self.search_hybrid_inner(query, query_vec, top_k, exclude_cold, now_ms)
     }
 
     fn search_hybrid_inner(
@@ -1001,10 +994,12 @@ impl BM25Store {
         query_vec: &[f32],
         top_k: usize,
         exclude_cold: bool,
+        now_ms: i64,
     ) -> Result<Vec<SearchHit>> {
         // A row decode failure makes a fallback result untrustworthy, even
         // when the other strategy succeeds with no matches.
-        let bm25_hits = match self.search(query, top_k * 2, exclude_cold) {
+        let candidate_limit = top_k.saturating_mul(2);
+        let bm25_hits = match self.search(query, candidate_limit, exclude_cold) {
             Err(e) if is_row_decode_error(&e) => {
                 tracing::error!(
                     "hybrid search: BM25 row decode failed (tables=files/files_fts, db={}): {e}; {ROW_DECODE_RECOVERY}",
@@ -1014,7 +1009,8 @@ impl BM25Store {
             }
             result => result,
         };
-        let vec_hits = match self.search_vec_with_cold(query_vec, top_k * 2, exclude_cold) {
+        let vec_hits = self.search_vec_with_cold(query_vec, candidate_limit, exclude_cold, now_ms);
+        let vec_hits = match vec_hits {
             Err(e) if is_row_decode_error(&e) => {
                 tracing::error!(
                     "hybrid search: vector row decode failed (table=files_vec, db={}): {e}; {ROW_DECODE_RECOVERY}",
@@ -1096,12 +1092,13 @@ impl BM25Store {
         let mut merged: Vec<(String, f64)> = rrf
             .into_iter()
             .map(|(path, (rrf_score, mtime_ms))| {
-                let decay = time_decay(mtime_ms, self.time_decay_lambda);
+                let decay = time_decay_at(mtime_ms, self.time_decay_lambda, now_ms);
                 let final_score = rrf_score + self.time_decay_alpha * decay;
                 (path, final_score)
             })
             .collect();
-        merged.sort_by(|a, b| b.1.total_cmp(&a.1));
+        // A tied score at the cutoff must not let HashMap iteration pick the winner.
+        merged.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         merged.truncate(top_k);
 
         Ok(merged
@@ -1129,6 +1126,17 @@ impl BM25Store {
         let mut stmt = self.conn.prepare("SELECT path FROM files")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let out: Vec<String> = rows.flatten().collect();
+        Ok(out)
+    }
+
+    /// Relative paths marked superseded in the index database (authoritative
+    /// even when on-disk frontmatter could not be updated or is absent).
+    pub fn superseded_paths(&self) -> Result<HashSet<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path FROM files WHERE COALESCE(is_superseded, 0) != 0")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let out = rows.collect::<rusqlite::Result<HashSet<String>>>()?;
         Ok(out)
     }
 
@@ -1224,52 +1232,49 @@ enum ScopeKind {
     Filter,
 }
 
-/// A resolved agent scope: `None` is shared (no filter), `Some((kind, id))`
-/// constrains results to the named agent. Centralising this here keeps the
-/// agent_id validation in one place — both the MATCH and LIKE search paths
-/// must reject the same set of SQL-meta / path-separator characters so a
-/// misconfigured `MCP_CLIENT_NAME` can't widen the visibility domain.
-type AgentScope = Option<(ScopeKind, String)>;
+type AgentScope<'a> = Option<(ScopeKind, &'a str)>;
 
-fn resolve_agent_scope(agent_scope: Option<&str>) -> Result<AgentScope> {
-    let Some(scope) = agent_scope else {
-        return Ok(None);
+/// Validate an explicit override before checking the health of an enabled index.
+pub(crate) fn validate_agent_scope(scope: &str) -> Result<()> {
+    resolve_agent_scope(Some(scope)).map(|_| ())
+}
+
+/// Only omission and the exact spelling `shared` remove the SQL predicate.
+fn resolve_agent_scope(agent_scope: Option<&str>) -> Result<AgentScope<'_>> {
+    let scope = match agent_scope {
+        None | Some("shared") => return Ok(None),
+        Some(scope) => scope,
     };
-    if !scope.starts_with("isolated:") && !scope.starts_with("filter:") {
-        return Ok(None);
-    }
-    let agent_id = scope.split_once(':').map(|x| x.1).unwrap_or("");
-    if agent_id.contains(|c: char| {
-        c == '\''
-            || c == '"'
-            || c == ';'
-            || c == '\\'
-            || c == '/'
-            || c == '\0'
-            || c == '\n'
-            || c == '\r'
-    }) {
+    // Split once and preserve the entire ID. An empty MCP_CLIENT_NAME is
+    // indexed as an empty string, distinct from an untagged (NULL) row.
+    let (kind, agent_id) = match scope.split_once(':') {
+        Some(("isolated", id)) => (ScopeKind::Isolated, id),
+        Some(("filter", id)) => (ScopeKind::Filter, id),
+        _ => {
+            return Err(MemoryError::InvalidArgument(
+                "invalid agent_scope, expected shared, isolated:<id> or filter:<id>".into(),
+            ));
+        }
+    };
+    if agent_id.contains(|c: char| c.is_control() || matches!(c, '\'' | '"' | ';' | '\\' | '/')) {
         return Err(MemoryError::InvalidArgument(format!(
             "agent_scope contains invalid characters: {agent_id:?}"
         )));
     }
-    let kind = if scope.starts_with("isolated:") {
-        ScopeKind::Isolated
-    } else {
-        ScopeKind::Filter
-    };
-    Ok(Some((kind, agent_id.to_string())))
+    Ok(Some((kind, agent_id)))
 }
 
 /// Agent filter SQL for the FTS5 MATCH path. Uses explicit `?3` because the
 /// MATCH query numbers its parameters (`?1` = query, `?2` = limit).
-fn agent_scope_sql_match(scope: &AgentScope) -> (String, Option<String>) {
+fn agent_scope_sql_match(scope: &AgentScope<'_>) -> (String, Option<String>) {
     match scope {
         None => (String::new(), None),
-        Some((ScopeKind::Isolated, id)) => ("AND f.agent_id = ?3".to_string(), Some(id.clone())),
+        Some((ScopeKind::Isolated, id)) => {
+            ("AND f.agent_id = ?3".to_string(), Some(id.to_string()))
+        }
         Some((ScopeKind::Filter, id)) => (
             "AND (f.agent_id = ?3 OR f.agent_id IS NULL)".to_string(),
-            Some(id.clone()),
+            Some(id.to_string()),
         ),
     }
 }
@@ -1277,13 +1282,13 @@ fn agent_scope_sql_match(scope: &AgentScope) -> (String, Option<String>) {
 /// Agent filter SQL for the LIKE fallback path. Uses bare positional `?`
 /// because the LIKE query binds a variable number of leading pattern params,
 /// so fixed `?3` numbering would be wrong.
-fn agent_scope_sql_like(scope: &AgentScope) -> (String, Option<String>) {
+fn agent_scope_sql_like(scope: &AgentScope<'_>) -> (String, Option<String>) {
     match scope {
         None => (String::new(), None),
-        Some((ScopeKind::Isolated, id)) => ("AND f.agent_id = ?".to_string(), Some(id.clone())),
+        Some((ScopeKind::Isolated, id)) => ("AND f.agent_id = ?".to_string(), Some(id.to_string())),
         Some((ScopeKind::Filter, id)) => (
             "AND (f.agent_id = ? OR f.agent_id IS NULL)".to_string(),
-            Some(id.clone()),
+            Some(id.to_string()),
         ),
     }
 }
@@ -1358,6 +1363,12 @@ fn category_filter_sql(category: Option<&str>, placeholder: &str) -> (String, Op
     }
 }
 
+// SQLite treats a negative LIMIT as unbounded. Never wrap a large usize
+// to a negative integer when binding a search window.
+fn sqlite_limit(limit: usize) -> i64 {
+    i64::try_from(limit).unwrap_or(i64::MAX)
+}
+
 /// Bind values for the FTS5 MATCH queries: `?1` = FTS query, `?2` = limit, then
 /// the optional agent-scope and category params in the order their `?N` slots
 /// were allocated (`category_filter_sql` picks `?3` when there is no agent
@@ -1371,7 +1382,7 @@ fn match_bind(
 ) -> Vec<rusqlite::types::Value> {
     let mut bind = vec![
         rusqlite::types::Value::Text(fts_q.to_string()),
-        rusqlite::types::Value::Integer(top_k as i64),
+        rusqlite::types::Value::Integer(sqlite_limit(top_k)),
     ];
     for v in [agent_param, category_param].into_iter().flatten() {
         bind.push(rusqlite::types::Value::Text(v.clone()));
@@ -1477,14 +1488,14 @@ pub(crate) fn mtime_ms_of(meta: &std::fs::Metadata) -> i64 {
 /// Returns 1.0 for very recent files, approaching 0 for old files.
 /// When `lambda` is 0, always returns 1.0 (no decay).
 pub(crate) fn time_decay(mtime_ms: i64, lambda: f64) -> f64 {
+    time_decay_at(mtime_ms, lambda, Utc::now().timestamp_millis())
+}
+
+fn time_decay_at(mtime_ms: i64, lambda: f64, now_ms: i64) -> f64 {
     if lambda == 0.0 {
         return 1.0;
     }
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-    let age_days = ((now_ms - mtime_ms).max(0) as f64) / 86_400_000.0;
+    let age_days = now_ms.saturating_sub(mtime_ms).max(0) as f64 / 86_400_000.0;
     (-lambda * age_days).exp()
 }
 
@@ -1513,10 +1524,8 @@ fn blob_to_f32(blob: &[u8]) -> Vec<f32> {
 /// and a `---` separator inside the body must never be mistaken for a fence —
 /// splicing the marker there would corrupt the note.
 ///
-/// Fences are LF-only by design: `---\r\n` does not open frontmatter here,
-/// matching all four frontmatter readers, which share the same LF-only
-/// assumption (CRLF notes are a documented out-of-scope gap, consistent
-/// with the pre-fix behaviour).
+/// Superseding a note still requires an LF opening fence. The CRLF
+/// support in the task reader and task export does not apply to notes.
 fn add_superseded_frontmatter(path: &std::path::Path, new_id: &str) -> std::io::Result<()> {
     let content = std::fs::read_to_string(path)?;
     // Files without a leading frontmatter fence are left untouched: the
@@ -1796,6 +1805,87 @@ mod tests {
     }
 
     #[test]
+    fn vector_limits_preserve_the_stable_score_prefix() {
+        let mut s = BM25Store::open_in_memory_with(0.0, 0.0, true).unwrap();
+        let query = [1.0, 0.0];
+        // Reverse lexical order within each score, including ties across batches.
+        for i in (0..41).rev() {
+            let score = (i % 5) as f32 / 2.0 - 1.0;
+            s.upsert_vec(&format!("{i:02}.md"), &[score, 0.0]).unwrap();
+        }
+        s.upsert_vec("wrong-size.md", &[2.0]).unwrap();
+        s.upsert_vec("nonfinite.md", &[f32::NAN, 0.0]).unwrap();
+
+        let all = s.search_vec(&query, usize::MAX).unwrap();
+        assert_eq!(all.len(), 41);
+        assert_eq!(all[0], ("39.md".to_string(), 1.0));
+        assert_eq!(all[1], ("34.md".to_string(), 1.0));
+        for k in 0..=all.len() + 1 {
+            assert_eq!(
+                s.search_vec(&query, k).unwrap(),
+                all[..k.min(all.len())],
+                "top_k = {k}"
+            );
+        }
+    }
+
+    #[test]
+    fn vector_cutoff_uses_the_adjusted_score() {
+        let mut s = BM25Store::open_in_memory_with(1.0, 1.0, true).unwrap();
+        s.upsert_vec("first.md", &[1.0]).unwrap();
+        s.upsert_vec("second.md", &[0.5]).unwrap();
+
+        // The later row beats the cutoff only after the recency boost.
+        s.upsert("recent.md", i64::MAX, 4, "text", None).unwrap();
+        s.upsert_vec("recent.md", &[0.75]).unwrap();
+        assert_eq!(
+            s.search_vec(&[1.0], 1).unwrap(),
+            vec![("recent.md".to_string(), 1.5)]
+        );
+    }
+
+    #[test]
+    fn vector_cutoff_uses_one_reference_time() {
+        let mut store = BM25Store::open_in_memory_with(1.0, 1.0, true).unwrap();
+        let now_ms = 86_400_000;
+        // At k=1 the first two rows establish a cutoff. The last row has
+        // the same similarity but is newer by exactly one millisecond.
+        for (path, mtime) in [("b.md", 0), ("a.md", 0), ("c.md", 1)] {
+            store.upsert(path, mtime, 4, "text", None).unwrap();
+            store.upsert_vec(path, &[1.0]).unwrap();
+        }
+        let hits = store.search_vec_with_cold(&[1.0], 3, true, now_ms).unwrap();
+        assert_eq!(hits[0].0, "c.md");
+        assert!(hits[0].1 > hits[1].1);
+        assert_eq!(hits[1], ("b.md".to_string(), 1.0 + (-1.0_f64).exp()));
+        assert_eq!(hits[2].1, hits[1].1);
+        let first = store.search_vec_with_cold(&[1.0], 1, true, now_ms).unwrap();
+        assert_eq!(first, hits[..1]);
+        let fallback = store
+            .search_hybrid_inner("absent", &[1.0], 1, true, now_ms)
+            .unwrap();
+        assert_eq!(fallback[0].path, hits[0].0);
+        assert_eq!(fallback[0].score, hits[0].1);
+    }
+
+    #[test]
+    fn hybrid_tied_ranks_share_one_recency_boost() {
+        let mut store = BM25Store::open_in_memory_with(1.0, 1.0, false).unwrap();
+        store.upsert("z.md", 100, 6, "marker", None).unwrap();
+        store.upsert("a.md", 100, 5, "other", None).unwrap();
+        store.upsert_vec("a.md", &[1.0]).unwrap();
+
+        // Each file ranks first in one list. Only the path breaks the tie.
+        let hits = store
+            .search_hybrid_inner("marker", &[1.0], 2, false, 86_400_100)
+            .unwrap();
+        assert_eq!(hits[0].path, "a.md");
+        assert_eq!(hits[1].path, "z.md");
+        assert_eq!(hits[0].score, 1.0 / 61.0 + (-1.0_f64).exp());
+        assert_eq!(hits[0].score, hits[1].score);
+    }
+
+    #[test]
     fn vector_and_hybrid_report_vector_row_decode_error() {
         let mut s = BM25Store::open_in_memory().unwrap();
         s.upsert("known.md", 100, 10, "deploymentmarker", None)
@@ -1810,6 +1900,7 @@ mod tests {
             .unwrap();
 
         for result in [
+            s.search_vec(&[1.0, 0.0], 0).map(|_| ()),
             s.search_vec(&[1.0, 0.0], 5).map(|_| ()),
             s.search_hybrid("deploymentmarker", &[1.0, 0.0], 5)
                 .map(|_| ()),
@@ -1854,6 +1945,24 @@ mod tests {
     }
 
     #[test]
+    fn hybrid_breaks_equal_scores_by_path_before_the_cutoff() {
+        // Both files rank first in exactly one list, so their RRF scores tie.
+        for (keyword, vector) in [("z.md", "a.md"), ("a.md", "z.md")] {
+            let mut store = BM25Store::open_in_memory_with(0.0, 0.0, false).unwrap();
+            store.upsert(keyword, 100, 6, "marker", None).unwrap();
+            store.upsert_vec(vector, &[1.0, 0.0]).unwrap();
+
+            let hits = store.search_hybrid("marker", &[1.0, 0.0], 2).unwrap();
+            assert_eq!(hits.len(), 2);
+            assert_eq!(hits[0].score, hits[1].score);
+            assert_eq!(hits[0].path, "a.md");
+            assert_eq!(hits[1].path, "z.md");
+            let first = store.search_hybrid("marker", &[1.0, 0.0], 1).unwrap();
+            assert_eq!(first[0].path, hits[0].path);
+        }
+    }
+
+    #[test]
     fn hybrid_keeps_vector_fallback_for_query_errors() {
         let mut s = BM25Store::open_in_memory().unwrap();
         s.upsert_vec("vector.md", &[1.0, 0.0]).unwrap();
@@ -1862,6 +1971,43 @@ mod tests {
         let hits = s.search_hybrid("deploymentmarker", &[1.0, 0.0], 5).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].path, "vector.md");
+    }
+
+    #[test]
+    fn large_limits_keep_both_hybrid_sources() {
+        let mut store = BM25Store::open_in_memory().unwrap();
+        store.upsert("text.md", 0, 6, "needle", None).unwrap();
+        store.upsert_vec("vector.md", &[1.0, 0.0]).unwrap();
+
+        // Doubling this first large limit used to wrap to zero in release.
+        for limit in [2, usize::MAX / 2 + 1, usize::MAX] {
+            let hits = store.search_hybrid("needle", &[1.0, 0.0], limit).unwrap();
+            let mut paths: Vec<_> = hits.iter().map(|hit| hit.path.as_str()).collect();
+            paths.sort_unstable();
+            assert_eq!(paths, ["text.md", "vector.md"], "limit {limit}");
+        }
+    }
+
+    #[test]
+    fn large_limits_keep_short_query_candidates() {
+        let mut store = BM25Store::open_in_memory().unwrap();
+        for path in ["one.md", "two.md"] {
+            store.upsert(path, 0, 2, "go", None).unwrap();
+        }
+
+        // A short token uses LIKE. The second query also needs its OR retry.
+        for query in ["go", "go absent"] {
+            for limit in [0, 1, 2, usize::MAX / 4 + 1, usize::MAX] {
+                let hits = store.search(query, limit, false).unwrap();
+                assert_eq!(hits.len(), limit.min(2), "{query}, limit {limit}");
+            }
+        }
+    }
+
+    #[test]
+    fn large_limits_bind_a_positive_sqlite_limit() {
+        let params = match_bind("needle", usize::MAX, &None, &None);
+        assert!(matches!(params[1], rusqlite::types::Value::Integer(n) if n > 0));
     }
 
     #[test]
@@ -2018,6 +2164,40 @@ mod tests {
         assert!(
             !hits.iter().any(|h| h.path.starts_with("notes/")),
             "category filter leaked a non-fact path: {hits:?}"
+        );
+    }
+
+    /// The short-CJK LIKE fallback must score every matching row before the
+    /// final `top_k` truncation. Limiting the unordered AND query in SQL drops
+    /// high-frequency rows that sit past the initial pool.
+    #[test]
+    fn search_like_and_path_scores_all_matches_before_truncating() {
+        let mut s = BM25Store::open_in_memory().unwrap();
+        for i in 0..12 {
+            s.upsert(
+                &format!("weak-{i:02}.md"),
+                0,
+                0,
+                "花名 is mentioned once here",
+                None,
+            )
+            .unwrap();
+        }
+        s.upsert(
+            "strong.md",
+            0,
+            0,
+            "花名 花名 花名 repeated in the late document",
+            None,
+        )
+        .unwrap();
+
+        let hits = s.search("花名", 2, true).unwrap();
+        let paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
+        assert_eq!(paths.len(), 2);
+        assert_eq!(
+            paths[0], "strong.md",
+            "high-frequency row past the old top_k*4 pool must be scored: {paths:?}"
         );
     }
 
@@ -2488,6 +2668,38 @@ mod tests {
     }
 
     #[test]
+    fn search_applies_recency_before_limiting_match_results() {
+        let mut s = BM25Store::open_in_memory_with(1.0, 1.0, true).unwrap();
+        s.upsert("old.md", 0, 72, &"orbit ".repeat(12), None)
+            .unwrap();
+        s.upsert("new.md", i64::MAX, 5, "orbit", None).unwrap();
+
+        for query in ["orbit", "orbit absentword"] {
+            let all = s.search(query, 2, true).unwrap();
+            assert_eq!(all[0].path, "new.md");
+            let first = s.search(query, 1, true).unwrap();
+            assert_eq!(first.len(), 1);
+            assert_eq!(first[0].path, all[0].path, "{query}");
+            assert!(s.search(query, 0, true).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn search_breaks_match_ties_by_path_before_limiting() {
+        for (lambda, alpha) in [(1.0, 1.0), (0.0, 1.0), (1.0, 0.0)] {
+            let mut s = BM25Store::open_in_memory_with(lambda, alpha, true).unwrap();
+            for path in ["z.md", "c.md", "b.md", "a.md"] {
+                s.upsert(path, 0, 5, "orbit", None).unwrap();
+            }
+            for query in ["orbit", "orbit absentword"] {
+                let hits = s.search(query, 2, true).unwrap();
+                assert_eq!(hits[0].path, "a.md");
+                assert_eq!(hits[1].path, "b.md");
+            }
+        }
+    }
+
+    #[test]
     fn search_ranks_recent_higher() {
         // Two files with the same content but different mtimes.
         // The more recent one should rank higher (identical bm25 relevance,
@@ -2695,6 +2907,54 @@ mod tests {
         let hits2 = s.search("python", 5, true).unwrap();
         assert_eq!(hits2.len(), 1);
         assert_eq!(hits2[0].path, "new.md");
+    }
+
+    #[test]
+    fn compact_rolls_back_when_a_cold_mark_fails() {
+        let mut s = BM25Store::open_in_memory().unwrap();
+        for path in ["first.md", "second.md"] {
+            s.upsert(path, 0, 20, "ancient wisdom", None).unwrap();
+        }
+        // Fail after one successful update, independently of SELECT order.
+        s.conn
+            .execute_batch(
+                "CREATE TRIGGER fail_cold_mark BEFORE UPDATE OF is_cold ON files
+                 WHEN NEW.is_cold = 1
+                   AND (SELECT COUNT(*) FROM files WHERE is_cold = 1) > 0
+                 BEGIN SELECT RAISE(ABORT, 'cold mark failed'); END;",
+            )
+            .unwrap();
+
+        let error = s.compact(30).unwrap_err();
+        assert!(matches!(error, MemoryError::Sqlite(_)));
+        assert_eq!(s.warm_cold_counts().unwrap(), (2, 0));
+        assert_eq!(s.search("ancient", 10, true).unwrap().len(), 2);
+
+        s.conn.execute_batch("DROP TRIGGER fail_cold_mark").unwrap();
+        assert_eq!(s.compact(30).unwrap(), 2);
+        assert_eq!(s.warm_cold_counts().unwrap(), (0, 2));
+        assert_eq!(s.compact(30).unwrap(), 0);
+        assert_eq!(s.search_deep("ancient", 10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn compact_reports_candidate_decode_errors() {
+        let mut s = BM25Store::open_in_memory().unwrap();
+        s.upsert("valid.md", 0, 20, "ancient wisdom", None).unwrap();
+        s.upsert("corrupt.md", 0, 20, "ancient wisdom", None)
+            .unwrap();
+        // SQLite permits BLOB values in this TEXT column. Compaction must
+        // report an unreadable candidate instead of silently skipping it.
+        s.conn
+            .execute(
+                "UPDATE files SET path = X'00' WHERE path = 'corrupt.md'",
+                [],
+            )
+            .unwrap();
+
+        let error = s.compact(30).unwrap_err();
+        assert!(matches!(error, MemoryError::Sqlite(_)));
+        assert_eq!(s.warm_cold_counts().unwrap(), (2, 0));
     }
 
     #[test]
@@ -3033,6 +3293,74 @@ mod tests {
     }
 
     #[test]
+    fn agent_scope_rejects_malformed_overrides_before_search() {
+        let mut s = BM25Store::open_in_memory().unwrap();
+        for id in ["alpha", "beta"] {
+            s.upsert(id, 0, 0, "private 花名", Some(id)).unwrap();
+        }
+        for bad in [
+            "isolated",
+            "filter",
+            "ISOLATED:alpha",
+            "Isolated:alpha",
+            "FILTER:alpha",
+            "islated:alpha",
+            "shared:alpha",
+            "SHARED",
+            "Shared",
+            " isolated:alpha",
+            " shared",
+            "shared ",
+            "filter:a\tb",
+            "isolated:a\u{7f}b",
+        ] {
+            // MATCH, short-token LIKE, and a query that sanitizes to nothing.
+            for query in ["private", "花名", "!!!"] {
+                let result = s.search_scoped(query, 5, true, Some(bad), None);
+                assert!(
+                    matches!(&result, Err(MemoryError::InvalidArgument(msg)) if msg.contains("agent_scope")),
+                    "{bad:?} for {query:?}: {result:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn agent_scope_distinguishes_empty_scope_from_empty_id() {
+        let mut s = BM25Store::open_in_memory().unwrap();
+        for (path, id) in [
+            ("empty", Some("")),
+            ("legacy", None),
+            ("team", Some("team:alpha")),
+            ("other", Some("beta")),
+        ] {
+            s.upsert(path, 0, 0, "private 花名", id).unwrap();
+        }
+        for query in ["private", "花名"] {
+            let paths = |scope| {
+                let mut paths: Vec<_> = s
+                    .search_scoped(query, 10, true, scope, None)
+                    .unwrap()
+                    .into_iter()
+                    .map(|hit| hit.path)
+                    .collect();
+                paths.sort();
+                paths
+            };
+            assert_eq!(paths(None).len(), 4);
+            assert_eq!(paths(Some("shared")), paths(None));
+            assert_eq!(paths(Some("isolated:")), ["empty"]);
+            assert_eq!(paths(Some("filter:")), ["empty", "legacy"]);
+            assert_eq!(paths(Some("isolated:team:alpha")), ["team"]);
+            assert!(paths(Some("isolated:beta ")).is_empty());
+            assert!(matches!(
+                s.search_scoped(query, 10, true, Some(""), None),
+                Err(MemoryError::InvalidArgument(_))
+            ));
+        }
+    }
+
+    #[test]
     fn agent_scope_rejects_invalid_agent_id() {
         let s = BM25Store::open_in_memory().unwrap();
         // SQL-meta chars and path separators must be refused, not silently
@@ -3145,5 +3473,27 @@ mod tests {
             original,
             "unclosed frontmatter must not be modified"
         );
+    }
+
+    #[test]
+    fn superseded_paths_returns_only_superseded_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old_note = tmp.path().join("facts").join("promoted").join("old.md");
+        let cur_note = tmp.path().join("facts").join("promoted").join("cur.md");
+        std::fs::create_dir_all(old_note.parent().unwrap()).unwrap();
+        std::fs::write(&old_note, "Old fact without frontmatter.\n").unwrap();
+        std::fs::write(&cur_note, "Current fact.\n").unwrap();
+
+        let mut s = open_store_at_mount(tmp.path()).unwrap();
+        s.upsert("facts/promoted/old.md", 0, 10, "old", None)
+            .unwrap();
+        s.upsert("facts/promoted/cur.md", 0, 10, "cur", None)
+            .unwrap();
+        s.supersede("facts/promoted/old.md", "01HNEWFACT").unwrap();
+
+        let superseded = s.superseded_paths().unwrap();
+        assert!(superseded.contains("facts/promoted/old.md"));
+        assert!(!superseded.contains("facts/promoted/cur.md"));
+        assert_eq!(superseded.len(), 1);
     }
 }

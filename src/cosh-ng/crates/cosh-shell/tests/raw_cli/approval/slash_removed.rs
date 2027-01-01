@@ -31,16 +31,17 @@ fn raw_cli_allow_is_removed_and_does_not_record_recommendation_approval() {
 
 #[test]
 fn raw_cli_approve_slash_is_not_recommendation_or_governance_alias() {
-    let output = run_raw_cli_with_delayed_input(
+    let output = run_raw_cli_with_args_env_current_dir_and_marker_input(
         "fake",
-        vec![
+        &[],
+        &[],
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        &[
+            ("cosh-osc$ ", b"ls /path/that/does/not/exist\n".as_slice()),
+            ("cosh-osc$ ", b"/explain last error\n".as_slice()),
             (
-                b"ls /path/that/does/not/exist\n/explain last error\n".to_vec(),
-                Duration::ZERO,
-            ),
-            (
-                b"/approve 2\n/deny 2\necho after-approve-slash\nexit\n".to_vec(),
-                Duration::from_millis(500),
+                "The command ls /path/that/does/not/exist failed",
+                b"/approve 2\n/deny 2\necho after-approve-slash\nexit\n".as_slice(),
             ),
         ],
     );

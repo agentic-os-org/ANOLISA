@@ -5,8 +5,17 @@
 # rest of the workspace had finished. Starting them at the front of the queue
 # lets them overlap with the short tests instead of extending the job.
 #
-# Priority only reorders execution; it does not change test selection,
+# The SQLite override only reorders execution. It does not change selection,
 # retries, or the concurrency (test-thread) count.
 [[profile.default.overrides]]
 filter = 'test(cedar_upgrade_rolls_back_when_converted_heads_exceed_either_quota) | test(v3_record_limit_is_transactional_and_source_revisions_ignore_legacy_policies)'
 priority = 100
+
+# Let parallel work finish before measuring the full 100k option scan.
+# Reserve all nextest slots for this test so sibling tests cannot contend
+# against its 5 s debug / 2 s release wall-clock budget. The focused rule
+# test stays parallel.
+[[profile.default.overrides]]
+filter = 'package(=asc-capability-code-scan) & binary(=shipped_rules) & test(=adversarial_option_cluster_stays_bounded_in_a_full_scan)'
+threads-required = "num-test-threads"
+priority = -100

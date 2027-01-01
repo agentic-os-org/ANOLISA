@@ -295,7 +295,7 @@ fn repeated_admitted_intent_preserves_budget_and_new_revision_keeps_targets() {
     next.status = BindingStatus::PendingApply.into();
     next.spec.binding_revision = next.spec.binding_revision.checked_next().unwrap();
     // Existing PAP repository writes and worker transactions share one store.
-    next.spec.scope.process.start_time += 1;
+    next.spec.scope.instance.process_mut().unwrap().start_time += 1;
     repository
         .admit_binding_for_test(Some(&(&ready).into()), &next)
         .unwrap();

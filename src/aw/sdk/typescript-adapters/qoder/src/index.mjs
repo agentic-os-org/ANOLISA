@@ -1,8 +1,7 @@
 /** Configuration-driven public Hooks with task admission at the first protected boundary. */
 export { createQoderBashBridge } from "./bash.mjs";
 import { loadConfiguration } from "../../../typescript/src/configuration.mjs";
-import { Instance, AwError } from "../../../typescript/src/client.mjs";
-import { Admission } from "../../../typescript/src/admission.mjs";
+import { Admission, AwError, Instance } from "../../../typescript/src/client.mjs";
 import {
   qoderOptions,
   qoderProfile,
@@ -12,6 +11,18 @@ import {
 export { qoderOptions, qoderProfile, qoderCapabilities, qoderInstallRoutes };
 
 import { hookEnvironment, queryIterator, closeQueries } from "./query.mjs";
+
+/** Bind a connected MCP client to a fresh resident SDK server for one Query. */
+export async function createQoderRemoteMcpServer(bridge, {
+  server, tools, callTool, ...options
+}) {
+  if (typeof bridge?.createRemoteMcpServer !== "function" || typeof callTool !== "function" ||
+      !Array.isArray(tools))
+    throw new Error("Remote MCP requires a resident bridge, tool descriptors and callTool");
+  return bridge.createRemoteMcpServer({
+    ...options, name: server, tools: tools.map(tool => ({ ...tool })),
+  }, (tool, input, signal) => callTool({ server, tool, arguments: input }, { signal }));
+}
 
 /** Select wiring from a trusted descriptor or AW's offline configuration parser. */
 export async function createQoderBridge({
@@ -27,11 +38,7 @@ export async function createQoderBridge({
 }) {
   if (typeof query !== "function")
     throw new AwError("qoder_bridge_configuration_required");
-  if (
-    !Number.isInteger(attachTimeoutMs) ||
-    attachTimeoutMs < 100 ||
-    attachTimeoutMs > 60000
-  )
+  if (!Number.isInteger(attachTimeoutMs) || attachTimeoutMs < 100 || attachTimeoutMs > 60000)
     throw new AwError("invalid_attach_timeout");
   const clean = hookEnvironment(environment);
   const {
@@ -49,19 +56,15 @@ export async function createQoderBridge({
     executable,
     environment: clean,
   });
-  target = selected;
   const capabilities = qoderCapabilities(inputEnabled, sessionStartEnabled);
   const supported = Object.keys(capabilities.events);
-  if (
-    availability === "native_fallback" &&
-    configuredAvailability === "required"
-  )
+  if (availability === "native_fallback" && configuredAvailability === "required")
     throw new AwError("sdk_required_policy_conflict");
   const pending = new Set();
   let closed = false;
   const instance = new Instance({
     endpoint,
-    target,
+    target: selected,
     cwd,
     environment: clean,
     availability,
@@ -104,9 +107,7 @@ export async function createQoderBridge({
       const integration = qoderOptions(lazy, options);
       let session;
       try {
-        session = integration.bind(
-          query({ ...input, options: integration.options }),
-        );
+        session = integration.bind(query({ ...input, options: integration.options }));
       } catch (error) {
         void lazy.closeAttached();
         throw error;

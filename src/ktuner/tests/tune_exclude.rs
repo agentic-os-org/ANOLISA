@@ -172,39 +172,19 @@ fn an_unmatched_exclude_name_is_reported_without_changing_the_run() {
     // that drops nothing must not fail the run. It must be visible, though —
     // otherwise the caller cannot tell that its exclusion was inert. The key
     // carries the name in the spelling that was given.
-    let baseline = ktuner(&["tune", "--dry-run"]);
-    assert!(
-        matches!(baseline.status.code(), Some(0 | 1)),
-        "tune --dry-run must exit 0 (plan) or 1 (every entry blocked): {}",
-        String::from_utf8_lossy(&baseline.stderr)
-    );
-    let base = json(&baseline, "tune --dry-run");
-
+    // A second invocation may see different interfaces or processes. Compare
+    // complete documents on a fixed snapshot in the binary's unit tests.
     let out = ktuner(&["tune", "--dry-run", "--exclude", "no_such_ktuner_parameter"]);
-    assert_eq!(
-        out.status.code(),
-        baseline.status.code(),
-        "an inert exclusion must not change the run's verdict: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
     let mut report = json(&out, "tune --dry-run --exclude <absent>");
     assert_eq!(
-        report["unmatched_exclude"],
-        serde_json::json!(["no_such_ktuner_parameter"]),
-        "an exclusion that matched nothing must be reported: {report}"
-    );
-    assert!(
         report
             .as_object_mut()
             .expect("tune --dry-run prints an object")
-            .remove("unmatched_exclude")
-            .is_some(),
-        "the report key must be the exclusion's own addition: {report}"
+            .remove("unmatched_exclude"),
+        Some(serde_json::json!(["no_such_ktuner_parameter"])),
+        "an exclusion that matched nothing must be reported: {report}"
     );
-    assert_eq!(
-        report, base,
-        "an inert exclusion must leave every other field identical: {report}"
-    );
+    assert_unfiltered_preview(&report, out.status.code());
 }
 
 #[test]
@@ -220,6 +200,12 @@ fn a_run_without_exclude_carries_none_of_the_new_keys() {
         String::from_utf8_lossy(&out.stderr)
     );
     let body = json(&out, "tune --dry-run");
+    assert_unfiltered_preview(&body, out.status.code());
+}
+
+fn assert_unfiltered_preview(body: &serde_json::Value, code: Option<i32>) {
+    assert_eq!(body["dry_run"], true);
+    assert_eq!(code, Some(i32::from(body["status"] == "blocked")), "{body}");
     let keys: Vec<&str> = body
         .as_object()
         .expect("tune --dry-run prints an object")

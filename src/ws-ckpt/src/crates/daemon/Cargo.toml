@@ -30,4 +30,5 @@ seccompiler = "0.5"
 
 [dev-dependencies]
 chrono = { version = "0.4", features = ["serde"] }
+ws-ckpt-common = { path = "../common", features = ["test-support"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "process", "fs", "signal", "io-util", "macros", "sync", "time", "test-util"] }

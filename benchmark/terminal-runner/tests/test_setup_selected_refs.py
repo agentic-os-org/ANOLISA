@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import venv
 from pathlib import Path
 
 import pytest
@@ -27,7 +28,8 @@ def repositories(tmp_path: Path) -> tuple[Path, Path]:
     for name in ("harbor-origin", "dataset-origin"):
         repository = tmp_path / name
         repository.mkdir()
-        git(repository, "init", "-b", "main")
+        git(repository, "init")
+        git(repository, "symbolic-ref", "HEAD", "refs/heads/main")
         git(repository, "config", "user.name", "Setup Fixture")
         git(repository, "config", "user.email", "setup@fixture.invalid")
         (repository / "version.txt").write_text("selected\n", encoding="utf-8")
@@ -51,17 +53,27 @@ def setup_environment(
         SETUP.read_text(encoding="utf-8"), encoding="utf-8"
     )
     (root / ".venv" / "bin").mkdir(parents=True)
+    (root / ".venv" / "pyvenv.cfg").touch()
     (root / ".venv" / "bin" / "activate").write_text("", encoding="utf-8")
+    python = root / ".venv" / "bin" / "python"
+    python.write_text(
+        '#!/bin/sh\n'
+        '[ "$*" = "-m pip --version" ] && exit 0\n'
+        'printf "%s\\n" "$@" >> "$SETUP_INSTALL_LOG"\n',
+        encoding="utf-8",
+    )
+    python.chmod(0o755)
     fake_bin = tmp_path / "fixture-bin"
     fake_bin.mkdir()
     for name, body in (
-        ("pip", '#!/bin/sh\nprintf "%s\\n" "$*" >> "$SETUP_INSTALL_LOG"\n'),
+        ("pip", '#!/bin/sh\necho outer-pip >> "$SETUP_INSTALL_LOG"\n'),
         ("git-lfs", "#!/bin/sh\nexit 0\n"),
     ):
         executable = fake_bin / name
         executable.write_text(body, encoding="utf-8")
         executable.chmod(0o755)
     environment = dict(os.environ)
+    environment.pop("CONDA_ENV_NAME", None)
     environment.update(
         {
             "PATH": str(fake_bin) + os.pathsep + environment["PATH"],
@@ -107,7 +119,53 @@ def test_setup_selects_both_requested_refs(setup_environment, repositories, exis
         assert git(root / name, "rev-parse", "HEAD") == git(
             origin, "rev-parse", "selected"
         )
-    assert len((root / "install.log").read_text(encoding="utf-8").splitlines()) == 1
+    assert (root / "install.log").read_text(encoding="utf-8").splitlines() == [
+        "-m", "pip", "install", "-e", str(root / "harbor")
+    ]
+
+
+@pytest.mark.parametrize(
+    "variable",
+    ["HARBOR_REF", "DATASET_REF", "HARBOR_URL", "DATASET_URL", "CONDA_ENV_NAME"],
+)
+def test_empty_override_fails_before_clone_or_install(setup_environment, variable):
+    root, environment = setup_environment
+    # Keep the test offline even if an empty URL falls back to a public remote.
+    environment["GIT_ALLOW_PROTOCOL"] = "file"
+    environment[variable] = ""
+    result = run_setup(root, environment)
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert f"{variable} must not be empty" in result.stderr
+    assert not (root / "harbor").exists()
+    assert not (root / "dataset").exists()
+    assert not (root / "install.log").exists()
+
+
+def test_unset_refs_select_defaults(setup_environment, repositories):
+    root, environment = setup_environment
+    git(repositories[0], "tag", "v0.15.0", "selected")
+    del environment["HARBOR_REF"]
+    del environment["DATASET_REF"]
+    result = run_setup(root, environment)
+    assert result.returncode == 0, result.stdout + result.stderr
+    for name, ref in (("harbor", "v0.15.0"), ("dataset", "main")):
+        assert git(root / name, "rev-parse", "HEAD") == git(
+            root / name, "rev-parse", ref
+        )
+
+
+def test_pipless_venv_never_falls_back_to_path(setup_environment):
+    root, environment = setup_environment
+    (root / ".venv").rename(root / "fixture-venv")
+    venv.EnvBuilder(with_pip=False).create(root / ".venv")
+    environment.pop("PYTHONPATH", None)
+    result = run_setup(root, environment)
+    assert not (root / "install.log").exists()
+    assert result.returncode != 0
+    assert ".venv" in result.stderr and "pip" in result.stderr
+    assert "Setup complete" not in result.stdout
+    assert not (root / "harbor").exists()
+    assert not (root / "dataset").exists()
 
 
 @pytest.mark.parametrize("existing", [False, True])
@@ -159,17 +217,55 @@ def test_cached_refs_work_when_local_origins_are_unavailable(
 
 
 @pytest.mark.parametrize("name", ["harbor", "dataset"])
-def test_conflicting_dirty_checkout_preserves_edits_and_stops_install(
-    setup_environment, repositories, name
+@pytest.mark.parametrize("ref", ["selected", "version.txt", "--force"])
+def test_failed_ref_selection_preserves_edits_and_stops_install(
+    setup_environment, repositories, name, ref
 ):
     root, environment = setup_environment
     clone_existing(root, repositories)
+    environment[f"{name.upper()}_REF"] = ref
     changed = root / name / "version.txt"
     changed.write_text("user edits\n", encoding="utf-8")
     previous_head = git(root / name, "rev-parse", "HEAD")
     result = run_setup(root, environment)
     assert result.returncode != 0, result.stdout + result.stderr
-    assert "selected" in result.stdout + result.stderr
+    assert f"ref '{ref}'" in result.stderr
     assert changed.read_text(encoding="utf-8") == "user edits\n"
     assert git(root / name, "rev-parse", "HEAD") == previous_head
+    assert not (root / "install.log").exists()
+
+
+def test_remote_branch_named_like_a_tracked_file_is_selected(
+    setup_environment, repositories
+):
+    root, environment = setup_environment
+    clone_existing(root, repositories)
+    for name, origin in zip(("harbor", "dataset"), repositories, strict=True):
+        git(origin, "branch", "version.txt", "selected")
+        environment[f"{name.upper()}_REF"] = "version.txt"
+    result = run_setup(root, environment)
+    assert result.returncode == 0, result.stdout + result.stderr
+    for name in ("harbor", "dataset"):
+        assert git(root / name, "branch", "--show-current") == "version.txt"
+        assert git(root / name, "rev-parse", "HEAD") == git(
+            root / name, "rev-parse", "selected"
+        )
+    assert (root / "install.log").exists()
+
+
+@pytest.mark.parametrize("name", ["harbor", "dataset"])
+def test_dependency_directory_cannot_checkout_parent(setup_environment, repositories, name):
+    root, environment = setup_environment
+    git(root, "init")
+    git(root, "config", "user.name", "Setup Fixture")
+    git(root, "config", "user.email", "setup@fixture.invalid")
+    git(root, "commit", "--allow-empty", "-m", "old")
+    git(root, "tag", "selected")
+    git(root, "commit", "--allow-empty", "-m", "current")
+    before = git(root, "rev-parse", "HEAD")
+    (root / name).mkdir()
+    result = run_setup(root, environment)
+    assert git(root, "rev-parse", "HEAD") == before
+    assert result.returncode != 0
+    assert name in result.stderr
     assert not (root / "install.log").exists()

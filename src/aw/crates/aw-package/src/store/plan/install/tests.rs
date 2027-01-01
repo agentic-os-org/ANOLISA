@@ -1,52 +1,27 @@
 //! Combined capacity uses real verified bytes so additive installs remain manageable.
 
 use super::*;
+use crate::store::tests::{snapshot, stage_tool};
 use serde_json::json;
-use std::{
-    os::unix::fs::{MetadataExt, PermissionsExt},
-    path::PathBuf,
-    sync::atomic::AtomicBool,
-};
+use std::{os::unix::fs::PermissionsExt, path::PathBuf, sync::atomic::AtomicBool};
 
 mod capacity;
 
 fn bundle(root: &Path, name: &str, bytes: &[u8]) -> PathBuf {
     let bundle = root.join(name);
-    let relative = format!("bin/{name}");
-    let payload = bundle.join("payload").join(&relative);
-    fs::create_dir_all(payload.parent().unwrap()).unwrap();
-    fs::write(&payload, bytes).unwrap();
-    fs::set_permissions(&payload, fs::Permissions::from_mode(0o755)).unwrap();
-    let description = json!({
-        "schema_version":1,"package_id":format!("example.{name}"),"version":"1.0.0",
-        "os":"linux","arch":std::env::consts::ARCH,
-        "files":{relative:{"sha256":crate::store::digest(&payload).unwrap(),"mode":493}},
-        "dependencies":[]
-    });
+    let description = stage_tool(
+        &bundle,
+        &format!("example.{name}"),
+        "1.0.0",
+        &format!("bin/{name}"),
+        bytes,
+    );
     fs::write(
         bundle.join("package.json"),
         serde_json::to_vec(&description).unwrap(),
     )
     .unwrap();
     bundle
-}
-
-fn snapshot(root: &Path) -> BTreeMap<PathBuf, (u32, u64, Vec<u8>)> {
-    let mut result = BTreeMap::new();
-    for entry in fs::read_dir(root).unwrap() {
-        let path = entry.unwrap().path();
-        let metadata = fs::symlink_metadata(&path).unwrap();
-        let bytes = if metadata.is_file() {
-            fs::read(&path).unwrap()
-        } else {
-            Vec::new()
-        };
-        result.insert(path.clone(), (metadata.mode(), metadata.ino(), bytes));
-        if metadata.is_dir() {
-            result.extend(snapshot(&path));
-        }
-    }
-    result
 }
 
 #[test]

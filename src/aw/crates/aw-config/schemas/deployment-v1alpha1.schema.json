@@ -13,6 +13,12 @@
     "apiVersion": {
       "const": "aw-deployment/v1alpha1"
     },
+    "policy_file": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255,
+      "pattern": "^[^/\\u0000]+$"
+    },
     "configuration": {
       "type": "object"
     },

@@ -5,7 +5,6 @@ import json
 from contextlib import aclosing, asynccontextmanager
 from contextvars import ContextVar
 from importlib.metadata import version
-from pathlib import Path
 
 from agentscope.agent import Agent
 from agentscope.event import (
@@ -27,6 +26,7 @@ from aw_sdk._agentscope_reply import (
     require_open_reply,
     resume_calls,
     tool_arguments,
+    tool_directory,
 )
 from aw_sdk.client import Instance
 from aw_sdk.deployment import load_descriptor
@@ -105,12 +105,7 @@ class _Approvals(MiddlewareBase):
             or getattr(tool, "_middlewares", [])
         ):
             raise ValueError("tool has an unverified dispatch path")
-        cwd = self.tool_cwd(tool)
-        if cwd is not None:
-            path = Path(cwd)
-            if not path.is_absolute() or not path.is_dir():
-                raise ValueError("unknown tool working directory")
-            cwd = str(path.resolve(strict=True))
+        cwd = tool_directory(self.tool_cwd(tool), ValueError("unknown tool working directory"))
         return (
             agent.state.session_id,
             agent.state.reply_id,
@@ -356,6 +351,8 @@ async def approval_agent(
         endpoint=config["endpoint"],
         target=config["target"],
         availability="required",
+        # Registration waits for Provider discovery and configuration validation.
+        timeout_ms=5000,
         capabilities={
             **_PROFILE,
             "events": {e: ["observe", "block", "ask"] for e in _EVENTS},

@@ -12,7 +12,9 @@
 
 ## 快速开始
 
-### 1. 一键搭建开发环境
+### 1. 准备开发环境
+
+以下步骤支持 Alinux4，并可在 Debian 和 Ubuntu 上使用 `apt-get`（运行 `setup.sh` 时按提示确认继续，或参见 [模块开发依赖安装步骤](SKILL.md#安装模块开发依赖)）。
 
 ```bash
 cd kernel-dev
@@ -48,8 +50,8 @@ sudo make unload
 ```bash
 # 安装依赖包（包含 kmod）
 sudo yum install -y gcc gcc-c++ make binutils \
-  flex bison libelf-devel openssl-devel ncurses-devel \
-  pahole perl python3 git ccache kmod
+  flex bison elfutils-libelf-devel openssl-devel ncurses-devel \
+  bc dwarves perl python3 git kmod
 
 # 安装内核 devel 包
 sudo yum install kernel-devel-$(uname -r) kernel-headers-$(uname -r)
@@ -62,19 +64,19 @@ gcc --version && ls /lib/modules/$(uname -r)/build
 
 | 脚本 | 功能 | 使用场景 |
 |------|------|---------|
-| `scripts/setup.sh` | 一键搭建开发环境 | 首次配置（需 root） |
+| `scripts/setup.sh` | 一键搭建开发环境（支持 Alinux4/Debian/Ubuntu） | 首次配置（需 root） |
 | `scripts/check-env.sh` | 检查环境依赖 | 诊断缺失的依赖/工具链 |
 | `scripts/install-deps.sh` | 自动安装依赖 | 安装或补齐依赖（需 root） |
-| `scripts/verify-env.sh` | 全面验证环境（含测试编译） | 确认环境可编译模块 |
+| `scripts/verify-env.sh` | 全面验证环境（含测试编译，支持 Alinux4/Debian/Ubuntu） | 确认环境可编译模块 |
 | `scripts/build-kernel.sh` | 内核编译自动化（SRPM/Upstream） | 编译/安装内核 |
-| `scripts/test-module.sh` | 自动化测试内核模块 | 加载/卸载示例模块 |
+| `scripts/test-module.sh` | 自动化测试内核模块（解析示例 `DEVICE_NAME`/`PROC_NAME` 条目） | 加载/卸载示例模块 |
 
 ## 支持的 Module 类型
 
 - **basic** - 基础模块（Hello World）
 - 更多类型可通过修改模板实现
 
-## 系统要求
+## Alinux4 系统要求
 
 - **操作系统**: Alinux4 (alnx4)
 - **内核版本**: 6.6.102-5.2.alnx4.x86_64
@@ -89,15 +91,17 @@ gcc --version && ls /lib/modules/$(uname -r)/build
 ```bash
 gcc, gcc-c++, make, binutils
 flex, bison
-libelf-devel, openssl-devel, ncurses-devel
-pahole, perl, python3, kmod
+elfutils-libelf-devel, openssl-devel, ncurses-devel
+bc, dwarves, perl, python3, kmod
 ```
 
 可选工具：
 
 ```bash
-git, ccache, dwarves, wget, curl
+git, wget, curl
 ```
+
+> 注意：Alinux4 仓库不提供 `ccache` 包（仅有 `ccache-swig`，安装的是 `/usr/bin/ccache-swig`，而非 `/usr/bin/ccache`）。如需使用 ccache，请自行单独安装。
 
 ## 故障排查
 
@@ -158,10 +162,11 @@ kernel-dev/
 
 ### 1. 使用 ccache 加速编译
 
+> 注意：ccache 为可选工具，Alinux4 仓库不提供 `ccache` 包（仅有 `ccache-swig`，安装的是 `/usr/bin/ccache-swig`，而非 `/usr/bin/ccache`）；仅在已单独安装 ccache 时使用以下配置。
+
 ```bash
-sudo yum install ccache
-export CC="ccache gcc"
-export CXX="ccache g++"
+# Kbuild 顶层 Makefile 会覆盖环境变量 CC，需在 make 命令行传入
+make CC="ccache gcc" -j"$(nproc)"
 
 # 编译速度提升 5-10 倍
 ```

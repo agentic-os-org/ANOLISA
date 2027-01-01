@@ -9,7 +9,6 @@ use crate::{
 };
 use aw_core::admission::{AdapterCapabilities as Capabilities, AdmittedStep};
 use serde_json::{json, Value};
-use std::{fs, time::Duration};
 
 pub(crate) struct ClaudeSdk;
 struct Prepared {
@@ -158,10 +157,11 @@ impl PreparedLaunch for Prepared {
     fn configure(&mut self, context: &LaunchContext<'_>) -> Result<LaunchPlan> {
         let (events, hooks) =
             super::sdk_tools::routes(&self.input.document, context.steps, "claude-sdk")?;
-        let token = fs::read_to_string("/proc/sys/kernel/random/uuid")?
-            .trim()
-            .to_owned();
-        let ready = context.files.directory().join("claude-sdk-ready.json");
+        let readiness = Readiness::for_hooks(
+            context.files.directory().join("claude-sdk-ready.json"),
+            "claude-sdk",
+            hooks.len(),
+        )?;
         context.files.write(
             "aw_claude.py",
             include_bytes!("../../native/claude-sdk/aw_claude.py"),
@@ -219,7 +219,7 @@ impl PreparedLaunch for Prepared {
             "claude-sdk-hooks.json",
             &serde_json::to_vec(&json!({
                 "executable": context.executable, "binding": context.binding_path,
-                "ready_path": ready, "ready_token": token, "observation_enabled": observe,
+                "ready_path": readiness.path, "ready_token": readiness.token, "observation_enabled": observe,
                 "resident_policy_reload": self.input.options.resident_policy_reload,
                 "model_transport": agent["claude_sdk"]["model_transport"].as_str().unwrap_or("relay"),
                 "allow_plaintext_http_hosts": aw_config::plaintext_http_hosts(agent),
@@ -247,13 +247,7 @@ impl PreparedLaunch for Prepared {
             command,
             provider_environment,
             events,
-            readiness: Some(Readiness {
-                path: ready,
-                token,
-                adapter: "claude-sdk".into(),
-                hooks: hooks.len(),
-                timeout: Duration::from_secs(30),
-            }),
+            readiness: Some(readiness),
         })
     }
 }

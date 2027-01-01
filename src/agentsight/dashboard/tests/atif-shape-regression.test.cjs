@@ -486,3 +486,22 @@ test('external subagent nodes whose fallback refId collides with a sibling still
     assert.equal(findNodeByPath(tree, decodeNodePath(encodeNodePath(child.path))), child);
   }
 });
+
+test('embedded trajectory IDs, session IDs and graph keys have distinct namespaces', () => {
+  const refs = [
+    { trajectory_id: 'run-a', session_id: 'run-b' },
+    { session_id: 'worker' },
+    { trajectory_id: '#1', session_id: 'other' },
+    { trajectory_id: 'worker', session_id: 'run-a' },
+    { session_id: 'run-a' },
+  ];
+  const tree = buildTrajectoryTree(document({
+    subagent_trajectories: [
+      document({ trajectory_id: 'worker', session_id: 'run-a' }),
+      document({ trajectory_id: '', session_id: '' }),
+    ],
+    steps: [step({ observation: { results: [{ subagent_trajectory_ref: refs }] } })],
+  }));
+  assert.deepEqual(tree.children.filter(c => !c.doc).map(c => c.externalSessionId),
+    ['run-b', 'worker', 'other']);
+});

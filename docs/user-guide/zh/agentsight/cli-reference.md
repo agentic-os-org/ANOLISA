@@ -2,7 +2,7 @@
 
 [English](../../en/agentsight/cli-reference.md)
 
-本页所有参数均取自 Linux 上的 `agentsight 0.13.0 --help`。示例输出保留真实排版，但其中的 ID 全是占位
+示例输出保留真实排版，但其中的 ID 全是占位
 值、数字全是整数，均非真实采集结果。
 
 ## 通用约定
@@ -14,7 +14,7 @@
 | 数据位置 | 固定为 `/var/log/sysak/.agentsight`。`serve`、`dashboard`、`skill-metrics`、`audit`、`metrics`、`summary`、`interruption`、`token`、`cache` 支持用 `--db` 指定其他数据库文件。 |
 | 机器可读输出 | `discover`、`token`、`cache`、`metrics`、`audit`、`summary`、`interruption *`、`skill-metrics *` 都支持 `--json`。 |
 | 输出语言 | `summary`、`metrics`、`cache`、`interruption` 输出英文；`discover`、`token` 无论 locale 都输出中文。需要稳定文本时请用 `--json`。 |
-| 平台 | macOS 上只有 `trace`（轨迹采集）和 `serve`。 |
+| 平台 | macOS 支持 `trace`（轨迹采集）、`serve` 和 `check-writes`。 |
 | 示例 ID | 示例里的会话、对话、调用、中断 ID 都是占位值，请替换成你自己输出里的实际 ID。 |
 
 ```
@@ -76,7 +76,7 @@ FLAGS:
     -v, --verbose             Enable verbose/debug output
 
 OPTIONS:
-    -c, --config <config>        Path to JSON configuration file (Linux only) [default: /etc/agentsight/config.json]
+    -c, --config <config>        Path to JSON configuration file (Linux default: /etc/agentsight/config.json)
         --pid-file <pid-file>    PID file path for daemon mode (Linux only) [default: /tmp/agentsight.pid]
 ```
 
@@ -127,7 +127,7 @@ JSONL 默认扫描 `/root` 和 `/home/*`，并识别 AgentSight 进程继承的 
 OPTIONS:
         --aw-audit-state-dir <aw-audit-state-dir>    Existing private AW service state directory to import (Linux only)
         --aw-binary <aw-binary>                      Absolute path to the trusted AW executable that owns audit export (Linux only)
-        --config <config>                            Path to JSON configuration file (Linux only) [default: /etc/agentsight/config.json]
+        --config <config>                            Path to JSON configuration file (Linux default: /etc/agentsight/config.json)
         --db <db>                                    Custom database path (Linux only)
         --host <host>                                Host to bind to [default: 127.0.0.1]
         --port <port>                                Port to bind to [default: 7396]
@@ -370,6 +370,17 @@ sudo agentsight cache --last 24 --until 2026-01-03T12:00:00+08:00 \
   不同仍会改变命中率。请对比运行相同工作的窗口。
 
 同样的诊断也通过 `GET /api/metrics/cache` 提供，并显示在 Dashboard 的 Agent 看板页。
+
+## agentsight check-writes
+
+收到[写入告警](data-and-storage.md#资源异常)后，可在 Linux 或 macOS 上运行
+`agentsight check-writes <file> [--seconds 15]` 核查指定日志。目标必须是已存在的普通文件，
+需要有查看文件元数据的权限。命令不读取正文，无需启动采集器。路径末尾是符号链接时拒绝检查，
+文件消失、设备号或 inode 变化时以错误退出。
+
+命令约每 5 毫秒读取一次元数据，持续 1–60 秒（默认 15 秒），输出 JSON。`observed_refills` 统计
+文件从非零大小清零、再恢复到原大小至少 90% 的次数。达到三次时，`repeated_refills` 为 `true`。
+对比 `initial_bytes` 和 `final_bytes` 可判断净增长。轮询可能漏掉短暂截断，无法单独确定写入进程。
 
 ## agentsight audit
 
@@ -763,6 +774,11 @@ python3 scripts/batch-analyze.py --file examples/batch-export/session.jsonl --ex
 源文件和目标目录中的其他文件保持不变，目标目录按需创建。标准输出按文件生成一行
 JSON 记录，包含 `_atif_file`、`_source_file`、`_session_id` 和 `_steps`。
 
+对于 Claude 会话，导出和成本分析按消息 ID 与请求 ID 的组合归集用量。
+每项计数分别取该组内最后一次有效测量值，因此仅更新输出时会保留先前的输入和缓存计数。
+两个请求即使使用相同的消息 ID，也分别计入用量。如果旧产物合并了这两个请求，
+请用原始 JSONL 重新导出，再进行成本分析。
+
 产物使用 UTF-8，沿用转换器已有的过滤和截断规则，不是原始日志的无损备份。
 产物包含会话内容，应放在适合保存这些数据的本地目录。写入失败会记入标准错误的
 汇总，清理临时文件后继续后续文件。与原有批量分析一致，批次处理结束时返回 0，
@@ -806,5 +822,7 @@ python3 scripts/batch-analyze.py --dir /path/to/sessions --dim perf --binary tar
 [benchmark 使用指南](../../../../src/agentsight/scripts/docs/BENCHMARK_USAGE_zh.md)。
 
 运行 `scripts/benchmark/campaign/aggregate_report.py --campaign <campaign.json> --results <results>` 时还会导出 UTF-8 `run-inventory.csv`。清单包含 `runs/**/run-result.json` 下发现的 smoke、capacity、matrix、soak、recovery 和 fault 正式运行，按相对证据路径排序。列包含运行参数、harness 退出码、结论、缺失及失败门槛的 JSON 数组和 `result_path`；未提供的可选值留空。归档的不完整运行不在此清单内。既有汇总报告和原始证据保持不变。
+
+A/A 校准中，CPU 平均占用下降只反映两次测量的波动，不能据此认定优化有效。旧清单缺少 `frozen.comparison_mode` 时，报告沿用测试配置中的模式，默认是 A/B。若用 A/B 模板运行 A/A 校准，报告以清单记录的 A/A 为准。清单中的模式无效，或清单记录为 A/B 而配置指定 A/A 时，报告保留测量值，并在 `final-summary.json` 中将 `verdict` 设为 `INCONCLUSIVE`，将 `optimization_claim_allowed` 设为 `false`。
 
 资源报告可通过 `render_report.py --metrics <file.csv.gz>` 读取普通 CSV 或 gzip CSV。Campaign 恢复证据优先使用 `measurement/metrics.csv`，仅在普通文件缺失时使用 `measurement/metrics.csv.gz`。压缩文件沿用相同列和计算方式；损坏的压缩输入仍会报错。

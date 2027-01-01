@@ -6,6 +6,7 @@
 
 pub mod config;
 pub mod diff;
+mod env_bool;
 pub mod home;
 #[cfg(feature = "query-server")]
 pub mod http;

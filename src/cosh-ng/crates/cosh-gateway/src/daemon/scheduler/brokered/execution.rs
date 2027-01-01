@@ -147,7 +147,6 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
         )? {
             return Ok(tick);
         }
-        let task = self.coordinator.store.load_task(&scheduled.task_id)?;
         self.active
             .as_mut()
             .ok_or_else(no_active_run)?
@@ -170,6 +169,13 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
                 now_ms,
             )
         } else {
+            #[cfg(test)]
+            if std::mem::take(&mut self.fail_next_brokered_post_ack_task_load) {
+                return Err(GatewayDaemonError::Protocol(
+                    "injected post-acknowledgement load_task failure".to_owned(),
+                ));
+            }
+            let task = self.coordinator.store.load_task(&scheduled.task_id)?;
             Ok(SchedulerTick::Progressed(TaskView::from(&task)))
         }
     }

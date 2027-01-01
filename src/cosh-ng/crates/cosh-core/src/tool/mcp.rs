@@ -2,6 +2,8 @@
 
 mod http;
 mod oauth;
+#[cfg(test)]
+mod stdio_tests;
 pub(crate) mod trust;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -30,7 +32,7 @@ const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
 pub(super) const HTTP_MCP_PROTOCOL_VERSION: &str = MCP_PROTOCOL_VERSION;
 const MCP_COMPATIBLE_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
-const MAX_TOOL_NAME_LEN: usize = 64;
+pub(super) const MAX_TOOL_NAME_LEN: usize = 64;
 const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_MCP_MESSAGE_BYTES: usize = 1024 * 1024;
 const MAX_TOOL_LIST_PAGES: usize = 100;
@@ -361,7 +363,7 @@ fn print_json(value: &impl Serialize) -> Result<(), String> {
 }
 
 fn print_server_list(config: &CoreConfig, workspace_root: &std::path::Path) -> Result<(), String> {
-    let disabled = state::load_disabled(MCP_SERVERS_STATE);
+    let disabled = state::load_disabled_checked(MCP_SERVERS_STATE)?;
     let trusted = trust::load_trusted();
     let mut servers = Vec::new();
     for (server, server_config) in &config.mcp.servers {
@@ -396,7 +398,7 @@ async fn inspect_server(
     } else {
         None
     };
-    if !allow_disconnected && state::load_disabled(MCP_SERVERS_STATE).contains(server) {
+    if !allow_disconnected && state::load_disabled_checked(MCP_SERVERS_STATE)?.contains(server) {
         return Err(format!(
             "MCP server '{server}' is disconnected; run 'cosh-core mcp connect {server}'"
         ));
@@ -431,7 +433,16 @@ pub async fn register_configured_tools(
     servers: &HashMap<String, StartupMcpServer>,
     workspace_root: &std::path::Path,
 ) {
-    let disabled = state::load_disabled(MCP_SERVERS_STATE);
+    let disabled = match state::load_disabled_checked(MCP_SERVERS_STATE) {
+        Ok(disabled) => disabled,
+        Err(error) => {
+            tracing::warn!(
+                ?error,
+                "cannot load MCP disconnect state; skipping all configured MCP servers"
+            );
+            return;
+        }
+    };
     let mut names: Vec<_> = servers.keys().collect();
     names.sort();
 
@@ -691,7 +702,7 @@ fn exposed_tool_name(server_name: &str, tool_name: &str) -> String {
     name
 }
 
-fn sanitize_identifier(value: &str) -> String {
+pub(super) fn sanitize_identifier(value: &str) -> String {
     value
         .chars()
         .map(|c| match c {
@@ -1308,6 +1319,9 @@ struct StdioConnection {
     child: tokio::process::Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    // Consumed bytes must outlive a cancelled request waiting for the rest of a frame.
+    pending_line: Vec<u8>,
+    discarding_oversized_line: bool,
     next_request_id: u64,
     workspace_root: std::path::PathBuf,
 }
@@ -1362,6 +1376,8 @@ impl StdioConnection {
             child,
             stdin,
             stdout: BufReader::new(stdout),
+            pending_line: Vec::new(),
+            discarding_oversized_line: false,
             next_request_id: 1,
             workspace_root,
         })
@@ -1416,8 +1432,6 @@ impl StdioConnection {
     /// Reads one newline-delimited MCP message without allowing a server to grow memory without
     /// bound before JSON parsing begins.
     async fn read_message(&mut self) -> Result<Option<Vec<u8>>, String> {
-        let mut line = Vec::new();
-
         loop {
             let (consumed, has_newline) = {
                 let buffer = self
@@ -1426,10 +1440,10 @@ impl StdioConnection {
                     .await
                     .map_err(|error| format!("failed to read MCP response: {error}"))?;
                 if buffer.is_empty() {
-                    return if line.is_empty() {
+                    return if self.pending_line.is_empty() {
                         Ok(None)
                     } else {
-                        Ok(Some(line))
+                        Ok(Some(std::mem::take(&mut self.pending_line)))
                     };
                 }
 
@@ -1437,18 +1451,21 @@ impl StdioConnection {
                     .iter()
                     .position(|byte| *byte == b'\n')
                     .map_or(buffer.len(), |position| position + 1);
-                if line.len() + take > MAX_MCP_MESSAGE_BYTES {
+                if self.pending_line.len() + take > MAX_MCP_MESSAGE_BYTES {
+                    self.pending_line.clear();
+                    self.discarding_oversized_line = buffer[take - 1] != b'\n';
+                    self.stdout.consume(take);
                     return Err(format!(
                         "MCP message exceeds maximum size of {MAX_MCP_MESSAGE_BYTES} bytes"
                     ));
                 }
-                line.extend_from_slice(&buffer[..take]);
-                (take, line.last() == Some(&b'\n'))
+                self.pending_line.extend_from_slice(&buffer[..take]);
+                (take, self.pending_line.last() == Some(&b'\n'))
             };
             self.stdout.consume(consumed);
             if has_newline {
-                line.pop();
-                return Ok(Some(line));
+                self.pending_line.pop();
+                return Ok(Some(std::mem::take(&mut self.pending_line)));
             }
         }
     }
@@ -1483,7 +1500,28 @@ impl StdioConnection {
         self.write_message(response).await
     }
 
+    // Discard only the rejected frame before sending another operation. The
+    // request deadline may cancel this drain, so retain its state across calls.
+    async fn discard_oversized_line(&mut self) -> Result<(), String> {
+        while self.discarding_oversized_line {
+            let buffer = self
+                .stdout
+                .fill_buf()
+                .await
+                .map_err(|error| format!("failed to read MCP response: {error}"))?;
+            if buffer.is_empty() {
+                return Err("MCP server closed stdout during oversized response".to_string());
+            }
+            let newline = buffer.iter().position(|byte| *byte == b'\n');
+            let take = newline.map_or(buffer.len(), |position| position + 1);
+            self.stdout.consume(take);
+            self.discarding_oversized_line = newline.is_none();
+        }
+        Ok(())
+    }
+
     async fn write_message(&mut self, message: Value) -> Result<(), String> {
+        self.discard_oversized_line().await?;
         let mut encoded = serde_json::to_vec(&message)
             .map_err(|error| format!("failed to encode MCP request: {error}"))?;
         encoded.push(b'\n');
@@ -1586,7 +1624,11 @@ fn format_tool_result(result: &Value, retain: bool) -> ToolResult {
     } else {
         truncate_output(output)
     };
-    ToolResult { output, is_error }
+    ToolResult {
+        output,
+        is_error,
+        exit_code: None,
+    }
 }
 
 fn truncate_output(output: String) -> String {
@@ -1865,6 +1907,38 @@ done
             .await
             .unwrap();
         assert_eq!(refreshed.action, "refreshed");
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "the process-wide test environment must remain isolated while the client connects"
+    )]
+    async fn corrupt_disconnect_state_blocks_list_and_inspect() {
+        let _lock = crate::state::TEST_STATE_LOCK.lock().unwrap();
+        let states = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let _states_dir = EnvVarGuard::set("COSH_STATES_DIR", states.path());
+        let _home_dir = EnvVarGuard::set("HOME", home.path());
+        let marker = home.path().join("spawned");
+        let (_dir, server) = fake_server(&format!(
+            "#!/bin/sh\ntouch '{}'\nexit 1\n",
+            marker.display()
+        ));
+        let mut config = CoreConfig::default();
+        config.mcp.servers.insert("fake".to_string(), server);
+        let workspace = std::path::PathBuf::from("/tmp/test-workspace");
+        trust::trust("fake", config.mcp.servers.get("fake").unwrap(), &workspace).unwrap();
+        state::add_disabled(MCP_SERVERS_STATE, "fake").unwrap();
+        std::fs::write(states.path().join(MCP_SERVERS_STATE), r#"{"disabled":["fa"#).unwrap();
+
+        let error = inspect_server("fake", &config, "inspected", false, &workspace)
+            .await
+            .unwrap_err();
+        assert!(error.contains(MCP_SERVERS_STATE), "{error}");
+        assert!(!marker.exists(), "disconnected server was started");
+        let error = print_server_list(&config, &workspace).unwrap_err();
+        assert!(error.contains(MCP_SERVERS_STATE), "{error}");
     }
 
     #[tokio::test]
@@ -2254,6 +2328,48 @@ done
 
         register_configured_tools(&mut registry, &servers, &workspace).await;
         assert!(registry.get("mcp__fake__echo").is_none());
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "the process-wide test environment must remain isolated while startup is exercised"
+    )]
+    async fn corrupt_mcp_state_does_not_start_servers_at_startup() {
+        let _lock = crate::state::TEST_STATE_LOCK.lock().unwrap();
+        let states = tempfile::tempdir().unwrap();
+        let _guard = EnvVarGuard::set("COSH_STATES_DIR", states.path());
+        std::fs::write(
+            states.path().join(MCP_SERVERS_STATE),
+            r#"{"disabled":["fake""#,
+        )
+        .unwrap();
+
+        let (_dir, config) = fake_server(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}}}}'
+      ;;
+    *'"method":"tools/list"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}}'
+      ;;
+  esac
+done
+"#,
+        );
+        let workspace = std::path::PathBuf::from("/tmp/test-workspace");
+        let launch = Some(StdioLaunch::resolve(&config, &workspace).unwrap());
+        let servers = HashMap::from([("fake".to_string(), StartupMcpServer { config, launch })]);
+        let mut registry = ToolRegistry::new();
+
+        register_configured_tools(&mut registry, &servers, &workspace).await;
+
+        assert!(
+            registry.get("mcp__fake__echo").is_none(),
+            "corrupt disconnect state must prevent all MCP startup"
+        );
     }
 
     #[test]

@@ -1,23 +1,29 @@
 //! Shared parsing and admission checks for the `SecCore` schema.
 
+use std::borrow::Cow;
+
 use asc_policy_types::Validate;
 use asc_policy_types::authoring::PolicySource;
 use asc_policy_types::cedar::CedarPolicySource;
-use cedar_policy::pst::{Clause, Expr, Policy};
-use cedar_policy::{PolicySet, ValidationMode, ValidationWarning, Validator};
+use cedar_policy::pst::{
+    Clause, Effect, EntityOrSlot, EntityType, Expr, Literal, Name, PrincipalConstraint,
+    StaticPolicy, Var,
+};
+use cedar_policy::{PolicySet, ValidationMode, ValidationWarning};
+use unicode_width::UnicodeWidthChar;
 
-use crate::{CedarError, advice::Advice, http, schema::load_schema};
+use crate::{CedarError, advice::Advice, http, schema::validator};
 
 pub(super) fn parse_and_validate(
     source: &CedarPolicySource,
 ) -> Result<(PolicySet, Vec<ValidationWarning>), CedarError> {
     PolicySource::Cedar(source.clone()).validate()?;
     check_source_budget(&source.text)?;
-    let schema = load_schema(&source.schema)?;
+    let validator = validator(&source.schema)?;
     let policies: PolicySet = source.text.parse().map_err(Box::new)?;
-    check_subset(&policies)?;
+    let checked = validation_view(&policies)?;
 
-    let validation = Validator::new(schema).validate(&policies, ValidationMode::Strict);
+    let validation = validator.validate(&checked, ValidationMode::Strict);
     // The SDK reports action applicability as a warning; admission rejects it.
     let rejected_warnings: Vec<_> = validation
         .validation_warnings()
@@ -126,7 +132,7 @@ pub fn check_source_budget(text: &str) -> Result<(), CedarError> {
     Ok(())
 }
 
-fn check_subset(policies: &PolicySet) -> Result<(), CedarError> {
+fn validation_view(policies: &PolicySet) -> Result<Cow<'_, PolicySet>, CedarError> {
     if let Some(template) = policies.templates().next() {
         return Err(unsupported(
             template.id().as_ref(),
@@ -139,54 +145,145 @@ fn check_subset(policies: &PolicySet) -> Result<(), CedarError> {
             "at least one static policy is required",
         ));
     }
-    for policy in policies.policies() {
+    let mut syntax = policies.to_pst().map_err(Box::new)?;
+    let mut narrowed = false;
+    for (id, statement) in &mut syntax.policies {
+        if crate::deployment::is_cgroup(statement) {
+            crate::deployment::split_subject(statement)?;
+        } else {
+            if uses_cgroup_selector(statement) {
+                return Err(unsupported(
+                    &id.to_string(),
+                    "cgroup selectors require principal is SecCore::Cgroup",
+                ));
+            }
+            if statement.body().principal == PrincipalConstraint::Any
+                && !crate::deployment::bare_principal(statement)
+            {
+                // Only an explicit Cgroup header opts in. Preserve the Subject type for
+                // unqualified principal expressions, without changing deployment or PDP input.
+                let mut body = statement.body().clone();
+                let name = Name::qualified(["SecCore"], "Subject")
+                    .map_err(|error| CedarError::Representation(Box::new(error.into())))?;
+                body.principal = PrincipalConstraint::Is(EntityType::from_name(name));
+                *statement = StaticPolicy::try_from(body)
+                    .map_err(|_| unsupported(&id.to_string(), "invalid static policy"))?;
+                narrowed = true;
+            }
+        }
         // Cedar can accept a guard on an absent attribute as an always-false condition.
-        let syntax = policy
-            .to_pst()
-            .map_err(|error| CedarError::Representation(Box::new(error.into())))?;
-        if let Policy::Static(statement) = syntax
-            && statement.body().clauses().iter().any(|clause| {
-                let (Clause::When(expr) | Clause::Unless(expr)) = clause;
-                expr.reduce(
-                    &|expr| match expr {
-                        Expr::GetAttr { attr, .. } => (attr == "agent_type").then_some(true),
-                        Expr::HasAttr { attrs, .. } => attrs
-                            .iter()
-                            .any(|attr| attr == "agent_type")
-                            .then_some(true),
-                        _ => None,
-                    },
-                    &|a, b| a || b,
-                    false,
-                )
-            })
-        {
+        if statement.body().clauses().iter().any(|clause| {
+            let (Clause::When(expr) | Clause::Unless(expr)) = clause;
+            expr.reduce(
+                &|expr| match expr {
+                    Expr::GetAttr { attr, .. } => (attr == "agent_type").then_some(true),
+                    Expr::HasAttr { attrs, .. } => attrs
+                        .iter()
+                        .any(|attr| attr == "agent_type")
+                        .then_some(true),
+                    _ => None,
+                },
+                &|a, b| a || b,
+                false,
+            )
+        }) {
             return Err(CedarError::LegacyAgentType {
-                statement_id: policy.id().to_string(),
+                statement_id: id.to_string(),
             });
         }
-        for (name, value) in policy.annotations() {
-            match name {
+        let body = statement.body();
+        for (name, value) in &body.annotations {
+            match name.as_str() {
                 "id" if !value.is_empty() => {}
                 name if http::is_annotation(name) => {}
-                "advice" if policy.effect() == cedar_policy::Effect::Permit => {
+                "message" => {
+                    if body.effect != Effect::Forbid
+                        || value.len() > 512
+                        || !is_displayable_annotation(value)
+                    {
+                        return Err(unsupported(
+                            &id.to_string(),
+                            "message requires a forbid and a nonblank single line of at most \
+                             512 UTF-8 bytes without control characters or bidi controls",
+                        ));
+                    }
+                }
+                "advice" if body.effect == Effect::Permit => {
                     Advice::parse(value).map_err(|_| {
                         unsupported(
-                            policy.id().as_ref(),
+                            &id.to_string(),
                             "advice must follow the supported execution contract",
                         )
                     })?;
                 }
                 _ => {
                     return Err(unsupported(
-                        policy.id().as_ref(),
+                        &id.to_string(),
                         "unsupported annotation or advice on forbid",
                     ));
                 }
             }
         }
     }
-    Ok(())
+    if narrowed {
+        Ok(Cow::Owned(PolicySet::from_pst(syntax).map_err(Box::new)?))
+    } else {
+        Ok(Cow::Borrowed(policies))
+    }
+}
+
+// A cgroup must be discoverable through its exact deployment header. An entity ID,
+// an "is" in a clause or an attribute guard alone cannot establish that binding.
+fn uses_cgroup_selector(statement: &StaticPolicy) -> bool {
+    let body = statement.body();
+    let attribute = |base: &Expr, attr: &str| {
+        (matches!(base, Expr::Var(Var::Principal)) && matches!(attr, "cgroupId" | "kubernetes"))
+            .then_some(true)
+    };
+    match &body.principal {
+        PrincipalConstraint::Eq(EntityOrSlot::Entity(uid))
+        | PrincipalConstraint::In(EntityOrSlot::Entity(uid))
+        | PrincipalConstraint::IsIn(_, EntityOrSlot::Entity(uid))
+            if uid.ty.to_string() == "SecCore::Cgroup" =>
+        {
+            return true;
+        }
+        _ => {}
+    }
+    body.clauses().iter().any(|clause| {
+        let (Clause::When(expr) | Clause::Unless(expr)) = clause;
+        expr.reduce(
+            &|expr| match expr {
+                Expr::GetAttr { expr, attr } => attribute(expr, attr),
+                Expr::HasAttr { expr, attrs } => attribute(expr, &attrs.head),
+                Expr::Is { entity_type, .. } => {
+                    (entity_type.to_string() == "SecCore::Cgroup").then_some(true)
+                }
+                Expr::Literal(Literal::EntityUID(id)) => {
+                    (id.ty.to_string() == "SecCore::Cgroup").then_some(true)
+                }
+                _ => None,
+            },
+            &|a, b| a || b,
+            false,
+        )
+    })
+}
+
+/// Checks that a single-line annotation has non-whitespace content of positive
+/// display width and contains no control characters or bidirectional controls.
+/// Callers enforce the byte budget for each annotation separately.
+pub fn is_displayable_annotation(value: &str) -> bool {
+    // Joiners can be part of a word or emoji but cannot stand alone as an explanation.
+    !value.chars().any(is_display_control)
+        && value
+            .chars()
+            .any(|ch| !ch.is_whitespace() && ch.width().is_some_and(|width| width > 0))
+}
+
+fn is_display_control(ch: char) -> bool {
+    ch.is_control()
+        || matches!(ch, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 fn unsupported(policy_id: &str, reason: &'static str) -> CedarError {

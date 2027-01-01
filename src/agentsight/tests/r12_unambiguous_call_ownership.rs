@@ -110,6 +110,7 @@ fn collector_does_not_guess_between_two_aliases() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn exported_exact_reply_leaves_the_idless_reply_for_its_actual_sibling() {
     use agentsight::atif::converter::convert_trace_to_atif;

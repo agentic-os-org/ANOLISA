@@ -418,6 +418,8 @@ class TokenlessStats:
 
         The baseline should be a dry-run session and the Tokenless session should be active.
         ``None`` uses the recorder's default cap of 10,000 newest records per session.
+        An unreadable selected record raises ``TokenlessError``. An empty
+        session raises ``StatsNotFoundError``.
         """
         if not baseline_session_id or not tokenless_session_id:
             raise ValueError("session identifiers must not be empty")

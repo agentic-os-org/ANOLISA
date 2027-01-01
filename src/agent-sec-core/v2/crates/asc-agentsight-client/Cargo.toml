@@ -12,6 +12,8 @@ publish.workspace = true
 asc-agentsight-protocol = { workspace = true }
 asc-policy-target-contracts = { workspace = true }
 asc-policy-types = { workspace = true }
+nix = { workspace = true }
+socket2 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
@@ -19,7 +21,10 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 ureq = { workspace = true }
 url = { workspace = true }
-uuid = { workspace = true, features = ["v5"] }
+uuid = { workspace = true, features = ["serde", "v5"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

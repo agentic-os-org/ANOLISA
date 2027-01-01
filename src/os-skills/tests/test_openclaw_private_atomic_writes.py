@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import importlib.util
 import io
 import json
@@ -240,6 +241,79 @@ class OpenClawPrivateAtomicWritesTestCase(unittest.TestCase):
             self.assertTrue(tmp_link.is_symlink())
             self.assertIn(API_KEY, config_path.read_text(encoding="utf-8"))
 
+    def test_encoding_failure_preserves_the_recovery_copy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "openclaw.json"
+            backup = root / "openclaw.json.bak"
+            current = br'{"agents":{"list":[{"id":"main","name":"\ud83d"}]}}'
+            previous = b'{"gateway":{"mode":"local"}}'
+            config.write_bytes(current)
+            backup.write_bytes(previous)
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(SystemExit, "unpaired Unicode surrogate"):
+                    self.installer.apply_config(_config_payload(API_KEY), config)
+
+            self.assertEqual(config.read_bytes(), current)
+            self.assertEqual(backup.read_bytes(), previous)
+            self.assertEqual(set(root.iterdir()), {config, backup})
+
+    def test_config_write_error_does_not_create_a_backup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "openclaw.json"
+            current = b'{"gateway":{"mode":"local"}}'
+            config.write_bytes(current)
+            with (
+                mock.patch.object(
+                    self.installer.json,
+                    "dump",
+                    side_effect=OSError(errno.ENOSPC, "No space left on device"),
+                ),
+                contextlib.redirect_stdout(io.StringIO()),
+                self.assertRaises(OSError) as raised,
+            ):
+                self.installer.apply_config(_config_payload(API_KEY), config)
+
+            self.assertEqual(raised.exception.errno, errno.ENOSPC)
+            self.assertEqual(config.read_bytes(), current)
+            self.assertEqual(list(root.iterdir()), [config])
+
+    def test_late_flush_error_keeps_both_files_and_allows_retry(self) -> None:
+        real_fdopen = os.fdopen
+
+        @contextlib.contextmanager
+        def fail_on_close(fd, mode, **kwargs):
+            with real_fdopen(fd, mode, **kwargs) as fh:
+                yield fh
+            if mode == "w":
+                raise OSError(errno.ENOSPC, "late flush failure")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "openclaw.json"
+            backup = root / "openclaw.json.bak"
+            current = b'{"gateway":{"mode":"local"}}'
+            previous = b'{"gateway":{"mode":"remote"}}'
+            config.write_bytes(current)
+            backup.write_bytes(previous)
+
+            with (
+                mock.patch.object(self.installer.os, "fdopen", fail_on_close),
+                contextlib.redirect_stdout(io.StringIO()),
+                self.assertRaisesRegex(OSError, "late flush failure"),
+            ):
+                self.installer.apply_config(_config_payload(API_KEY), config)
+
+            self.assertEqual(config.read_bytes(), current)
+            self.assertEqual(backup.read_bytes(), previous)
+            self.assertEqual(set(root.iterdir()), {config, backup})
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.installer.apply_config(_config_payload(API_KEY), config)
+            self.assertEqual(backup.read_bytes(), current)
+            self.assertIn(API_KEY, config.read_text(encoding="utf-8"))
+
     def test_failed_replace_cleans_up_staging_files_across_all_write_sites(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -262,27 +336,30 @@ class OpenClawPrivateAtomicWritesTestCase(unittest.TestCase):
             with mock.patch.object(
                 self.installer.os, "replace", side_effect=OSError("simulated replace error")
             ):
-                with contextlib.redirect_stdout(io.StringIO()):
-                    with self.assertRaises(OSError):
-                        self.installer.clear_read_only_operator_pairings(args)
+                stderr = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                    self.installer.clear_read_only_operator_pairings(args)
+            self.assertIn("simulated replace error", stderr.getvalue())
             self.assertEqual(list(paired.parent.glob("*.tmp")), [])
 
             device_auth = self._write_device_auth(root)
             with mock.patch.object(
                 self.installer.os, "replace", side_effect=OSError("simulated replace error")
             ):
-                with contextlib.redirect_stdout(io.StringIO()):
-                    with self.assertRaises(OSError):
-                        self.installer.clear_cached_operator_device_auth(args)
+                stderr = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                    self.installer.clear_cached_operator_device_auth(args)
+            self.assertIn("simulated replace error", stderr.getvalue())
             self.assertEqual(list(device_auth.parent.glob("*.tmp")), [])
 
             device_auth.write_text("NOT JSON {{{", encoding="utf-8")
             with mock.patch.object(
                 self.installer.os, "replace", side_effect=OSError("simulated replace error")
             ):
-                with contextlib.redirect_stdout(io.StringIO()):
-                    with self.assertRaises(OSError):
-                        self.installer.clear_cached_operator_device_auth(args)
+                stderr = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                    self.installer.clear_cached_operator_device_auth(args)
+            self.assertIn("simulated replace error", stderr.getvalue())
             self.assertEqual(list(device_auth.parent.glob("*.tmp")), [])
             self.assertTrue(device_auth.exists())
 

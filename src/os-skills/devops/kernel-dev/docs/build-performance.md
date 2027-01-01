@@ -10,22 +10,17 @@ ccache（Compiler Cache）可以缓存编译结果，显著加快重复编译速
 
 ### 安装 ccache
 
-```bash
-sudo yum install ccache
-```
+> 注意：ccache 为可选工具，Alinux4 仓库不提供 `ccache` 包（仅有 `ccache-swig`，安装的是 `/usr/bin/ccache-swig`，而非 `/usr/bin/ccache`）。仅在已单独安装 ccache 时使用本指南的配置。
 
 ### 配置 ccache
 
-**方法一：修改 ~/.bashrc（推荐）**
+**方法一：在 `make` 命令行显式传入 `CC`（推荐，适用于 Kbuild）**
+
+Kbuild 顶层 `Makefile` 会直接赋值 `CC = $(CROSS_COMPILE)gcc` 并覆盖环境变量 `CC`，因此编译内核或模块时需通过命令行参数传入：
 
 ```bash
-# 添加到 ~/.bashrc
 export CCACHE_DIR=$HOME/.ccache
-export CC="ccache gcc"
-export CXX="ccache g++"
-
-# 使配置生效
-source ~/.bashrc
+make CC="ccache gcc" -j"$(nproc)"
 ```
 
 **方法二：创建符号链接**
@@ -52,7 +47,7 @@ ccache --max-size=20G
 ccache --stats
 
 # 清除缓存
-ccache --clean
+ccache --clear
 ```
 
 ### 验证 ccache 工作
@@ -193,15 +188,9 @@ clean:
 
 ---
 
-## 6. 预编译头文件
+## 6. 预编译头文件（内核不支持）
 
-### 启用预编译头文件
-
-```bash
-# 在内核配置中启用
-echo "CONFIG_PREEMPT=y" >> .config
-make olddefconfig
-```
+Linux 内核的 Kbuild 不支持预编译头文件（PCH），也没有对应的 `CONFIG_` 选项。`CONFIG_PREEMPT` 是抢占模型选项，只影响运行时延迟，不会加快编译，不要把它当作编译加速开关。配置层面的编译加速请参考第 7 节（关闭调试信息等）。
 
 ---
 
@@ -210,8 +199,10 @@ make olddefconfig
 ### 精简内核配置
 
 ```bash
-# 基于当前配置
+# 基于当前配置（清空上游源码树中不存在的发行版证书路径）
 cp /boot/config-$(uname -r) .config
+scripts/config --set-str SYSTEM_TRUSTED_KEYS ""
+scripts/config --set-str SYSTEM_REVOCATION_KEYS ""
 
 # 只启用必要选项
 scripts/config --disable CONFIG_DEBUG_INFO
@@ -240,10 +231,11 @@ scripts/config --disable CONFIG_RANDOMIZE_BASE
 sudo yum install distcc
 
 # 配置主机列表
+mkdir -p ~/.distcc
 echo "localhost/4" > ~/.distcc/hosts
 
 # 使用 distcc 编译
-make CC=distcc gcc -j8
+make CC="distcc gcc" -j8
 ```
 
 ---
@@ -265,15 +257,12 @@ make CC=distcc gcc -j8
 ### 开发环境推荐
 
 ```bash
-# 1. 安装 ccache
-sudo yum install ccache
+# 1. ccache 为可选工具，Alinux4 仓库不提供 ccache 包（仅有 ccache-swig，安装的是 /usr/bin/ccache-swig，而非 /usr/bin/ccache）；仅在已单独安装 ccache 时继续
 
-# 2. 配置 ~/.bashrc
+# 2. 配置 ~/.bashrc（将 /usr/lib/ccache 前置到 PATH 以拦截 gcc）
 cat >> ~/.bashrc << 'EOF'
 export CCACHE_DIR=$HOME/.ccache
-export CC="ccache gcc"
-export CXX="ccache g++"
-export PATH=$PATH:/usr/lib/ccache
+export PATH="/usr/lib/ccache:$PATH"
 EOF
 
 source ~/.bashrc
@@ -290,7 +279,7 @@ export MAKEFLAGS="-j$(nproc)"
 ```bash
 # 检查 ccache
 which gcc
-# 应显示：/usr/bin/gcc（ccache 透明拦截）
+# 应显示：/usr/lib/ccache/gcc（ccache 透明拦截；也可显式执行 make CC="ccache gcc"）
 
 # 查看 ccache 统计
 ccache --stats
@@ -317,15 +306,14 @@ ccache --stats
 # - 文件路径变化
 
 # 解决方法：清理缓存
-ccache --clean
+ccache --clear
 ```
 
 ### Q2: 编译失败
 
 ```bash
 # 临时禁用 ccache
-export CC="gcc"
-make clean && make
+CCACHE_DISABLE=1 make clean && CCACHE_DISABLE=1 make
 ```
 
 ### Q3: 内存不足

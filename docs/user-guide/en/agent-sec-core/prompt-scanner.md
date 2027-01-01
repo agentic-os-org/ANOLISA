@@ -53,8 +53,12 @@ run `agent-sec-cli scan-prompt warmup` to verify the model is available before t
 
 ### The model service must be local
 
-The L2/L4 model service endpoint comes from `AGENT_SEC_MODEL_SERVICE_BASE_URL`
-(default `http://localhost:11434`). Only loopback hosts — `localhost`,
+For L2/L4 scans and warmup, set `AGENT_SEC_MODEL_SERVICE_BASE_URL` in
+the CLI environment to override the endpoint for that invocation. An unset
+or blank value uses the daemon's configuration (default `http://localhost:11434`).
+Fast mode uses no model. The override accepts an HTTP or HTTPS origin with
+an optional port. Omit credentials, paths, queries and fragments. The daemon
+does not follow redirects for overrides. Only loopback hosts — `localhost`,
 `127.x.x.x`, `::1` — are accepted. Prompts handed to the scanner routinely
 contain credentials and personal data, so the scanner refuses to send them
 anywhere but the local machine. The host is resolved with the same URL parser
@@ -76,18 +80,26 @@ failed `prompt_scan` event and blocking nothing. Check stderr from
 
 ### Switching the L2 backend
 
-Set `PROMPT_SCANNER_L2_MODEL` to run L2 on the Warden-Gen model instead (or use
-`--model` for a one-off override; precedence is `--model` > env var > default):
+For general prompt scanning, keep the default Qwen3Guard model. If you mainly scan code
+or shell commands, try Warden-Gen with `--model` on a single request before setting
+`PROMPT_SCANNER_L2_MODEL` for host hooks. The command-line option takes precedence.
+
+**Known limitation.** Warden-Gen can flag an authorized file write as `Safety: Unsafe`
+with `Categories: None`. In [the tests for #9273](https://github.com/agentic-os-org/ANOLISA/issues/9273#issuecomment-7698754719),
+changing only the target path of a `printf` command changed the classification. In
+`standard` and `strict` modes, an `Unsafe` result still produces `deny` even when L1
+finds nothing and the model gives no category. Both models can produce false positives.
+Test routine requests and known prompt injections before enabling blocking.
 
 ```bash
 ollama pull modelscope.cn/ANOLISA/Warden-Gen-0.6B-GGUF
 
-# Option 1: environment variable (applies to every host hook)
+# Try one scan without changing the host configuration
+agent-sec-cli scan-prompt --model modelscope.cn/ANOLISA/Warden-Gen-0.6B-GGUF --text "Write a marker file in the workspace."
+
+# Optional: select Warden-Gen for hooks that inherit this environment
 export PROMPT_SCANNER_L2_MODEL=modelscope.cn/ANOLISA/Warden-Gen-0.6B-GGUF
 agent-sec-cli scan-prompt warmup
-
-# Option 2: --model for a single command
-agent-sec-cli scan-prompt --model modelscope.cn/ANOLISA/Warden-Gen-0.6B-GGUF --text "..."
 ```
 
 Every host hook shells out to `scan-prompt`, so the variable applies to them as well. The value
@@ -99,7 +111,9 @@ and blocks nothing — that host runs without prompt scanning until the name is 
 `agent-sec-cli scan-prompt warmup` after changing the variable so the failure surfaces before a
 host loads it. An empty or unset value keeps the Qwen3Guard default.
 
-L2 runs exactly one backend at a time — no cascading, no voting.
+L2 runs one backend per scan. To return to Qwen3Guard, make sure you have pulled it,
+remove `PROMPT_SCANNER_L2_MODEL` from the host's environment, and omit `--model`.
+Run `agent-sec-cli scan-prompt warmup` in that environment and restart the host Agent.
 
 To confirm which backend a host would use, run
 `agent-sec-cli capabilities --capability prompt-scan --output json` from that
@@ -115,7 +129,7 @@ The scanner aggregates layer results into one verdict:
 |---------|---------|
 | `pass` | No threat detected |
 | `warn` | L1 rule hit, but L2 did not confirm (`standard`/`strict`); or a policy-level warning |
-| `deny` | Threat confirmed by L1 (`fast`) or L1 + L2 (`standard`/`strict`) |
+| `deny` | L2 alone can trigger `deny` in `standard`/`strict`. An L1 hit suffices in `fast` or if L2 fails. An L4 hit suffices in `multi_turn`. |
 | `error` | Scanner internal error (e.g., model load failure) |
 
 > In `fast` mode, any L1 rule hit maps directly to `deny` because the ML layer is not run.
@@ -152,14 +166,17 @@ the following environment variables control deployment-level behavior:
 | `PROMPT_SCANNER_HOOK_ENABLED` | `true` | All six | Set to `false` to short-circuit the hook before input is read |
 | `PROMPT_SCANNER_MODE` | `observe` | Qoder, Codex, Qwen Code | `observe` audits silently; `deny` blocks prompt-scanner `warn` or `deny` findings. `ask` and `block` are not valid prompt-scanner modes. |
 | `PROMPT_SCANNER_SCAN_MODE` | `standard` | All six | Scan strength passed to `scan-prompt`: `fast` / `standard` / `strict` |
-| `PROMPT_SCANNER_TIMEOUT` | `10` | Qoder, Codex, Qwen Code | Scanner timeout in seconds |
+| `PROMPT_SCANNER_TIMEOUT` | `10` | Qoder, Codex, Qwen Code | Scanner timeout in seconds; Codex falls back to `10` for non-positive values and caps values above `300` at `300` |
 
 cosh, Hermes, and OpenClaw read only `PROMPT_SCANNER_HOOK_ENABLED` and
 `PROMPT_SCANNER_SCAN_MODE`. Setting `PROMPT_SCANNER_MODE` or `PROMPT_SCANNER_TIMEOUT` has no
 effect there. OpenClaw derives its enforcement from `promptScanBlock` and uses a fixed
 10-second scanner timeout, while the Hermes `prompt-scan-user-input` capability is non-blocking
 by design and has no block switch; cosh has no prompt policy switch either. For Qoder, Codex,
-and Qwen Code, use `PROMPT_SCANNER_MODE=deny` to block prompt scanner findings.
+and Qwen Code, use `PROMPT_SCANNER_MODE=deny` to block prompt scanner findings. On Codex,
+`PROMPT_SCANNER_TIMEOUT` is bounded: non-positive or invalid values fall back to `10`, and valid
+values above `300` are capped at `300`; Qoder and Qwen Code retain their existing timeout
+semantics.
 
 Where an environment variable is read, it overrides the matching host configuration.
 The host Agent reads these variables when it loads the plugin, so restart the Agent process
@@ -172,11 +189,15 @@ blocking hook result.
 ## Security Events and Observability
 
 Every scan follows the existing `prompt_scan` Security Event path. Events contain the source,
-verdict, summary, threat type, confidence, and sanitized rule or ML findings. They do not contain
-the raw prompt text.
+verdict, threat type, confidence, and rule or ML finding IDs. The event summary reports
+the verdict and finding count. Events use `details.request.text_sha256` for correlation
+and omit the prompt, conversation history, assistant response, and matched excerpts.
+The direct scan result can still include excerpts. This change does not rewrite older events.
 
 Host hooks remain fail-open on scanner errors: an `error` verdict is audited but is not used to
 block the underlying operation.
 
-Observability uses the existing trace context and input hash to correlate telemetry with the
-Security Event instead of storing another copy of finding details.
+When Qwen Code supplies an all-zero run ID, the timeline matches scans by time and
+`metrics.prompt_scan_input_sha256`. The hook computes this digest before redaction,
+removing leading and trailing whitespace as `scan-prompt` does for stdin. Internal
+whitespace is preserved. The separate PII digest still covers the original input.

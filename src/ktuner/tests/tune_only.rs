@@ -182,9 +182,9 @@ fn dry_run_only_keeps_the_selected_parameter_and_names_the_rest() {
 
 #[test]
 fn selecting_every_recommendation_is_the_whole_plan() {
-    // The compatibility half of the contract, measured directly: a selection
-    // that names every in-scope recommendation keeps the plan intact, so its
-    // document must equal a run with no flag at all — byte for byte.
+    // The parameter list is what we selected. Explanations can change between
+    // scans, for example when an interface disappears. Compare complete output
+    // on fixed inputs in the CLI unit tests.
     let findings = check_findings();
     let mut arguments = vec!["tune", "--dry-run"];
     for finding in &findings {
@@ -195,22 +195,30 @@ fn selecting_every_recommendation_is_the_whole_plan() {
         arguments.push(param);
     }
     let selecting_all = ktuner(&arguments);
-    let baseline = ktuner(&["tune", "--dry-run"]);
-    assert_eq!(
-        selecting_all.status.code(),
-        baseline.status.code(),
-        "selecting every recommendation must keep the verdict: {}",
-        String::from_utf8_lossy(&selecting_all.stderr)
+    let plan = json(&selecting_all, "tune --dry-run --only");
+    assert!(selecting_all.stderr.is_empty(), "{selecting_all:?}");
+    assert!(plan.get("unmatched_only").is_none(), "{plan}");
+    assert!(plan.get("blocked_not_selected").is_none(), "{plan}");
+    let apply = plan["would_apply"].as_array().expect("would_apply");
+    let skip = plan["would_skip"].as_array().expect("would_skip");
+    assert!(
+        skip.iter().all(|row| row["reason"] != "not_selected"),
+        "{plan}"
     );
-    assert_eq!(
-        String::from_utf8_lossy(&selecting_all.stdout),
-        String::from_utf8_lossy(&baseline.stdout),
-        "selecting every recommendation must keep the document byte-identical"
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&selecting_all.stderr),
-        String::from_utf8_lossy(&baseline.stderr)
-    );
+    let mut previewed = sorted_params(apply);
+    previewed.extend(sorted_params(skip));
+    previewed.sort_unstable();
+    assert_eq!(previewed, sorted_params(&findings));
+
+    let (status, code) = if findings.is_empty() {
+        ("optimal", 0)
+    } else if apply.is_empty() {
+        ("blocked", 1)
+    } else {
+        ("planned", 0)
+    };
+    assert_eq!(plan["status"], status);
+    assert_eq!(selecting_all.status.code(), Some(code));
 }
 
 #[test]

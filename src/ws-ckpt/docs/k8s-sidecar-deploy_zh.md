@@ -121,9 +121,10 @@ Pod 使用同一镜像运行两个容器。
    挂载点。`ws-ckpt init` 会重命名 workspace，而重命名挂载点会返回
    `EBUSY`。
 
-6. 需要启用 `shareProcessNamespace: true`。rollback、recover 和
-   image shrink 检查挂载是否繁忙时会调用 `fuser -m`，共享进程
-   namespace 后才能看到 app 容器中的进程。
+6. 需要启用 `shareProcessNamespace: true`，让 daemon 看见 app 容器中的进程。
+   Loop 镜像缩容通过 `fuser -m` 检查挂载占用，但共享进程 namespace
+   **不会让 `recover` 检查工作区内的 cwd**。恢复前应停止相关任务并让进程离开工作区；
+   `--force` 只跳过交互提示，不增加进程占用保护。见[恢复前的安全提示](../../../docs/user-guide/zh/ws-ckpt/troubleshooting.md#恢复中断的初始化与悬空注册)。
 
 7. 自动选择后端用于首次安装：优先第一个可写物理 btrfs 挂载，否则使用 BtrfsLoop，
    并非只取决于 `/var/lib` 所在文件系统。为固定 BtrfsBase 的位置，应在共享配置中
@@ -139,13 +140,18 @@ Pod 使用同一镜像运行两个容器。
 8. 两个容器需要共享 `/etc/ws-ckpt`。
    `ws-ckpt config --global` 会直接写入
    `/etc/ws-ckpt/config.toml`，daemon 则从自己看到的同一路径
-   重新加载配置。如果缺少共享 volume，daemon 会继续使用内置默认值，
-   `auto-cleanup` 等策略不会生效。通过 `config -w` 设置的
-   workspace 配置保存在 daemon 状态中，不受这项约束。
+   重新加载配置。如果缺少共享 volume，daemon 可能无法读取 CLI 保存的设置，
+   仍使用自己看到的配置（没有配置文件时使用内置默认值）。CLI 无法确认读取，或
+   检测到字段差异时，会报错并以非零退出；本地文件仍已保存。修复共享卷后重新执行
+   配置命令并确认成功。通过 `config -w` 设置的 workspace 配置保存在 daemon 状态中，
+   不受这项约束。
 
 ## SIGTERM 与 Loop 设备清理
 
-daemon 收到 `SIGTERM` 后会直接退出，不会执行 `umount` 或
+daemon 收到 `SIGTERM` 后，会等待正在进行的自动清理和元数据写入结束，再保存最终索引和清单。
+策略更新或重置写盘期间即使连接超时，daemon 也会在写盘成功后同步内存中的策略。
+注销操作一旦开始归档索引，即使连接超时也会继续执行。
+请在 Pod 的终止宽限期内为慢速存储预留时间。daemon 不会执行 `umount` 或
 `losetup -d`。如果没有清理，宿主机级 btrfs 挂载和 loop 设备可能
 活得比容器更久。反复重建 Pod 会逐渐叠加挂载，并耗尽
 `/dev/loop*` 设备。

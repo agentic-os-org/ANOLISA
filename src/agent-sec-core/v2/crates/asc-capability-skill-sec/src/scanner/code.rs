@@ -23,12 +23,9 @@ pub(super) fn scan(tree: &ScanTree, deadline: Instant) -> Result<Vec<Finding>, S
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_lowercase();
-        if !matches!(suffix.as_str(), "" | "sh" | "py") {
-            continue;
-        }
         let language = match suffix.as_str() {
-            "sh" => Some(Language::Bash),
-            "py" => Some(Language::Python),
+            "sh" | "bash" | "zsh" | "dash" | "ksh" => Some(Language::Bash),
+            "py" | "pyw" => Some(Language::Python),
             _ => match tree.read_prefix(entry, deadline) {
                 Ok(bytes) => shebang(&bytes),
                 Err(SkillSecError::Timeout) => return Err(SkillSecError::Timeout),
@@ -102,6 +99,7 @@ pub(super) fn scan(tree: &ScanTree, deadline: Instant) -> Result<Vec<Finding>, S
 }
 
 fn shebang(bytes: &[u8]) -> Option<Language> {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     let first = bytes.split(|b| *b == b'\n').next()?;
     let first = first.strip_prefix(b"#!")?;
     for token in String::from_utf8_lossy(first).split_whitespace() {
@@ -109,7 +107,7 @@ fn shebang(bytes: &[u8]) -> Option<Language> {
         if name.starts_with("python") {
             return Some(Language::Python);
         }
-        if matches!(name.as_str(), "sh" | "bash" | "zsh" | "dash") {
+        if matches!(name.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh") {
             return Some(Language::Bash);
         }
     }
@@ -124,4 +122,54 @@ fn error(entry: &Entry, language: Language, reason: impl Into<String>) -> Findin
         Some(&entry.path),
         json!({"source":"code-scanner","language":language.as_str(),"error":reason.into()}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn scans_shell_python_variants_and_dotted_shebang_scripts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(
+            root.join("SKILL.md"),
+            "---\nname: test\ndescription: test\n---\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("setup.bash"), "rm -rf /\n").unwrap();
+        std::fs::write(root.join("hook.zsh"), "cat /etc/shadow\n").unwrap();
+        std::fs::write(root.join("setup.dash"), "rm -rf /\n").unwrap();
+        std::fs::write(root.join("hook.ksh"), "cat /etc/shadow\n").unwrap();
+        std::fs::write(root.join("loader.pyw"), "pickle.loads(data)\n").unwrap();
+        std::fs::write(
+            root.join("run.v2"),
+            "\u{feff}#!/usr/bin/env python3\npickle.loads(data)\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("run.v3"), "#!/bin/sh\nrm -rf /\n").unwrap();
+        std::fs::write(
+            root.join("hook.v4"),
+            "\u{feff}#!/usr/bin/env ksh\ncat /etc/shadow\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("notes.txt"), "rm -rf /\n").unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let tree = ScanTree::open(&root, deadline).unwrap();
+        let findings = scan(&tree, deadline).unwrap();
+
+        let paths: std::collections::BTreeSet<&str> =
+            findings.iter().filter_map(|f| f.file.as_deref()).collect();
+        assert!(paths.contains("setup.bash"), "{paths:?}");
+        assert!(paths.contains("hook.zsh"), "{paths:?}");
+        assert!(paths.contains("setup.dash"), "{paths:?}");
+        assert!(paths.contains("hook.ksh"), "{paths:?}");
+        assert!(paths.contains("loader.pyw"), "{paths:?}");
+        assert!(paths.contains("run.v2"), "{paths:?}");
+        assert!(paths.contains("run.v3"), "{paths:?}");
+        assert!(paths.contains("hook.v4"), "{paths:?}");
+        assert!(!paths.contains("notes.txt"), "{paths:?}");
+    }
 }

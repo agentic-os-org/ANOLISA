@@ -12,7 +12,7 @@ In the normal path, each toggle uses:
 Environment variable > ~/.tokenless/config.json > default
 ```
 
-An empty environment variable is treated as unset. For Boolean environment variables, `1`, `true`, and `yes` are true, case-insensitively; any other non-empty value is false. Prefer explicit `true` or `false` values for readability. For retention day environment variables (`TOKENLESS_STATS_RETENTION_DAYS`, `TOKENLESS_STATS_TEXT_RETENTION_DAYS`), a positive integer sets the retention window in days, `0` disables retention (overriding `config.json`), and empty or non-integer values fall back to `config.json` or the default.
+An empty environment variable is treated as unset. Tokenless trims surrounding whitespace from Boolean environment variables before parsing them. A blank result falls back to `config.json` or the default, as applicable. `1`, `true`, and `yes` are true regardless of case. Other non-empty values are false. Prefer explicit `true` or `false` values for readability. For retention day environment variables (`TOKENLESS_STATS_RETENTION_DAYS`, `TOKENLESS_STATS_TEXT_RETENTION_DAYS`), a positive integer sets the retention window in days, `0` disables retention (overriding `config.json`), and empty or non-integer values fall back to `config.json` or the default.
 
 There is one implementation exception: on non-lifecycle commands (`compress-schema`, `compress-toon`, `stats status`, `before_model`, `retrieve`, and `TokenlessRuntime::new`), when all five base settings (`TOKENLESS_STATS_ENABLED`, `TOKENLESS_SLS_ENABLED`, `TOKENLESS_COMPRESSION_ENABLED`, `TOKENLESS_STATS_RETENTION_DAYS`, and `TOKENLESS_STATS_TEXT_RETENTION_DAYS`) are supplied as valid non-empty environment overrides, the config file is skipped because every setting used by the operation is already determined. For `PreTool`, `tokenless` skips `~/.tokenless/config.json` only when all five base variables, a complete five-domain `TOKENLESS_RTK_ROLLOUT`, and a valid `TOKENLESS_EXCLUDE_COMMANDS` are supplied via environment variables; for `PostTool`, it skips `~/.tokenless/config.json` once the five base variables and a valid `TOKENLESS_EXCLUDE_COMMANDS` are supplied (without requiring `TOKENLESS_RTK_ROLLOUT`). Otherwise, Tokenless reads `~/.tokenless/config.json` to fill any unset option.
 
@@ -68,7 +68,7 @@ When Tokenless writes the configuration, it restricts the mode to `0600`. Confir
 chmod 600 ~/.tokenless/config.json
 ```
 
-The `stats` subcommands change only `stats_enabled`:
+The `stats` subcommands change only `stats_enabled`. Other keys are kept as JSON values rather than verbatim text, so numbers are re-serialized and a duplicated key keeps its last value:
 
 ```bash
 tokenless stats status
@@ -77,6 +77,22 @@ tokenless stats disable
 ```
 
 An environment override still wins after these commands. For example, `TOKENLESS_STATS_ENABLED=0 tokenless stats enable` saves `true` to the file, but recording remains disabled for processes that keep the environment override.
+
+These commands publish a complete configuration only after writing and syncing
+it successfully. A write or replacement failure reports an error and leaves the
+previous file unchanged, so existing compression, SLS, retention and command
+exclusions remain available for a retry. Saving does not recover an already
+corrupted file or guarantee persistence across a power loss.
+
+Saving requires write access to the existing file and its parent directory.
+Final symbolic links are retained and their targets are updated. Unix saves
+create private `0600` files and reject targets with multiple hard links. Atomic
+replacement changes the file identity; custom ownership, ACLs and extended
+attributes are not copied. On Windows, use ordinary configuration files rather
+than depending on custom file ACLs or hard-link relationships. Concurrent saves
+still publish whole snapshots; they do not merge independent edits.
+
+If `config.json` is not a valid JSON object, `stats enable` / `stats disable` leave it unchanged and exit with status 1 (`Failed to save config: ... is not a valid JSON object`). Fix the file first; until then the defaults apply, and `TOKENLESS_STATS_ENABLED=0` turns recording off for a session.
 
 ## Optional Git Diff compression
 
@@ -226,6 +242,21 @@ quadratically with nesting depth, so such pages are not parsed at all.
 It only adopts output when both characters decrease and the heuristic token estimate
 saves at least 16 tokens, including the notice and recovery instruction.
 
+Inline code whose text starts or ends with a backtick gets one padding space at each
+end inside its delimiters; CommonMark removes those spaces when rendering. Adjacent
+code spans are separated by an empty HTML comment (`<!-- -->`) to prevent their
+delimiters from merging without adding a visible space. Raw-text consumers see the
+padding and comment markup; renderers with raw HTML disabled display the comment
+literally, although the code spans remain separate. Consumers can ignore this
+generated separator as markup. Literal backslashes immediately before a generated
+opening code-span delimiter are doubled, including when the run starts outside a link
+and continues inside its fallback text. CommonMark then preserves both the
+backslashes and the code span. These rules also apply to HTML rendered as
+Markdown inside JSON string values. Literal backticks in ordinary text remain
+unescaped and can disrupt Markdown parsing next to a code span. If they form
+an unintended code span, its contents can include the literal separator even
+when raw HTML is enabled.
+
 The emitted operation is `html_extraction` and recoverability is `retrievable`, not
 `lossless`: markup and the removed elements are not in the visible output. Follow the
 emitted shell or tool instruction to retrieve the received original while it is in
@@ -246,8 +277,10 @@ Local rendering and original recovery have been verified on finite samples.
 The same switch also covers HTML carried inside JSON results, such as an API record
 whose `content` or `body` field holds rich text or an UI card. Field names play no part:
 a string value is considered when it is at least 256 characters long, starts with a
-supported HTML5 or SVG tag, a comment, or `<!doctype html`, and ends with `>`. Results
-from printed local files (`file_read`) keep their HTML verbatim, as above. A text
+supported HTML5 or SVG tag, a comment, or `<!doctype html`, and ends with `>`.
+The doctype name must end at `>` or ASCII whitespace, including form feed.
+For example, `<!doctype html5>` leaves the field untouched by HTML extraction.
+Results from printed local files (`file_read`) keep their HTML verbatim, as above. A text
 replacement slot is not required, because the result stays JSON. An available Stash and
 a supported recovery method are required.
 
@@ -420,6 +453,51 @@ submodule, conflict, and special-character paths stay ungrouped). With the switc
 disabled, status output is labeled `plain_text` and passes through, so responses carry
 no new protocol values.
 
+## VCS log compression
+
+Two-stage `git log` / `git show --stat` compression is enabled by default. Set
+`TOKENLESS_VCS_LOG_ENABLED=0` in the environment inherited by Tokenless or its host
+agent to disable it. When unset or empty it stays enabled; `1`, `true`, and `yes` also
+enable it (case-insensitively), and any other value disables it. This option is
+independent of the general compression switch and is not a `config.json` field.
+
+The lifecycle `TokenlessConfig` inherits this environment default; an explicit
+`TokenlessConfig(vcs_log_enabled=False)` argument overrides it. The direct
+`TokenlessRuntime` API keeps its explicit constructor configuration: Rust callers set
+`RuntimeConfig.vcs_log_enabled` to `false`, and Python callers pass the native keyword
+of the same name.
+
+The compressor handles standard `git log` (`medium`, `full`, `fuller`, `short`, with
+optional `--stat` / `--summary`, `--shortstat`, `--numstat`, or `--name-status`)
+received as successful command output when the host can replace output with text. File
+reads, API responses, error outputs, search-protected outputs, `--graph`, `--name-only`,
+`--raw`, `gpg:` signatures, `Notes:`, annotated `tag` outputs, `git log -p` patches
+(handled by Diff), and compound command tails pass through unchanged.
+
+Small and medium logs (`<= 10` commits, or `< 1,500` estimated tokens after lossless
+cleanup), as well as any log on hosts without Stash or recovery (`lossless_only`), stay
+in strictly lossless Stage 1 with zero Stash writes: full 40/64-character SHAs,
+decorations, `Merge:` parents, full author/email and date strings, complete commit
+messages and trailers, and full `--stat` bars are preserved verbatim while ANSI SGR
+framing, redundant header labels, 4-space body indentation, and `--stat` padding are
+stripped. Larger logs (`> 10` commits and `>= 1,500` Stage 1 estimated tokens) with
+Stash and recovery available enter Stage 2 only when previewing saves at least 500
+extra estimated tokens over Stage 1: prose bodies, boilerplate trailers
+(`Signed-off-by` / `Assisted-by` / `Co-Authored-By`), timestamp seconds, and (for
+`medium` / `short` logs) author emails are folded behind a single-key Stash of the
+byte-exact original log, while all commits, full 40/64-character SHAs, decorations,
+`Merge:` parents, full author/committer identities (`Name <email>`) and `CommitDate`
+for `full` / `fuller` logs, timestamps with minute precision and preserved UTC offsets
+(`YYYY-MM-DD HH:MM±HHMM` / `Z`, or `YYYY-MM-DD` for date-only inputs), complete
+subjects, unfolded key trailers (`Fixes` / `Closes` / `Resolves` / `Refs` /
+`Supplements` / `Revert` / `cherry picked from` / review trailers / `BREAKING CHANGE`),
+and all filenames in `--stat` / `--numstat` / `--name-status` sections are preserved.
+For merge reverts, the summary includes the selected parent from Git's second
+line. This also covers references produced by `git revert --reference`.
+The top preservation banner explicitly lists the folded and preserved fields. With the
+switch disabled, log output is labeled `plain_text` and passes through, so responses
+carry no new protocol values.
+
 ## Optional mixed-content region compression
 
 Mixed-content region compression is disabled by default. Set
@@ -428,6 +506,11 @@ host agent to enable it; unset the variable or set it to `0` to disable it. `1`,
 `true`, and `yes` enable it (case-insensitively). This option is independent of the
 general compression switch and is not a `config.json` field. With it enabled,
 `TOKENLESS_COMPRESSION_ENABLED=0` measures candidates but returns the original.
+
+Mixed compression skips recognized diffs, build logs and search results even when
+their own route is disabled or does not handle the input source. For example, with
+`TOKENLESS_DIFF_COMPRESSION_ENABLED=0`, it leaves JSON arrays in patch context
+lines intact so the patch can still be applied.
 
 Python `TokenlessConfig` reads this environment variable by default; an explicit
 `mixed_content_enabled` argument takes precedence. Rust and direct native binding
@@ -444,11 +527,38 @@ logs, and separators around regions stay byte-for-byte; a region the compressor
 rejects stays verbatim; a fenced JSON region that selects TOON has its fence label
 rewritten to `toon` (only the info word is replaced; the remaining attributes keep
 their text and order); an unclosed fence or an unbalanced document protects its
-remainder. Regions are recognized only inside the same 64 KiB / 200-line detection
+remainder.
+
+Include the opening tag when reading a range of lines from a web page.
+Mixed compression leaves the contents of `script`, `style`, `textarea`,
+`title`, `xmp`, `noscript`, `iframe`, `noembed` and `noframes` intact.
+It also skips HTML comments and CDATA sections.
+JSON in a script or a quoted attribute such as `data-products`
+keeps its original bytes, even when the value spans several lines or
+follows a template binding such as `@click` or `[hidden]`. This includes
+custom elements with names such as `x-café`. A literal
+`<script>` in a comment or quoted attribute leaves separate data on later
+lines eligible for compression.
+The scan resumes on the line after the closing delimiter. An unmatched
+opener or a `<plaintext>` tag protects the rest of the excerpt.
+
+Regions are recognized only inside the same 64 KiB / 200-line detection
 window the other domains use; a region opening past it is preserved verbatim. Regions
 run only when the output is neither from Grep nor a recognized shell `grep`/`rg`
 command and the host can replace output with text. Search output stays excluded even
-when search path sharing is disabled. The whole candidate still passes the pipeline's
+when search path sharing is disabled.
+
+Mixed compression skips output classified as `source_code`. A Python list
+can look like a JSON region, but converting it to TOON would break the script.
+Within the first 64 KiB and 200 lines, the source detector looks for a leading
+`#!`, five declaration markers outside fenced examples, or three simple Python
+imports on the first three nonblank lines with at least one `from … import …`.
+Each import must start at column one and name a single module or member.
+An `as` alias and a trailing `#` comment are allowed.
+A Markdown report can quote code in a fence and still compress a separate data
+region. Scripts without these signals can still be classified as plain text.
+
+The whole candidate still passes the pipeline's
 character and token arbitration. A candidate with no changed region, no tentative
 Stash write, and no Stash error passes through; an unchanged candidate carrying
 tentative writes reports `no_savings` and rolls them back. Any region's Stash write
@@ -476,6 +586,7 @@ Local region compression and reconstruction have been verified on finite samples
 | `TOKENLESS_SLS_PATH` | Override the SLS JSONL path | Must be under `/var/log/` or `/tmp/` |
 | `TOKENLESS_DIFF_COMPRESSION_ENABLED` | Enable Git Diff compression (Stage 1 lossless ANSI cleanup and Stage 2 context cropping / per-file folding) | On by default; `0` disables; explicit SDK options take precedence |
 | `TOKENLESS_VCS_STATUS_ENABLED` | Switch lossless English `git status` compression | On by default; `1`, `true`, or `yes` enables, any other non-empty value disables; does not override SDK options |
+| `TOKENLESS_VCS_LOG_ENABLED` | Switch two-stage `git log` / `git show --stat` compression | On by default; `1`, `true`, or `yes` enables, any other non-empty value disables; does not override SDK options |
 | `TOKENLESS_HTML_EXTRACTION_ENABLED` | Switch HTML page rendering, including HTML inside JSON values | On by default; `1`, `true`, or `yes` enables, any other non-empty value disables; does not override SDK options |
 | `TOKENLESS_BROWSER_SNAPSHOT_ENABLED` | Switch browser-snapshot re-encoding (Playwright MCP snapshots; chrome-devtools-mcp snapshots are recognized and passed through) | On by default; `1`, `true`, or `yes` enables, any other non-empty value disables; does not override SDK options |
 | `TOKENLESS_MIXED_CONTENT_ENABLED` | Enable mixed-content region compression | Off by default; `1`, `true`, or `yes` enables; does not override SDK options |
@@ -541,7 +652,12 @@ them from source control or backups as required by your data policy.
 - Business data returned by an API.
 - Access tokens, cookies, or credentials found in logs.
 
-The `tokenless` CLI's SQLite recorder attempts to set `stats.db` to `0600` whenever it opens the database. The bundled RTK statistics patch can create or open the same file directly and does not apply that permission change itself. Do not rely on the process umask; verify the deployed database and sidecars:
+On Unix, both writers enforce `0600` on `stats.db` and its existing `-wal`, `-shm`, and `-journal` sidecars before SQLite opens the file, so new databases and SQLite-created sidecars are not left world-readable:
+
+- The `tokenless` CLI's SQLite recorder creates or tightens `stats.db` and existing sidecars before opening SQLite, checks sidecars again after WAL initialization (and re-tightens existing files during space reclamation), and then reuses the open connection for ordinary record writes. If `stats.db` or an existing sidecar cannot be secured before open—or sidecars fail the post-WAL check—opening fails closed (`tokenless stats` commands return an error, while compression hooks warn and continue without recording).
+- The bundled RTK statistics patch runs the same pre-open check before opening `stats.db`—silently skipping the stats write while preserving wrapped command output and exit status if securing fails—and performs a best-effort sidecar check after the write attempt.
+
+Legacy `0644` files created by earlier versions are tightened on the next write; do not rely on the process umask, and verify the deployed database and sidecars:
 
 ```bash
 ls -l ~/.tokenless/stats.db*
@@ -559,7 +675,7 @@ TTL means that `retrieve` no longer returns an entry after one hour. Expired row
 
 ### SLS excludes original text
 
-Tokenless SLS JSONL includes the component, operation, session/tool-use identifiers, the host trace identity when one was propagated, and character/token metrics. It does not include `before_text` or `after_text`. Identifiers can still be organizational runtime metadata and should follow the platform's log policy.
+Tokenless SLS JSONL includes the component, operation, session/tool-use identifiers, the host trace identity when one was propagated, the compression mode (`active` or `dry-run`), and character/token metrics. It does not include `before_text` or `after_text`. Identifiers can still be organizational runtime metadata and should follow the platform's log policy.
 
 ## Guidance for sensitive workloads
 

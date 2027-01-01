@@ -60,6 +60,11 @@ pub enum PolicyError {
     /// An equality literal ends with `/*`, which only a `like` pattern may express.
     #[error("equality compares a concrete path; write a directory subtree as like \"<dir>/*\"")]
     WildcardLiteral,
+    /// The sandbox cannot represent a descendants-only directory permission.
+    #[error(
+        "include the directory and its descendants together: resource.path == \"<dir>\" || resource.path like \"<dir>/*\""
+    )]
+    DirectoryScope,
     /// Unbound templates, self-declared identities or contract-less annotations cannot become a
     /// candidate.
     #[error("policy contains unsupported templates, identity references or annotations")]
@@ -111,6 +116,7 @@ pub(crate) fn prepare_command_policy(
     path_program: Option<&str>,
 ) -> Result<Artifact, PolicyError> {
     let policies = parse(model_text)?;
+    check_command_trees(&policies)?;
     if let Some(program) = path_program
         && policies.policies().next().is_some()
         && policies.policies().all(|policy| {
@@ -124,6 +130,28 @@ pub(crate) fn prepare_command_policy(
         return prepare_policy(&format!("{model_text}\n{}", spawn_rule(program)));
     }
     prepare(model_text, &policies, false)
+}
+
+// Check simple positive path grants only. Never repair a model draft by adding access
+// locally. A single model retry can request a projectable scope, still subject to PDP.
+fn check_command_trees(policies: &PolicySet) -> Result<(), PolicyError> {
+    let mut points = BTreeSet::new();
+    let mut trees = BTreeSet::new();
+    for policy in policies
+        .policies()
+        .filter(|p| p.effect() == cedar_policy::Effect::Permit)
+    {
+        let est = policy.to_json().map_err(|_| PolicyError::Encoding)?;
+        let (action, exact, subtrees) = statement_paths(&est);
+        if matches!(action.as_str(), "file.read" | "file.write") {
+            points.extend(exact.into_iter().map(|path| (action.clone(), path)));
+            trees.extend(subtrees.into_iter().map(|path| (action.clone(), path)));
+        }
+    }
+    if !trees.is_subset(&points) {
+        return Err(PolicyError::DirectoryScope);
+    }
+    Ok(())
 }
 
 /// Admits a task draft: the one place a `permit` may ask a human before it takes effect.

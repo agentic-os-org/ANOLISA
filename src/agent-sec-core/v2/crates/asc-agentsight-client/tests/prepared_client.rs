@@ -398,7 +398,10 @@ fn delete_requires_the_exact_absence_signal_and_sanitizes_errors() {
     for reply in [
         response(200, b"{}"),
         response(202, b"{}"),
+        response(404, b"{}"),
+        remote_error(404, "not_found", false),
         remote_error(404, "unknown_route", false),
+        remote_error(409, "binding_not_found", false),
         remote_error(401, "unauthorized", false),
     ] {
         let wire = Wire::new([Ok(reply)]);

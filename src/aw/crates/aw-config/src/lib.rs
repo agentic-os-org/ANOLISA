@@ -19,20 +19,35 @@ mod policy_update;
 mod short;
 mod validation;
 
-pub use expand::{AdapterPolicy, Deployment, ExpandedPolicy, ShellTool, DEPLOYMENT_SCHEMA};
+pub use expand::{
+    parse_capability_manifest, AdapterPolicy, Deployment, ExpandedPolicy, ShellTool,
+    DEPLOYMENT_SCHEMA,
+};
 pub use short::{ShortPolicy, SHORT_SCHEMA};
 
 use serde_json::Value;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+
+/// Return the sibling `<policy-stem>.deployment.json` for a short policy.
+pub fn default_binding(config: &Path) -> PathBuf {
+    config.with_extension("deployment.json")
+}
 
 /// Authoritative configuration shape, available to offline editor tooling.
 pub const SCHEMA: &str = include_str!("../schemas/configuration-v1alpha1.schema.json");
-/// Default command contract: one normalized event in, one JSON boolean out.
+/// Default command contract for a normalized event and a bounded decision.
 pub const HOOK_PROTOCOL: &str = "aw-hook/v1alpha1";
+/// Maximum stdout size in bytes for default boolean Hooks.
+pub const MAX_BOOLEAN_BYTES: usize = 32;
+/// Maximum stdout or denial message size in bytes for `reply: decision`.
+pub const MAX_DECISION_BYTES: usize = 64 * 1024;
 /// Structured Provider process protocol selected by desired configuration.
 pub const PROVIDER_PROTOCOL: &str = "aw-provider/v1alpha2";
 /// Maximum input and expanded JSON size in bytes.
 pub const MAX_DOCUMENT_BYTES: usize = 4 * 1024 * 1024;
+/// Upper bound for automatically derived event budgets and standard routes.
+pub const DEFAULT_MAX_BUDGET_MS: u64 = 55_000;
 /// Maximum nesting depth, including Provider-owned configuration.
 pub const MAX_DEPTH: usize = 32;
 
@@ -49,11 +64,20 @@ pub fn parse_value(input: &[u8]) -> Result<Value, Error> {
     parsing::parse(input)
 }
 
+/// Formats an optional one-based source location as ` (line L, column C)`.
+fn location(line: Option<usize>, column: Option<usize>) -> String {
+    match (line, column) {
+        (Some(line), Some(column)) => format!(" (line {line}, column {column})"),
+        (Some(line), None) => format!(" (line {line})"),
+        _ => String::new(),
+    }
+}
+
 /// Errors report locations and constraints without printing configuration values.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// Invalid, ambiguous, oversized or excessively nested YAML/JSON.
-    #[error("invalid AW configuration: {reason} (line {line:?}, column {column:?})")]
+    #[error("invalid AW configuration: {reason}{}", location(*.line, *.column))]
     Document {
         /// Constraint that failed, without source text.
         reason: &'static str,

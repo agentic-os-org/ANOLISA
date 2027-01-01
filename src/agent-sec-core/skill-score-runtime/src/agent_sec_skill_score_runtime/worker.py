@@ -14,7 +14,11 @@ from typing import Any
 from agent_sec_cli.skill_score.config import ScoreConfig
 from agent_sec_cli.skill_score.contracts import ContractError, Probe
 from agent_sec_cli.skill_score.evidence.redact import redact_text, redact_value
-from agent_sec_skill_score_runtime.files import atomic_json, read_file
+from agent_sec_skill_score_runtime.files import (
+    atomic_json,
+    atomic_text,
+    read_file,
+)
 from agent_sec_skill_score_runtime.harbor_runtime import HarborRuntime
 from agent_sec_skill_score_runtime.images import validate_prepared_images
 from agent_sec_skill_score_runtime.resources import (
@@ -25,11 +29,45 @@ from agent_sec_skill_score_runtime.resources import (
 from agent_sec_skill_score_runtime.secrets import scrub_artifacts
 
 SCHEMA = "agent-sec-skill-score/worker-v1"
+EVENT_FORMAT = "jsonl-v1"
 
 
 def interrupted(_signal: int, _frame: FrameType | None) -> None:
     # asyncio.run cancels Trial; Harbor then executes its shielded environment cleanup.
     raise KeyboardInterrupt
+
+
+def _publish_events(root: Path, result: dict[str, Any]) -> None:
+    """Split only the final observations, after any source attribution was revoked."""
+    events = result.pop("events")
+    catalog = result["catalog"]
+    if not isinstance(events, list) or not isinstance(catalog, dict):
+        raise ContractError("invalid worker event collection")
+    for source in (result, result.get("subject_binding", {})):
+        for key, refs in source.items():
+            if key.endswith("_refs") and any(
+                ref.startswith("event:") and ref not in catalog for ref in refs
+            ):
+                raise ContractError("missing worker evidence reference")
+    with atomic_text(root / "worker-events.jsonl") as stream:
+        for index, event in enumerate(events):
+            ref = f"event:{result['probe_id']}:{root.name}:{index}"
+            if event["id"] != ref or event["probe_id"] != result["probe_id"]:
+                raise ContractError("invalid worker event identity")
+            safe = redact_value(event)
+            # The collector indexes redacted events. Attribution revocation rebuilds
+            # the index from the final observations before response redaction.
+            if json.loads(catalog.pop(ref)) not in (event, safe):
+                raise ContractError("conflicting worker event catalog entry")
+            stream.write(
+                json.dumps(
+                    safe, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+                )
+            )
+            stream.write("\n")
+        if any(ref.startswith("event:") for ref in catalog):
+            raise ContractError("unmatched worker event catalog entry")
+    result.update(event_format=EVENT_FORMAT, event_count=len(events))
 
 
 def execute(request: dict[str, Any], input_path: Path) -> tuple[dict[str, Any], int]:
@@ -123,12 +161,20 @@ def execute(request: dict[str, Any], input_path: Path) -> tuple[dict[str, Any], 
                 code = 1
         elif stage in {"request", "preflight"}:
             response["cleanup_status"] = "complete"
+        failure_code = "scrub_failed"
         try:
             scrub_artifacts(input_path.parent)
+            if (
+                request.get("operation") == "run"
+                and request.get("event_format") == EVENT_FORMAT
+                and response["result"] is not None
+            ):
+                failure_code = "event_export_failed"
+                _publish_events(root, response["result"])
         except Exception as exc:
             response["error"] = {
                 "stage": "evidence",
-                "code": "scrub_failed",
+                "code": failure_code,
                 "message": type(exc).__name__,
             }
             response["result"] = None

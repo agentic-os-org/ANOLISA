@@ -33,8 +33,11 @@ preparing the instance. A missing, unexpected or different map fails with
 `source_profile_binding_mismatch`. Matching capabilities alone cannot identify
 the wrapped functions.
 
-For `native_fallback`, each enabled event applicable to the registering target must have
-`required: false`. Policy updates apply the same check to the candidate revision
+The Service rejects `native_fallback` if the
+[target projection](../core-admission.md#desired-requirement-projection) contains
+a required event. Either `required: true` on the event or `assurance: enforce`
+on an applicable step makes the event required.
+Policy updates apply the same check to the candidate revision
 and the registered target. A conflicting update leaves the active policy intact. Providers may still explicitly deny,
 and `on_error: block` retains its online behavior. Neither a policy error nor a
 Provider failure establishes transport unavailability.

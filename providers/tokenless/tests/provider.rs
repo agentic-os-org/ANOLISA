@@ -63,10 +63,15 @@ print(json.dumps({{'protocol_version':2,'operation':'post_tool','attribution':at
             state,
         }
     }
-    fn run(&self, value: Value, timeout: Duration) -> Value {
+    fn invoke(&self, value: Value, timeout: Duration) -> Value {
+        let request = Protocol::new().unwrap().bind_invocation(value).unwrap();
+        self.run(request.as_value(), timeout)
+    }
+
+    fn run(&self, value: &Value, timeout: Duration) -> Value {
         let mut out = Vec::new();
         aw_provider_tokenless::run(
-            &mut serde_json::to_vec(&value).unwrap().as_slice(),
+            &mut serde_json::to_vec(value).unwrap().as_slice(),
             &mut out,
             &self.cli,
             &self.state,
@@ -77,30 +82,36 @@ print(json.dumps({{'protocol_version':2,'operation':'post_tool','attribution':at
     }
 }
 
-fn invoke(projected: bool) -> Value {
-    let mut value = json!({"api_version":VERSION,"method":"invoke","request_id":"call","operation":"post_tool","config":{"version":1},"config_revision":"a".repeat(64),"budget_ms":1000,"allowed_effects":["replace_result"],"event":{"name":"tool.after","agent":{"adapter":"qoder","binding_id":"target","instance_id":"instance"},"session_id":"session","tool":{"name":"Bash","native_name":"Bash","call_id":"tool-call","input":{"command":"echo text"},"result":"original"},"native":{}}});
+fn post_tool(projected: bool) -> Value {
+    let mut value = json!({
+        "api_version": VERSION, "method": "invoke", "request_id": "call",
+        "operation": "post_tool", "config": {"version": 1}, "config_revision": "a".repeat(64),
+        "budget_ms": 1000, "allowed_effects": ["replace_result"],
+        "event": {
+            "name": "tool.after", "session_id": "session", "native": {},
+            "agent": {"adapter": "qoder", "binding_id": "target", "instance_id": "instance"},
+            "tool": {
+                "name": "Bash", "native_name": "Bash", "call_id": "tool-call",
+                "input": {"command": "echo text"}, "result": "original"
+            }
+        }
+    });
     if projected {
         value["event"]["tool"]["result_projection"] = json!({"text":"original","status":"success","content_origin":"command_output","command":"echo text"});
     }
-    Protocol::new()
-        .unwrap()
-        .bind_invocation(value)
-        .unwrap()
-        .as_value()
-        .clone()
+    value
 }
 
 #[test]
 fn applied_cli_result_is_a_bound_text_replacement() {
     let fixture = Fixture::new("applied");
-    let request = invoke(true);
-    let reply = fixture.run(request.clone(), Duration::from_secs(1));
-    let Reply::Invocation(outcome) = Protocol::new()
-        .unwrap()
+    let protocol = Protocol::new().unwrap();
+    let request = protocol.bind_invocation(post_tool(true)).unwrap();
+    let reply = fixture.run(request.as_value(), Duration::from_secs(1));
+    let Reply::Invocation(outcome) = protocol
         .check_response(
-            &Protocol::new()
-                .unwrap()
-                .parse_request(&serde_json::to_vec(&request).unwrap())
+            &protocol
+                .parse_request(&serde_json::to_vec(request.as_value()).unwrap())
                 .unwrap(),
             &serde_json::to_vec(&reply).unwrap(),
         )
@@ -116,12 +127,9 @@ fn applied_cli_result_is_a_bound_text_replacement() {
 fn cli_attribution_distinguishes_bindings_and_preserves_native_ids() {
     for binding in ["target-a", "target-b"] {
         let fixture = Fixture::new("applied");
-        let mut value = invoke(true);
-        value.as_object_mut().unwrap().remove("input_digest");
-        value.as_object_mut().unwrap().remove("identity");
+        let mut value = post_tool(true);
         value["event"]["agent"]["binding_id"] = json!(binding);
-        let request = Protocol::new().unwrap().bind_invocation(value).unwrap();
-        let reply = fixture.run(request.as_value().clone(), Duration::from_secs(1));
+        let reply = fixture.invoke(value, Duration::from_secs(1));
         assert_eq!(reply["effects"][0]["text"], "compact", "{reply}");
         let wire: Value =
             serde_json::from_slice(&fs::read(fixture.cli.with_extension("request")).unwrap())
@@ -140,12 +148,9 @@ fn cli_attribution_distinguishes_bindings_and_preserves_native_ids() {
         "wrong_call",
     ] {
         let fixture = Fixture::new(mode);
-        let mut value = invoke(true);
-        value.as_object_mut().unwrap().remove("input_digest");
-        value.as_object_mut().unwrap().remove("identity");
+        let mut value = post_tool(true);
         value["event"]["agent"]["binding_id"] = json!("target-a");
-        let request = Protocol::new().unwrap().bind_invocation(value).unwrap();
-        let reply = fixture.run(request.as_value().clone(), Duration::from_secs(1));
+        let reply = fixture.invoke(value, Duration::from_secs(1));
         assert_eq!(
             reply["error_code"], "invalid_compression_result",
             "{mode}: {reply}"
@@ -158,21 +163,14 @@ fn cli_attribution_distinguishes_bindings_and_preserves_native_ids() {
 fn unsupported_slots_and_failed_tools_never_call_cli() {
     let fixture = Fixture::new("failed");
     assert_eq!(
-        fixture.run(invoke(false), Duration::from_secs(1))["effects"],
+        fixture.invoke(post_tool(false), Duration::from_secs(1))["effects"],
         json!([])
     );
     for status in ["error", "denied", "interrupted"] {
-        let mut request = invoke(true);
-        request.as_object_mut().unwrap().remove("input_digest");
+        let mut request = post_tool(true);
         request["event"]["tool"]["result_projection"]["status"] = json!(status);
-        let request = Protocol::new()
-            .unwrap()
-            .bind_invocation(request)
-            .unwrap()
-            .as_value()
-            .clone();
         assert_eq!(
-            fixture.run(request, Duration::from_secs(1))["effects"],
+            fixture.invoke(request, Duration::from_secs(1))["effects"],
             json!([])
         );
     }
@@ -190,7 +188,7 @@ fn cli_failures_and_wrong_identity_remain_visible_errors() {
         ("same_size", "non_shrinking_replacement"),
     ] {
         let fixture = Fixture::new(mode);
-        let reply = fixture.run(invoke(true), Duration::from_millis(300));
+        let reply = fixture.invoke(post_tool(true), Duration::from_millis(300));
         assert_eq!(reply["status"], "error", "{mode}");
         assert_eq!(reply["error_code"], expected, "{mode}");
         assert!(reply.get("effects").is_none());
@@ -200,10 +198,10 @@ fn cli_failures_and_wrong_identity_remain_visible_errors() {
 #[test]
 fn cli_timeout_reports_failure_inside_the_host_budget() {
     let fixture = Fixture::new("slow");
-    let mut value = invoke(true);
-    value.as_object_mut().unwrap().remove("input_digest");
-    let protocol = Protocol::new().unwrap();
-    let request = protocol.bind_invocation(value).unwrap();
+    let request = Protocol::new()
+        .unwrap()
+        .bind_invocation(post_tool(true))
+        .unwrap();
     let input = serde_json::to_vec(request.as_value()).unwrap();
     let command = CommandSpec {
         program: env!("CARGO_BIN_EXE_aw-provider-tokenless").into(),
@@ -255,10 +253,7 @@ fn post_reports_backend_faults_without_replacing_results() {
         if mode == "missing" {
             fs::remove_file(&fixture.cli).unwrap();
         }
-        let mut value = invoke(true);
-        value.as_object_mut().unwrap().remove("input_digest");
-        let request = Protocol::new().unwrap().bind_invocation(value).unwrap();
-        let reply = fixture.run(request.as_value().clone(), Duration::from_secs(2));
+        let reply = fixture.invoke(post_tool(true), Duration::from_secs(2));
 
         if mode == "applied" {
             assert_eq!(reply["effects"][0]["text"], "compact");
@@ -273,7 +268,7 @@ fn post_reports_backend_faults_without_replacing_results() {
 fn dry_run_and_no_savings_keep_original_result() {
     for mode in ["dry_run", "no_savings"] {
         assert_eq!(
-            Fixture::new(mode).run(invoke(true), Duration::from_secs(1))["effects"],
+            Fixture::new(mode).invoke(post_tool(true), Duration::from_secs(1))["effects"],
             json!([])
         );
     }
@@ -284,7 +279,7 @@ fn describe_and_config_validation_are_offline_and_strict() {
     let fixture = Fixture::new("failed");
     assert_eq!(
         fixture.run(
-            json!({"api_version":VERSION,"method":"describe","request_id":"describe"}),
+            &json!({"api_version":VERSION,"method":"describe","request_id":"describe"}),
             Duration::ZERO
         )["operations"][0]["effects"],
         json!(["replace_result"])
@@ -293,7 +288,7 @@ fn describe_and_config_validation_are_offline_and_strict() {
         json!({"version":2}),
         json!({"version":1,"recovery":"shell"}),
     ] {
-        assert_eq!(fixture.run(json!({"api_version":VERSION,"method":"validate_config","request_id":"config","config":config}),Duration::ZERO)["error_code"],"invalid_config");
+        assert_eq!(fixture.run(&json!({"api_version":VERSION,"method":"validate_config","request_id":"config","config":config}),Duration::ZERO)["error_code"],"invalid_config");
     }
 }
 
@@ -315,17 +310,10 @@ fn bundled_cli_compresses_losslessly_without_a_recovery_entry() {
     };
     let original = json!({"unicode":"你好", "numbers":(0..30).collect::<Vec<_>>(), "ok":true, "nested":{"value":"kept"}});
     let content = serde_json::to_string_pretty(&original).unwrap();
-    let mut request = invoke(true);
-    request.as_object_mut().unwrap().remove("input_digest");
+    let mut request = post_tool(true);
     request["event"]["tool"]["result_projection"] =
         json!({"text":content,"status":"success","content_origin":"api_response"});
-    let request = Protocol::new()
-        .unwrap()
-        .bind_invocation(request)
-        .unwrap()
-        .as_value()
-        .clone();
-    let reply = fixture.run(request, Duration::from_secs(1));
+    let reply = fixture.invoke(request, Duration::from_secs(1));
     assert_eq!(reply["status"], "ok", "{reply}");
     assert_eq!(reply["effects"].as_array().unwrap().len(), 1, "{reply}");
     let compressed = reply["effects"][0]["text"].as_str().unwrap();

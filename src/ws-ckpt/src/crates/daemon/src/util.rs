@@ -1,11 +1,17 @@
 //! Backend-agnostic helpers: LC-locked command execution, mount probing, symlink recovery.
 
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context};
+use nix::errno::Errno;
+use nix::fcntl::{readlinkat, AtFlags};
+use nix::sys::stat::fstatat;
+use nix::unistd::symlinkat;
 use tokio::process::Command;
 use tracing::{debug, info, warn};
 
+use crate::backends::fd_fs::open_nofollow_dir;
 use crate::state::DaemonState;
 
 /// Run a command and return stdout; non-zero exit is a hard failure.
@@ -129,62 +135,180 @@ pub async fn is_mounted(mount_path: &str) -> anyhow::Result<bool> {
         .any(|entry| entry.mount_point == target))
 }
 
-/// Ensure every registered workspace's user-facing path is a symlink pointing at
-/// `data_root/<ws_id>`; rebuild if missing or wrong target.
+/// Ensure every registered workspace's user-facing path reaches `data_root/<ws_id>`.
+///
+/// Startup policy:
+/// - Entry already live and valid: leave untouched and re-arm any missing watcher.
+/// - Entry missing (`ENOENT`): recreate symlink under an `O_NOFOLLOW` parent fd and re-arm watcher.
+/// - Entry exists in any abnormal state (broken/mismatched symlink, regular file, directory):
+///   preserve on-disk state untouched and log an actionable warning for manual recovery.
 pub async fn ensure_symlinks(state: &DaemonState) {
-    let all_ws = state.all_workspaces();
-    for arc in all_ws {
-        let ws = arc.read().await;
-        let expected_subvol_path = state.backend.data_root().join(&ws.ws_id);
-        let ws_path = ws.path.to_string_lossy().to_string();
+    for arc in state.all_workspaces() {
+        let (ws_id, ws_path) = {
+            let ws = arc.read().await;
+            (ws.ws_id.clone(), ws.path.clone())
+        };
+        // Pending replay owns these paths. Even a missing entry may be
+        // intentional after an exchange, and its watcher must stay detached.
+        if state.mutation_reserved(&ws_id) {
+            continue;
+        }
+        let expected_subvol_path = state.backend.data_root().join(&ws_id);
 
-        // Guard against dangling symlinks when the subvolume is missing.
-        if !expected_subvol_path.exists() {
+        if !tokio::fs::try_exists(&expected_subvol_path)
+            .await
+            .unwrap_or(false)
+        {
             warn!(
                 "subvolume {:?} missing for workspace {}; skipping symlink recovery",
-                expected_subvol_path, ws.ws_id
+                expected_subvol_path, ws_id
             );
             continue;
         }
 
-        match tokio::fs::read_link(&ws_path).await {
-            Ok(target) if target == expected_subvol_path => {
-                debug!("symlink OK for {}: -> {:?}", ws_path, target);
-            }
-            Ok(target) => {
-                warn!(
-                    "symlink {} points to {:?}, expected {:?}; rebuilding",
-                    ws_path, target, expected_subvol_path
+        if state.registration_is_live(&ws_id, &ws_path).await {
+            debug!("registration live for {:?} ({})", ws_path, ws_id);
+            if !state.has_watcher(&ws_id) && state.rearm_watcher(&ws_id, &ws_path) {
+                info!(
+                    "re-armed write watcher for live workspace {} ({:?})",
+                    ws_id, ws_path
                 );
-                rebuild_symlink(&ws_path, &expected_subvol_path).await;
             }
-            Err(_) => {
-                warn!("symlink missing or invalid for {}; rebuilding", ws_path);
-                rebuild_symlink(&ws_path, &expected_subvol_path).await;
+            continue;
+        }
+
+        let ws_id_bg = ws_id.clone();
+        let ws_path_bg = ws_path.clone();
+        let expected_bg = expected_subvol_path.clone();
+        let restored = match tokio::task::spawn_blocking(move || {
+            create_missing_workspace_symlink(&ws_id_bg, &ws_path_bg, &expected_bg)
+        })
+        .await
+        {
+            Ok(restored) => restored,
+            Err(e) => {
+                warn!(
+                    "symlink recovery task failed for {:?} ({}): {}",
+                    ws_path, ws_id, e
+                );
+                false
             }
+        };
+
+        if (restored
+            || (state.registration_is_live(&ws_id, &ws_path).await && !state.has_watcher(&ws_id)))
+            && state.rearm_watcher(&ws_id, &ws_path)
+        {
+            info!(
+                "re-armed write watcher for workspace {} ({:?})",
+                ws_id, ws_path
+            );
         }
     }
 }
 
-/// Atomically replace the symlink via temp-file + rename.
-async fn rebuild_symlink(ws_path: &str, expected_subvol_path: &Path) {
-    let tmp_path = format!("{}.tmp", ws_path);
-    // Best-effort cleanup of leftover residue from a prior daemon crash between
-    // symlink() and rename(); without this, symlink() returns EEXIST and
-    // recovery wedges permanently for this workspace.
-    let _ = tokio::fs::remove_file(&tmp_path).await;
-    if let Err(e) = tokio::fs::symlink(expected_subvol_path, &tmp_path).await {
-        warn!("failed to create temp symlink for {}: {}", ws_path, e);
-        return;
-    }
-    if let Err(e) = tokio::fs::rename(&tmp_path, ws_path).await {
+fn manual_symlink_recovery_hint(
+    ws_id: &str,
+    ws_path: &Path,
+    expected_subvol_path: &Path,
+) -> String {
+    format!(
+        "Verify the target, repair {:?} to point to {:?}, restart the daemon, and check watcher status (`workspaces_without_watcher`). Only if you want to exit management (which materializes a standalone directory and deletes all snapshots), move or remove the abnormal entry at {:?} first (and ensure its parent is a real directory), then run `ws-ckpt recover -w {}`",
+        ws_path, expected_subvol_path, ws_path, ws_id
+    )
+}
+
+fn create_missing_workspace_symlink(
+    ws_id: &str,
+    ws_path: &Path,
+    expected_subvol_path: &Path,
+) -> bool {
+    let Some(parent) = ws_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
         warn!(
-            "failed to atomically replace symlink for {}: {}",
-            ws_path, e
+            "workspace path {:?} ({}) has no parent directory; skipping symlink recovery",
+            ws_path, ws_id
         );
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-    } else {
-        info!("rebuilt symlink for {}", ws_path);
+        return false;
+    };
+    let Some(ws_name) = ws_path.file_name() else {
+        warn!(
+            "workspace path {:?} ({}) has no file name; skipping symlink recovery",
+            ws_path, ws_id
+        );
+        return false;
+    };
+
+    let parent_fd = match open_nofollow_dir(parent) {
+        Ok(fd) => fd,
+        Err(e) => {
+            warn!(
+                "skipping symlink recovery for {:?} ({}): {:#}. {}",
+                ws_path,
+                ws_id,
+                e,
+                manual_symlink_recovery_hint(ws_id, ws_path, expected_subvol_path)
+            );
+            return false;
+        }
+    };
+
+    match fstatat(
+        Some(parent_fd.as_raw_fd()),
+        ws_name,
+        AtFlags::AT_SYMLINK_NOFOLLOW,
+    ) {
+        Err(Errno::ENOENT) => {
+            match symlinkat(expected_subvol_path, Some(parent_fd.as_raw_fd()), ws_name) {
+                Ok(()) => {
+                    info!(
+                        "restored missing symlink for {:?} ({}) -> {:?}",
+                        ws_path, ws_id, expected_subvol_path
+                    );
+                    true
+                }
+                Err(Errno::EEXIST) => {
+                    warn!(
+                        "workspace entry {:?} ({}) already exists in an abnormal state; preserving on-disk entry untouched. {}",
+                        ws_path,
+                        ws_id,
+                        manual_symlink_recovery_hint(ws_id, ws_path, expected_subvol_path)
+                    );
+                    false
+                }
+                Err(e) => {
+                    warn!(
+                        "failed to restore missing symlink for {:?} ({}): {}",
+                        ws_path, ws_id, e
+                    );
+                    false
+                }
+            }
+        }
+        Ok(st) => {
+            let entry_desc = if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+                match readlinkat(Some(parent_fd.as_raw_fd()), ws_name) {
+                    Ok(target) => format!("broken or mismatched symlink -> {:?}", target),
+                    Err(_) => "broken or mismatched symlink".to_string(),
+                }
+            } else {
+                "non-symlink entry".to_string()
+            };
+            warn!(
+                "workspace entry {:?} ({}) exists in an abnormal state ({}); preserving on-disk entry untouched. {}",
+                ws_path,
+                ws_id,
+                entry_desc,
+                manual_symlink_recovery_hint(ws_id, ws_path, expected_subvol_path)
+            );
+            false
+        }
+        Err(e) => {
+            warn!(
+                "failed to inspect workspace entry {:?} ({}): {}; preserving state untouched",
+                ws_path, ws_id, e
+            );
+            false
+        }
     }
 }
 
@@ -976,5 +1100,228 @@ not enough fields
         let aliases = vec!["/home/admin".to_string()];
         assert!(cwd_matches_any_alias("/home/admin/src (deleted)", &aliases));
         assert!("/home/admin/src (deleted)".ends_with(" (deleted)"));
+    }
+
+    fn test_state_with_data_root(data_root: PathBuf, mount_path: PathBuf) -> DaemonState {
+        let backend = std::sync::Arc::new(crate::backends::btrfs_loop::BtrfsLoopBackend::new(
+            data_root.clone(),
+            data_root.join("loop.img"),
+        ));
+        let config = ws_ckpt_common::DaemonConfig {
+            mount_path,
+            socket_path: data_root.join("ws-ckpt.sock"),
+            log_level: "info".to_string(),
+            auto_cleanup: false,
+            auto_cleanup_keep: ws_ckpt_common::CleanupRetention::Count(20),
+            auto_cleanup_interval_secs: 86_400,
+            health_check_interval_secs: 300,
+            backend_type: "auto".to_string(),
+            btrfs_mount: None,
+            img_size: 30,
+            img_max_percent: 40.0,
+            min_free_bytes: 512 * 1024 * 1024,
+            min_free_percent: 1.0,
+        };
+        DaemonState::new(config, backend, data_root.join("state"))
+    }
+
+    #[tokio::test]
+    async fn ensure_symlinks_skips_reserved_entries_and_watchers_until_replay_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let state = test_state_with_data_root(data.clone(), data.clone());
+        let missing = dir.path().join("missing");
+        let live = dir.path().join("live");
+        let healthy = dir.path().join("healthy");
+        for (id, path) in [
+            ("ws-111111", &missing),
+            ("ws-222222", &live),
+            ("ws-333333", &healthy),
+        ] {
+            std::fs::create_dir_all(data.join(id)).unwrap();
+            state
+                .register_workspace(
+                    id.into(),
+                    path.clone(),
+                    ws_ckpt_common::SnapshotIndex::new(path.clone()),
+                )
+                .unwrap();
+        }
+        std::os::unix::fs::symlink(data.join("ws-222222"), &live).unwrap();
+        state
+            .reserved_members
+            .insert("ws-111111".into(), missing.clone());
+        state
+            .reserved_members
+            .insert("ws-222222".into(), live.clone());
+
+        ensure_symlinks(&state).await;
+        assert_eq!(
+            std::fs::symlink_metadata(&missing).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(std::fs::read_link(&live).unwrap(), data.join("ws-222222"));
+        assert!(!state.has_watcher("ws-111111"));
+        assert!(!state.has_watcher("ws-222222"));
+        assert_eq!(
+            std::fs::read_link(&healthy).unwrap(),
+            data.join("ws-333333")
+        );
+        assert!(state.has_watcher("ws-333333"));
+
+        state.reserved_members.clear();
+        ensure_symlinks(&state).await;
+        assert_eq!(
+            std::fs::read_link(&missing).unwrap(),
+            data.join("ws-111111")
+        );
+        assert!(state.has_watcher("ws-111111"));
+        assert!(state.has_watcher("ws-222222"));
+    }
+
+    #[tokio::test]
+    async fn ensure_symlinks_restores_missing_entry_and_rearms_watcher() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_root = dir.path().join("data");
+        let state = test_state_with_data_root(data_root.clone(), data_root.clone());
+
+        let ws_ascii = dir.path().join("workspace");
+        let ws_nonutf = dir.path().join(OsStr::from_bytes(b"ws-\xff-nonutf8"));
+        for (id, path) in [("ws-a1b2c3", &ws_ascii), ("ws-nonutf", &ws_nonutf)] {
+            std::fs::create_dir_all(data_root.join(id)).unwrap();
+            state
+                .register_workspace(
+                    id.to_string(),
+                    path.clone(),
+                    ws_ckpt_common::SnapshotIndex::new(path.clone()),
+                )
+                .unwrap();
+            assert!(!state.has_watcher(id));
+        }
+
+        ensure_symlinks(&state).await;
+
+        for (id, path) in [("ws-a1b2c3", &ws_ascii), ("ws-nonutf", &ws_nonutf)] {
+            assert_eq!(std::fs::read_link(path).unwrap(), data_root.join(id));
+            assert!(state.registration_is_live(id, path).await);
+            assert!(state.has_watcher(id));
+        }
+    }
+
+    #[tokio::test]
+    async fn ensure_symlinks_preserves_live_relative_and_chained_symlinks_and_rearms_watcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_root = dir.path().join("data");
+        std::fs::create_dir_all(data_root.join("ws-111111")).unwrap();
+        std::fs::create_dir_all(data_root.join("ws-222222")).unwrap();
+
+        let rel_ws = dir.path().join("rel-ws");
+        std::os::unix::fs::symlink(Path::new("data/ws-111111"), &rel_ws).unwrap();
+
+        let intermediate = dir.path().join("intermediate-link");
+        std::os::unix::fs::symlink(data_root.join("ws-222222"), &intermediate).unwrap();
+        let chain_ws = dir.path().join("chain-ws");
+        std::os::unix::fs::symlink(&intermediate, &chain_ws).unwrap();
+
+        let state = test_state_with_data_root(data_root.clone(), data_root);
+        for (id, path) in [("ws-111111", &rel_ws), ("ws-222222", &chain_ws)] {
+            state
+                .register_workspace(
+                    id.to_string(),
+                    path.clone(),
+                    ws_ckpt_common::SnapshotIndex::new(path.clone()),
+                )
+                .unwrap();
+        }
+
+        ensure_symlinks(&state).await;
+
+        assert_eq!(
+            std::fs::read_link(&rel_ws).unwrap(),
+            Path::new("data/ws-111111")
+        );
+        assert_eq!(std::fs::read_link(&chain_ws).unwrap(), intermediate);
+        assert!(state.has_watcher("ws-111111"));
+        assert!(state.has_watcher("ws-222222"));
+    }
+
+    #[tokio::test]
+    async fn ensure_symlinks_preserves_all_abnormal_entries_and_refuses_symlinked_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_root = dir.path().join("data");
+        let state = test_state_with_data_root(data_root.clone(), data_root.clone());
+
+        let file_ws = dir.path().join("regular-file");
+        std::fs::write(&file_ws, "keep-file").unwrap();
+
+        let dir_ws = dir.path().join("regular-dir");
+        std::fs::create_dir_all(&dir_ws).unwrap();
+        std::fs::write(dir_ws.join("data.txt"), "keep-dir").unwrap();
+
+        let dangling_target = data_root.join("ws-dangling.rollback-tmp");
+        let dangling_ws = dir.path().join("dangling-link");
+        std::os::unix::fs::symlink(&dangling_target, &dangling_ws).unwrap();
+
+        let foreign_target = dir.path().join("unrelated-target");
+        std::fs::create_dir_all(&foreign_target).unwrap();
+        let foreign_ws = dir.path().join("foreign-link");
+        std::os::unix::fs::symlink(&foreign_target, &foreign_ws).unwrap();
+
+        let real_parent = dir.path().join("real-parent");
+        let evil_parent = dir.path().join("evil-parent");
+        std::fs::create_dir_all(&real_parent).unwrap();
+        std::fs::create_dir_all(&evil_parent).unwrap();
+        let redirected_ws = real_parent.join("ws");
+
+        for (id, path) in [
+            ("ws-file01", &file_ws),
+            ("ws-dir001", &dir_ws),
+            ("ws-dangling", &dangling_ws),
+            ("ws-for001", &foreign_ws),
+            ("ws-parent1", &redirected_ws),
+        ] {
+            std::fs::create_dir_all(data_root.join(id)).unwrap();
+            state
+                .register_workspace(
+                    id.to_string(),
+                    path.clone(),
+                    ws_ckpt_common::SnapshotIndex::new(path.clone()),
+                )
+                .unwrap();
+        }
+
+        std::fs::remove_dir(&real_parent).unwrap();
+        std::os::unix::fs::symlink(&evil_parent, &real_parent).unwrap();
+
+        ensure_symlinks(&state).await;
+
+        assert!(std::fs::symlink_metadata(&file_ws).unwrap().is_file());
+        assert_eq!(std::fs::read_to_string(&file_ws).unwrap(), "keep-file");
+        assert!(std::fs::symlink_metadata(&dir_ws).unwrap().is_dir());
+        assert_eq!(
+            std::fs::read_to_string(dir_ws.join("data.txt")).unwrap(),
+            "keep-dir"
+        );
+        assert_eq!(std::fs::read_link(&dangling_ws).unwrap(), dangling_target);
+        assert_eq!(std::fs::read_link(&foreign_ws).unwrap(), foreign_target);
+        assert!(std::fs::symlink_metadata(evil_parent.join("ws")).is_err());
+        assert!(!state.has_watcher("ws-dangling"));
+
+        let hint = manual_symlink_recovery_hint(
+            "ws-dangling",
+            &dangling_ws,
+            &data_root.join("ws-dangling"),
+        );
+        assert!(hint.contains("restart the daemon"));
+        assert!(hint.contains("workspaces_without_watcher"));
+        assert!(hint.contains("Only if you want to exit management"));
+        assert!(hint.contains("move or remove the abnormal entry"));
+        assert!(hint.contains("ws-ckpt recover -w ws-dangling"));
+        assert!(hint.contains("deletes all snapshots"));
+        assert!(!hint.contains("; or run"));
+        assert!(!hint.contains("ws-ckpt recover ws-dangling"));
     }
 }

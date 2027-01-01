@@ -244,7 +244,8 @@ impl Event<'_> {
                     "request_id": request_id, "operation": operation,
                     "config_revision": self.host.revision(), "budget_ms": budget_ms,
                     "config": provider.config, "event_name": self.gate.event(),
-                    "binding": binding, "identity": identity, "obligation": obligation,
+                    "binding": binding, "identity": self.obligation_identity(identity, provider),
+                    "obligation": obligation,
                 }))
             });
             let result = exchange.result.and_then(|reply| match reply {

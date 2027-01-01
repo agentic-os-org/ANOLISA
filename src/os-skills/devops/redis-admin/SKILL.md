@@ -122,7 +122,8 @@ redis-cli --version
 # to the user, not a password guessing exercise.
 redis-cli --raw PING
 
-# If that fails, check whether a local server exists before asking anything
+# MISCONF on PING is a server reply. Check persistence below.
+# For a connection failure, check whether a local server exists.
 command -v redis-server systemctl 2>/dev/null
 systemctl is-active redis redis-server valkey 2>/dev/null
 
@@ -141,11 +142,12 @@ never `-a` on the command line.
 
 If `CONFIG` is unavailable (`NOPERM`, or `ERR unknown command 'CONFIG'`
 because it was renamed or ACL-denied - common on hardened or managed
-instances), take the same facts from `INFO` instead: `INFO server` carries
-`config_file` and `executable`, `INFO memory` carries `maxmemory` and
-`maxmemory_policy`, `INFO persistence` carries the appendonly/fsync state.
-Degrade to those and ask the user for the config file path; do not treat
-the missing command as an obstacle to work around.
+instances), use the facts available from `INFO`. Check `INFO server` for
+`config_file` and `executable`, `INFO memory` for `maxmemory` and
+`maxmemory_policy`, and `INFO persistence` for `aof_enabled`. Leave the
+`appendfsync` policy, `save` schedule and `stop-writes-on-bgsave-error`
+setting unknown until confirmed. Ask the user for the effective settings
+instead of trying to bypass the restriction.
 
 ---
 
@@ -187,11 +189,11 @@ redis-cli --raw CONFIG GET slowlog-log-slower-than slowlog-max-len
 redis-cli --raw SLOWLOG GET 10
 ```
 
-If the slowlog is disabled (`slowlog-log-slower-than = 0` means off; a
-negative value logs everything - check before interpreting), do not flip it
-silently - enabling it is a server change (propose the `CONFIG SET` with
-its cost and let the user decide). Prefer read-only alternatives while it
-is off: `INFO commandstats` for aggregate command costs.
+A negative `slowlog-log-slower-than` stops new entries; `0` logs every
+eligible command. A positive value sets the threshold in microseconds.
+Do not enable slow logging silently: explain the cost of changing the
+setting and let the user decide. While it is off, use `INFO commandstats`
+for aggregate command costs.
 
 ```bash
 redis-cli --raw INFO commandstats | head -30
@@ -280,31 +282,103 @@ act on confirmation only.
 ## Persistence and fork health
 
 ```bash
-# RDB and AOF status in one view
-redis-cli --raw INFO persistence | grep -E 'rdb_last_save_time|rdb_last_bgsave_status|rdb_changes_since_last_save|rdb_last_bgsave_time_sec|aof_enabled|aof_last_write_status|aof_last_bgrewrite_status|aof_current_size|aof_base_size|loading:'
+# One section includes both ongoing jobs and the last completed results
+redis-cli --raw INFO persistence
+redis-cli --raw CONFIG GET save stop-writes-on-bgsave-error
 
 # Fork cost - the single most common latency source on save/rewrite
 redis-cli --raw INFO stats | grep -E 'latest_fork_usec|total_forks'
 
 # Persistence location and disk space (from the server, not a guessed path)
 redis-cli --raw CONFIG GET dir dbfilename appendfilename appenddirname appendfsync
-# Validate before shell substitution: an auth/permission error leaves
-# stdout empty or an error string, and a blind $(...) hides the real cause
-dir="$(redis-cli --raw CONFIG GET dir | tail -1)"
-case "$dir" in /*) df -h "$dir" ;; *) echo "could not resolve persistence dir (CONFIG unavailable?)" ;; esac
+# Resolve the dir with the helper: it separates a valid absolute path from
+# NOAUTH/WRONGPASS, NOPERM/renamed CONFIG, connection failures, and a remote
+# connection whose filesystem the client's df cannot check
+dir="$(python3 <skill-dir>/scripts/redis_persistence_dir.py --for-df)" && df -h "$dir"
 ```
+
+Pass the same connection options (`-h`, `-p`, `-s`, `-u`) to the helper
+and to `redis-cli`. For TCP connections, the last `-h` or URI with an
+explicit host selects the server. A URI such as `redis:///2` selects a
+database and keeps the current host. A port-only URI such as
+`redis://:6380/2` has an empty host: `redis-cli` fails name resolution and
+the helper exits `5`; use `-p` or a URI with an explicit host to change the
+port. A Unix socket (`-s`) takes precedence.
+
+| Options after `--for-df` | Target | Exit for a valid absolute directory |
+| --- | --- | --- |
+| `-u redis:///2` | Default loopback | `0` |
+| `-h cache.example -u redis:///2` | `cache.example` | `6` |
+| `-h cache.example -p 6380 -u redis:///2` | `cache.example` | `6` |
+| `-u rediss://cache.example:6380 -u rediss:///2` | `cache.example` | `6` |
+| `-h cache.example -u redis://localhost/2` | `localhost` | `0` |
+
+On exit `6`, stdout still contains the directory. Run `df -h` on the
+host named on stderr. Keep the `&&` guard above so only exit `0` runs
+the local check. For other failures, follow the diagnostic on stderr.
+
+- `1` — Standard output could not be written (for example a broken pipe);
+  stderr reports `error: cannot write persistence directory: ...`.
+- `2` — Resolve a relative directory against the server's working directory.
+- `3` — Authentication failed or is required. Ask the user for `REDISCLI_AUTH`.
+- `4` — For denied or renamed `CONFIG`, read `config_file` from `INFO server`
+  and `aof_enabled` from `INFO persistence`.
+- `5` — Check for a missing `redis-cli`, a connection failure or an unexpected reply.
+
+Check percent escapes in URI userinfo if validation fails. Exit `64`
+means the arguments were rejected before running `redis-cli` (password
+flags such as `-a`/`--pass`/`--askpass`, a password in a `-u` URI
+(including percent-encoded or bare userinfo), an unsupported URI scheme, or an
+unexpected argument). URI schemes are matched case-insensitively, so
+`REDIS://` and `Rediss://` are accepted like `redis://` and `rediss://`.
+
+Put `--for-df` before any connection options when capturing the path in a
+shell variable. Command substitution strips trailing newlines. An extra
+blank line in the raw reply could be part of the directory name.
+`--for-df` strips the key's line ending once and requires the value to end
+with that same LF or CRLF; a trailing CR on an LF-key reply is part of the
+path. It rejects a value with an embedded LF, such as extra rows or an
+extra CRLF row. A direct query without this flag still accepts trailing
+blank rows and mixed line endings for display.
+
+The helper checks the path against Python's local filesystem encoding
+(usually UTF-8) and writes the original bytes to stdout for both local
+and remote hosts. Setting `PYTHONIOENCODING` does not change those bytes.
+On UTF-8 systems this preserves literal U+FFFD and U+2028 characters.
+If the reply is incomplete, the path contains a NUL or trailing LF, or
+the bytes cannot be decoded, `--for-df` exits with `5`, prints a diagnostic
+to stderr and leaves stdout empty. The command above then skips `df`.
+
+If `redis-cli` exits non-zero after printing a path, the helper discards
+it and the shell skips `df`. Even with exit status zero, an authentication
+error on stderr (such as `Warning: AUTH failed`) or a `CONFIG` denial
+suppresses the path and returns `3` or `4`, respectively. Earlier warnings
+on either stream do not hide these errors. An unrelated warning on stderr
+still allows a valid path.
+
+IPv6 unspecified or `localhost.` targets (`::`,
+`::ffff:0.0.0.0`, `localhost.`) are recognized as local rather than
+remote (`6`). Numeric IPv4 aliases such as `127.1` and `2130706433` are also
+treated as local when the platform's `AI_NUMERICHOST` resolver maps the whole
+spelling to one loopback or unspecified IPv4 address. This lookup never uses
+DNS. Malformed, ambiguous, unsupported, or non-loopback numeric forms remain
+remote (`6`), so the directory is not passed to the client's `df` by mistake.
 
 Reading it:
 
-- `rdb_last_bgsave_status: err` means the last `BGSAVE` failed - check the
-  logfile path (`CONFIG GET logfile`) and disk space before anything else;
-  a failed snapshot is silent data-risk, report it prominently. With the
-  default `stop-writes-on-bgsave-error yes`, every write is then rejected
-  with `MISCONF` - the write outage and the save failure are the same
-  incident. Fix the save failure; never just disable the guard.
-- `aof_last_write_status: err` (or `aof_last_bgrewrite_status: err`) means
-  AOF writes are failing - on `appendfsync everysec` this also means
-  potential fsync stalls (`INFO persistence: aof_delayed_fsync`).
+- `rdb_last_bgsave_status:err` means the last background save failed.
+  Report the snapshot risk even if writes still work. The RDB guard
+  rejects writes with `MISCONF` only with a non-empty `save` schedule and
+  `stop-writes-on-bgsave-error yes`. Check the error text, server log
+  (`CONFIG GET logfile`), disk space and permissions. Fix the save
+  failure. Never disable the guard or issue a test write to diagnose it.
+- With `aof_enabled:1`, `aof_last_write_status:err` signals a write or
+  fsync error. Check the log promptly. A rising `aof_delayed_fsync`
+  counter indicates delays with `appendfsync everysec`.
+- `aof_last_bgrewrite_status:err` means the last rewrite failed. Redis can
+  still append to the active AOF. Report the write status separately and
+  check disk headroom for continued growth. A successful write status
+  alone cannot confirm a successful rewrite.
 - `latest_fork_usec` above ~100ms (rule of thumb: fork cost grows with
   used_memory) predicts event-loop stalls on every `BGSAVE`/`BGREWRITEAOF`;
   the host-level fix (THP, overcommit) belongs to `ktuner` - report, don't
@@ -333,7 +407,7 @@ Reading it:
 
 ```bash
 # Role, topology, lag - one command, grep the essentials
-redis-cli --raw INFO replication | grep -E '^role|connected_slaves|slave[0-9]+|master_replid|master_repl_offset|slave_repl_offset|master_link_status|master_last_io_seconds_ago|master_sync_in_progress|slave_read_repl_offset|slave_read_only'
+redis-cli --raw INFO replication | grep -E '^role|connected_slaves|slave[0-9]+|master_replid|master_repl_offset|slave_repl_offset|master_link_status|master_last_io_seconds_ago|master_link_down_since_seconds|master_sync_in_progress|slave_read_repl_offset|slave_read_only'
 ```
 
 On a **primary** (`role:master`): `slave<N>` lines show each replica's
@@ -341,20 +415,57 @@ On a **primary** (`role:master`): `slave<N>` lines show each replica's
 replica, not the primary. `master_repl_offset` stalled with clients waiting
 on `WAIT` - check replica network, not replication config.
 
-On a **replica** (`role:slave`): `master_link_status:down` with
-`master_last_io_seconds_ago` growing means the link is dead - the replica
-serves (possibly stale) data if `replica-serve-stale-data` is yes. Report
-staleness; do not "fix" the link without diagnosis (`REPLICAOF` is a
-topology write).
+On a **replica** (`role:slave`), check `master_link_status` first.
+
+- While the link is `up`, `master_last_io_seconds_ago` measures time since
+  the last exchange with the primary.
+- When the link is `down`, last I/O can stay at `-1`. Use
+  `master_link_down_since_seconds` for the outage duration. Report it as
+  unknown if absent or negative (for example, before the first connection).
+  Check `master_sync_in_progress` to see whether a full sync is underway.
+
+Report the risk of stale reads separately. A disconnected replica with
+`replica-serve-stale-data yes` can still return old values. With `no`,
+ordinary reads can fail with `MASTERDOWN`. Keep this check read-only.
+Running `REPLICAOF` changes topology.
 
 **Sentinel - observation only**:
 
+Run these read-only checks in the `redis-admin` skill directory with Bash,
+Python 3 and redis-cli 7.x. Use the supplied Sentinel port if it differs
+from 26379. Set `master` to the monitored name for the last two commands.
+
 ```bash
-# Sentinel runs on 26379 (or user-provided); SENTINEL masters is read-only
-redis-cli -p 26379 --raw SENTINEL masters | head -40
-redis-cli -p 26379 --raw SENTINEL replicas <master-name> | head -40
-redis-cli -p 26379 --raw SENTINEL get-master-addr-by-name <master-name>
+reply=$(redis-cli -p 26379 -2 -e --json SENTINEL masters) && python3 scripts/redis_sentinel.py <<<"$reply"
+reply=$(redis-cli -p 26379 -2 -e --json SENTINEL replicas "$master") && python3 scripts/redis_sentinel.py <<<"$reply"
+reply=$(redis-cli -p 26379 -2 -e --json SENTINEL get-master-addr-by-name "$master") && python3 scripts/redis_sentinel.py --master-addr <<<"$reply"
 ```
+
+One instance can fill 40 raw lines. The helper reads the entire RESP2
+JSON reply and shows up to 20 complete summaries. It puts instances with
+`s_down`, `o_down`, `disconnected`, `master_down`, `failover_in_progress`
+or a replica link error first. Check `flagged` and `omitted` against the
+total. If any rows were omitted, report partial coverage.
+
+The address lookup prints the host and port on separate lines. An unknown
+master name returns a null reply. The helper rejects that reply and
+incomplete addresses. If the client or helper fails, report the diagnostic
+and leave the topology unknown.
+
+`redis_sentinel.py` accepts the reply from a binary or text stdin stream
+and ignores a leading UTF-8 BOM. In listing mode, if stdin is missing or
+unreadable, or the reply is not a JSON list of RESP2 instance arrays,
+it prints
+`Expected a Sentinel list from redis-cli -2 --json` to stderr and exits
+non-zero without a traceback.
+
+In `--master-addr` mode, missing or unreadable stdin and malformed replies
+produce `Expected a Sentinel master address from redis-cli -2 --json`.
+A JSON `null` reply produces `Sentinel reported an unknown master name`.
+Both diagnostics go to stderr with a non-zero exit and no address on stdout.
+When stdout cannot be written (for example a closed pipe), the helper prints
+`error: cannot write Sentinel summary: ...` to stderr and exits 1 without a
+traceback in both modes.
 
 Never run `SENTINEL FAILOVER`, `SENTINEL RESET`, `SENTINEL REMOVE`,
 `SENTINEL MONITOR`, or `SENTINEL SET` - failover and monitor changes
@@ -384,7 +495,7 @@ entirely (see scope rules above).
 | Replica lag growing | `INFO replication` on primary and replica | Identify IO vs apply bottleneck; topology changes are confirmed writes |
 | `master_link_status:down` | `INFO replication` on replica + `SENTINEL get-master-addr-by-name` | Report staleness and Sentinel view; no autonomous re-pointing |
 | RDB save failing | `rdb_last_bgsave_status` + `CONFIG GET dir` + `df -h` | Disk space / permissions first; `SAVE` is refused, `BGSAVE` proposed |
-| Writes suddenly all failing with `MISCONF` | `INFO persistence` `rdb_last_bgsave_status` | `stop-writes-on-bgsave-error` rejects writes after a failed BGSAVE; fix the save failure, never disable the guard to "restore" writes |
+| `MISCONF` on writes or `PING` | Exact error text, `INFO persistence`, `CONFIG GET save stop-writes-on-bgsave-error` | Distinguish RDB save failures from AOF write errors. Fix the underlying failure and keep the guard enabled |
 | Fragmentation ratio > 1.5 | `INFO memory` + stable-memory check | Report; `MEMORY PURGE` is a confirmed write; host swap (<1.0) is `ktuner` scope |
 | Auth failure in step zero | `redis-cli PING` NOAUTH error | Ask the user for `REDISCLI_AUTH`; no guessing, no `-a` |
 

@@ -29,6 +29,20 @@ afterEach(() => {
   pluginState.resolvedConfig = null;
 });
 
+it.each(["snapshot-a", "uncached"])("does not display %s after deletion during list", async (snapshot) => {
+  let finish!: (result: ReturnType<typeof ok>) => void;
+  executor.list.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+  const pending = handleListCheckpoints();
+  manager.getStore().remove(snapshot);
+  finish(ok(JSON.stringify([{ snapshot }])));
+  const response = await pending;
+  expect(response.isError).toBe(true);
+  expect(response.text).toMatch(/retry/i);
+  expect(response.text).not.toContain(snapshot);
+  executor.list.mockResolvedValueOnce(ok("[]"));
+  expect((await handleListCheckpoints()).isError).toBe(false);
+});
+
 it.each(["{truncated", "", "null", "{}", '"not a list"', "[null]", "[{}]"])(
   "rejects invalid CLI list %s and preserves the last valid cache",
   async (stdout) => {

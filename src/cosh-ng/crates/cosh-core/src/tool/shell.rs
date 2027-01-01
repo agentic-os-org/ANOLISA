@@ -53,7 +53,6 @@ impl Tool for RunCommandTool {
 
 pub(crate) struct PublicCommandOutput {
     pub(crate) result: ToolResult,
-    pub(crate) exit_code: Option<i32>,
     pub(crate) complete: bool,
     pub(crate) filtered: bool,
 }
@@ -107,7 +106,6 @@ pub(crate) async fn run_public_command(
         }
         Err(OutputError::Timeout) => Ok(PublicCommandOutput {
             result: ToolResult::error(format!("Command timed out after {timeout_ms}ms")),
-            exit_code: None,
             complete: false,
             filtered: false,
         }),
@@ -135,9 +133,13 @@ fn format_public_command_output(
         stderr_credentials.then_some(&output.stderr),
     );
     let capture_truncated = output.stdout_truncated || output.stderr_truncated;
+    let drain_timed_out = output.drain_timed_out;
     let mut text = String::new();
     if capture_truncated {
         text.push_str("command output exceeded the 32 MiB pipe limit; the session was killed\n");
+    }
+    if drain_timed_out {
+        text.push_str("command output drain timed out; showing the collected head\n");
     }
     text.push_str(&stdout);
     if !stderr.is_empty() {
@@ -149,13 +151,15 @@ fn format_public_command_output(
     PublicCommandOutput {
         result: ToolResult {
             output: text,
+            exit_code,
             is_error: !output.status.success()
                 || capture_truncated
+                || drain_timed_out
                 || stdout_credentials
                 || stderr_credentials,
         },
-        exit_code,
         complete: !capture_truncated
+            && !drain_timed_out
             && (!redact_output
                 || (decoded_completely(&output.stdout) && decoded_completely(&output.stderr))),
         filtered: stdout_credentials || stderr_credentials || stdout_redacted || stderr_redacted,
@@ -234,67 +238,77 @@ impl Tool for ShellTool {
             output_with_timeout(cmd, None, std::time::Duration::from_millis(timeout_ms)).await;
 
         match result {
-            Ok(output) => {
-                let truncated = output.stdout_truncated || output.stderr_truncated;
-                // Each pipe is already capped at MAX_PIPE_OUTPUT_BYTES by the
-                // capture layer; the context budget is applied uniformly by
-                // the engine-level truncator after this tool returns. Bound the
-                // decoded size too, so binary output cannot reintroduce the
-                // exhaustion the byte cap just removed.
-                let (stdout, stdout_credentials) = credential_safe_output(&output.stdout);
-                let (stderr, stderr_credentials) = credential_safe_output(&output.stderr);
-                let exit_code = output.status.code().unwrap_or(-1);
-
-                // Sized up front: growing into a full pipe's worth of text
-                // would otherwise keep the old and new buffers alive across
-                // each doubling.
-                let mut result_text = String::with_capacity(stdout.len() + stderr.len() + 512);
-                if truncated {
-                    // Placed first so the engine-level truncator (which keeps
-                    // the head) cannot drop the explanation.
-                    let pipe_name = if output.stdout_truncated && output.stderr_truncated {
-                        "shell stdout and stderr"
-                    } else if output.stdout_truncated {
-                        "shell stdout"
-                    } else {
-                        "shell stderr"
-                    };
-                    result_text.push_str(&format!(
-                        "[{pipe_name} exceeded the {MAX_PIPE_OUTPUT_BYTES}-byte \
-                         limit; the process group was killed and only the \
-                         beginning of the output is shown. Rerun the command \
-                         with a narrower filter (for example `... | tail -c \
-                         20000`) or redirect output to a file and read it in \
-                         chunks.]\n\n"
-                    ));
-                }
-                if !stdout.is_empty() {
-                    result_text.push_str(&stdout);
-                }
-                if !stderr.is_empty() {
-                    if !result_text.is_empty() {
-                        result_text.push('\n');
-                    }
-                    result_text.push_str("[stderr]\n");
-                    result_text.push_str(&stderr);
-                }
-                if result_text.is_empty() {
-                    result_text = format!("(exit code: {exit_code})");
-                }
-
-                Ok(ToolResult {
-                    output: result_text,
-                    is_error: !output.status.success()
-                        || truncated
-                        || stdout_credentials
-                        || stderr_credentials,
-                })
-            }
+            Ok(output) => Ok(format_shell_output(output)),
             Err(OutputError::Timeout) => Ok(ToolResult::error(format!(
                 "Command timed out after {timeout_ms}ms"
             ))),
             Err(e) => Err(format!("Failed to execute command: {e}")),
         }
+    }
+}
+
+fn format_shell_output(output: crate::process::BoundedOutput) -> ToolResult {
+    let truncated = output.stdout_truncated || output.stderr_truncated;
+    // Each pipe is already capped at MAX_PIPE_OUTPUT_BYTES by the
+    // capture layer; the context budget is applied uniformly by
+    // the engine-level truncator after this tool returns. Bound the
+    // decoded size too, so binary output cannot reintroduce the
+    // exhaustion the byte cap just removed.
+    let (stdout, stdout_credentials) = credential_safe_output(&output.stdout);
+    let (stderr, stderr_credentials) = credential_safe_output(&output.stderr);
+    let exit_code = output.status.code().unwrap_or(-1);
+
+    // Sized up front: growing into a full pipe's worth of text
+    // would otherwise keep the old and new buffers alive across
+    // each doubling.
+    let mut result_text = String::with_capacity(stdout.len() + stderr.len() + 512);
+    if output.drain_timed_out {
+        result_text.push_str("[command output drain timed out; showing the collected head]\n");
+    }
+    if truncated {
+        // Placed first so the engine-level truncator (which keeps
+        // the head) cannot drop the explanation.
+        let pipe_name = if output.stdout_truncated && output.stderr_truncated {
+            "shell stdout and stderr"
+        } else if output.stdout_truncated {
+            "shell stdout"
+        } else {
+            "shell stderr"
+        };
+        result_text.push_str(&format!(
+            "[{pipe_name} exceeded the {MAX_PIPE_OUTPUT_BYTES}-byte \
+             limit; the process group was killed and only the \
+             beginning of the output is shown. Rerun the command \
+             with a narrower filter (for example `... | tail -c \
+             20000`) or redirect output to a file and read it in \
+             chunks.]\n\n"
+        ));
+    }
+    if truncated || output.drain_timed_out {
+        result_text.push_str(&format!("[exit code: {exit_code}]\n"));
+    }
+    if !stdout.is_empty() {
+        result_text.push_str(&stdout);
+    }
+    if !stderr.is_empty() {
+        if !result_text.is_empty() {
+            result_text.push('\n');
+        }
+        result_text.push_str("[stderr]\n");
+        result_text.push_str(&stderr);
+    }
+    if result_text.is_empty() {
+        result_text = format!("(exit code: {exit_code})");
+    }
+
+    ToolResult {
+        output: result_text,
+        exit_code: output.status.code(),
+        is_error: !output.status.success()
+            || truncated
+            || output.drain_timed_out
+            || stdout_credentials
+            || stderr_credentials,
     }
 }
 
@@ -449,10 +463,12 @@ mod tests {
                     stderr: Vec::new(),
                     stdout_truncated: false,
                     stderr_truncated: false,
+                    drain_timed_out: false,
                 },
                 true,
             );
             assert!(formatted.filtered);
+            assert_eq!(formatted.result.exit_code, Some(0));
             assert!(formatted.result.output.contains("late evidence"));
             assert!(
                 !formatted.result.output.contains(cookie),
@@ -460,6 +476,24 @@ mod tests {
             );
             assert!(!formatted.result.output.contains(key));
         }
+    }
+
+    #[test]
+    fn drain_timeout_keeps_shell_output_head_and_reaped_exit_status() {
+        let output = format_shell_output(crate::process::BoundedOutput {
+            status: std::process::ExitStatus::default(),
+            stdout: b"collected head".to_vec(),
+            stderr: b"partial diagnostic".to_vec(),
+            stdout_truncated: true,
+            stderr_truncated: false,
+            drain_timed_out: true,
+        });
+        assert!(output.is_error);
+        assert_eq!(output.exit_code, Some(0));
+        assert!(output.output.contains("drain timed out"));
+        assert!(output.output.contains("collected head"));
+        assert!(output.output.contains("partial diagnostic"));
+        assert!(output.output.contains("[exit code: 0]"));
     }
 
     fn test_ctx() -> ToolContext {
@@ -510,6 +544,7 @@ mod tests {
             .await
             .unwrap();
         assert!(result.is_error);
+        assert_eq!(result.exit_code, None);
         assert!(result.output.contains("timed out"));
     }
 

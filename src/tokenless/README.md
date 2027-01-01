@@ -76,7 +76,7 @@ for scope boundaries, output reconstruction, and validation limits.
 | Build-log compression | workload-dependent | Cleans SGR colors and reduces retrievable routine progress in recognized Cargo, pytest, unittest/Django, npm/Jest, Vitest, pnpm, Go, Make/C, and generic command logs; pnpm also compacts recognized notification, dependency-list and decorative-bar layouts without recovery, retaining all task-relevant facts |
 | Search path sharing | workload-dependent | Enabled by default: API search records and recognized native shell searches share consecutive paths; pure path lists from commands or APIs share a directory prefix, retaining every received path and byte. File reads skip the path-list strategy. Disable with `TOKENLESS_SEARCH_PATH_SHARING_ENABLED=0` or SDK `search_path_sharing_enabled=False` |
 | Git Diff compression | workload-dependent | Enabled by default; disable with `TOKENLESS_DIFF_COMPRESSION_ENABLED=0` or SDK `diff_compression_enabled=False`; handles Git diffs (`git diff`, `git show`, `git log -p`, inline `git format-patch`) and bare unified `diff -u` / `diff -ru`. Stage 1 losslessly strips unambiguous outer framing ANSI without Stash (colored Git diffs with residual SGR after outer framing cleanup pass through intact); Stage 2 preserves all changed lines, reduces distant context per hunk, and provides original recovery. Stable whole-Agent token savings have not been established |
-| Mixed-content region compression | workload-dependent | Opt in with `TOKENLESS_MIXED_CONTENT_ENABLED=1`; recognizes explicitly bounded typed regions — fenced `json`/`csv`/`tsv` code blocks and bracket-balanced bare JSON documents — in tool outputs that are neither a whole structured document nor handled by another domain, and compresses each region with the same compressor and policy as the standalone route. Surrounding text stays byte-for-byte, a region the compressor rejects stays verbatim, and a JSON region that selects TOON has its fence label updated. Disabled by default |
+| Mixed-content region compression | workload-dependent | Skips recognized source code. Opt in with `TOKENLESS_MIXED_CONTENT_ENABLED=1`; recognizes explicitly bounded typed regions — fenced `json`/`csv`/`tsv` code blocks and bracket-balanced bare JSON documents — in tool outputs that are neither a whole structured document nor handled by another domain, and compresses each region with the same compressor and policy as the standalone route. Surrounding text stays byte-for-byte, a region the compressor rejects stays verbatim, and a JSON region that selects TOON has its fence label updated. Disabled by default |
 | HTML page rendering | workload-dependent | Enabled by default: renders complete HTML documents from commands or APIs as Markdown, removes only enumerated non-content elements (scripts, styles, navigation, banners, footers, asides, form controls, media embeds) with counts in the view header, and provides original recovery; HTML inside JSON string values from the same sources renders supported rich-text subtrees in place as hybrid Markdown while preserving inline `<svg>`, JSON data `<script>` payloads, `data-*`/`aria-*` attributes, form state, and other local HTML semantics in place, keeping the JSON structure and rejecting values with hidden or illegible text or executable/external hazards; disable with `TOKENLESS_HTML_EXTRACTION_ENABLED=0` or SDK `html_extraction_enabled=False`; file reads pass through |
 | Browser snapshot re-encoding | workload-dependent | Enabled by default: losslessly re-encodes Playwright MCP accessibility snapshots from commands or APIs as TSV record tables, prunes redundant `cursor=pointer` on interactive roles, and shares repeated URL prefixes behind a legend only when characters and estimated tokens both decrease; wrappers, trailers, and every ref stay intact, unparseable input passes through whole, and the complete original stays retrievable through Stash. chrome-devtools-mcp uid snapshots are recognized but passed through unchanged, because their raw-quote serialization has no explicit record boundaries and cannot be decomposed losslessly; disable with `TOKENLESS_BROWSER_SNAPSHOT_ENABLED=0` or SDK `browser_snapshot_enabled=False`; file reads pass through |
 | CSV/TSV table compression | workload-dependent | Preserves every cell and row/column order while compacting quoting and record separators; returns the original when there is no benefit. No row sampling or Stash writes. Requires a text replacement slot; file reads pass through |
@@ -690,6 +690,14 @@ Options in `openclaw.plugin.json`:
 The previous response, TOON, skip-tool, and shell-tool configuration keys are removed; Core now
 owns those decisions.
 
+The separate optional `selective-claw` context engine persists the recall IDs of its latest
+successfully assembled context window. Its `expand_turn` tool can recover complete turns with
+matching archived roles and content after cache eviction or restart. The saved boundary keeps
+later appends out of the published turn. Turns without a usable anchor are missing after
+cache loss. Old window labels can silently resolve to different turns in
+the latest window, including across concurrent runs in one session. See the
+[context engine configuration and recall boundaries](../../docs/user-guide/en/tokenless/framework-integration.md#openclaw).
+
 ## Hermes Agent Plugin
 
 The plugin registers hooks at three Hermes events while Core owns the lifecycle policy:
@@ -911,12 +919,31 @@ AgentScope middleware through `api.register_middleware` and a
 make qwenpaw-install
 ```
 
-The installer runs `qwenpaw plugin install <bundle> --force`; QwenPaw copies the
-bundle into `<working dir>/plugins/tokenless/` (`QWENPAW_WORKING_DIR`, else
-`COPAW_WORKING_DIR`, else an existing `~/.copaw`, else `~/.qwenpaw`) and installs
-the `anolisa_tokenless` wheel listed in `requirements.txt` from the matching
-GitHub Release. Records are written under `<workspace>/.tokenless` by default;
-set an absolute `TOKENLESS_DATA_DIR` in QwenPaw's environment to override it.
+The bundled installer prepares the plugin in an isolated profile and publishes
+it to `<working dir>/plugins/tokenless/` (`QWENPAW_WORKING_DIR`, else
+`COPAW_WORKING_DIR`, else an existing `~/.copaw`, else `~/.qwenpaw`). New installs
+carry a `.tokenless-owner` marker. Upgrades retain the old directory, including
+user files, in a printed backup location. An unmarked or foreign directory with
+different files is refused; after inspecting it, set
+`ANOLISA_TOKENLESS_FORCE_ADAPTERS=1` to preserve it in a backup and install the
+new bundle. Symlinks and regular files are always refused. An unmarked legacy
+conflict also stops `make setup`. Start or restart QwenPaw to load the plugin.
+
+**Upgrading from 0.9.10 or earlier.** If `make setup` reports
+`ownership is unverified`, check that the printed directory belongs to your
+previous Tokenless script installation. From `src/tokenless`, retry just the
+QwenPaw step once with `ANOLISA_TOKENLESS_FORCE_ADAPTERS=1 make qwenpaw-install`.
+Keep the printed backup path for any local files, then restart QwenPaw.
+
+The separate `anolisa adapter enable tokenless qwenpaw` command checks its own
+ownership receipt and backs up the previous directory on managed upgrades.
+The script and the command use different ownership markers, so upgrade with
+the same installer you used originally. The script's frozen QwenPaw
+desktop compatibility has not been verified; dependencies installed in the
+temporary profile may be removed with it. See the
+[framework guide](../../docs/user-guide/en/tokenless/framework-integration.md#qwenpaw)
+for details. Records are written under `<workspace>/.tokenless` by default; set
+an absolute `TOKENLESS_DATA_DIR` in QwenPaw's environment to override it.
 
 Before the bundle is handed over, the installer probes that pinned wheel URL and
 stops with an explanatory error when the asset answers `404`. Set
@@ -929,7 +956,10 @@ for the full reference.
 ## DeepSeek Harness Plugin
 
 The native DSH bundle defaults PreTool RTK (`tools/pre-execute`) to off (`rtkEnabled: false`); set
-`rtkEnabled: true` to opt into block-and-suggest RTK retry hints. On `tools/post-execute`, it sends
+`rtkEnabled: true` to opt into block-and-suggest RTK retry hints. When the same agent retries
+the exact suggested command, DSH keeps the retry's call ID. The adapter sends Core the
+original call ID so it can match RTK receipts and consider compressing unchanged output.
+On `tools/post-execute`, it sends
 replaceable single-text tool results — and replaceable non-`isError`, non-signaled, non-timed-out
 structured command failures — to Tokenless PostTool Core with `exit_code`.
 Core owns content detection, JSON compaction, error-log compression, TOON selection, and acceptance

@@ -135,6 +135,25 @@ fn streaming_agent_suppresses_code_fence_language_and_left_trims_lines() {
 }
 
 #[test]
+fn streaming_agent_finish_resets_code_fence_skip_for_reuse() {
+    for (first, started) in [("```rust", false), ("hello\n```rust", true)] {
+        let renderer = RatatuiInlineRenderer::with_width(60);
+        let mut stream = renderer.stream_agent();
+        let mut output = Vec::new();
+
+        stream.write_delta(&mut output, first).unwrap();
+        assert_eq!(stream.finish(&mut output, None).unwrap(), started);
+
+        output.clear();
+        stream.write_delta(&mut output, "hello again").unwrap();
+        stream.finish(&mut output, None).unwrap();
+
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains("│ hello again"), "{first:?}: {text}");
+    }
+}
+
+#[test]
 fn streaming_agent_prefers_word_boundaries_across_deltas() {
     let renderer = RatatuiInlineRenderer::with_width(30);
     let mut stream = renderer.stream_agent();

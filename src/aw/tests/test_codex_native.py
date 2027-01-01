@@ -49,6 +49,34 @@ def run(argv, cwd, environment, evidence, expected=0, timeout=40):
     return text
 
 
+def native_workspace(root: Path) -> tuple[Path, Path, Path]:
+    home, workspace = root / "native", root / "work"
+    home.mkdir(mode=0o700)
+    workspace.mkdir()
+    return home, workspace, root / "state"
+
+
+def native_environment(root: Path, home: Path) -> dict[str, str]:
+    return {
+        "PATH": os.environ["PATH"],
+        "HOME": str(root),
+        "CODEX_HOME": str(home),
+        "NO_PROXY": "127.0.0.1,localhost",
+        "TERM": "dumb",
+    }
+
+
+def model_settings(port: int, model: str, *, code_mode: bool = False) -> str:
+    return (
+        f'model="{model}"\nmodel_provider="fixture"\nmodel_reasoning_effort="low"\n'
+        'approval_policy="never"\nsandbox_mode="danger-full-access"\n'
+        '[model_providers.fixture]\nname="fixture"\nwire_api="responses"\n'
+        f'base_url="http://127.0.0.1:{port}/v1"\n'
+        'requires_openai_auth=false\nsupports_websockets=false\n'
+        f'[features]\ncode_mode={str(code_mode).lower()}\n'
+    )
+
+
 def direct_catalog(home, slug="fixture-direct"):
     """Provide pinned native ModelInfo with direct tools for the local model fixture."""
     path = home / "models.json"
@@ -62,35 +90,53 @@ def direct_catalog(home, slug="fixture-direct"):
     return f"model_catalog_json={json.dumps(str(path))}\n"
 
 
-def document(aw, codex, state, mode, evidence):
-    policy = {"apiVersion": "aw/v1alpha1", "kind": "AWConfiguration", "metadata": {"name": "codex-native"},
-        "spec": {"daemon": {"startup": "on_demand", "endpoint": "auto", "state_dir": str(state)},
+def configuration(codex: Path, state: Path, name: str) -> dict:
+    return {
+        "apiVersion": "aw/v1alpha1",
+        "kind": "AWConfiguration",
+        "metadata": {"name": name},
+        "spec": {
+            "daemon": {"startup": "on_demand", "endpoint": "auto", "state_dir": str(state)},
             "execution": {"guarantee": "native_hook", "default_event_budget_ms": 5000},
             "audit": {"enabled": True, "payload": "metadata_only"},
             "agents": {"codex": {"adapter": "codex", "argv": [str(codex), "exec"]}},
-            "providers": {"policy": {"protocol": "aw-provider/v1alpha2", "transport": {
-                "type": "stdio", "location": "agent", "argv": [sys.executable,
-                str(Path(__file__).with_name("codex_policy.py")), mode, str(evidence / "events.jsonl")]},
-                "config": {}, "timeout_ms": 1000, "max_output_bytes": 4096}},
-            "events": {
-                "input.submit": {"enabled": True, "steps": [
-                    {"id": "prompt-security", "provider": "policy", "operation": "scan_prompt",
-                     "effects": ["observe", "block"], "on_error": "block"}]},
-                "tool.before": {"enabled": True, "steps": [
-                    {"id": "security", "provider": "policy", "operation": "scan", "effects": ["observe", "block"], "on_error": "block"},
-                    {"id": "retry", "provider": "policy", "operation": "retry", "effects": ["observe", "block"], "on_error": "report"}]},
-                "tool.after": {"enabled": True, "steps": [
-                    {"id": "record", "provider": "policy", "operation": "record", "effects": ["observe"], "on_error": "report"}]}}}}
+            "providers": {},
+            "events": {},
+        },
+    }
+
+
+def document(aw, codex, state, mode, evidence):
+    policy = configuration(codex, state, "codex-native")
+    policy["spec"]["providers"]["policy"] = {
+        "protocol": "aw-provider/v1alpha2",
+        "transport": {
+            "type": "stdio", "location": "agent",
+            "argv": [sys.executable, str(Path(__file__).with_name("codex_policy.py")),
+                     mode, str(evidence / "events.jsonl")],
+        },
+        "config": {}, "timeout_ms": 1000, "max_output_bytes": 4096,
+    }
+    events = policy["spec"]["events"]
+    events["input.submit"] = {"enabled": True, "steps": [
+        {"id": "prompt-security", "provider": "policy", "operation": "scan_prompt",
+         "effects": ["observe", "block"], "on_error": "block"}]}
+    events["tool.before"] = {"enabled": True, "steps": [
+        {"id": "security", "provider": "policy", "operation": "scan",
+         "effects": ["observe", "block"], "on_error": "block"},
+        {"id": "retry", "provider": "policy", "operation": "retry",
+         "effects": ["observe", "block"], "on_error": "report"}]}
+    record = {"id": "record", "provider": "policy", "operation": "record",
+              "effects": ["observe"], "on_error": "report"}
+    events["tool.after"] = {"enabled": True, "steps": [record]}
     if mode in ("session-end", "session-end-persistent"):
-        policy["spec"]["events"]["session.end"] = {"enabled": True, "required": True,
+        events["session.end"] = {"enabled": True, "required": True,
             "budget_ms": 1000, "steps": [{"id": "close", "provider": "policy",
             "operation": "lifecycle", "effects": ["observe"], "on_error": "report"}]}
     if mode.startswith("replace"):
-        policy["spec"]["events"]["tool.after"]["steps"][0]["effects"] = ["observe", "replace_result"]
-        policy["spec"]["events"]["tool.after"]["steps"][0]["on_error"] = "withhold_result"
+        record.update(effects=["observe", "replace_result"], on_error="withhold_result")
     if mode in ("replace-report-failure", "replace-mcp-unmatched"):
-        step = policy["spec"]["events"]["tool.after"]["steps"][0]
-        step.update(on_error="report", match={"tools": ["native:codex:Bash"]})
+        record.update(on_error="report", match={"tools": ["native:codex:Bash"]})
     return policy
 
 
@@ -141,26 +187,28 @@ def assert_after_audit(aw, state, mode, callbacks, workspace, environment, evide
     assert after == calls, (after, calls)
 
 
+def append_hook(path: Path, event: str, matcher: str, command: str) -> None:
+    value = json.loads(path.read_bytes())
+    value["hooks"][event].append({
+        "matcher": matcher,
+        "hooks": [{"type": "command", "command": command, "timeout": 3}],
+    })
+    path.write_text(json.dumps(value))
+
+
 def case(args, mode):
     evidence = args.output / mode
     evidence.mkdir()
     with tempfile.TemporaryDirectory(prefix="aw-codex-") as temporary:
         root = Path(temporary)
-        home, workspace, state = root / "native", root / "work", root / "state"
-        home.mkdir(mode=0o700)
-        workspace.mkdir()
+        home, workspace, state = native_workspace(root)
         model = Model(evidence, "replace-mcp-large" if mode == "replace-mcp-unmatched" else mode)
         port = model.server.server_port
         (evidence / "model.json").write_text(json.dumps({"pid": os.getpid(), "port": port,
             "deadline_seconds": 40, "stop": "owned server.shutdown/server_close in finally"}))
-        environment = {"PATH": os.environ["PATH"], "HOME": str(root), "CODEX_HOME": str(home),
-                       "NO_PROXY": "127.0.0.1,localhost", "TERM": "dumb"}
+        environment = native_environment(root, home)
         model_name = "gpt-6-astra" if mode == "replace-apply" else "gpt-5.4"
-        native = (f'model="{model_name}"\nmodel_provider="fixture"\nmodel_reasoning_effort="low"\n'
-                  'approval_policy="never"\nsandbox_mode="danger-full-access"\n'
-                  '[model_providers.fixture]\nname="fixture"\nwire_api="responses"\n'
-                  f'base_url="http://127.0.0.1:{port}/v1"\nrequires_openai_auth=false\nsupports_websockets=false\n'
-                  f'[features]\ncode_mode={str(mode == "replace-code-mode").lower()}\n')
+        native = model_settings(port, model_name, code_mode=mode == "replace-code-mode")
         if mode in ("replace-mcp", "replace-mcp-default", "replace-mcp-large", "replace-mcp-unmatched", "replace-media"):
             mcp_args = [str(Path(__file__).with_name("codex_mcp.py"))]
             if mode == "replace-media":
@@ -189,13 +237,8 @@ def case(args, mode):
         try:
             run([str(args.aw), "connect", "--config", str(config), "--agent", "codex"], workspace, environment, evidence)
             hooks = home / "hooks.json"
-            installed = hooks.read_bytes()
             if mode == "native-deny":
-                value = json.loads(installed)
-                value["hooks"]["PreToolUse"].append({"matcher": "Bash", "hooks": [
-                    {"type": "command", "command": "printf 'Native user denial' >&2; exit 2", "timeout": 3}]})
-                hooks.write_text(json.dumps(value))
-                installed = hooks.read_bytes()
+                append_hook(hooks, "PreToolUse", "Bash", "printf 'Native user denial' >&2; exit 2")
             if mode.startswith("native-rewrite"):
                 rewrite = root / "rewrite.py"
                 rewrite.write_text('import json, sys\n'
@@ -204,27 +247,23 @@ def case(args, mode):
                     'updated["command"] = "printf REWRITTEN > AW_REWRITTEN"\n'
                     'print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", '
                     '"permissionDecision": "allow", "updatedInput": updated}}))\n')
-                value = json.loads(installed)
-                value["hooks"]["PreToolUse"].append({"matcher": "Bash", "hooks": [
-                    {"type": "command", "command": f"{sys.executable} {rewrite}", "timeout": 3}]})
-                hooks.write_text(json.dumps(value))
-                installed = hooks.read_bytes()
+                append_hook(hooks, "PreToolUse", "Bash", f"{sys.executable} {rewrite}")
             if mode == "replace-peer":
-                value = json.loads(installed)
-                value["hooks"]["PostToolUse"].append({"matcher": ".*", "hooks": [
-                    {"type": "command", "command": "printf '{}'", "timeout": 3}]})
-                hooks.write_text(json.dumps(value))
-                installed = hooks.read_bytes()
+                append_hook(hooks, "PostToolUse", ".*", "printf '{}'")
+            installed = hooks.read_bytes()
             # This explicit native switch is restricted to our disposable, vetted fixture.
             if mode not in ("untrusted", "disabled"):
                 base.append("--dangerously-bypass-hook-trust")
-            output = run(base + ["--", "Run the fixture tool exactly once."], workspace, environment, evidence,
-                         expected=1 if mode in ("untrusted", "disabled", "native-rewrite-required",
-                                                "replace-peer", "replace-code-mode", "session-end-persistent") else 0)
+            rejected = mode in (
+                "untrusted", "disabled", "native-rewrite-required", "replace-peer",
+                "replace-code-mode", "session-end-persistent",
+            )
+            output = run(base + ["--", "Run the fixture tool exactly once."], workspace,
+                         environment, evidence, expected=1 if rejected else 0)
             assert hooks.read_bytes() == installed
             assert (home / "config.toml").read_text() == native
             assert not (workspace / "AW_MUST_NOT_EXIST").exists()
-            if mode in ("untrusted", "disabled", "native-rewrite-required", "replace-peer", "replace-code-mode", "session-end-persistent"):
+            if rejected:
                 assert not model.requests
                 assert not state.exists()
                 if mode == "untrusted":
@@ -334,6 +373,14 @@ def case(args, mode):
     return {"case": mode, "passed": True, "cleaned": not root.exists()}
 
 
+def prepare_native(args: argparse.Namespace) -> str:
+    args.aw = args.aw.resolve()
+    args.codex = args.codex.absolute()
+    args.output = args.output.resolve()
+    args.output.mkdir(parents=True)
+    return subprocess.check_output([args.codex, "--version"], text=True, timeout=5).strip()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--aw", type=Path, required=True)
@@ -341,11 +388,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--expected-version", required=True)
     args = parser.parse_args()
-    args.aw = args.aw.resolve()
-    args.codex = args.codex.absolute()
-    args.output = args.output.resolve()
-    args.output.mkdir(parents=True)
-    version = subprocess.check_output([args.codex, "--version"], text=True, timeout=5).strip()
+    version = prepare_native(args)
     assert version == f"codex-cli {args.expected_version}", version
     results = []
     for mode in ("untrusted", "disabled", "prompt-deny", "allow", "session-end", "session-end-persistent", "deny", "offline", "retry", "native-deny", "native-rewrite", "native-rewrite-deny", "native-rewrite-required", "after-failure", "long", "replace", "replace-failure", "replace-report-failure", "replace-mcp-unmatched", "replace-peer", "replace-code-mode", "replace-apply", "replace-mcp", "replace-mcp-default", "replace-mcp-large", "replace-media", "replace-long", "replace-parallel"):

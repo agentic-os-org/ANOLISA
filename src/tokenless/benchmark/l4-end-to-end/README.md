@@ -64,7 +64,8 @@ sweep under a spending cap), `remote_fleet.sh` (the multi-host driver),
 scripts `analyze_runs.py`, `analyze_solve_rate.py`, `analyze_reproducibility.py`,
 and `audit_prompt_disclosure.py`. `l4_env.sh` is the private environment every
 on-host script sources, and `extract_tool_results.py` collects each arm's
-pre/post-compression tool results.
+pre/post-compression tool results. [SOLVE_RATE_JSON.md](SOLVE_RATE_JSON.md)
+documents how the solve-rate analysis handles unreadable JSON documents.
 
 ## Running
 
@@ -120,6 +121,13 @@ separate run roots. The solve-rate, economics, and reproducibility reports
 use the slot (for example, `host1`) to identify a shard. If both `host1-east`
 and `host1-west` contributed data, point `--runs` and, for the solve-rate
 report, `--evals` at the intended collection before generating the report.
+
+Keep each task on one host across arms and repeats. If two shards supply
+the same task to one paired pool or two comparable series for the same
+arm, the analyzer names both directories and stops before replacing the
+report. Check the shard lists and collect the intended runs again. An
+unpaired result or a single observed repeat does not count as a second
+comparison.
 
 `remote_setup.sh` is safe to re-run: output checks resume completed steps, but
 Tokenless is rebuilt incrementally and a changed Headroom revision or constraints
@@ -180,8 +188,10 @@ identical for C–F; it only enlarges the line each proxy already logs per reque
 a cost A and B do not carry, so per-request latency is not compared across that
 boundary. Each row is one changed tool result — `{instance, arm, call_id,
 tool_name, original, compressed}` — the input of the LLM semantic evaluation.
-Tokenless capture includes both `compress-response` and `compress-toon`. When
-recovery payloads cannot be exported, `retrieval` is null and
+Tokenless capture includes both `compress-response` and `compress-toon`.
+The `--stats-db` extractor excludes predictions (`dry-run` or legacy `dryrun`)
+before counting and sampling changes. A missing or null mode counts as active.
+When recovery payloads cannot be exported, `retrieval` is null and
 `recovery_observation` is `unobservable`, not an observed empty recovery store.
 Tokenless retrieval-event rows, where available, are recorded separately as
 `recovery_events`; they are not substitutes for the original payload. Headroom's
@@ -459,6 +469,12 @@ non-determinism. Measuring run-to-run variance requires raising `--temperature`,
 and `--seed` must then vary across repeats or a provider that honours it will
 return identical samples anyway.
 
+The sweep summary records the effective temperature, including the default
+of zero when `L4_TEMPERATURE` is empty or absent. The reproducibility report
+labels a comparison greedy only when every contributing attempt records a
+numeric zero. Older summaries with `temperature=unset` still contribute to
+the statistics, but the report leaves the decoding method unspecified.
+
 **Comparisons are paired, and the pairing is the point.** Every arm runs the same
 instance set, so per-instance difficulty cancels. Interval estimates must use a
 paired method (e.g. McNemar for solve rate); a two-independent-proportions
@@ -491,12 +507,44 @@ Run `python -m pytest src/tokenless/benchmark/l4-end-to-end/tests -q` from the
 repository root. The checks use synthetic run trees and stub build/evaluation
 commands; they do not connect to a host, invoke Docker or call a model.
 
+If a retry fails before logging its arm marker, the clean pool excludes that
+arm even when a previous attempt left a complete report on disk. A partial
+retry preserves the verdicts of arms it did not rerun.
+
 An arm-level token-report refusal excludes the whole cell from the clean pool;
 a current report naming aggregate mismatches excludes only those instances.
-In `totals_by_arm`, the token counts, request counts and cache shares cover
-the retained billing instances. `excluded_billing_instances` counts instances
-omitted for contradictory evidence. Wall-clock durations still cover all timed
-results. The raw per-arm `report.json` keeps disputed measurements for inspection.
+Arm totals, paired ratios and repeat comparisons exclude an instance if its
+row records `aggregate_agrees: false` or its ID appears in
+`totals.instances_with_disagreeing_aggregate`. An instance flagged by both
+sources counts once. An exclusion on either arm removes that pair. Reports
+may omit the list, but an explicit list must contain only nonempty instance
+IDs. The `instances` field must be an object when present. Recomputing
+disputed totals requires this object even if the list names only absent
+IDs. Correct malformed entries before rerunning the analysis.
+
+If a sweep cannot stage or publish an arm's token report, it records
+`GUARD FAILED` in that arm's summary and exits unsuccessfully. The clean
+pool excludes that cell. For a refused cell, a missing report, a dangling
+link or a directory at `report.json` is listed in `host_cells_without_report`.
+Invalid JSON and permission errors still stop analysis. Check the sweep
+summary and output directory, then rerun the affected arm.
+
+In `totals_by_arm`, the token counts, request counts and cache shares pool
+every host cell that produced a `report.json` (regardless of
+`guard_clean_map`) over its retained billing instances.
+`excluded_billing_instances` counts only rows omitted for contradictory
+evidence. IDs missing from the report's `instances` object do not add to
+this count. `host_cells_without_report` lists guard-refused host cells whose
+`report.json` is absent (with token and request totals reported as `null` when
+no host cell for that arm produced a `report.json`). If any contributing host
+cell lacks a valid non-negative integer for a cache-composition metric
+(`prompt_tokens`, `input_tokens`, or `cache_read_tokens`), that pooled metric
+propagates as `null` rather than zero and both `fresh_input_share` and
+`cache_read_share` are withheld as `null` (while non-cache totals such as
+`requests` and `output_tokens` retain their existing zero-default aggregation
+across measured cells). Wall-clock durations
+still cover all timed results. The raw per-arm `report.json` keeps disputed
+measurements for inspection.
 Each report attempt uses a unique candidate file, so an older report cannot
 supply evidence for a failed retry. Provisioning always invokes incremental
 Cargo builds and records the Tokenless executable SHA-256 rather than trusting
@@ -513,16 +561,46 @@ separate directories. Unbound historical reports require explicit
 denominator they can be inspected but cannot yield a solve rate. The denominator
 comes from `selection.json` or run metadata, not just submitted patches, so
 preparation failures, timeouts and patch-extraction failures remain unresolved.
+The separate [L4 report generator](../reporting/README.md) rejects a score
+if any resolved task is absent from the predictions matching the marker.
+
 Shards with only `run/run_metadata.json` stay in the pool before an evaluation
 arrives. Its `ended_at` records completion when there is no selection manifest.
-When both files exist, the selection manifest describes the current attempt.
-A completed attempt with no predictions contributes zero resolved tasks; an
+When both files exist, the selection manifest describes the current attempt;
+if it is unreadable or not a JSON object, the collector warns on stderr and
+falls back to the run metadata. A completed attempt with no predictions
+contributes zero resolved tasks; an
 unfinished attempt or patches lacking a current evaluation remain `unscored`
-and suppress the pooled rate. Every retry archives the old run tree before
+and suppress the pooled rate. Within a current evaluation report, submitted
+patches listed in `error_ids` or omitted from `resolved_ids`, `unresolved_ids`,
+and `empty_patch_ids` also remain `unscored` (marking the cell
+`evaluation_status` as `incomplete`, excluding them from `unresolved_ids` and
+`instances_failing_most_often`, and suppressing the affected repeat and pooled
+solve rates) until a clean re-grading supplies verdicts. Rerun `evaluate_all.sh` with the same
+predictions after the harness recovers. The script checks the report named by
+the completion marker and re-evaluates arms with missing or incomplete reports.
+A valid unresolved or empty-patch verdict does not trigger a retry.
+
+Every sweep retry archives
+the old run tree before
 creating new predictions, results and profiles. A newly started but unfinished
 sweep invalidates its prior clean verdict, report and scoring marker.
 
+Without a selection manifest, the collector uses `run/run_metadata.json`
+to check completion. The runner records `ended_at` as an extended timestamp
+such as `2026-12-01T00:00:00.123456789Z`. Use `YYYY-MM-DD` and `HH:MM:SS`
+separated by `T`, `t` or a space. Fractional seconds and a zone (`Z`, `z`
+or `±HH:MM`) are optional. A missing timestamp, a compact date or an invalid
+offset such as `+00:60` leaves the shard pending.
+
 ## Inputs this repository does not contain
+
+The disclosure audit checks the selected instance list against both the prompt
+directory and the local gold dataset. If either input is missing for a selected
+instance, `measured_shard` is null. Inspect `summary.shard_coverage` in the
+host audit or `fix_disclosure.shard_coverage_by_host` in the campaign's prompt
+guidance to find the missing IDs. The all-corpus summary still describes the
+prompts with available gold patches.
 
 The per-instance prompt corpus lives in a separate internal `swe-runner` clone,
 not here, and `swe-runner`'s own default prompt directory

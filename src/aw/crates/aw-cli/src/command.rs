@@ -10,6 +10,7 @@ mod inventory;
 mod management;
 mod package;
 mod plan;
+mod profile;
 mod scope;
 #[cfg(test)]
 mod tests;
@@ -54,7 +55,7 @@ enum Command {
     Install(Install),
     /// Remove selected packages or an entire installation, preserving unknown files
     Uninstall(package::Uninstall),
-    /// List recorded software installations without checking or changing their files
+    /// List recorded installations or read public Provider capability declarations
     List(inventory::List),
     /// Check installed software files without repairing or starting anything
     Doctor(inventory::Query),
@@ -108,6 +109,8 @@ enum Service {
 
 #[derive(Subcommand, Debug, PartialEq)]
 enum Config {
+    /// Generate a custom instrumentation profile for one trusted tool function
+    Profile(Box<profile::Options>),
     /// Compile SDK wiring hints without starting an Agent, service or Provider
     Descriptor(descriptor::Options),
     /// Show redacted native source declarations; does not load or activate them
@@ -169,13 +172,17 @@ struct Run {
 }
 
 #[derive(Args, Debug, PartialEq)]
-#[group(id = "endpoint", required = true, multiple = false)]
 struct Endpoint {
-    /// Original launch configuration used to locate the service
-    #[arg(long, value_name = "FILE")]
+    /// Original launch configuration (defaults to aw.yaml with --binding)
+    #[arg(
+        long,
+        value_name = "FILE",
+        required_unless_present_any = ["socket", "binding"],
+        default_value_if("binding", clap::builder::ArgPredicate::IsPresent, "aw.yaml")
+    )]
     config: Option<String>,
     /// Explicit local service socket
-    #[arg(long, value_name = "ABS_PATH")]
+    #[arg(long, value_name = "ABS_PATH", conflicts_with_all = ["config", "binding"])]
     socket: Option<String>,
     /// Generated target and Provider binding for an aw/v1alpha2 policy
     #[arg(long, value_name = "FILE")]
@@ -183,7 +190,12 @@ struct Endpoint {
 }
 
 #[derive(Args, Debug, PartialEq)]
+// The completion tree excludes the private flag and must not group it.
+#[group(skip)]
 struct Serve {
+    /// Release the on-demand launcher's parent-death guard after binding.
+    #[arg(long, hide = true)]
+    detach_on_ready: bool,
     /// Configuration document
     #[arg(long, value_name = "FILE")]
     config: String,

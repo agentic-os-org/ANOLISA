@@ -23,13 +23,20 @@ Usage:
 """
 
 import argparse
+import errno
 import json
+import os
 import sys
 from collections import defaultdict
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent
 TASKS_DIR = REPO_ROOT / "claw-eval" / "tasks"
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from task_paths import expand_script_path, has_control_chars, validate_dir_target  # noqa: E402
 
 
 def _strip_yaml_comment(value: str) -> str:
@@ -58,11 +65,23 @@ def _load_yaml_simple(path: Path) -> dict:
     import re
 
     result = {}
-    with open(path, encoding="utf-8") as f:
-        for line in f:
+    root_indent = None
+    with open(path, encoding="utf-8-sig") as f:
+        for line_no, line in enumerate(f, 1):
             line = line.rstrip()
-            if not line or line.startswith("#"):
+            content = line.lstrip(" ")
+            if not content or content.startswith("#"):
                 continue
+            if root_indent is None:
+                # A document marker or directive does not set the mapping depth.
+                if line.startswith("%") or re.match(r"^---(?:\s|$)", line):
+                    continue
+                root_indent = len(line) - len(content)
+            if len(line) - len(content) != root_indent:
+                continue
+            line = content
+            # Normalize quoted top-level keys without touching nested mappings.
+            line = re.sub(r"""^(['"])(\w+)\1[ \t]*:""", r"\2:", line)
             # Stop at nested structures (prompt:, tools:, services:, etc.)
             if re.match(r"^\w", line) and ":" in line:
                 key, _, value = line.partition(":")
@@ -73,34 +92,98 @@ def _load_yaml_simple(path: Path) -> dict:
                     value = value.strip()
                 # Remove only the matching outer quote delimiters.
                 if len(value) >= 2 and value[0] in ('"', "'") and value[-1] == value[0]:
-                    value = value[1:-1]
+                    if value[0] == "'":
+                        value = value[1:-1].replace("''", "'")
+                    elif "\\" in value and key in ("task_id", "task_name", "difficulty", "category"):
+                        # Decode JSON-compatible YAML escapes without requiring PyYAML.
+                        try:
+                            decoded = json.loads(value)
+                            decoded.encode("utf-8")
+                        except (json.JSONDecodeError, UnicodeEncodeError):
+                            value = value[1:-1]
+                        else:
+                            value = decoded
+                    else:
+                        value = value[1:-1]
+                if key in result:
+                    raise ValueError(f"duplicate key {key!r} at line {line_no}")
                 result[key] = value
             elif not line.startswith(" ") and not line.startswith("\t"):
                 # Top-level key with nested value (e.g. "prompt:")
                 key = line.rstrip(":")
-                if key not in result:
-                    result[key] = ""
+                if key in result:
+                    raise ValueError(f"duplicate key {key!r} at line {line_no}")
+                result[key] = ""
     return result
+
+
+def _tag_value(value: str) -> str:
+    if not value.strip():
+        raise argparse.ArgumentTypeError("tag must not be empty")
+    return value
+
+
+def _resolve_tasks_dir(value: str | Path) -> Path:
+    """Validate and expand a tasks directory path while preserving literal spaces."""
+    return expand_script_path(value, label="--tasks-dir", anchor_relative_tilde=True)
+
+
+def _tasks_dir_value(value: str) -> str:
+    try:
+        _resolve_tasks_dir(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
+    return value
+
+
+def _matches_tag(path: Path, tag: str) -> bool:
+    try:
+        import yaml
+    except ImportError:
+        raise RuntimeError("Tag filtering requires PyYAML; install the ce-runner dependencies") from None
+    try:
+        from yaml_validation import load_yaml_unique
+
+        data = load_yaml_unique(path.read_text(encoding="utf-8"))
+    except RecursionError:
+        print(
+            f"WARNING: cannot read tags from {path}: YAML nesting exceeds the decoder limit",
+            file=sys.stderr,
+        )
+        return False
+    except (OSError, UnicodeError, ValueError, yaml.YAMLError) as error:
+        print(f"WARNING: cannot read tags from {path}: {error}", file=sys.stderr)
+        return False
+    tags = data.get("tags", []) if isinstance(data, dict) else []
+    return isinstance(tags, list) and tag in [
+        value for value in tags if isinstance(value, str)
+    ]
 
 
 def scan_tasks(prefix_filter: str | None = None,
                difficulty_filter: str | None = None,
-               tasks_dir: Path | None = None) -> list[dict]:
+               tasks_dir: Path | str | None = None, *, tag_filter: str | None = None) -> list[dict]:
     """Scan task directories and return list of task info dicts."""
-    root = tasks_dir if tasks_dir is not None else TASKS_DIR
-    if not root.is_dir():
-        print(f"ERROR: tasks directory not found: {root}", file=sys.stderr)
+    root = _resolve_tasks_dir(tasks_dir) if tasks_dir is not None else TASKS_DIR
+    try:
+        validate_dir_target(root, label="tasks directory", must_exist=True)
+    except OSError as error:
+        print(f"ERROR: {error}", file=sys.stderr)
         sys.exit(1)
 
     tasks = []
     for d in sorted(root.iterdir()):
-        if not d.is_dir():
+        if d.is_symlink() or not d.is_dir():
             continue
         task_yaml = d / "task.yaml"
-        if not task_yaml.exists():
+        if task_yaml.is_symlink() or not task_yaml.is_file():
             continue
 
-        meta = _load_yaml_simple(task_yaml)
+        try:
+            meta = _load_yaml_simple(task_yaml)
+        except (OSError, UnicodeError, ValueError) as error:
+            print(f"WARNING: cannot read task metadata from {task_yaml}: {error}", file=sys.stderr)
+            continue
         task_id = meta.get("task_id", d.name)
         difficulty = meta.get("difficulty", "unknown")
         # Determine prefix from task_id
@@ -109,6 +192,8 @@ def scan_tasks(prefix_filter: str | None = None,
         if prefix_filter and prefix != prefix_filter.upper():
             continue
         if difficulty_filter and difficulty != difficulty_filter:
+            continue
+        if tag_filter is not None and not _matches_tag(task_yaml, tag_filter):
             continue
 
         tasks.append({
@@ -175,20 +260,43 @@ def main() -> None:
     parser.add_argument("--difficulty",
                         choices=["simple", "easy", "medium", "hard", "expert"],
                         help="Filter by difficulty")
-    parser.add_argument("--tasks-dir", type=Path, default=None,
+    parser.add_argument("--tag", type=_tag_value,
+                        help="Filter by exact case-sensitive YAML tag list membership")
+    parser.add_argument("--tasks-dir", type=_tasks_dir_value, default=None,
                         help="Task root directory (default: claw-eval/tasks)")
     parser.add_argument("--format", choices=["grouped", "json", "names"], default="grouped",
                         help="Grouped text, JSON metadata, or exact directory names")
 
     args = parser.parse_args()
 
-    tasks = scan_tasks(prefix_filter=args.prefix, difficulty_filter=args.difficulty, tasks_dir=args.tasks_dir)
-    if args.format in ("json", "names") and hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")
+    try:
+        tasks = scan_tasks(prefix_filter=args.prefix, difficulty_filter=args.difficulty,
+                           tag_filter=args.tag, tasks_dir=args.tasks_dir)
+    except (RuntimeError, ValueError) as error:
+        parser.error(str(error))
+    if hasattr(sys.stdout, "reconfigure"):
+        # A grouped ID can fall back to a surrogate-escaped directory name.
+        errors = "backslashreplace" if args.format == "grouped" else "strict"
+        sys.stdout.reconfigure(encoding="utf-8", errors=errors)
     if args.format == "json":
         print(json.dumps(tasks, ensure_ascii=False, indent=2))
         return
     if args.format == "names":
+        # Batch reads one stripped name per line. Validate the entire selection
+        # before emitting anything that could select a different set of tasks.
+        for index, task in enumerate(tasks):
+            name = task["directory_name"]
+            # Keep this standalone script in sync with validate_task_dir_name.
+            # POSIX permits controls, backslashes and drive-like names that batch
+            # rejects. UTF-8-SIG also consumes a BOM at the start of the file.
+            if (
+                name != name.strip()
+                or has_control_chars(name)
+                or "\\" in name
+                or PureWindowsPath(name).drive
+                or (index == 0 and name.startswith("\ufeff"))
+            ):
+                parser.error(f"cannot represent directory {name!r} in --tasks-file")
         for task in tasks:
             print(task["directory_name"])
         return
@@ -199,5 +307,44 @@ def main() -> None:
     print_grouped(tasks)
 
 
+def _report_stdout_failure(what: str, error: OSError) -> int:
+    """Report a failed stdout write and keep shutdown from raising again."""
+    try:
+        sys.stderr.write("error: cannot write %s: %s\n" % (what, error))
+        sys.stderr.flush()
+    except (AttributeError, OSError, ValueError):
+        pass
+    # Python flushes stdout and stderr at shutdown; point both at devnull so
+    # a closed pipe cannot raise again and change the exit status.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            with open(os.devnull, "wb") as devnull:
+                os.dup2(devnull.fileno(), stream.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+    return 1
+
+
+def _run_cli() -> int:
+    """Run main() and report closed or failed stdout writes with status 1."""
+    pending = None
+    try:
+        main()
+    except OSError as error:
+        if error.errno == errno.EPIPE or (os.name == "nt" and error.errno == errno.EINVAL and error.filename is None):
+            return _report_stdout_failure("task listing", error)
+        raise
+    except SystemExit as error:
+        pending = error
+    if sys.stdout is not None:
+        try:
+            sys.stdout.flush()
+        except (OSError, ValueError) as error:
+            return _report_stdout_failure("task listing", error)
+    if pending is not None:
+        raise pending
+    return 0
+
+
 if __name__ == "__main__":
-    main()
+    raise SystemExit(_run_cli())

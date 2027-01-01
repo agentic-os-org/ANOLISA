@@ -3,6 +3,9 @@
 """全文使用直白展示名，保留原模式标识用于对应输入记录。"""
 
 PRODUCTS = {"tokenless": "Tokenless", "headroom": "Headroom", "baseline": "未压缩对照"}
+L3_NATIVE = "l3-native"
+L3_OVERLAY = "l3-capability-overlay"
+L3_ORIGINS = {L3_NATIVE: "原生场景", L3_OVERLAY: "能力补充场景"}
 MODES = {
     "default": "默认配置",
     "direct-default": "单组件默认配置",
@@ -65,6 +68,16 @@ RECOVERY = {
     "inline": "留在正文",
     "offloaded-with-marker": "原文放在存储，正文留恢复标记",
     "unrecoverable-deletion": "内容删除且不能找回",
+}
+# component_cases.rs emits compressor-specific IDs between brackets.
+# Map only explicit IDs to existing report labels, never the diagnostic text.
+COMPONENT_OPERATIONS = {
+    "JsonCompressor": {
+        "json-cleanup": "json_cleanup",
+        "json-record-reduction": "json_record_reduction",
+    },
+    "BuildLogCompressor": {"build-log-reduction": "build_log_reduction"},
+    "TabularCompressor": {"Compaction": "tabular_compaction"},
 }
 OPERATIONS = {
     "json_cleanup": "结构化文本格式整理",
@@ -141,6 +154,10 @@ def glossary():
         (
             "L1–L4",
             "分别测单组件、实际工具处理入口、静态会话和完整任务；未运行的层不产生零值或结论。",
+        ),
+        (
+            "L3 原生场景 / 能力补充场景",
+            "原生场景来自 Headroom 自带的测试样本，能力补充场景由本项目添加。两类单独统计，来源未记录的场景另列。",
         ),
         (
             "官方任务解决率（SWE-bench）",

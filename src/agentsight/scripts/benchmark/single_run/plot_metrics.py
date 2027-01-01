@@ -20,7 +20,7 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
-from benchmark_stats import counter_increase
+from benchmark_stats import counter_increase, percentile
 from check_resource_limits import LIMITS
 
 MIB = 1024.0 * 1024.0
@@ -276,20 +276,6 @@ def first_value(values: Sequence[float | None] | None) -> float | None:
 
 def last_value(values: Sequence[float | None]) -> float | None:
     return next((value for value in reversed(values) if value is not None), None)
-
-
-def percentile(sorted_values: Sequence[float], fraction: float) -> float:
-    if not sorted_values:
-        return 0.0
-    if len(sorted_values) == 1:
-        return sorted_values[0]
-    position = (len(sorted_values) - 1) * fraction
-    lower = math.floor(position)
-    upper = math.ceil(position)
-    if lower == upper:
-        return sorted_values[lower]
-    weight = position - lower
-    return sorted_values[lower] * (1.0 - weight) + sorted_values[upper] * weight
 
 
 def slope_per_hour(times: Sequence[float | None], values: Sequence[float | None]) -> float | None:
@@ -787,6 +773,19 @@ def fault_info(run_dir: Path) -> dict[str, Any]:
     return load_json(run_dir / "fault-results.json")
 
 
+def _fault_total(values: Sequence[Any]) -> int | str:
+    if not values:
+        return "—"
+    total = 0
+    for value in values:
+        if isinstance(value, float) and value.is_integer():
+            value = int(value)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return "—"
+        total += value
+    return total
+
+
 def fault_section(run_dir: Path) -> str:
     fault = fault_info(run_dir)
     known = [
@@ -803,20 +802,20 @@ def fault_section(run_dir: Path) -> str:
     rows: list[str] = []
     for name, _, expected in known:
         counts = outcomes.get(name) if isinstance(outcomes.get(name), dict) else {}
-        total = sum(int(v) for v in counts.values() if isinstance(v, (int, float))) if counts else None
+        total = _fault_total(list(counts.values()))
         actual = (
             "; ".join(f"{key}={value}" for key, value in counts.items())
             if counts
             else ("N/A" if not fault else "无记录")
         )
         rows.append(
-            f"<tr><td><code>{html.escape(name)}</code></td><td>{total if total is not None else '—'}</td>"
+            f"<tr><td><code>{html.escape(name)}</code></td><td>{total}</td>"
             f"<td>{html.escape(expected)}</td><td>{html.escape(actual)}</td></tr>"
         )
     for name, counts in outcomes.items():
         if name in {item[0] for item in known} or not isinstance(counts, dict):
             continue
-        total = sum(int(v) for v in counts.values() if isinstance(v, (int, float)))
+        total = _fault_total(list(counts.values()))
         actual = "; ".join(f"{key}={value}" for key, value in counts.items())
         rows.append(
             f"<tr><td><code>{html.escape(str(name))}</code></td><td>{total}</td>"
@@ -828,11 +827,10 @@ def fault_section(run_dir: Path) -> str:
         normal_text = (
             f"{completeness * 100:.1f}%" if isinstance(completeness, (int, float)) else "N/A"
         )
-        fault_count = sum(
-            sum(int(v) for v in counts.values() if isinstance(v, (int, float)))
-            for counts in outcomes.values()
-            if isinstance(counts, dict)
-        )
+        fault_count = _fault_total([
+            value for counts in outcomes.values() if isinstance(counts, dict)
+            for value in counts.values()
+        ])
         status_value = str(len(outcomes))
         status_sub = "已记录 fault 类型"
     else:
@@ -1154,8 +1152,9 @@ def render(args: argparse.Namespace) -> Path:
     if isinstance(process_survived, bool):
         survived = process_survived and not safety_stop
     else:
-        alive = columns.get("process_alive")
-        survived = (first_value(alive) == 1.0 if alive else True) and not safety_stop
+        # Match the summary's minimum across samples, including exits after startup.
+        alive = columns.get("process_alive", [])
+        survived = not safety_stop and all(value >= 1 for value in alive if value is not None)
 
     sent = report.get("sent")
     complete = report.get("complete")

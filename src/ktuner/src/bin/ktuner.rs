@@ -1,9 +1,15 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use ktuner_engine::{
     self as engine, category, detect, evaluate, rules, services, tuner, Recommendation,
 };
 use serde_json::json;
+
+#[path = "ktuner/diff.rs"]
+mod diff;
+
+#[path = "ktuner/pressure.rs"]
+mod pressure;
 
 #[derive(Parser)]
 #[command(name = "ktuner", version, about = "Deterministic kernel-tuning engine")]
@@ -14,8 +20,18 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Measure selected metrics once in request order without tuning
+    Bench {
+        #[arg(required = true, value_enum)]
+        metrics: Vec<engine::bench::Metric>,
+    },
     /// Diagnose system and output tuning recommendations
     Check {
+        /// Evaluate for this workload while keeping the detected class in the report
+        ///
+        /// Choose memory-intensive, io-throughput, io-latency, network-intensive or mixed.
+        #[arg(long, value_parser = parse_workload)]
+        workload: Option<engine::WorkloadType>,
         /// Keep only this category; may be repeated (the union is kept)
         #[arg(long)]
         category: Vec<String>,
@@ -27,6 +43,11 @@ enum Commands {
         /// Report only this parameter; may be repeated
         #[arg(long)]
         only: Vec<String>,
+    },
+    /// Compare recommendations in two saved check reports without probing this host
+    Diff {
+        before: std::path::PathBuf,
+        after: std::path::PathBuf,
     },
     /// Apply tuning recommendations
     Tune {
@@ -44,6 +65,12 @@ enum Commands {
         #[arg(long)]
         only: Vec<String>,
     },
+    /// Measure system-wide CPU, memory and I/O stalls without changing settings
+    Pressure {
+        /// Time between counter reads in milliseconds (at least one)
+        #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u32).range(1..))]
+        interval_ms: u32,
+    },
     /// Fix a single parameter
     Fix {
         param: String,
@@ -58,6 +85,8 @@ enum Commands {
         #[arg(required = true)]
         params: Vec<String>,
     },
+    /// List disks and queue readings without running a diagnosis
+    Disks,
     /// Roll back all applied changes, one or more recorded parameters, or
     /// the recorded entries of a category
     Rollback {
@@ -111,12 +140,20 @@ fn main() {
         }
     };
     let result = match cli.command {
+        Commands::Bench { metrics } => cmd_bench(&metrics),
         Commands::Check {
+            workload,
             category: cats,
             conservative,
             exclude,
             only,
-        } => cmd_check(cats, conservative, exclude, only),
+        } => cmd_check(cats, conservative, exclude, only, workload),
+        Commands::Diff { before, after } => {
+            diff::compare(&before, &after).and_then(|(output, code)| {
+                print_json(&output)?;
+                Ok(code)
+            })
+        }
         Commands::Tune {
             dry_run,
             conservative,
@@ -124,8 +161,13 @@ fn main() {
             exclude,
             only,
         } => cmd_tune(dry_run, conservative, cats, exclude, only),
+        Commands::Pressure { interval_ms } => pressure::sample(interval_ms).and_then(|body| {
+            print_json(&body)?;
+            Ok(0)
+        }),
         Commands::Fix { param, dry_run } => cmd_fix(&param, dry_run),
         Commands::Why { params } => cmd_why(&params),
+        Commands::Disks => cmd_disks(),
         Commands::Rollback {
             params,
             category,
@@ -190,11 +232,58 @@ fn print_error_json(body: &serde_json::Value) {
     let _ = std::io::Write::write_fmt(&mut stderr, format_args!("{rendered}\n"));
 }
 
+fn cmd_bench(metrics: &[engine::bench::Metric]) -> Result<i32> {
+    // Clap has validated the whole request. A later failure must not leave
+    // an earlier sample on stdout, even when running interactively.
+    let mut seen = Vec::new();
+    let mut rows = Vec::new();
+    for &metric in metrics {
+        if seen.contains(&metric) {
+            continue;
+        }
+        seen.push(metric);
+        let id = json!(metric);
+        let sample = metric.run().with_context(|| format!("benchmark {id}"))?;
+        anyhow::ensure!(
+            sample.value.is_finite(),
+            "non-finite result for {}",
+            sample.name
+        );
+        rows.push(json!({
+            "metric": id,
+            "value": sample.value,
+            "unit": sample.unit,
+        }));
+    }
+    print_json(&json!({ "benchmarks": rows }))?;
+    Ok(0)
+}
+
+fn parse_workload(value: &str) -> Result<engine::WorkloadType, String> {
+    use engine::WorkloadType;
+    let classes = [
+        WorkloadType::MemoryIntensive,
+        WorkloadType::IoThroughput,
+        WorkloadType::IoLatency,
+        WorkloadType::NetworkIntensive,
+        WorkloadType::Mixed,
+    ];
+    classes
+        .iter()
+        .find(|class| class.to_string() == value)
+        .cloned()
+        .ok_or_else(|| {
+            let names = classes.iter().map(ToString::to_string).collect::<Vec<_>>();
+            format!("expected one of {}", names.join(", "))
+        })
+}
+
 fn cmd_check(
     cats: Vec<String>,
     conservative: bool,
     exclude: Vec<String>,
     only: Vec<String>,
+    requested: Option<engine::WorkloadType>,
 ) -> Result<i32> {
     // The two flags are opposite directions of one instruction, so a run that
     // carried both would have to guess which one wins; refusing is a usage
@@ -207,8 +296,9 @@ fn cmd_check(
         category::validate_category(cat)?;
     }
     let info = detect::gather_system_info()?;
-    let eval = evaluate(&info)?;
-    let workload = engine::classify(&info);
+    let detected = engine::classify(&info);
+    let workload = requested.as_ref().unwrap_or(&detected);
+    let eval = rules::evaluate_with_workload(&info, workload)?;
     let runtime_env = detect::detect_runtime_env();
     let detected_services = services::detect_services(&info);
 
@@ -253,6 +343,9 @@ fn cmd_check(
         "workload": format!("{workload}"),
         "services": detected_services,
     });
+    if requested.is_some() {
+        output["detected_workload"] = json!(detected.to_string());
+    }
     // The selection's inert-name report, and only when it has something to
     // report: a run without the flag keeps the exact key set its consumers
     // already read.
@@ -263,6 +356,32 @@ fn cmd_check(
 
     let code = if recs.is_empty() { 0 } else { 1 };
     Ok(code)
+}
+
+fn cmd_disks() -> Result<i32> {
+    let disks = detect::disk_inventory()?;
+    print_json(&json!({ "disks": disk_rows(&disks, None) }))?;
+    Ok(0)
+}
+
+// Only the legacy check report substitutes 0 for an unavailable reading.
+fn disk_rows(disks: &[detect::DiskInfo], missing: Option<u64>) -> Vec<serde_json::Value> {
+    disks
+        .iter()
+        .map(|disk| {
+            json!({
+                "name": disk.name,
+                "type": disk.disk_type.to_string(),
+                "scheduler": disk.scheduler,
+                "available_schedulers": disk.available_schedulers,
+                "nr_requests": disk.nr_requests.or(missing),
+                "read_ahead_kb": disk.read_ahead_kb.or(missing),
+                "rq_affinity": disk.rq_affinity.or(missing),
+                "hidden": disk.hidden,
+                "holders": disk.holders,
+            })
+        })
+        .collect()
 }
 
 /// The `system` section of the check report: the machine as the engine saw
@@ -281,23 +400,7 @@ fn cmd_check(
 /// `memory_gb_host` are the host's own readings, so a report tells whether
 /// and from what those values were clamped.
 fn system_json(info: &detect::SystemInfo) -> serde_json::Value {
-    let disks: Vec<serde_json::Value> = info
-        .disks
-        .iter()
-        .map(|disk| {
-            json!({
-                "name": disk.name,
-                "type": disk.disk_type.to_string(),
-                "scheduler": disk.scheduler,
-                "available_schedulers": disk.available_schedulers,
-                "nr_requests": disk.nr_requests.unwrap_or(0),
-                "read_ahead_kb": disk.read_ahead_kb.unwrap_or(0),
-                "rq_affinity": disk.rq_affinity.unwrap_or(0),
-                "hidden": disk.hidden,
-                "holders": disk.holders,
-            })
-        })
-        .collect();
+    let disks = disk_rows(&info.disks, Some(0));
     let network: Vec<serde_json::Value> = info
         .network
         .iter()
@@ -1372,10 +1475,20 @@ fn normalize_params(params: &[String]) -> Vec<String> {
 /// shape `tune --exclude` uses, and it appears only when a name addressed no
 /// ledger entry, so a run whose exclusions all matched keeps exactly the keys
 /// the same invocation answers without the flag.
-fn with_unmatched_exclude(body: serde_json::Value, unmatched: &[String]) -> serde_json::Value {
-    let mut body = body;
+fn with_unmatched_exclude(
+    mut body: serde_json::Value,
+    supplied: &[String],
+    unmatched: &[String],
+) -> serde_json::Value {
     if !unmatched.is_empty() {
-        body["unmatched_exclude"] = json!(unmatched);
+        // The engine matches normalized keys. Report each original spelling,
+        // including repeated aliases, in the caller's order.
+        let misses: std::collections::HashSet<_> = unmatched.iter().collect();
+        let names: Vec<_> = supplied
+            .iter()
+            .filter(|name| misses.contains(&normalize_param(name)))
+            .collect();
+        body["unmatched_exclude"] = json!(names);
     }
     body
 }
@@ -1468,7 +1581,7 @@ fn cmd_rollback(
             entries
         };
         let output = with_unclassified(
-            with_unmatched_exclude(rollback_list_output(&entries), &unmatched),
+            with_unmatched_exclude(rollback_list_output(&entries), exclude, &unmatched),
             &unclassified,
         );
         print_json(&output)?;
@@ -1483,6 +1596,7 @@ fn cmd_rollback(
         let output = with_unclassified(
             with_unmatched_exclude(
                 rollback_body(0, &[], &selection.outcome),
+                exclude,
                 &selection.unmatched,
             ),
             &selection.unclassified,
@@ -1495,7 +1609,7 @@ fn cmd_rollback(
         // full-rollback keys and adds the inert-name report only when a name
         // addressed no ledger entry.
         let (unmatched, outcome) = tuner::rollback_excluding(&normalize_params(exclude))?;
-        let output = with_unmatched_exclude(rollback_body(0, &[], &outcome), &unmatched);
+        let output = with_unmatched_exclude(rollback_body(0, &[], &outcome), exclude, &unmatched);
         print_json(&output)?;
         return Ok(rollback_exit_code(&outcome));
     }
@@ -1907,15 +2021,43 @@ mod tests {
     }
 
     #[test]
+    fn rollback_exclude_echoes_original_misses_in_order() {
+        let given = [
+            "VM/Typo",
+            "vm/swappiness",
+            "vm.typo",
+            "net/IPV4/conf/Br0/X",
+            "VM/Typo",
+        ]
+        .map(String::from);
+        let normalized = normalize_params(&given);
+        assert_eq!(normalized[1], "vm.swappiness");
+        assert_eq!(normalized[3], "net.ipv4.conf.Br0.x");
+        // Only swappiness matched a ledger entry.
+        let misses: Vec<_> = normalized
+            .into_iter()
+            .filter(|n| n != "vm.swappiness")
+            .collect();
+        let body = with_unmatched_exclude(json!({}), &given, &misses);
+        assert_eq!(
+            body["unmatched_exclude"],
+            json!(["VM/Typo", "vm.typo", "net/IPV4/conf/Br0/X", "VM/Typo"])
+        );
+    }
+
+    #[test]
     fn unmatched_exclude_extends_the_body_only_when_there_is_one() {
         // The report is the only thing `--exclude` adds to a body, and it
         // exists only when a name addressed no ledger entry: a run whose
         // exclusions all matched keeps exactly the keys the invocation
         // answers without the flag.
         let body = json!({ "count": 0, "pending": [] });
-        assert_eq!(with_unmatched_exclude(body.clone(), &[]), body);
         assert_eq!(
-            with_unmatched_exclude(body, &["vm.typo".to_string()]),
+            with_unmatched_exclude(body.clone(), &["vm/swappiness".into()], &[]),
+            body
+        );
+        assert_eq!(
+            with_unmatched_exclude(body, &["vm.typo".into()], &["vm.typo".into()]),
             json!({ "count": 0, "pending": [], "unmatched_exclude": ["vm.typo"] })
         );
     }
@@ -2882,6 +3024,37 @@ mod tests {
     }
 
     #[test]
+    fn inert_exclusion_preserves_the_preview_and_verdict() {
+        fn preview(
+            in_scope: &[Recommendation],
+            selection: Selection<'_>,
+        ) -> (serde_json::Value, i32) {
+            let applicable: Vec<_> = in_scope
+                .iter()
+                .filter(|rec| skip_reason(rec, selection).is_none())
+                .cloned()
+                .collect();
+            if let Some((body, code)) = tune_short_circuit(in_scope, applicable.len(), selection) {
+                return (dry_run_preview(body, in_scope, selection), code);
+            }
+            (dry_run_output(in_scope, &applicable, selection), 0)
+        }
+
+        let recs = [rec("vm.swappiness", false), rec("fs.file-max", true)];
+        let missing = ["no_such_ktuner_parameter".to_string()];
+        // The same recommendations produce optimal, blocked and planned previews.
+        for scope in [&recs[..0], &recs[..1], &recs[..]] {
+            let plain = preview(scope, Selection::All);
+            let (mut report, code) = preview(scope, Selection::Except(&missing));
+            assert_eq!(
+                report.as_object_mut().unwrap().remove("unmatched_exclude"),
+                Some(json!(missing))
+            );
+            assert_eq!((report, code), plain);
+        }
+    }
+
+    #[test]
     fn an_empty_plan_reports_every_exclude_name_as_inert() {
         // The optimal shape follows the same one rule as every other shape:
         // an --exclude name that removed nothing from this run's plan is
@@ -3518,14 +3691,21 @@ mod tests {
             false,
             vec!["vm.dirty_ratio".to_string()],
             vec!["vm.swappiness".to_string()],
+            None,
         )
         .expect_err("both flags must be refused");
         assert_eq!(
             format!("{err:#}"),
             "check takes either --only or --exclude, not both"
         );
-        let err = cmd_check(vec!["no_such_category".to_string()], false, vec![], vec![])
-            .expect_err("an unknown category is refused");
+        let err = cmd_check(
+            vec!["no_such_category".to_string()],
+            false,
+            vec![],
+            vec![],
+            None,
+        )
+        .expect_err("an unknown category is refused");
         assert!(
             format!("{err:#}").contains("no_such_category"),
             "the category check must be the one that fires without the pair: {err:#}"
@@ -3594,6 +3774,34 @@ mod tests {
         let (kept, unmatched) = apply_check_selection(in_scope, Selection::All);
         assert_eq!(kept.len(), 3, "no flag keeps the whole report");
         assert!(unmatched.is_none(), "no flag owes no inert-name report");
+    }
+
+    #[test]
+    fn selecting_all_keeps_the_same_findings_and_preview() {
+        let recs = [rec("vm.swappiness", false), rec("fs.file-max", true)];
+        // Keep the input fixed and name the parameters in reverse order.
+        for scope in [&recs[..1], &recs[..]] {
+            let names: Vec<_> = scope.iter().rev().map(|r| r.param.clone()).collect();
+            let only = Selection::Only(&names);
+            let (kept, unmatched) = apply_check_selection(scope.to_vec(), only);
+            assert!(unmatched.is_none());
+            let rows =
+                |entries: &[Recommendation]| entries.iter().map(rec_json).collect::<Vec<_>>();
+            assert_eq!(rows(&kept), rows(scope));
+
+            let preview = |selection: Selection<'_>| {
+                let applicable: Vec<_> = scope
+                    .iter()
+                    .filter(|r| skip_reason(r, selection).is_none())
+                    .cloned()
+                    .collect();
+                if let Some((body, code)) = tune_short_circuit(scope, applicable.len(), selection) {
+                    return (dry_run_preview(body, scope, selection), code);
+                }
+                (dry_run_output(scope, &applicable, selection), 0)
+            };
+            assert_eq!(preview(only), preview(Selection::All));
+        }
     }
 
     #[test]
@@ -4676,7 +4884,7 @@ mod tests {
             // plus their own reports, added by the same wrapper.
             (
                 "exclude",
-                with_unmatched_exclude(rollback_body(0, &[], &outcome), &excluded),
+                with_unmatched_exclude(rollback_body(0, &[], &outcome), &excluded, &excluded),
             ),
         ] {
             assert_eq!(
@@ -5033,6 +5241,28 @@ mod tests {
             ]
         );
         assert!(normalize_params(&[]).is_empty());
+    }
+
+    #[test]
+    fn disk_rows_preserve_measured_zero_and_the_legacy_check_shape() {
+        let disk = detect::DiskInfo {
+            name: "sda".into(),
+            disk_type: detect::DiskType::SSD,
+            scheduler: "none".into(),
+            available_schedulers: vec!["none".into()],
+            nr_requests: Some(0),
+            read_ahead_kb: None,
+            rq_affinity: Some(1),
+            hidden: false,
+            holders: vec!["md0".into()],
+        };
+        let disks = [disk];
+        let mut rows = disk_rows(&disks, None);
+        assert_eq!(rows[0]["nr_requests"], 0);
+        assert_eq!(rows[0].get("read_ahead_kb"), Some(&serde_json::Value::Null));
+        assert_eq!(rows[0]["rq_affinity"], 1);
+        rows[0]["read_ahead_kb"] = json!(0);
+        assert_eq!(disk_rows(&disks, Some(0)), rows);
     }
 
     #[test]

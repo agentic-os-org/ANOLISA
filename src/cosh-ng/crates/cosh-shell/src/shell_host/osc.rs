@@ -117,6 +117,9 @@ pub(super) struct OscParser {
     /// Rust-owned controls read in the same batch as preceding shell lines.
     /// Each counter reaches zero only after those submissions reach PS1.
     pending_prompt_intercepts: Vec<(String, String, usize)>,
+    /// Bash path-prompt intercepts wait for the display cut that proves the
+    /// synthetic accept echo reached the terminal before their notice renders.
+    pending_path_prompt_intercepts: Vec<(String, String, bool)>,
     /// A preexec or routing marker proves the next prompt boundary belongs to
     /// a submitted non-empty line rather than startup prompt initialization.
     submission_boundary_observed: bool,
@@ -394,6 +397,7 @@ impl OscParser {
                     &command,
                     marker.handoff.as_deref(),
                 );
+                self.flush_pending_clean_control()?;
                 self.current = Some(CurrentCommand {
                     id: command_id.clone(),
                     command: command.clone(),
@@ -420,6 +424,10 @@ impl OscParser {
                 self.events.push(event);
             }
             "precmd" => {
+                // A command boundary ends any partial control sequence: the
+                // marker's own ESC already aborted it at the terminal, so its
+                // buffered bytes belong before the boundary position.
+                self.flush_pending_clean_control()?;
                 self.prompt_ready_display_start = None;
                 // Every precmd establishes a fresh prompt, including the
                 // command-completion path that does not emit `ShellReady`.
@@ -558,6 +566,17 @@ impl OscParser {
                     .push((input, reason, remaining));
             }
         }
+        for (input, cwd, sensitive) in std::mem::take(&mut self.pending_path_prompt_intercepts) {
+            self.push_intercept_event_with_routing(
+                &session_id,
+                input,
+                Some(cwd),
+                "path_prompt",
+                None,
+                false,
+                sensitive,
+            );
+        }
     }
 
     fn observe_shell_environment(&mut self, marker: &Marker) -> Option<u64> {
@@ -682,6 +701,7 @@ impl OscParser {
     }
 
     pub(super) fn finish_current_on_exit(&mut self, status: i32) -> io::Result<()> {
+        self.flush_pending_clean_control()?;
         let Some(current) = self.current.take() else {
             return Ok(());
         };
@@ -766,6 +786,30 @@ impl OscParser {
     /// Consumes the one-shot arm at the matching prompt boundary.
     pub(super) fn take_synthetic_prompt_repaint(&mut self) -> bool {
         std::mem::take(&mut self.synthetic_prompt_repaint_armed)
+    }
+
+    pub(super) fn push_path_prompt_intercept_at_prompt(
+        &mut self,
+        input: String,
+        cwd: String,
+        sensitive: bool,
+        prompt_epoch: u64,
+    ) {
+        if self.main_prompt_gate.prompt_epoch() > prompt_epoch {
+            let session_id = self.session_id.clone();
+            self.push_intercept_event_with_routing(
+                &session_id,
+                input,
+                Some(cwd),
+                "path_prompt",
+                None,
+                false,
+                sensitive,
+            );
+        } else {
+            self.pending_path_prompt_intercepts
+                .push((input, cwd, sensitive));
+        }
     }
 
     pub(super) fn push_intercept_event(

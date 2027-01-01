@@ -6,7 +6,7 @@ use walkdir::WalkDir;
 
 use crate::audit::AuditEntry;
 use crate::error::{MemoryError, Result};
-use crate::ns::paths::{relative_to_mount, resolve_path};
+use crate::ns::paths::{is_reserved_mount_path, relative_to_mount, resolve_path};
 use crate::service::MemoryService;
 
 const TOOL: &str = "mem_list";
@@ -79,7 +79,6 @@ pub fn list(svc: &MemoryService, dir: &str, opts: ListOptions) -> Result<Vec<Lis
         DEFAULT_MAX_DEPTH
     };
     let mut out = Vec::new();
-    let meta_dir = svc.mount.root.join(svc.mount.meta_dir_name());
 
     for entry in WalkDir::new(&resolved)
         .min_depth(1)
@@ -91,8 +90,8 @@ pub fn list(svc: &MemoryService, dir: &str, opts: ListOptions) -> Result<Vec<Lis
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
-            // Always hide the .anolisa meta dir
-            !e.path().starts_with(&meta_dir)
+            // Always hide reserved top-level segments (.anolisa, .git, .gitignore, ...)
+            !is_reserved_mount_path(&svc.mount, e.path())
         })
     {
         let entry = match entry {

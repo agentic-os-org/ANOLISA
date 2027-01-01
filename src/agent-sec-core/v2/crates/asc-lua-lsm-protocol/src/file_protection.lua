@@ -163,6 +163,26 @@ local function handle_control_command(file)
   if type(path) ~= "string" or path:sub(1, #control + 1) ~= control .. "/" then return nil end
   if not current:userns():is_initial() or not current:capable("mac_admin") then return nil end
   local command = path:sub(#control + 2)
+  if command == "drain" then
+    if shared.state.sealed == 1 then return false, ACK end
+    -- Same double-ended fence as complete: a concurrent fork or exit moves it.
+    local before = counter("ever", 0)
+    local exited = counter("exited", 0)
+    local after = counter("ever", 0)
+    if before ~= after then return false, errno.EAGAIN end
+    -- A live member keeps ever ahead of exited.
+    if after ~= exited then return false, errno.ESRCH end
+    -- Sealing keeps this empty set valid until the module is unregistered.
+    shared.state.sealed = 1
+    assert(shared.state.sealed == 1)
+    return false, ACK
+  end
+  if shared.state.sealed == 1
+      and (command:match("^root_candidate/%d+$") or command:match("^seed_root/%d+$")
+        or command:match("^seed/%d+$") or command:match("^member/%d+$")
+        or command:match("^begin/[0-9a-f]+$") or command:match("^sent/%d+$")) then
+    return false, errno.EPERM
+  end
   local candidate = command:match("^root_candidate/(%d+)$")
   if candidate then
     assert(with_task(candidate, function(task)

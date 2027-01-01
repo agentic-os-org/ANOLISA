@@ -12,11 +12,14 @@ def file_rule(path, agent_type="cosh"):
     )
 
 
-def wait_scope(request, policy):
+def wait_scope(request, policy, *, process_name=None):
     deadline = time.monotonic() + 30
     while True:
         items = request("scope", "list")["items"]
         for scope in items:
+            matcher = scope["selector"].get("match", {})
+            if process_name is not None and matcher.get("processName") != process_name:
+                continue
             if scope["status"] == "ACTIVE" and any(
                 snapshot["policyId"] == policy["policyId"]
                 and snapshot["revision"] == policy["revision"]

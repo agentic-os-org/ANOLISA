@@ -90,8 +90,57 @@ pub(crate) fn run_raw(
         shell_kind
     };
     let adapter = build_adapter(kind);
-    let work_dir =
-        std::env::temp_dir().join(format!("cosh-shell-raw-session-{}", std::process::id()));
+
+    // Missing/unsupported shell selections are user-facing usage errors, not a
+    // fresh-login lockout; report them before directory allocation or any
+    // fail-open consideration so an explicit bad `--shell` is never masked by a
+    // bash fallback.
+    match &shell_kind {
+        RawShellKind::MissingShellValue => {
+            eprintln!("missing value for --shell; supported shells: bash, zsh");
+            return 2;
+        }
+        RawShellKind::Unsupported(shell) => {
+            let shell = crate::evidence::redact_sensitive_text(shell).0;
+            eprintln!("unsupported raw shell: {shell}; supported shells: bash, zsh");
+            return 2;
+        }
+        RawShellKind::Bash | RawShellKind::Zsh => {}
+    }
+
+    let work_dir = match raw_session_work_dir() {
+        Ok(path) => path,
+        Err(err) => {
+            // The relay normally turns a pre-spawn runtime error into a login
+            // fail-open. Preserve that contract when the unique session
+            // directory itself cannot be created (for example an unwritable
+            // TMPDIR), instead of returning before the fallback is considered.
+            let all_tty = {
+                use std::io::IsTerminal;
+                std::io::stdin().is_terminal()
+                    && std::io::stdout().is_terminal()
+                    && std::io::stderr().is_terminal()
+            };
+            let isolated = launch_options.isolated
+                || std::env::var("COSH_SHELL_ISOLATED").as_deref() == Ok("1");
+            let mut config = ShellHostConfig::new("raw-session-unavailable", PathBuf::new());
+            if let Some(path) = &trusted_bash {
+                config.bash_path = path.clone();
+            }
+            config.login_shell = launch_options.login;
+            let effects = config.login_effect_guard();
+            let fail_open =
+                FreshLoginFailOpen::new(launch_options.login, all_tty, isolated, effects)
+                    .with_bash_path(&config.bash_path);
+            let err = crate::evidence::redact_sensitive_text(&err.to_string()).0;
+            let diagnostic = format!("cosh: runtime unavailable ({err}); falling back to bash");
+            if let Some(status) = fail_open.try_exec(FailOpenFailure::RelayError, &diagnostic) {
+                return status;
+            }
+            eprintln!("raw shell failed: {err}");
+            return 1;
+        }
+    };
     let _work_dir_cleanup = TempSessionDir::new(work_dir.clone());
     let session_id = format!(
         "raw-session-{}-{}",
@@ -131,22 +180,6 @@ pub(crate) fn run_raw(
             && std::io::stderr().is_terminal()
     };
     config.initial_output_newline = compact_startup && all_tty;
-
-    // Missing/unsupported shell selections are user-facing usage errors, not a
-    // fresh-login lockout; report them before any fail-open consideration so an
-    // explicit bad `--shell` is never masked by a bash fallback.
-    match &shell_kind {
-        RawShellKind::MissingShellValue => {
-            eprintln!("missing value for --shell; supported shells: bash, zsh");
-            return 2;
-        }
-        RawShellKind::Unsupported(shell) => {
-            let shell = crate::evidence::redact_sensitive_text(shell).0;
-            eprintln!("unsupported raw shell: {shell}; supported shells: bash, zsh");
-            return 2;
-        }
-        RawShellKind::Bash | RawShellKind::Zsh => {}
-    }
 
     let effects = config.login_effect_guard();
     let fail_open = FreshLoginFailOpen::new(login, all_tty, isolated, effects.clone())
@@ -538,6 +571,16 @@ pub(crate) fn run_adapter_demo(adapter_name: &str) -> i32 {
 
 fn render_loop_from_events(events: &[ShellEvent]) -> i32 {
     render_loop_from_events_with_adapter(events, &FakeAgentAdapter)
+}
+
+fn raw_session_work_dir() -> std::io::Result<PathBuf> {
+    // PIDs are only unique inside one PID namespace. Independent namespaces can
+    // reuse the same PID while sharing /tmp, so a PID-only path can make two
+    // Native sessions open the same event journal and transcript files.
+    tempfile::Builder::new()
+        .prefix("cosh-shell-raw-session-")
+        .tempdir()
+        .map(tempfile::TempDir::keep)
 }
 
 struct TempSessionDir {

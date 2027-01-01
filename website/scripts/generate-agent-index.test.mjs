@@ -126,6 +126,24 @@ test('assigns every registered component to exactly one architecture layer', asy
     [{os: 'linux', architectures: ['x86_64']}]);
 });
 
+test('routes Intel Macs to the standalone Tokenless npm install', async (t) => {
+  const {root} = await createFixture(t, true);
+  await copyFile(path.resolve(scriptsDir, '../agent-index/overrides.json'),
+    path.join(root, 'website/agent-index/overrides.json'));
+  const result = generate(root);
+  assert.equal(result.status, 0, result.stderr);
+  const index = JSON.parse(await readFile(
+    path.join(root, 'website/.generated/static/agents/repo-index.json'), 'utf8',
+  ));
+  const {install_variants: variants} = index.components.find(({id}) => id === 'tokenless');
+  const matches = (os, arch) => variants.filter(({platforms}) =>
+    platforms.some((target) => target.os === os && target.architectures.includes(arch)));
+  assert.deepEqual(matches('macos', 'x86_64').map(({command}) => command), ['npm install -g anolisa-tokenless']);
+  for (const [os, arch] of [['macos', 'aarch64'], ['linux', 'x86_64'], ['linux', 'aarch64']]) {
+    assert.deepEqual(matches(os, arch).map(({command}) => command), ['anolisa install tokenless']);
+  }
+});
+
 for (const migrated of [false, true]) {
   test(`generates complete endpoints with ${migrated ? 'migrated' : 'legacy'} component paths`, async (t) => {
     const {root, paths, files} = await createFixture(t, migrated);

@@ -127,6 +127,7 @@ impl SSEParser {
         // Only a complete stream prefix has this guarantee. Include the
         // ignored mark in the original buffer's consumed-byte coordinates.
         let mut consumed_len = usize::from(buffer.starts_with('\u{feff}')) * 3;
+        let mut frame_start = consumed_len;
 
         for (raw, line_bytes) in complete_lines(&buffer.as_bytes()[consumed_len..]) {
             // CR and LF are ASCII, so both offsets remain UTF-8 boundaries.
@@ -145,6 +146,7 @@ impl SSEParser {
                     current_event = SSEEvent::new("");
                     data_lines.clear();
                 }
+                frame_start = consumed_len;
             } else if line.starts_with(':') {
                 // Comment line - ignore per spec
                 continue;
@@ -170,11 +172,11 @@ impl SSEParser {
             }
         }
 
-        // `consumed_len` only advances past complete (line-terminated)
-        // lines, so the split is always on a char boundary and any trailing
-        // partial line is returned verbatim.
-        result.remaining = buffer[consumed_len..].to_string();
-        result.consumed_bytes = consumed_len;
+        // No parser state survives this call. Retain the entire unfinished
+        // frame, including complete fields before a torn line or missing blank
+        // terminator, so parsing `remaining + next_read` loses no evidence.
+        result.remaining = buffer[frame_start..].to_string();
+        result.consumed_bytes = frame_start;
 
         result
     }
@@ -860,8 +862,8 @@ mod tests {
         let buffer = "data:a\r\ndata:中中中";
         let result = SSEParser::parse_stream(buffer);
         assert_eq!(result.len(), 0);
-        assert_eq!(result.remaining, "data:中中中");
-        assert_eq!(result.consumed_bytes, "data:a\r\n".len());
+        assert_eq!(result.remaining, buffer);
+        assert_eq!(result.consumed_bytes, 0);
     }
 
     #[test]
@@ -876,12 +878,35 @@ mod tests {
 
     #[test]
     fn test_legacy_parse_stream_trailing_partial_line_returned() {
-        // LF accounting is unchanged: complete lines are consumed, the
-        // unterminated tail is handed back byte-for-byte.
+        // Complete fields must survive along with the unterminated line.
         let result = SSEParser::parse_stream("data: a\ndata: b");
         assert_eq!(result.len(), 0);
-        assert_eq!(result.remaining, "data: b");
-        assert_eq!(result.consumed_bytes, "data: a\n".len());
+        assert_eq!(result.remaining, "data: a\ndata: b");
+        assert_eq!(result.consumed_bytes, 0);
+    }
+
+    #[test]
+    fn legacy_replays_whole_unfinished_frames() {
+        for ending in ["\n", "\r", "\r\n"] {
+            let frame = format!(
+                "id: 42{ending}event: update{ending}data: 中{ending}data: tail{ending}{ending}"
+            );
+            // Every split, including between CR and LF, must reconstruct one
+            // complete payload without losing fields or emitting twice.
+            for split in 0..=frame.len() {
+                if !frame.is_char_boundary(split) {
+                    continue;
+                }
+                let first = SSEParser::parse_stream(&frame[..split]);
+                let rest = format!("{}{}", first.remaining, &frame[split..]);
+                let second = SSEParser::parse_stream(&rest);
+                let events: Vec<_> = first.events.iter().chain(&second.events).collect();
+                assert_eq!(events.len(), 1, "{ending:?}, split={split}");
+                assert_eq!(events[0].id.as_deref(), Some("42"));
+                assert_eq!(events[0].event.as_deref(), Some("update"));
+                assert_eq!(events[0].data, "中\ntail");
+            }
+        }
     }
 
     #[test]

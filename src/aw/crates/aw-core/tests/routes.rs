@@ -252,3 +252,56 @@ fn budgets_u64_precision_parallel_replacements_and_skill_errors_stay_exact() {
         Err(RouteError::UnorderedReplacement)
     );
 }
+
+#[test]
+fn only_the_final_writer_publishes_a_native_result_in_either_registration_order() {
+    let mut steps = [
+        step("tool.after", "observe", "record", &["observe"]),
+        step("tool.after", "mask", "mask", &["replace_result"]),
+        step("tool.after", "compact", "compact", &["replace_result"]),
+    ];
+    steps[1].step_tools = vec!["read".into()];
+    steps[2].step_tools = vec!["write".into()];
+    steps[2].assurance = Some("best_effort".into());
+    let document = json!({"spec":{"execution":{"default_event_budget_ms":4000}}});
+    for reverse in [false, true] {
+        let routes = compile(
+            &document,
+            &steps,
+            &RouteOptions {
+                events: &["tool.after"],
+                observe_events: &[],
+                event_filter: EventFilter::All,
+                max_budget_ms: DEFAULT_MAX_BUDGET_MS,
+                reverse_on_result_replacement: reverse,
+                include_replace_result: true,
+                include_replace_input: false,
+                include_tool_selectors: true,
+                skill_check: SkillCheck::None,
+            },
+        )
+        .unwrap();
+        let mut hooks = routes.to_policy_value()["hooks"]
+            .as_array()
+            .unwrap()
+            .clone();
+        if reverse {
+            hooks.reverse();
+        }
+        assert_eq!(
+            routes.event("tool.after").unwrap().replacement_step(),
+            Some("compact")
+        );
+        assert_eq!(hooks[1]["step_tools"], json!(["read"]));
+        assert_eq!(hooks[1]["protects_result"], true);
+        assert_eq!(hooks[2]["step_tools"], json!(["write"]));
+        assert!(hooks[1].get("delivery_tools").is_none());
+        assert_eq!(hooks[2]["delivery_tools"], json!(["read", "write"]));
+        assert!(hooks[2].get("protects_result").is_none());
+        for (hook, step) in hooks.iter().zip(&steps) {
+            assert_eq!(hook["step"], step.step_id);
+            assert_eq!(hook["replace_result"], step.step_id == "compact");
+        }
+        assert_eq!(hooks.len(), 3);
+    }
+}

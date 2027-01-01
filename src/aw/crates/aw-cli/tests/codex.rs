@@ -47,14 +47,22 @@ fn setup(f: &Fixture) -> Value {
     doc
 }
 
+fn start_installed(f: &Fixture, doc: &Value) -> Service {
+    let service = Service::start(f, doc);
+    install(f);
+    service
+}
+
 fn command(f: &Fixture, verb: &str) -> Command {
-    let mut command = f.command();
+    let mut command = f.agent_command(verb, "codex");
     command.env("CODEX_HOME", f.root.join("home"));
     command
-        .args([verb, "--config"])
-        .arg(f.root.join("aw.json"))
-        .args(["--agent", "codex"]);
-    command
+}
+
+fn run_mode(f: &Fixture, mode: &str) -> Command {
+    let mut launch = command(f, "run");
+    launch.args(["--", "--", mode]);
+    launch
 }
 
 fn install(f: &Fixture) {
@@ -99,7 +107,7 @@ fn native_launch_preserves_config_serializes_steps_and_cleans_instances() {
             parsed["hooks"]["PreToolUse"][0],
             user["hooks"]["PreToolUse"][0]
         );
-        let mut launch = command(&f, "run");
+        let mut launch = run_mode(&f, mode);
         if mode == "allow" {
             fs::write(f.root.join("sitecustomize.py"),
                 "import sys\nif sys.argv[0] == '-c': print('Codex inventory startup banner', flush=True)\n").unwrap();
@@ -107,7 +115,6 @@ fn native_launch_preserves_config_serializes_steps_and_cleans_instances() {
                 .env("PYTHONPATH", &f.root)
                 .env("FAKE_CODEX_VERSION", "0.163.1");
         }
-        launch.args(["--", "--", mode]);
         let output = f.run(launch);
         assert!(
             output.status.success(),
@@ -173,11 +180,8 @@ fn unavailable_cooperative_socket_preserves_native_denial_and_withholding() {
 fn submission_denial_prevents_tool_execution_and_releases_event() {
     let f = Fixture::new();
     let doc = setup(&f);
-    let service = Service::start(&f, &doc);
-    install(&f);
-    let mut launch = command(&f, "run");
-    launch.args(["--", "--", "prompt-block"]);
-    let output = f.run(launch);
+    let service = start_installed(&f, &doc);
+    let output = f.run(run_mode(&f, "prompt-block"));
     assert!(
         output.status.success(),
         "{}",
@@ -258,12 +262,9 @@ fn native_replacement_returns_feedback_to_codex() {
         doc["spec"]["events"]["tool.after"]["steps"][0]["effects"] =
             json!(["observe", "replace_result"]);
         doc["spec"]["events"]["tool.after"]["steps"][0]["on_error"] = json!(on_error);
-        f.save(&doc);
-        let service = Service::start(&f, &doc);
-        install(&f);
-        let mut launch = command(&f, "run");
+        let service = start_installed(&f, &doc);
+        let mut launch = run_mode(&f, mode);
         launch.env("FAKE_CODEX_VERSION", "0.166.0");
-        launch.args(["--", "--", mode]);
         let output = f.run(launch);
         assert!(
             output.status.success(),
@@ -332,9 +333,7 @@ fn untrusted_disabled_and_unsupported_launches_never_start_tools() {
         if case == "peer-required" {
             doc["spec"]["events"]["tool.before"]["required"] = json!(true);
         }
-        f.save(&doc);
-        let service = Service::start(&f, &doc);
-        install(&f);
+        let service = start_installed(&f, &doc);
         if case == "peer-required" {
             let hooks = f.root.join("home/hooks.json");
             let mut value: Value = serde_json::from_slice(&fs::read(&hooks).unwrap()).unwrap();
@@ -413,11 +412,8 @@ fn interrupted_native_launch_releases_binding_and_owned_process() {
     for signal in [libc::SIGINT, libc::SIGTERM] {
         let f = Fixture::new();
         let doc = setup(&f);
-        let service = Service::start(&f, &doc);
-        install(&f);
-        let mut command = command(&f, "run");
-        command.args(["--", "--", "hold"]);
-        let process = Process::spawn(&f, command);
+        let service = start_installed(&f, &doc);
+        let process = Process::spawn(&f, run_mode(&f, "hold"));
         let deadline = Instant::now() + TIMEOUT;
         let marker = f.root.join("codex.pid");
         while !marker.exists() {
@@ -439,8 +435,7 @@ fn interrupted_inventory_probe_reaps_child_without_binding() {
     for signal in [libc::SIGINT, libc::SIGTERM] {
         let f = Fixture::new();
         let doc = setup(&f);
-        let service = Service::start(&f, &doc);
-        install(&f);
+        let service = start_installed(&f, &doc);
         let mut command = command(&f, "run");
         command.env("FAKE_CODEX_PROBE_HOLD", "1");
         let process = Process::spawn(&f, command);
@@ -475,12 +470,8 @@ fn report_cannot_override_a_large_native_denial() {
             doc["spec"]["providers"]["policy"]["config"]["block_bytes"] = json!(bytes);
             doc["spec"]["providers"]["policy"]["max_output_bytes"] = json!(1024 * 1024);
             doc["spec"]["events"][event]["steps"][0]["on_error"] = json!("report");
-            f.save(&doc);
-            let service = Service::start(&f, &doc);
-            install(&f);
-            let mut launch = command(&f, "run");
-            launch.args(["--", "--", mode]);
-            let output = f.run(launch);
+            let service = start_installed(&f, &doc);
+            let output = f.run(run_mode(&f, mode));
             assert!(
                 output.status.success(),
                 "{}",
@@ -515,8 +506,7 @@ fn malformed_inventory_fails_before_binding_or_launch() {
         for value in values {
             let f = Fixture::new();
             let doc = setup(&f);
-            let service = Service::start(&f, &doc);
-            install(&f);
+            let service = start_installed(&f, &doc);
             let mut launch = command(&f, "run");
             launch.env(key, value);
             let output = f.run(launch);
@@ -554,9 +544,7 @@ fn schema_integer_budget_encodings_launch_the_same_chain() {
         assert!(f.run(validate).status.success());
         install(&f);
         assert_eq!(fs::read_to_string(&path).unwrap(), raw);
-        let mut launch = command(&f, "run");
-        launch.args(["--", "--", "allow"]);
-        let output = f.run(launch);
+        let output = f.run(run_mode(&f, "allow"));
         assert!(
             output.status.success(),
             "{encoded}: {}",
@@ -623,12 +611,8 @@ fn install_requires_reconciliation_before_noop_or_changed_retry() {
 fn app_server_legacy_capacity_blocks_and_recovers_on_relaunch() {
     use aw_service::{Client, Operation};
     let f = Fixture::new();
-    let mut doc = setup(&f);
-    let cli = doc["spec"]["agents"]["codex"]["argv"][0].clone();
-    doc["spec"]["agents"]["codex"]["argv"] = json!([cli, "app-server"]);
-    f.save(&doc);
-    let service = Service::start(&f, &doc);
-    install(&f);
+    let doc = app_server::app_server_config(&f);
+    let service = start_installed(&f, &doc);
     let mut launch = command(&f, "run");
     launch.env("FAKE_CODEX_APP_MODE", "capacity");
     let process = Process::spawn(&f, launch);
@@ -689,5 +673,7 @@ fn app_server_legacy_capacity_blocks_and_recovers_on_relaunch() {
     service.released(&f);
 }
 
+#[path = "codex/chained_results.rs"]
+mod chained_results;
 #[path = "codex/shadow.rs"]
 mod shadow;

@@ -7,6 +7,45 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.19] - 2026-12-24
+
+### Fixed
+
+- BM25 search applies the recency adjustment before selecting the top matches. Hybrid search breaks ties by path, and very large result limits no longer cause Rust callers to lose matches (#15383, #14690, #14912).
+- The index recognizes supported text extensions regardless of case. When a directory replaces a file, rescanning removes the stale file entry and keeps the directory's indexed contents (#13815, #14660).
+- `mem_edit` rejects edits that exceed `max_write_bytes`. `mem_diff` rejects directories and files larger than `max_read_bytes`. OpenClaw uses the default byte limit for malformed strings such as `16MiB`. Specify the byte count as an integer (#13727, #14404, #14508).
+- Directory creation, file removal and `MEMORY.md` updates check paths against the memory root to prevent symlinks from redirecting these operations outside the store (#13701, #14931).
+- `mem_dream` excludes superseded facts and observations from the user profile. When a category is missing, `memory_summary` infers it only from directories under `facts/`. AMA imports preserve empty and list-like observation hints as text (#14914, #14720, #13602).
+- `memory_task_list` reports an error for an unknown status. Use `in-progress`, `blocked`, `done` or `cancelled`, or omit the filter to list active tasks. `memory_sessions` preserves commas and count annotations inside quoted tool names (#15199, #14759).
+- Consolidation marks a failed operation as recovered only when it can match a successful retry to the same operation and target. The `mem_diff` audit `path` field now stores both paths as a JSON-encoded pair. Tied facts have a repeatable order at the selection limit (#14941, #14607).
+- OpenClaw detection honors `OPENCLAW_BIN`. The adapter scripts work without `HOME` when the state directory is configured. If capturing installer output fails after a successful installation, the script still configures conversation hooks and reports the capture error (#14408).
+- `make install` prints the MCP descriptor path and launch settings. Configure the MCP client to start the server over stdio. The optional systemd user unit uses `userland`, resolves the user's state directory and leaves restarts to the client (#15346, #14662, #11470).
+- Source installs include the full license and system installs also include the tmpfiles rule. Installation and adapter staging reject unsafe destinations. An interrupted adapter copy preserves the previous file. Release checks validate manifest versions and templates, and raw packaging reads text inputs as UTF-8 even in an ASCII locale (#14578, #14774, #15245, #15244, #15353).
+
+### Performance
+
+- Vector and hybrid searches, `memory_sessions` and `memory_auto_created` use less temporary memory when returning short lists from large stores. Consolidating long sessions also uses less memory when selecting episodes, lessons and promoted facts (#14547, #13716, #14512, #14599, #14687).
+
+## [0.2.18] - 2026-12-20
+
+### Fixed
+
+- OpenClaw reports failed memory tool calls as errors and keeps empty searches successful. A repeated event can retry a failed automatic capture (#13203, #4746).
+- OpenClaw can restart the MCP worker after a broken input pipe or an interrupted response. Late messages from the old worker no longer interrupt its replacement. Shutdown reports termination failures, and long diagnostics retain the most recent text (#13052, #10965, #4877, #4725, #10800).
+- OpenClaw automatic recall keeps useful keywords when a prompt contains an oversized token. It extracts Chinese, Japanese and Korean terms without joining text across spaces, punctuation or other languages (#11216, #5502).
+- OpenClaw reads the intended file from mixed search results even when its path starts with a literal `agent-memory/` or contains backslashes or dot segments. Byte limits between zero and one now use their defaults (#12390, #10888, #11027).
+- A full rescan refreshes search text and invalidates stale vectors for restored files even when size and modification time are unchanged. Incomplete scans preserve existing results, and a complete scan of a replaced directory removes entries for missing files (#10768, #10974, #4635).
+- Failed writes during Git restore or merge import preserve the previous file. Opening a memory store reclaims stale temporary files left by interrupted writes (#11769, #12102).
+- New exports and overwrite-import backups preserve Markdown prose between leading horizontal rules. Recovering text omitted from older archives requires an intact copy. Category filters use explicit metadata or directories under `facts/`, so unrelated notes in similarly named folders stay out of filtered exports (#10857, #13037).
+- Task lists show the most recently updated tasks first. Task files converted to CRLF line endings remain readable and editable. Sessions, recent memories and automatically created memories sort by creation time across time zones and timestamp formats (#13036, #12907, #12235, #11803).
+- `memory_sessions` reads the integer part of decimal call counts and removes count annotations from Chinese tool lists. Consolidation marks an edit cycle as partial when a step fails, even if the final read succeeds (#10825, #10967, #11038).
+- If an explicit `--config` file is missing, startup fails. Correct the path or omit `--config` to use the optional default file. Automatic mount selection can fall back to `userland` when the host denies ID mapping. Explicit `userns` requests still fail on denial (#12040, #11350).
+- BM25 index compaction reports errors and rolls back failed updates. When journald is enabled, audit events can still reach it if writing or syncing the local audit file fails (#13426, #13287).
+
+### Performance
+
+- `memory_timeline` uses less memory when reading long session logs. `memory_summary` reduces memory use for large stores by keeping only the requested number of recent entries during selection (#10732, #11777, #12958).
+
 ## [0.2.17] - 2026-11-26
 
 ### Fixed

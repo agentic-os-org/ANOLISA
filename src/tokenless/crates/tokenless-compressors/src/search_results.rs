@@ -29,10 +29,11 @@ impl SearchResultsCompressor {
     /// Returns a smaller, byte-reversible view, or no candidate.
     ///
     /// Supports plain path lists and numbered matches. Numbered matches require
-    /// at least three records, each with a path containing `/` or
-    /// `.` and no colon or line ending. Unsupported records reject the whole
-    /// input. Row suffixes, including line numbers and line endings, are copied
-    /// verbatim; only consecutive identical paths share a JSON-quoted header.
+    /// at least three records, each with a Windows drive prefix (`C:\` / `C:/`)
+    /// or a path containing `/` or `.` and no extra colon or line ending.
+    /// Unsupported records reject the whole input. Row suffixes, including line
+    /// numbers and line endings, are copied verbatim; only consecutive identical
+    /// paths share a JSON-quoted header.
     #[must_use]
     pub fn compress(&self, input: &str) -> Option<String> {
         if let Some(output) = self.compress_paths(input) {
@@ -42,8 +43,10 @@ impl SearchResultsCompressor {
         let mut previous_path = None;
         let mut records = 0;
         for line in input.split_inclusive('\n') {
-            let (path, suffix) = line.split_once(':')?;
-            if !(path.contains('/') || path.contains('.')) || path.contains(['\r', '\n']) {
+            let (path, suffix) = split_numbered_match_path(line)?;
+            let has_drive = has_windows_drive_prefix(path);
+            let has_path_shape = has_drive || path.contains('/') || path.contains('.');
+            if path.is_empty() || !has_path_shape || path.contains(['\r', '\n']) {
                 return None;
             }
             let (number, _) = suffix.split_once(':')?;
@@ -67,6 +70,20 @@ impl SearchResultsCompressor {
             && estimate_tokens(&output) < estimate_tokens(input))
         .then_some(output)
     }
+}
+
+fn has_windows_drive_prefix(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+}
+
+fn split_numbered_match_path(line: &str) -> Option<(&str, &str)> {
+    let search_start = if has_windows_drive_prefix(line) { 2 } else { 0 };
+    let colon = search_start + line[search_start..].find(':')?;
+    Some((&line[..colon], &line[colon + 1..]))
 }
 
 #[cfg(test)]
@@ -148,7 +165,8 @@ mod tests {
             "1:no path\n",
             "file.rs:no_number:body\n",
             "file.rs::body\n",
-            "C:\\source\\file.rs:1:body\n",
+            "1:\\source\\file.rs:1:body\n",
+            "C:source\\file.rs:1:body\n",
             "folder:with:colon/file.rs:1:body\n",
             "{\"path\":\"file.rs\",\"line\":1}\n",
             "\n",
@@ -172,6 +190,37 @@ mod tests {
                 .collect(),
         ] {
             assert!(SearchResultsCompressor.compress(&input).is_none());
+        }
+    }
+
+    #[test]
+    fn preserves_every_byte_for_windows_drive_paths() {
+        let paths = [
+            r"C:\work\long_directory_name\src\main.rs",
+            "D:/repo/long_directory_name/lib.rs",
+            r"C:\work\long_directory_name\Makefile",
+        ];
+        for ending in ["\n", "\r\n"] {
+            for trailing in [true, false] {
+                let mut input = String::new();
+                for path in paths {
+                    for (number, body) in [
+                        ("001", "  indented text  "),
+                        ("39", "match:with:colons"),
+                        ("12", ""),
+                        ("2", "Unicode 中文\tvalue"),
+                    ] {
+                        input.push_str(&format!("{path}:{number}:{body}{ending}"));
+                    }
+                }
+                if !trailing {
+                    input.truncate(input.len() - ending.len());
+                }
+                let candidate = SearchResultsCompressor.compress(&input).unwrap();
+                assert_eq!(restore(&candidate), input);
+                assert_eq!(candidate.matches("\nFile=").count(), 3);
+                assert!(candidate.len() < input.len());
+            }
         }
     }
 }

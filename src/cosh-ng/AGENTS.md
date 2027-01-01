@@ -218,3 +218,10 @@ When consolidating many commits via `rebase -i`:
 - **`-X theirs` silently drops content** in reorder+squash scenarios. When commit A and a later commit B both touch overlapping regions, `theirs` may keep only one side. Prefer letting conflicts pause the rebase, or verify with `git diff <new> <backup> --stat` afterward.
 - When restoring lost content via `edit` + `git commit --amend`, target the **last commit that touches the file** in the new ordering, not the most thematically relevant commit. Earlier amends get re-overwritten by subsequent cherry-picks.
 - Fold matching test commits into their parent feat/fix so reviewers see code + tests as one unit.
+
+## Raw Binary Verification
+
+`packaging/raw/verify-binaries.py` validates prebuilt ELF files before raw
+packaging: they must be current 64-bit little-endian `ET_EXEC`/`ET_DYN`
+binaries with a 64-byte header, `e_version = 1`, and the requested machine.
+Test fixtures must set the same identification version, type, and header size.

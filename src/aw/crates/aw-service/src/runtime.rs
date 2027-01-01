@@ -15,7 +15,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, SyncSender},
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
     },
     thread::{self, JoinHandle},
     time::Instant,
@@ -45,6 +45,8 @@ mod submissions;
 
 use crate::MAX_STEPS_PER_BINDING as MAX_STEPS;
 
+const CLEANUP_UNCONFIRMED: &str = "instance_cleanup_unconfirmed";
+
 struct Instance {
     run: Option<crate::RunOutcome>,
     managed_process: Option<process::Process>,
@@ -54,6 +56,9 @@ struct Instance {
     reload: Option<policy::Reload>,
     policy_update: Arc<Mutex<()>>,
     release: Arc<Mutex<()>>,
+    approval_cleanup_unconfirmed: Arc<AtomicBool>,
+    // A failed release can also be due to a child. Stop automatic retries for both.
+    maintenance_blocked: bool,
     host: Arc<Host>,
     routes: Option<Arc<aw_core::routes::PreparedRoutes>>,
     closing: bool,
@@ -76,6 +81,7 @@ struct EventEntry {
 }
 
 enum Job {
+    Wake,
     Resume {
         request_id: String,
         raw: String,
@@ -117,6 +123,12 @@ pub(crate) struct Runtime {
     owners: Mutex<BTreeMap<String, scopes::Owner>>,
     sdk_controls: sdk_control::Registry,
     registrations: Mutex<BTreeMap<String, Arc<registration::Record>>>,
+}
+
+// A separate call slowed policy revision lookups in AArch64 release builds.
+#[inline(always)]
+fn lock_state<T>(state: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
+    state.lock().map_err(|_| rejected("state_poisoned"))
 }
 
 impl Runtime {
@@ -267,10 +279,7 @@ impl Runtime {
         deadline: Instant,
         cancelled: Arc<AtomicBool>,
     ) -> Result<Value> {
-        let instances = self
-            .instances
-            .lock()
-            .map_err(|_| rejected("state_poisoned"))?;
+        let instances = lock_state(&self.instances)?;
         let instance = instances
             .get(&instance_id)
             .and_then(Option::as_ref)
@@ -294,7 +303,7 @@ impl Runtime {
             None
         };
         let execution = self.event_execution(instance, &instance_id, &value, peer)?;
-        let provider_identity = self.provider_identity(&instance_id, &instances)?;
+        let (provider_identity, root_process) = self.provider_identity(&instance_id, &instances)?;
         let lifecycle = value["name"]
             .as_str()
             .is_some_and(aw_adapter::callback::uses_receipt);
@@ -362,16 +371,13 @@ impl Runtime {
         let (sender, receiver) = mpsc::sync_channel(MAX_STEPS + 1);
         let (ready, result) = mpsc::sync_channel(1);
         {
-            let mut events = self.events.lock().map_err(|_| rejected("state_poisoned"))?;
+            let mut events = lock_state(&self.events)?;
             // Close checks this registry after marking the shared correlation;
             // it must not acknowledge cleanup before a late registration.
             if cancelled.load(Ordering::Acquire) {
                 return Err(rejected("event_cancelled"));
             }
-            let expired = self
-                .expired
-                .lock()
-                .map_err(|_| rejected("state_poisoned"))?;
+            let expired = lock_state(&self.expired)?;
             if lifecycle && (events.contains_key(&key) || expired.contains_key(&key)) {
                 return Err(rejected("native_event_closed"));
             }
@@ -382,7 +388,7 @@ impl Runtime {
                 key.clone(),
                 EventEntry {
                     instance_id: instance_id.clone(),
-                    sender,
+                    sender: sender.clone(),
                     cancelled: Arc::clone(&cancelled),
                     context: Arc::clone(&context),
                 },
@@ -419,7 +425,21 @@ impl Runtime {
             });
             match event {
                 Ok(event) => {
-                    let event = event.with_obligation_audit(&obligation_audit);
+                    let process = || root_process.as_ref()?.provider_reference();
+                    let event = if candidate["name"] == "tool.after" {
+                        let adapter = &host.capabilities().adapter;
+                        let (on_fault, unprojected) =
+                            aw_adapter::callback::result_withholding(adapter);
+                        event
+                            .with_result_pointers(aw_adapter::projection::replacement_paths(adapter, &candidate))
+                            .with_result_withholding(on_fault, unprojected)
+                    } else {
+                        event
+                    };
+                    let event = event
+                        .with_process_identity(&process)
+                        .with_incomplete_result(aw_adapter::projection::incomplete_result(&candidate))
+                        .with_obligation_audit(&obligation_audit);
                     let seed = runtime.contexts.seed(json!({
                         "generation":runtime.identity.generation,"config_revision":host.revision(),
                         "binding_id":host.target(),"instance_id":instance_id,"event_id":thread_key,
@@ -466,7 +486,7 @@ impl Runtime {
                             } else {
                                 let _ = ready.send(Ok(json!(handle)));
                             }
-                            runtime.event_loop((&thread_key, &instance_id, &candidate), &event, (&cancelled, &context, execution.as_ref()), receiver, automatic, ordered, approval_timeout, prompt_selected);
+                            runtime.event_loop((&thread_key, &instance_id, &candidate), &event, (&cancelled, &context, execution.as_ref()), (sender, receiver), automatic, ordered, approval_timeout, prompt_selected);
                         }
                         Err(error) => { let _ = ready.send(Err(error)); }
                     }
@@ -483,10 +503,7 @@ impl Runtime {
                 .map_err(|_| rejected("state_poisoned"))?
                 .push(worker),
             Err(error) => {
-                self.events
-                    .lock()
-                    .map_err(|_| rejected("state_poisoned"))?
-                    .remove(&key);
+                lock_state(&self.events)?.remove(&key);
                 return Err(error.into());
             }
         }
@@ -501,17 +518,14 @@ impl Runtime {
         }
         if shutdown {
             self.stopped.store(true, Ordering::Release);
-            let mut events = self.events.lock().map_err(|_| rejected("state_poisoned"))?;
+            let mut events = lock_state(&self.events)?;
             for entry in events.values() {
                 entry.cancelled.store(true, Ordering::Release);
             }
             self.cancel_shadow(|_| true)?;
-            // Dropping registry senders wakes idle event workers; in-flight handlers are bounded.
+            // Each worker keeps a sender and checks cancellation after at most 20 ms of idle wait.
             events.clear();
-            self.expired
-                .lock()
-                .map_err(|_| rejected("state_poisoned"))?
-                .clear();
+            lock_state(&self.expired)?.clear();
         }
         if shutdown {
             self.stop_observations()?;

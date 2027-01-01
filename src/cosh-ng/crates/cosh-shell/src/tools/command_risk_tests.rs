@@ -267,7 +267,155 @@ fn command_risk_assessment_high_risk_cases() {
     assert_interpreter_inline_code_is_high_risk();
 }
 
+// Lib-only so the exact lib/bin overlap ceiling stays unchanged.
 library_tests! {
+    #[test]
+    fn command_risk_sensitive_credential_stores_require_approval() {
+        // The standard per-user credential stores that the platform audit
+        // guard already gates (#4972) must stay gated on the shell side too:
+        // `is_sensitive_target` is shared by the simple assessment, the
+        // pipeline stages, and the guarded/readonly validators, so every
+        // spelling below resolves to the same AskUser/High/sensitive-path
+        // verdict instead of an AutoAllow through the readonly broker.
+        for command in [
+            "cat ~/.git-credentials",
+            "grep token /home/deploy/.git-credentials",
+            "cat ~/.docker/config.json",
+            "cat ~/.config/gh/hosts.yml",
+            "cat ~/.gnupg/secring.gpg",
+            "head /root/.gnupg/private-keys-v1.d/1.key",
+            "cat ~/.git-credentials | head -1",
+            "pwd && cat ~/.docker/config.json",
+        ] {
+            let assessment = auto(command);
+            assert_eq!(
+                assessment.execution,
+                ExecutionDecision::AskUser,
+                "{command}: {:?}",
+                assessment.reasons
+            );
+            assert_eq!(assessment.impact, RiskImpact::High, "{command}");
+            assert!(
+                assessment.reasons.contains(&"sensitive-path"),
+                "{command}: {:?}",
+                assessment.reasons
+            );
+            assert!(assessment.auto_allow.is_none(), "{command}");
+        }
+    }
+}
+
+library_tests! {
+    #[test]
+    fn proc_credential_paths_require_approval() {
+        // Mirrors the platform audit guard's `/proc/*/...` and sudoers.d
+        // rules; its `*` crosses `/`, so task/<tid> spellings are gated too.
+        for command in [
+            "cat /proc/self/environ",
+            "cat /proc/1234/environ",
+            "cat /proc/self/cmdline",
+            "cat /proc/1234/mem",
+            "cat /proc/self/fd/3",
+            "cat /proc/1234/root/etc/shadow",
+            "cat /proc/1234/task/1234/environ",
+            "cat /etc/sudoers.d/anolisa",
+            "cat //proc/self/environ",
+            "cat /proc/./self/environ",
+            "cat /proc/self/../1/environ",
+            "cat //etc/sudoers.d/anolisa",
+            "head -1 /proc/self/environ",
+            "cat /proc/self/environ | head -1",
+            "ls -la /proc/1234/root/root",
+            "ls -la /proc/1234/root/fd",
+            "ls -la /proc/1234/fd/fd",
+            "cat proc/self/environ",
+            "cat ./proc/1234/environ",
+            "cat ../proc/self/environ",
+        ] {
+            let assessment = auto(command);
+            assert_eq!(assessment.execution, ExecutionDecision::AskUser, "{command}");
+            assert_eq!(assessment.impact, RiskImpact::High, "{command}");
+            assert!(
+                assessment.reasons.contains(&"sensitive-path"),
+                "{command}: {:?}",
+                assessment.reasons
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_proc_files_are_not_sensitive_paths() {
+        for command in [
+            "cat /proc/meminfo",
+            "cat /proc/uptime",
+            "cat /proc/1/status",
+            "cat myproc/self/environ",
+        ] {
+            let assessment = auto(command);
+            assert!(
+                !assessment.reasons.contains(&"sensitive-path"),
+                "{command}: {:?}",
+                assessment.reasons
+            );
+        }
+    }
+}
+
+library_tests! {
+    #[test]
+    fn noncanonical_sensitive_paths_require_approval() {
+        for command in [
+            "cat //etc/shadow",
+            "cat /etc/./shadow",
+            "cat /etc/../etc/shadow",
+            "cat //etc/sudoers",
+        ] {
+            let assessment = auto(command);
+            assert_eq!(assessment.execution, ExecutionDecision::AskUser, "{command}");
+            assert_eq!(assessment.impact, RiskImpact::High, "{command}");
+        }
+    }
+
+    #[test]
+    fn credential_directory_operands_are_sensitive() {
+        for command in [
+            "rg PRIVATE ~/.ssh",
+            "rg PRIVATE /home/u/.ssh/",
+            "rg PRIVATE .gnupg",
+            "rg key ~/.aws",
+            "rg token ~/.kube/",
+            "rg auth ~/.docker",
+            "rg oauth ~/.config/gh",
+            "rg oauth .config/gh",
+            "ls ~/.ssh",
+        ] {
+            let assessment = auto(command);
+            assert_eq!(assessment.execution, ExecutionDecision::AskUser, "{command}");
+            assert_eq!(assessment.impact, RiskImpact::High, "{command}");
+            assert!(assessment.reasons.contains(&"sensitive-path"), "{command}");
+        }
+        for command in [
+            "rg name ~/.config",
+            "rg name docs/ssh",
+            "rg name my.aws",
+            "rg name /tmp/my.config/gh",
+        ] {
+            let assessment = auto(command);
+            assert!(!assessment.reasons.contains(&"sensitive-path"), "{command}");
+        }
+    }
+
+    #[test]
+    fn literal_sensitive_paths_survive_normalization() {
+        // Normalizing these collapses them to a path the sensitive rules
+        // do not match, so the literal spelling must still be checked.
+        for command in ["cat ~/.ssh/..", "cat ~/.aws/credentials/.."] {
+            let assessment = auto(command);
+            assert_eq!(assessment.execution, ExecutionDecision::AskUser, "{command}");
+            assert_eq!(assessment.impact, RiskImpact::High, "{command}");
+        }
+    }
+
     #[test]
     fn sensitive_search_is_never_auto_allowed() {
         for command in [

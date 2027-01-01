@@ -121,16 +121,19 @@ def stage_fixture_artifacts(root, contents=None):
 
 class ReleaseVersionTests(unittest.TestCase):
     @unittest.skipUnless(sys.version_info >= (3, 11), "release version checks require Python 3.11")
-    def test_release_requires_matching_binary_and_sdk_versions(self):
-        from release_version import release_version
+    def test_release_requires_matching_binary_capability_and_sdk_versions(self):
+        from release_version import BUNDLED_PROVIDER_DIRS, release_version
 
         repo = Path(__file__).resolve().parents[4]
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             manifests = [
                 *repo.glob("src/aw/crates/*/Cargo.toml"),
-                repo / "providers/agent-sec-core/Cargo.toml",
-                repo / "providers/tokenless/Cargo.toml",
+                *(
+                    repo / directory / name
+                    for directory in BUNDLED_PROVIDER_DIRS
+                    for name in ("Cargo.toml", "capabilities.json")
+                ),
             ]
             for kind, _, directory in candidate.SDK_PACKAGES:
                 manifests.append(repo / directory / ("package.json" if kind == "npm" else "pyproject.toml"))
@@ -141,7 +144,7 @@ class ReleaseVersionTests(unittest.TestCase):
             version = release_version(root)
             for manifest in manifests:
                 target = root / manifest.relative_to(repo)
-                with self.subTest(manifest=target.name):
+                with self.subTest(manifest=target.relative_to(root)):
                     target.write_text(target.read_text().replace(version, "999.0.0", 1))
                     with self.assertRaisesRegex(ValueError, "inconsistent AW release versions"):
                         release_version(root)
@@ -546,27 +549,25 @@ class RpmTests(Fixture):
 
     def test_actual_archive_source_records_through_cpio_pipeline(self):
         records = []
-        for role, identity in package.COMPONENTS.items():
-            root = self.repo / (role + "-stage")
+        for name in sorted(candidate.PACKAGES):
+            root = self.repo / (name + "-stage")
             root.mkdir()
-            if role == "core":
+            if name == "aw":
                 package._core(
                     self.repo, root, self.version, self.commit, "x86_64", self.cancel
                 )
                 source = root / "share/doc/aw/source.json"
-                name = "aw"
             else:
                 package._provider(
                     self.repo,
                     root,
-                    identity,
+                    name,
                     self.version,
                     self.commit,
                     "x86_64",
                     self.cancel,
                 )
                 source = root / "package.json"
-                name = identity
             path = self.cpio(name, json.loads(source.read_text()))
             record = candidate.rpm_declaration(path, self.cancel)
             self.assertEqual(record["commit"], self.commit)

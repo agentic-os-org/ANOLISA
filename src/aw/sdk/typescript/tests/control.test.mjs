@@ -1,15 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
-import { spawn, execFile } from "node:child_process";
+import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { once } from "node:events";
-import { fileURLToPath } from "node:url";
-import { Instance } from "../src/client.mjs";
+import { binary, configuration, serviceFixture } from "./service-fixture.mjs";
+import { AwError, Instance } from "../src/client.mjs";
 
-const binary =
-  process.env.AW_TEST_BINARY ??
-  fileURLToPath(new URL("../../../target/debug/aw", import.meta.url));
 const execute = promisify(execFile);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function until(check) {
@@ -20,34 +16,49 @@ async function until(check) {
   }
 }
 
+async function checkLatePollTimeout(instance) {
+  const controller = instance.controller;
+  const original = controller.call;
+  let task, nextPoll;
+  controller.call = async (command) => {
+    const reply = await original.call(controller, command);
+    if (command.action === "poll") {
+      if (task) nextPoll = command;
+      else if (command.handle === null) {
+        // The application reconnects before the old poll reports its timeout.
+        await instance.connect();
+        task = await instance.task();
+        throw new AwError("ETIMEDOUT", { transport: true, requestSent: true });
+      }
+    }
+    return reply;
+  };
+  try {
+    await instance.releaseRegistration({ ...instance.connection });
+    await until(() => nextPoll);
+    assert.deepEqual(nextPoll.handle, task.connection.handle);
+    assert.equal(instance.connection, task.connection);
+    assert(task._activeScope());
+    assert(await task.call({ method: "status" }));
+  } finally {
+    controller.call = original;
+    await task?.close();
+  }
+}
+
 test(
   "CLI selection is cooperative, idle-only and independent for same-process instances",
   { timeout: 30000 },
   async () => {
     const root = await mkdtemp("/tmp/aw-sdk-control-");
     await mkdir(root + "/state", { mode: 0o700 });
-    const endpoint = root + "/state/aw.sock";
-    const config = {
-      apiVersion: "aw/v1alpha1",
-      kind: "AWConfiguration",
-      metadata: { name: "sdk-control" },
-      spec: {
-        daemon: {
-          startup: "external",
-          endpoint: "auto",
-          state_dir: root + "/state",
-        },
-        execution: { guarantee: "native_hook", default_event_budget_ms: 1000 },
-        audit: { enabled: true, payload: "metadata_only" },
-        agents: { app: { adapter: "qoder-sdk", argv: ["/bin/true"] } },
-        providers: {},
-        events: {
-          "tool.before": { enabled: true, required: false, steps: [] },
-        },
-      },
-    };
-    await writeFile(root + "/config.json", JSON.stringify(config));
-    let service;
+    const state = root + "/state";
+    const file = root + "/config.json";
+    const config = configuration("sdk-control", {
+      "tool.before": { enabled: true, required: false, steps: [] },
+    }, { state });
+    await writeFile(file, JSON.stringify(config));
+    const { endpoint, start, stop } = serviceFixture(file, state);
     const cli = async (action, ...args) =>
       JSON.parse(
         (
@@ -58,35 +69,6 @@ test(
           )
         ).stdout,
       );
-    const start = async () => {
-      service = spawn(
-        binary,
-        [
-          "service",
-          "serve",
-          "--config",
-          root + "/config.json",
-          "--state-dir",
-          root + "/state",
-        ],
-        { stdio: "ignore" },
-      );
-      await until(async () => {
-        try {
-          await cli("list");
-          return true;
-        } catch {
-          return false;
-        }
-      });
-    };
-    const stop = async () => {
-      if (service?.exitCode === null) {
-        const stopped = once(service, "exit");
-        service.kill("SIGTERM");
-        await stopped;
-      }
-    };
     const create = (extra = {}) =>
       new Instance({
         endpoint,
@@ -104,7 +86,7 @@ test(
         },
       });
     const first = create(),
-      second = create();
+      second = create({ endpoint: root + "/state/io.sock" });
     first.listen();
     second.listen();
     try {
@@ -133,11 +115,30 @@ test(
       assert(!active.fallback);
       await cli("connect", "--sdk-instance", second.applicationId);
       await until(() => second.state === "ready");
+      const sibling = first.connection;
+      const stale = await second.task();
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const previous = second.connection;
+        // Release the root at the Service only, leaving the listener's handle stale.
+        await second.releaseRegistration({ ...previous });
+        await until(() => second.state === "ready" && second.connection !== previous);
+        assert.deepEqual(second.connection.identity, previous.identity);
+        assert.notDeepEqual(second.connection.handle, previous.handle);
+        const fresh = await second.task();
+        assert(fresh._activeScope());
+        await fresh.close();
+      }
+      await checkLatePollTimeout(second);
+      assert(stale.fallback);
+      await stale.close();
+      assert.equal(first.connection, sibling);
+      assert(active._activeScope());
       await active.close();
       await cli("disconnect", "--sdk-instance", first.applicationId);
       await until(() => first.state === "detached");
       assert.equal(second.state, "ready");
       const poll = second.controller.poll.bind(second.controller);
+      const healthy = second.connection;
       let attempts = 0;
       second.controller.poll = async () => {
         if (++attempts === 1) throw Error("fixture control failure");
@@ -145,6 +146,7 @@ test(
       };
       await until(() => attempts >= 2 && !second.controller.pollFailed);
       assert.equal(second.lastError, undefined);
+      assert.equal(second.connection, healthy);
       const retained = await second.task();
       await stop();
       await until(() => retained.fallback);

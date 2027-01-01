@@ -6,7 +6,7 @@
  * all capability is exposed exclusively via Tool Calling.
  */
 
-import type { OpenClawPluginApi } from "../types-shim.js";
+import type { AgentToolResult, OpenClawPluginApi } from "../types-shim.js";
 import {
   handleCheckpoint,
   handleRollback,
@@ -17,6 +17,66 @@ import {
   handleConfig,
   textToolResult,
 } from "./handlers.js";
+
+type ParseResult<T> = { ok: true; value: T } | { ok: false; error: string };
+
+function asParamsObject(params: unknown): Record<string, unknown> | null {
+  if (params === undefined) return {};
+  if (typeof params !== "object" || params === null || Array.isArray(params)) {
+    return null;
+  }
+  return params as Record<string, unknown>;
+}
+
+function invalidParamsError(): AgentToolResult {
+  return textToolResult("Invalid tool parameters: expected an object", true);
+}
+
+function parseOptionalString(value: unknown, name: string): ParseResult<string | undefined> {
+  if (value === undefined) return { ok: true, value: undefined };
+  if (typeof value !== "string") {
+    return { ok: false, error: `Invalid parameter '${name}': expected a string` };
+  }
+  return { ok: true, value };
+}
+
+function parseOptionalBoolean(value: unknown, name: string): ParseResult<boolean | undefined> {
+  if (value === undefined) return { ok: true, value: undefined };
+  if (typeof value !== "boolean") {
+    return { ok: false, error: `'${name}' must be a boolean` };
+  }
+  return { ok: true, value };
+}
+
+function parseOptionalPositiveInteger(
+  value: unknown,
+  name: string,
+): ParseResult<number | undefined> {
+  if (value === undefined) return { ok: true, value: undefined };
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {
+    return { ok: false, error: `'${name}' must be an integer >= 1` };
+  }
+  return { ok: true, value };
+}
+
+function parseConfigValue(value: unknown, name: string): ParseResult<string | undefined> {
+  if (value === undefined) return { ok: true, value: undefined };
+  if (typeof value === "string") return { ok: true, value };
+  if (typeof value === "boolean") return { ok: true, value: String(value) };
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      return {
+        ok: false,
+        error: `Invalid parameter '${name}': expected a finite number, string, or boolean`,
+      };
+    }
+    return { ok: true, value: String(value) };
+  }
+  return {
+    ok: false,
+    error: `Invalid parameter '${name}': expected a string, number, or boolean`,
+  };
+}
 
 /**
  * Register all 7 ws-ckpt tools with the OpenClaw plugin API.
@@ -56,10 +116,10 @@ export function registerTools(api: OpenClawPluginApi): void {
               "Config key to update: autoCheckpoint, workspace, cronSchedules, maxSnapshotsNum, maxSnapshotsDuration",
           },
           value: {
-            type: "string",
+            type: ["string", "number", "boolean"],
             description:
-              "New value as a string. Formats: " +
-              "autoCheckpoint = \"true\"/\"false\"; " +
+              "New value (string, number, or boolean). Formats: " +
+              "autoCheckpoint = \"true\"/\"false\" (or boolean); " +
               "workspace = absolute path or registered ID; " +
               "cronSchedules = 'add \"CRON_EXPR\"' / 'remove \"CRON_EXPR\"' / 'set [\"CRON_EXPR\"]'; " +
               "maxSnapshotsNum = positive integer (or \"unset\" to restore inherit-global); " +
@@ -68,11 +128,15 @@ export function registerTools(api: OpenClawPluginApi): void {
         },
       },
       async execute(_toolCallId, params) {
-        const r = await handleConfig(
-          params.action as string | undefined,
-          params.key as string | undefined,
-          params.value as string | undefined,
-        );
+        const obj = asParamsObject(params);
+        if (!obj) return invalidParamsError();
+        const action = parseOptionalString(obj.action, "action");
+        if (!action.ok) return textToolResult(action.error, true);
+        const key = parseOptionalString(obj.key, "key");
+        if (!key.ok) return textToolResult(key.error, true);
+        const value = parseConfigValue(obj.value, "value");
+        if (!value.ok) return textToolResult(value.error, true);
+        const r = await handleConfig(action.value, key.value, value.value);
         return textToolResult(r.text, r.isError);
       },
     },
@@ -106,7 +170,17 @@ export function registerTools(api: OpenClawPluginApi): void {
         required: ["id"],
       },
       async execute(_toolCallId, params) {
-        const r = await handleCheckpoint(JSON.stringify(params));
+        const obj = asParamsObject(params);
+        if (!obj) return invalidParamsError();
+        const id = parseOptionalString(obj.id, "id");
+        if (!id.ok) return textToolResult(id.error, true);
+        const message = parseOptionalString(obj.message, "message");
+        if (!message.ok) return textToolResult(message.error, true);
+        const workspace = parseOptionalString(obj.workspace, "workspace");
+        if (!workspace.ok) return textToolResult(workspace.error, true);
+        const r = await handleCheckpoint(
+          JSON.stringify({ id: id.value, message: message.value, workspace: workspace.value }),
+        );
         return textToolResult(r.text, r.isError);
       },
     },
@@ -157,11 +231,21 @@ export function registerTools(api: OpenClawPluginApi): void {
         },
       },
       async execute(_toolCallId, params) {
+        const obj = asParamsObject(params);
+        if (!obj) return invalidParamsError();
+        const target = parseOptionalString(obj.target, "target");
+        if (!target.ok) return textToolResult(target.error, true);
+        const workspace = parseOptionalString(obj.workspace, "workspace");
+        if (!workspace.ok) return textToolResult(workspace.error, true);
+        const numAncestors = parseOptionalPositiveInteger(obj.numAncestors, "numAncestors");
+        if (!numAncestors.ok) return textToolResult(numAncestors.error, true);
+        const preview = parseOptionalBoolean(obj.preview, "preview");
+        if (!preview.ok) return textToolResult(preview.error, true);
         const r = await handleRollback(
-          params.target as string | undefined,
-          params.workspace as string | undefined,
-          params.numAncestors as number | undefined,
-          params.preview as boolean | undefined,
+          target.value,
+          workspace.value,
+          numAncestors.value,
+          preview.value,
           context,
         );
         return textToolResult(r.text, r.isError);
@@ -178,7 +262,8 @@ export function registerTools(api: OpenClawPluginApi): void {
         "List all snapshots managed by ws-ckpt. " +
         "Always display the FULL untruncated table to the user.",
       parameters: { type: "object", properties: {} },
-      async execute() {
+      async execute(_toolCallId, params) {
+        if (!asParamsObject(params)) return invalidParamsError();
         const r = await handleListCheckpoints();
         return textToolResult(r.text, r.isError);
       },
@@ -211,10 +296,13 @@ export function registerTools(api: OpenClawPluginApi): void {
         required: ["from"],
       },
       async execute(_toolCallId, params) {
-        const r = await handleDiff(
-          params.from as string | undefined,
-          params.to as string | undefined,
-        );
+        const obj = asParamsObject(params);
+        if (!obj) return invalidParamsError();
+        const from = parseOptionalString(obj.from, "from");
+        if (!from.ok) return textToolResult(from.error, true);
+        const to = parseOptionalString(obj.to, "to");
+        if (!to.ok) return textToolResult(to.error, true);
+        const r = await handleDiff(from.value, to.value);
         return textToolResult(r.text, r.isError);
       },
     },
@@ -247,10 +335,13 @@ export function registerTools(api: OpenClawPluginApi): void {
         required: ["snapshot"],
       },
       async execute(_toolCallId, params) {
-        const r = await handleDelete(
-          params.snapshot as string,
-          params.workspace as string | undefined,
-        );
+        const obj = asParamsObject(params);
+        if (!obj) return invalidParamsError();
+        const snapshot = parseOptionalString(obj.snapshot, "snapshot");
+        if (!snapshot.ok) return textToolResult(snapshot.error, true);
+        const workspace = parseOptionalString(obj.workspace, "workspace");
+        if (!workspace.ok) return textToolResult(workspace.error, true);
+        const r = await handleDelete(snapshot.value, workspace.value);
         return textToolResult(r.text, r.isError);
       },
     },
@@ -266,7 +357,8 @@ export function registerTools(api: OpenClawPluginApi): void {
         "usage, auto-cleanup policy. Returns complete status from the " +
         "daemon; no extra CLI verification needed.",
       parameters: { type: "object", properties: {} },
-      async execute() {
+      async execute(_toolCallId, params) {
+        if (!asParamsObject(params)) return invalidParamsError();
         const r = await handleStatus();
         return textToolResult(r.text, r.isError);
       },

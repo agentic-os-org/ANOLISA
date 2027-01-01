@@ -36,14 +36,13 @@ else:
 
 _active: set[ManagedClient] = set()
 _poisoned = False
+_launcher_group: int | None = None
 
 
 def fail_stop(group: int) -> None:
     """Terminate the resident worker group when native cleanup cannot be confirmed."""
     if group != os.getpgrp():
         raise RuntimeError("Resident SDK host left its owned process group")
-    # aw run owns its foreground group. Cooperative workers must start a private
-    # session so escalation cannot reach the launcher or sibling workers.
     os.killpg(group, signal.SIGKILL)
 
 
@@ -88,9 +87,8 @@ class ResidentBridge(Bridge):
         if event == "tool.after" and hook.get("on_error") == "report" and not self.failure and not self.scope.failed:
             return {}
         self.failure = "AW managed task stopped after a callback failure"
-        if event == "tool.before":
-            return {**_deny(self.failure), "continue_": False, "stopReason": self.failure}
-        return {"continue_": False, "stopReason": self.failure}
+        reply = _deny(self.failure) if event == "tool.before" else {}
+        return {**reply, "continue_": False, "stopReason": self.failure}
 
     async def callback(
         self, payload: dict[str, Any], tool_use_id: str | None, context: dict[str, Any]
@@ -127,11 +125,12 @@ class ResidentBridge(Bridge):
             reply = await super().callback(payload, tool_use_id, context)
             if phase == "before" and self.approvals and not self.approvals.current_directory():
                 reply = _deny("The approved Bash directory changed")
-            denied = reply.get("hookSpecificOutput", {}).get("permissionDecision") == "deny"
+            output = reply.get("hookSpecificOutput", {})
+            denied = output.get("permissionDecision") == "deny"
             if phase == "after" or denied:
                 await self.invocations.finish(entry)
             else:
-                updated = reply.get("hookSpecificOutput", {}).get("updatedInput")
+                updated = output.get("updatedInput")
                 if updated is not None:
                     entry.arguments = digest(updated)
                 entry.phase = "allowed"
@@ -140,6 +139,10 @@ class ResidentBridge(Bridge):
         if self.failure:
             await self.stop_task()
         return reply
+
+    async def _fail_and_stop(self, event: str) -> None:
+        self.failure_reply(event, {})
+        await self.stop_task()
 
     async def stop_task(self) -> None:
         # The CLI cancels its Hook callback when interruption succeeds. Keep the
@@ -152,18 +155,8 @@ class ResidentBridge(Bridge):
             self.stop_future = asyncio.create_task(self._stop_task())
 
     async def _stop_task(self) -> None:
-        try:
-            async with asyncio.timeout(5):
-                await self.stop()
-            self.stopped = True
-        except BaseException as error:
-            print(
-                f"AW interrupt acknowledgement failed: {type(error).__name__}",
-                file=sys.stderr,
-                flush=True,
-            )
-            fail_stop(self.group)
-            raise
+        await self.stop()
+        self.stopped = True
 
 
 class DetachedClient(ClaudeSDKClient):
@@ -209,10 +202,11 @@ class ManagedClient(ClaudeSDKClient):
         group = os.getpgrp()
         if scope_factory is None:
             if int(os.environ["AW_CLAUDE_RESIDENT_GROUP"]) != group:
-                raise RuntimeError("Resident clients require the AW-owned foreground group")
+                raise RuntimeError("Resident clients require the prepared foreground group")
         elif self._aw_pid != group or os.getsid(0) != group:
             raise RuntimeError("Cooperative Claude requires an isolated process started with setsid")
         self._aw_cooperative = scope_factory is not None
+        self._aw_owns_group = not self._aw_cooperative and group == _launcher_group
         self._aw_bridge = ResidentBridge(
             group, None if scope_factory is None else scope_factory(self._aw_install_routes)
         )
@@ -314,8 +308,7 @@ class ManagedClient(ClaudeSDKClient):
                             self._aw_bridge.invocations.native_denial()
                         return result
                     except Exception:
-                        self._aw_bridge.failure_reply("tool.after", {})
-                        await self._aw_bridge.stop_task()
+                        await self._aw_bridge._fail_and_stop("tool.after")
                         raise
 
             return invoke
@@ -342,7 +335,6 @@ class ManagedClient(ClaudeSDKClient):
 
     async def connect(self, prompt: str | AsyncIterable[dict[str, Any]] | None = None) -> None:
         self._aw_check()
-        checked_input = False
         async with self._aw_lock:
             if self._aw_state != "new":
                 raise RuntimeError("AW task clients cannot reconnect; create a new client")
@@ -353,11 +345,12 @@ class ManagedClient(ClaudeSDKClient):
                         "can_use_tool callback requires streaming mode when connecting with a prompt"
                     )
                 reloadable = self._aw_bridge.config.get("resident_policy_reload", False)
-                if reloadable and not self._aw_cooperative:
+                manage_routes = reloadable and not self._aw_cooperative
+                if manage_routes:
                     await self._aw_bridge.scope.reserve()
                 await self._aw_bridge.scope.open(self._aw_cwd, self._aw_environment,
                                                  acknowledge=not reloadable)
-                if reloadable and not self._aw_cooperative:
+                if manage_routes:
                     self._aw_install_routes(await self._aw_bridge.scope.policy())
                 checked_input = any(hook["event"] == "input.submit"
                                     for hook in self._aw_bridge.config["hooks"])
@@ -456,9 +449,7 @@ class ManagedClient(ClaudeSDKClient):
                 )
                 try:
                     turn_id = await check(self._aw_bridge, payload)
-                except SubmissionDenied:
-                    raise
-                except asyncio.CancelledError:
+                except (SubmissionDenied, asyncio.CancelledError):
                     raise
                 except Exception:
                     self._aw_bridge.failure_reply("input.submit", {})
@@ -485,8 +476,7 @@ class ManagedClient(ClaudeSDKClient):
             await super().query(prompt, session_id)
         except BaseException:
             if begun:
-                self._aw_bridge.failure_reply("tool.before", {})
-                await self._aw_bridge.stop_task()
+                await self._aw_bridge._fail_and_stop("tool.before")
             else:
                 self._aw_task_started = False
             raise
@@ -496,17 +486,15 @@ class ManagedClient(ClaudeSDKClient):
     async def _aw_complete(self) -> None:
         async with self._aw_completion:
             if not self._aw_task_started or self._aw_query_finished:
-                self._aw_bridge.failure_reply("tool.after", {})
-                await self._aw_bridge.stop_task()
+                await self._aw_bridge._fail_and_stop("tool.after")
                 raise CallbackFailure("AW received an unsolicited execution result")
             try:
                 if self._aw_relay is not None:
                     await self._aw_relay.drain()
                 await self._aw_bridge.invocations.drain()
             except BaseException as error:
-                self._aw_bridge.failure_reply("tool.after", {})
-                await self._aw_bridge.stop_task()
-                if isinstance(error, TimeoutError) and (
+                await self._aw_bridge._fail_and_stop("tool.after")
+                if isinstance(error, TimeoutError) and self._aw_owns_group and (
                     self._aw_bridge.invocations.pending or
                     (self._aw_relay is not None and self._aw_relay.exchanges)
                 ):
@@ -557,12 +545,37 @@ class ManagedClient(ClaudeSDKClient):
             not self._aw_task_started or self._aw_query_finished
         ):
             return
-        await self.interrupt()
+        try:
+            async with asyncio.timeout(5):
+                await self.interrupt()
+        except BaseException as error:
+            print(
+                f"AW interrupt acknowledgement failed: {type(error).__name__}",
+                file=sys.stderr,
+                flush=True,
+            )
+            # During teardown, disconnect still has a chance to stop the CLI.
+            if self._aw_owns_group and self._aw_state not in {"closing", "closed"}:
+                fail_stop(self._aw_bridge.group)
+            raise
 
     async def interrupt(self) -> None:
         if self._aw_pid != os.getpid():
             raise RuntimeError("A forked worker cannot interrupt an inherited client")
         await super().interrupt()
+
+    async def _aw_release(self, native_drained: bool) -> None:
+        try:
+            try:
+                if native_drained:
+                    await self._aw_bridge.invocations.retire()
+            finally:
+                await self._aw_bridge.scope.close()
+        finally:
+            for server in self._aw_mcp:
+                server.release()
+        if native_drained and not self._aw_cooperative and self._aw_bridge.config.get("resident_policy_reload"):
+            await self._aw_bridge.scope.release()
 
     async def _aw_cleanup(self) -> None:
         global _poisoned
@@ -578,13 +591,18 @@ class ManagedClient(ClaudeSDKClient):
                         async with asyncio.timeout(5):
                             await asyncio.gather(producer, return_exceptions=True)
                     reason = "disconnected"
+                    cancellation = None
                     if self._aw_task_started and not self._aw_query_finished:
                         try:
                             await self._aw_bridge.stop_task()
                             reason = "cancelled"
-                        except BaseException:
-                            fail_stop(self._aw_bridge.group)
-                            raise
+                        except asyncio.CancelledError as error:
+                            # Preserve caller cancellation after draining the CLI.
+                            if asyncio.current_task().cancelling():
+                                cancellation = error
+                        except Exception:
+                            # The interrupt waiter already reported the failure.
+                            pass
                     try:
                         async with asyncio.timeout(12):
                             await super().disconnect()
@@ -593,31 +611,26 @@ class ManagedClient(ClaudeSDKClient):
                             if self._aw_relay is not None:
                                 await self._aw_relay.close()
                         finally:
-                            await self._aw_bridge.invocations.drain()
+                            await self._aw_bridge.invocations.drain(retire=False)
                     native_drained = True
+                    if cancellation is not None:
+                        raise cancellation
                     if self._aw_observe_sessions:
-                        await self._aw_bridge.session_disconnected(self._aw_cwd, reason)
+                        try:
+                            await self._aw_bridge.session_disconnected(self._aw_cwd, reason)
+                        except Exception as error:
+                            print(f"AW session end failed: {type(error).__name__}", file=sys.stderr)
                 finally:
                     try:
-                        await self._aw_bridge.scope.close()
-                    finally:
-                        for server in self._aw_mcp:
-                            server.release()
-                if self._aw_bridge.config.get("resident_policy_reload") and not self._aw_cooperative:
-                    await self._aw_bridge.scope.release()
+                        await self._aw_release(native_drained)
+                    except Exception as error:
+                        print(f"AW scope cleanup failed: {type(error).__name__}", file=sys.stderr)
         except BaseException:
-            if native_drained:
-                # Service release may need reconciliation. This disconnected client
-                # is unusable, but its CLI and callbacks can no longer execute.
-                self._aw_state = "closed"
-                _active.discard(self)
-                raise
-            _poisoned = True
-            # An undrained callback may still execute caller code. Close the
-            # AW-owned process group rather than returning a reusable host.
-            fail_stop(self._aw_bridge.group)
+            if not native_drained and self._aw_owns_group:
+                _poisoned = True
+                fail_stop(self._aw_bridge.group)
             raise
-        else:
+        finally:
             _active.discard(self)
             self._aw_state = "closed"
 
@@ -637,25 +650,29 @@ class ManagedClient(ClaudeSDKClient):
                 await self._aw_cleanup()
 
 
-async def prepare_native() -> None:
-    """Confirm a prepared native host before its first managed SDK client."""
+def _resident_bridge(*, native: bool) -> Bridge:
     if sys.version_info < (3, 11):
         raise RuntimeError("AW resident Claude SDK requires Python >=3.11")
     if os.getpid() != os.getpgrp():
-        raise RuntimeError("Native Claude host requires its own process group; start it with setsid")
+        raise RuntimeError("Resident Claude host requires its own process group; start it with setsid")
     bridge = Bridge()
-    if not bridge.config.get("resident_policy_reload"):
+    if native and not bridge.config.get("resident_policy_reload"):
         raise RuntimeError("Native Claude startup requires aw instance prepare")
     os.environ["AW_CLAUDE_RESIDENT_GROUP"] = str(os.getpgrp())
     os.environ["AW_CLAUDE_RESIDENT"] = "1"
+    return bridge
+
+
+async def prepare_native() -> None:
+    """Confirm a prepared native host before its first managed SDK client."""
+    bridge = _resident_bridge(native=True)
     await Scope(bridge.config).ready()
     bridge.ready()
 
 
 def main() -> None:
     """Start a script/module host without creating a model client during readiness."""
-    if sys.version_info < (3, 11):
-        raise RuntimeError("AW resident Claude SDK requires Python >=3.11")
+    global _launcher_group
     args = sys.argv[1:]
     if args[:1] == ["--"]:
         args = args[1:]
@@ -663,20 +680,20 @@ def main() -> None:
         raise ValueError("Use python -m aw_claude -- script.py or -m application")
     if args[0] != "-m" and not args[0].endswith(".py"):
         raise ValueError("Resident hosts require a Python script or -m module")
-    if os.getpid() != os.getpgrp():
-        raise RuntimeError("Resident bootstrap requires aw run foreground group ownership")
-    os.environ["AW_CLAUDE_RESIDENT_GROUP"] = str(os.getpgrp())
-    os.environ["AW_CLAUDE_RESIDENT"] = "1"
-    bridge = Bridge()
+    bridge = _resident_bridge(native=False)
     if bridge.config.get("resident_policy_reload"):
         asyncio.run(Scope(bridge.config).ready())
     bridge.ready()
-    if args[0] == "-m":
-        sys.argv = args[1:]
-        runpy.run_module(args[1], run_name="__main__", alter_sys=True)
-    else:
-        sys.argv = args
-        sys.path.insert(0, str(Path(args[0]).resolve().parent))
-        runpy.run_path(args[0], run_name="__main__")
+    _launcher_group = os.getpgrp()
+    try:
+        if args[0] == "-m":
+            sys.argv = args[1:]
+            runpy.run_module(args[1], run_name="__main__", alter_sys=True)
+        else:
+            sys.argv = args
+            sys.path.insert(0, str(Path(args[0]).resolve().parent))
+            runpy.run_path(args[0], run_name="__main__")
+    finally:
+        _launcher_group = None
     if _active or _poisoned:
         raise RuntimeError("Resident host exited with unclosed or failed SDK tasks")

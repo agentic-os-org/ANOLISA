@@ -63,6 +63,27 @@ RPM installs to system-level FHS paths:
 | OpenClaw adapter bundle | `/usr/share/anolisa/adapters/agent-memory/` |
 | Docs | `/usr/share/doc/agent-memory/` |
 
+For a stdio MCP client, leave `anolisa-memory@.service` disabled and use
+the [client configuration](#integration) below. Starting the unit with
+`systemctl --user` alone gives the server no client to send `initialize`.
+The server exits. The template uses `Restart=no` because only the client
+can open a new session. If you followed an older standalone enablement
+hint, stop that instance with
+`systemctl --user disable --now "anolisa-memory@$USER.service"`
+before switching to the client.
+
+Use the template only with a launcher that connects the client's requests
+to the server's stdin and returns stdout to the client for the entire
+session. For that setup, prepare the state directory as the user running
+the unit before the first start:
+
+```bash
+mkdir -p -m 700 "$HOME/.anolisa"
+```
+
+Without this directory, systemd cannot apply the unit's writable path and may
+fail with `status=226/NAMESPACE` before launching Agent Memory.
+
 ### Source build (developers)
 
 ```bash
@@ -75,6 +96,12 @@ make install       # install to ~/.local
 
 Run these commands as your normal user; the executable is installed to
 `~/.local/bin/agent-memory`.
+
+Only `INSTALL_PROFILE=system` installs the tmpfiles rule at
+`$PREFIX/lib/tmpfiles.d/anolisa-memory.conf`. To change the directory, set
+`TMPFILESDIR` to the same absolute path for installation and removal.
+The user unit stores sessions in `%t/anolisa/sessions/%i` and can start
+without the legacy `/run/anolisa` directory.
 
 Source installs default to the `anolisa` namespace. Existing files from an
 earlier source installation stay in the previous layout; use `make install AWPRJ=`
@@ -98,7 +125,10 @@ make remote-test    # same + tests + clippy
 
 ### Claude Code / Cursor / Continue / any stdio MCP client
 
-Add to your MCP config:
+Add this entry to your MCP client configuration. Replace `alice` with
+your user ID and set `command` to the installed binary's absolute path.
+The example uses the RPM path. For a source install, use the command
+printed by `make install`. With no arguments the binary defaults to `serve`.
 
 ```json
 {
@@ -114,6 +144,10 @@ Add to your MCP config:
   }
 }
 ```
+
+Connect from the client and verify that `tools/list` returns Agent Memory
+tools after initialization. Disconnecting closes the server's stdin and
+ends the session.
 
 The descriptor lists tool names for auto-discovering clients. A source
 installation for your user places it at
@@ -310,7 +344,7 @@ All tools are invoked via MCP `tools/call` with JSON object arguments. Errors re
 | `mem_write` | `path`, `content` | `overwrite` | `wrote N bytes to <path>` |
 | `mem_append` | `path`, `content` | — | `appended N bytes to <path>` |
 | `mem_edit` | `path`, `old_str`, `new_str` | — | `edited <path>` (`old_str` must match exactly once) |
-| `mem_list` | — | `dir`, `recursive`, `glob` | `{name, type, size, mtime}` array, capped at 5000 entries (the log warns only if additional matching entries are omitted; exactly 5000 does not warn) |
+| `mem_list` | — | `dir`, `recursive`, `glob` | `{path, kind, size}` array, capped at 5000 entries (the log warns only if additional matching entries are omitted; exactly 5000 does not warn) |
 | `mem_grep` | `pattern` | `dir`, `type`, `max`, `case_insensitive` | `{path, line, text}` array |
 | `mem_diff` | `path1`, `path2` | — | unified diff |
 | `mem_mkdir` | `path` | — | `created <path>` |
@@ -336,8 +370,10 @@ exclusive-create behavior and their destination parent's default ACL and group.
 
 Replacement requires readable/writable destination and metadata directories on
 the same filesystem, Linux procfs, and enough free space for the complete new
-content. Temporary files stay under `.anolisa/`, outside ordinary listings,
-searches, Git history and snapshots. File mode, POSIX access ACLs and `user.*`
+content. Temporary files staged under `.anolisa/` stay outside ordinary
+listings, searches, Git history and snapshots. See the mount-open sweep in
+[Configuration](#configuration) for cleanup after an interruption.
+File mode, POSIX access ACLs and `user.*`
 attributes must be preserved; failures abort before replacement. Owner and group
 are preserved when permitted; otherwise a warning records that writer ownership
 or the staging group is retained. Changed ownership can change owner/group-based
@@ -377,7 +413,7 @@ substring-search fallback.
 | `mem_snapshot` | — | `name` | `{id, name, created_at, size, backend}` |
 | `mem_snapshot_list` | — | — | array sorted by `created_at` |
 | `mem_snapshot_restore` | `id` | — | `restored <id>` |
-| `mem_log` | — | `limit` (default 20), `path` | `{hash, summary, author, time}` array (requires git) |
+| `mem_log` | — | `limit` (default 20; `0` returns `[]`), `path` | `{hash, summary, author, time}` array (requires git) |
 | `mem_revert` | `path` | — | `reverted <path> (from commit <hash>)` (requires git) |
 | `mem_consolidate` | — | — | `consolidation complete: N facts written` |
 | `mem_compact` | — | — | `compacted N files to cold storage` |
@@ -418,12 +454,17 @@ you need the restored tree to remain unchanged.
 | `mem_export` | — | `category`, `source` | export the store as an AMA JSON string (does not write a file) |
 | `mem_import` | `json_data` | `strategy` (skip-existing/overwrite, default skip-existing), `dry_run` (default false) | import memory from an AMA JSON string |
 | `memory_task_save` | `title` | `status`, `progress`, `next_steps`, `blockers`, `files_modified`, `decisions`, `context`, `id` | save/update a task; returns the task id (pass `id` to update an existing task) |
-| `memory_task_list` | — | `status` (in-progress/blocked/done/cancelled) | JSON array of task summaries |
+| `memory_task_list` | — | `status` (in-progress/blocked/done/cancelled) | JSON array of task summaries, newest update first across time zones, with missing or invalid timestamps last |
 | `memory_task_resume` | `id` | — | resume task context (formatted for continuing in a new session) |
 | `memory_task_close` | `id` | `reason` | close a task (mark done) |
 | `memory_summary` | — | `recent_limit` (default 10) | memory store statistics overview JSON |
 | `memory_session_context` | — | `limit` | session-start context injection |
 | `mem_dream` | — | — | user profile synthesis JSON |
+
+If you edit `tasks/<id>.md` outside Agent Memory, keep each `---` frontmatter
+fence on its own line. The task tools and `mem_export` recognize task headers
+with LF or CRLF line endings, with or without a UTF-8 BOM. Both preserve line
+endings in the task body when reading it.
 
 `memory_consent` with `{"action":"deny","scope":"capture"}` (or scope `all`)
 stops automatic OpenClaw observations. The hook uses `memory_capture`, which reads
@@ -474,17 +515,29 @@ For example, `concepts: ["parser, writer", "rust"]` contains two concepts, and
 `files: ["src/a,b.rs"]` contains one file reference. Commas, quotes and backslashes
 inside each single-line JSON string remain part of that entry.
 
-`recent_memories` and `memory_auto_created` order `created_at` timestamps by
-their actual time.
-Date-times without an offset are interpreted as UTC and can use `T` or a space
-between the date and time. A date without a time means midnight UTC. Entries
-without a usable date follow dated entries. Equal times are ordered by the
-original timestamp text in descending order, then by path in ascending order.
-The response includes the original `created_at` text.
+`recent_memories`, `memory_auto_created` and `memory_sessions` sort entries
+by the time represented by `created_at`, newest first. Date-times without an
+offset are interpreted as UTC and can use `T` or a space between the date
+and time. A date without a time means midnight UTC. Entries without a usable
+timestamp come last.
+
+For tied entries, all three tools sort the original timestamp text in
+descending order. If the text also matches, `recent_memories` and
+`memory_auto_created` sort by source path in ascending order.
+`memory_sessions` sorts by session ID in ascending order, then by source
+path in ascending order. It applies `limit` after sorting. All three tools
+return the original `created_at` text.
 
 Import replaces ASCII control characters, including newlines, with spaces
 before storing frontmatter. Summary rankings reflect those normalized entries;
 control characters are not preserved by an AMA import round trip.
+
+After `mem_import`, use `memory_task_resume` to check the task before updating it.
+A tab in one step becomes a space and the other steps remain visible. If an
+older server omitted a list, upgrade before saving or closing the task. Lists
+still present in the task file are readable without another import. If an
+earlier update already removed them, recover the missing entries from an
+intact archive or another copy.
 
 Two leading Markdown `---` rules can enclose prose rather than metadata. If
 the section contains text or repeated fields that the AMA metadata map would
@@ -496,6 +549,8 @@ already missing text, export again from the original note or another intact copy
 A missing store root is an export error, not an empty archive. Scan and read failures include the affected mount-relative path and are audited best-effort; an unavailable store can also prevent audit persistence.
 
 `mem_export` stops with an error naming the affected path if it cannot scan a directory or read a Markdown file as UTF-8. It does not return a partial AMA archive as a successful export. Check file permissions or encoding and retry. Category and source filters require reading metadata, so a read failure can also block a filtered export. Metadata directories and non-Markdown files remain excluded.
+
+The `category` filter matches an explicit `category` in frontmatter or the category directory in `facts/<category>/...`. A folder such as `notes/lesson/` does not by itself tag its notes as `lesson`.
 
 Rust API callers using `ExportFilter.include_tasks = false` exclude the `tasks/` subtree before traversal or reading, so unreadable task directories or files do not block the requested export. The MCP `mem_export` tool includes tasks and retains error reporting for them.
 
@@ -580,9 +635,16 @@ Every file open is anchored at the mount root via kernel `openat2(RESOLVE_BENEAT
 
 | Strategy | When | Behavior |
 |------|------|------|
-| `userland` (default) | any environment | mount is just a directory; sandbox enforced by `openat2` |
+| `userland` | any environment | mount is just a directory; sandbox enforced by `openat2` |
 | `userns` | Linux ≥ 4.6 with unprivileged user namespace | `unshare` into a new user+mount namespace, mount a private tmpfs, then bind-mount the backing dir; host-side processes can't see `/mnt/memory/<ns>/` |
-| `auto` | runtime probe | try `userns`; fall back to `userland` on any error |
+| `auto` (CLI default) | runtime probe | try `userns` and fall back to `userland` on recoverable errors |
+
+The optional `anolisa-memory@.service` user unit sets
+`MEMORY_MOUNT_STRATEGY=userland`. Its syscall filter can stop the `auto`
+probe with `SIGSYS` before fallback. The unit uses the backing directory
+directly. It requires a writable memory directory and a client connected
+to stdin and stdout. For a stdio MCP client, let the client launch
+`agent-memory serve` directly.
 
 ### Version control
 
@@ -615,7 +677,7 @@ BM25 + dense vector hybrid retrieval, fused via RRF (Reciprocal Rank Fusion, k=6
 
 | Provider | Configuration | Notes |
 |----------|---------|------|
-| OpenAI | `MEMORY_EMBEDDING_BACKEND=openai` + `OPENAI_API_KEY` | calls OpenAI Embeddings API |
+| OpenAI | `MEMORY_EMBEDDING_BACKEND=openai` + `MEMORY_OPENAI_API_KEY` | calls OpenAI Embeddings API |
 | Ollama | `MEMORY_EMBEDDING_BACKEND=ollama` + `MEMORY_OLLAMA_BASE_URL` | local Ollama instance |
 
 `memory_search` supports `mode`: `bm25` (default) / `vector` (cosine similarity) / `hybrid` (RRF fusion). Without embedding config, `vector`/`hybrid` auto-degrade to BM25 — no error.
@@ -707,6 +769,16 @@ archives, archives without a sidecar, sidecars without an archive, and hidden
 staging directory contains a full copy of the mount tree, so reclaim is also
 what keeps that failure mode from consuming disk.
 
+The same sweep removes stranded regular `.memory-write-*.tmp` files directly
+under `.anolisa/`, even when `.anolisa/snapshots/` does not exist. A file is
+eligible once its modification time is at least `min_artifact_age_secs` old
+(24 hours by default). This also protects in-flight foreground writes. If a
+write stalls after its last modification for longer than the configured age,
+another process opening the same mount can remove its staging file. Publishing then
+fails and the previous file stays in place. Set `enabled = false` in
+`[memory.snapshot_reclaim]` to disable the mount-open sweep, including this
+temporary-file cleanup.
+
 The sweep also repairs a truncated or unparseable sidecar when its archive is
 structurally valid — a full gzip stream whose entries all pass the same
 pre-extraction checks `restore` applies (only regular files and directories;
@@ -734,17 +806,26 @@ later sweeps once it ages past the guard.
 
 ### Environment variables
 
-Every config key has a matching `MEMORY_*` env var. Priority: **env > config.toml > default**.
+Environment variables override `config.toml`, which overrides built-in defaults.
+For a valid mount configuration, `--mount-strategy` takes precedence over
+`MEMORY_MOUNT_STRATEGY`. Configuration loads before the flag is applied, so
+the flag cannot override an invalid environment value.
+
+For `MEMORY_PROFILE`, `MEMORY_SESSION_END` and `MEMORY_MOUNT_STRATEGY`,
+agent-memory trims surrounding whitespace and ignores case. Empty or
+whitespace-only values act like unset variables and keep the file setting
+or default. Any other unrecognized value or non-UTF-8 input stops startup
+with exit code 1 before creating a mount or opening a session.
 
 | Variable | Description | Default |
 |----------|------|------|
 | `USER_ID` | user identity (validated; invalid values warn-and-ignore) | — |
-| `MEMORY_PROFILE` | profile (basic/advanced/expert) | advanced |
+| `MEMORY_PROFILE` | Tool profile (`basic`, `advanced` or `expert`) | advanced |
 | `MEMORY_BASE_DIR` | memory store root | `~/.anolisa/memory` |
 | `MEMORY_SESSION_DIR` | session root | `/run/anolisa/sessions` |
 | `MEMORY_SESSION_ID` | fixed session id (required for `mem_promote`) | new `ses_<random>` |
-| `MEMORY_SESSION_END` | session end action (discard/keep) | discard |
-| `MEMORY_MOUNT_STRATEGY` | mount strategy (auto/userland/userns) | auto |
+| `MEMORY_SESSION_END` | Action on session close (`discard` or `keep`) | discard |
+| `MEMORY_MOUNT_STRATEGY` | `auto` (alias `default`), `userland` (alias `home`) or `userns` (aliases `user-ns` and `namespace`) | auto |
 | `MEMORY_MAX_READ_BYTES` | per-read cap | 1 MiB |
 | `MEMORY_MAX_WRITE_BYTES` | per-write cap | 16 MiB |
 | `MEMORY_MAX_APPEND_BYTES` | per-append cap | 4 MiB |
@@ -772,7 +853,7 @@ Every config key has a matching `MEMORY_*` env var. Priority: **env > config.tom
 | `MEMORY_MAX_EPISODES` | max episodes per session | 10 |
 | `MEMORY_CONFLICT_DETECTION` | conflict detection | true |
 | `MEMORY_CONFLICT_THRESHOLD` | BM25 conflict threshold | -2.0 |
-| `MEMORY_SNAPSHOT_RECLAIM_ENABLED` | reclaim orphaned snapshot artefacts at mount open | true |
+| `MEMORY_SNAPSHOT_RECLAIM_ENABLED` | enable mount-open cleanup of snapshot artefacts and stranded atomic-write temporary files | true |
 | `MEMORY_SNAPSHOT_RECLAIM_MIN_AGE` | minimum artefact age (seconds) before removal; values below the 60 s floor are ignored with a warning (a TOML value below 60 fails startup instead) | 86400 |
 
 Data storage: `~/.anolisa/memory/<namespace>/`.
@@ -933,8 +1014,15 @@ CI runs `fmt --check` + `clippy -D warnings` + `cargo test` on Rust 1.89.
 
 ### Interactive `mcp-harness`
 
+On Linux, build the server first and point the harness at that binary. Without
+`--binary`, the harness starts `agent-memory` from your `PATH`, which may be a
+different build.
+
 ```bash
-cargo run --example mcp-harness -- /tmp/mem-test
+cd src/agent-memory
+cargo build --locked --bin agent-memory --target-dir target
+data_dir=$(mktemp -d)
+cargo run --locked --example mcp-harness -- "$data_dir" --binary ./target/debug/agent-memory
 ```
 
 | Command | Description |
@@ -944,7 +1032,9 @@ cargo run --example mcp-harness -- /tmp/mem-test
 | `help` | help |
 | `quit` | quit |
 
-Scenarios: `--scenario full` / `git --git` / `promote` / `--verbose` (prints JSON-RPC).
+To run a preset instead of the interactive prompt, append `--scenario full`,
+`--scenario git`, or `--scenario promote` to the last command. The `git` scenario
+enables Git versioning automatically. Add `--verbose` to print raw JSON-RPC.
 
 ### Raw JSON-RPC (protocol-level debugging)
 
@@ -1003,7 +1093,9 @@ RUST_LOG=agent_memory=debug agent-memory
 | macOS / Windows `cargo build` fails on `libsystemd`/`nix` | non-Linux host | `make remote-build` / `remote-test` |
 | `tools/call memory_search` returns `METHOD_NOT_FOUND` | `MEMORY_PROFILE=expert` hides Tier B | switch to `advanced`, or use Tier A directly |
 | config typos silently ignored | — | now hard-fail; check startup stderr |
-| `mem_log` returns `[]` despite writes | git versioning not enabled | `MEMORY_GIT_ENABLED=true MEMORY_GIT_AUTO_COMMIT=true` |
+| Startup exits with code 1 or the supervisor repeatedly restarts the process | Invalid `MEMORY_PROFILE`, `MEMORY_SESSION_END` or `MEMORY_MOUNT_STRATEGY` | Check stderr for the variable, its value and the accepted choices. Correct or unset it in the launcher, then restart. |
+| `mem_log` reports that Git versioning is disabled | Git versioning is disabled | Set `MEMORY_GIT_ENABLED=true` |
+| `mem_log` returns `[]` after a write | No commits match the query | Check the path filter and whether the write was committed |
 | search misses just-written content | inside the 200 ms debounce window | retry, or use `mem_grep` (regex on the filesystem, no index) |
 | startup warns `index unavailable` with `duplicate column name`; search stays disabled | older builds can repeat a schema migration when clients start against the same index concurrently | update agent-memory and restart the affected MCP client after the other clients finish starting; preserve the memory files. If the warning persists, inspect the index schema: an index already made inconsistent by the old race may need repair |
 | `mem_promote` reports `session not found` | `MEMORY_SESSION_ID`/`MEMORY_SESSION_DIR` unset or scratch missing | see Promote workflow |

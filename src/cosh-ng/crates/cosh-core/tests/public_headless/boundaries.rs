@@ -1,7 +1,25 @@
 use super::*;
 use std::path::Path;
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use wait_timeout::ChildExt;
+
+/// Wall-clock allowance for a child to reach its first observable progress.
+/// Process exec, runtime startup and config loading run before the child's own
+/// deadline starts and have no deterministic bound on a shared runner, so they
+/// are never folded into a deadline assertion below.
+const STARTUP_BOUND: Duration = Duration::from_secs(30);
+
+/// Slack for the child's teardown, `process::exit` and this process's own
+/// scheduling once the child's deadline has elapsed.
+const EXIT_MARGIN: Duration = Duration::from_secs(2);
+
+/// Guard for the slow-reader child. It only has to outlast startup and the
+/// fixture reply on a loaded runner; the transport assertions do not depend
+/// on its value.
+const SLOW_READER_TIMEOUT: Duration = Duration::from_secs(20);
+
+const BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub(super) fn provider_fixture(
     home: &Path,
@@ -1063,7 +1081,11 @@ fn public_slow_reader_and_broken_pipe_preserve_transport_contract() {
             ],
         );
         let mut child = public_command(home.path())
-            .args([&format!("--output={format}"), "--timeout=5s", "hello"])
+            .args([
+                &format!("--output={format}"),
+                &format!("--timeout={}s", SLOW_READER_TIMEOUT.as_secs()),
+                "hello",
+            ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -1073,24 +1095,30 @@ fn public_slow_reader_and_broken_pipe_preserve_transport_contract() {
         let reader = std::thread::spawn(move || {
             let mut collected = Vec::new();
             let mut buffer = [0; 4096];
+            let mut pacing: Option<Instant> = None;
             loop {
                 let count = stdout.read(&mut buffer).expect("read");
                 if count == 0 {
                     break;
                 }
                 collected.extend_from_slice(&buffer[..count]);
-                std::thread::sleep(Duration::from_millis(5));
+                // Pacing starts at the first byte, not at spawn: a slow startup
+                // must not consume the window and leave the pipe drained at full
+                // speed. It only has to outlast the 64 KiB pipe to force EAGAIN;
+                // a fixed budget keeps sleep overshoot on a loaded runner from
+                // eating into the child's own deadline.
+                let pacing = *pacing.get_or_insert_with(|| Instant::now() + Duration::from_secs(1));
+                if Instant::now() < pacing {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
             }
             collected
         });
-        assert_eq!(
-            child
-                .wait_timeout(Duration::from_secs(7))
-                .expect("wait")
-                .expect("bounded exit")
-                .code(),
-            Some(0)
-        );
+        let status = child
+            .wait_timeout(STARTUP_BOUND + SLOW_READER_TIMEOUT + EXIT_MARGIN)
+            .expect("wait")
+            .expect("bounded exit");
+        assert_eq!(status.code(), Some(0), "format={format}: {status:?}");
         let bytes = reader.join().expect("reader");
         worker.join().expect("worker");
         assert_eq!(requests.lock().expect("requests").len(), 1);
@@ -1130,14 +1158,11 @@ fn public_slow_reader_and_broken_pipe_preserve_transport_contract() {
             .spawn()
             .expect("spawn broken pipe");
         drop(child.stdout.take());
-        assert_ne!(
-            child
-                .wait_timeout(Duration::from_secs(3))
-                .expect("wait")
-                .expect("bounded exit")
-                .code(),
-            Some(0)
-        );
+        let status = child
+            .wait_timeout(STARTUP_BOUND)
+            .expect("wait")
+            .expect("bounded exit");
+        assert_ne!(status.code(), Some(0), "format={format}: {status:?}");
     }
 }
 
@@ -1153,19 +1178,45 @@ fn public_stdout_backpressure_respects_task_deadline() {
         let input = home.path().join("input.txt");
         std::fs::write(&input, vec![b'x'; 256 * 1024]).expect("large input");
         let mut child = public_command(home.path())
-            .args([&format!("--output={format}"), "--timeout=1s", "-"])
+            .args([
+                &format!("--output={format}"),
+                &format!("--timeout={}s", BACKPRESSURE_TIMEOUT.as_secs()),
+                "-",
+            ])
             .stdin(std::fs::File::open(input).expect("input file"))
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn");
-        let status = child
-            .wait_timeout(Duration::from_secs(3))
-            .expect("bounded wait");
+        // One byte is consumed to learn when the child started emitting; the
+        // pipe stays undrained otherwise, so the remaining output still blocks.
+        // The handle keeps the read end open until the child has exited.
+        let mut stdout = child.stdout.take().expect("stdout");
+        let (progress, started) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut byte = [0];
+            let first_byte = stdout
+                .read(&mut byte)
+                .ok()
+                .filter(|count| *count > 0)
+                .map(|_| Instant::now());
+            let _ = progress.send(first_byte);
+            stdout
+        });
+        // The deadline starts inside the child and cannot be seen from here,
+        // so it is measured from the first output; a child that gives up before
+        // writing anything (text output reports on stderr) only has to exit.
+        let status = match started.recv_timeout(STARTUP_BOUND) {
+            Ok(Some(_)) => child
+                .wait_timeout(BACKPRESSURE_TIMEOUT + EXIT_MARGIN)
+                .expect("bounded wait"),
+            _ => child.wait_timeout(EXIT_MARGIN).expect("bounded wait"),
+        };
         if status.is_none() {
             child.kill().expect("cleanup stuck child");
             child.wait().expect("reap");
         }
+        drop(reader.join().expect("reader"));
         assert!(
             status.is_some(),
             "format={format}: stdout backpressure exceeded the deadline"
@@ -1305,5 +1356,67 @@ fn public_signal_cancellation_cleans_command_group_and_returns_json() {
                 serde_json::from_slice(&output.stdout).expect("cancellation JSON result");
             assert_eq!(result["error_code"], "cancelled");
         }
+    }
+}
+
+#[test]
+fn public_policy_records_approval_decisions_as_pending_approval() {
+    // A policy decision that requires approval is not a denial: interactive
+    // clients can still approve and run the tool. The event must carry the
+    // same `started` / `require_approval` shape the PDP writer and the legacy
+    // projection use, or `audit log --outcome requireapproval` cannot find it
+    // and `--outcome deny` reports it as a denial.
+    let home = tempfile::tempdir().expect("home");
+    configure_mock(home.path());
+    let workspace = tempfile::tempdir().expect("workspace");
+    let policy = home.path().join("approval-policy.toml");
+    let audit = home.path().canonicalize().unwrap().join("audit");
+    std::fs::write(
+        &policy,
+        "version='approval-fixture'\ndefault='RequireApproval'\n",
+    )
+    .expect("approval policy");
+    let tool_reply = serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"approval-policy-call","type":"function","function":{"name":"run_command","arguments":"{\"program\":\"touch\",\"args\":[\"approval-target\"]}"}}]},"finish_reason":"tool_calls"}]});
+    let (_requests, worker) = provider_fixture(home.path(), vec![tool_reply]);
+    let output = run_with_env(
+        home.path(),
+        &[
+            "--output=json",
+            "--exec=host",
+            "--workspace",
+            workspace.path().to_str().expect("workspace"),
+            "run",
+        ],
+        None,
+        &[
+            ("COSH_AUDIT_POLICY", policy.to_str().expect("policy")),
+            ("COSH_AUDIT_DIR", audit.to_str().expect("audit root")),
+        ],
+    );
+    worker.join().expect("worker");
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).expect("result");
+    assert_eq!(result["error_code"], "approval_required", "{output:?}");
+    assert!(!workspace.path().join("approval-target").exists());
+    let mut decisions = Vec::new();
+    for date in std::fs::read_dir(audit.join("v1/segments")).expect("audit dates") {
+        for file in std::fs::read_dir(date.expect("date").path()).expect("segments") {
+            for line in std::fs::read_to_string(file.expect("segment").path())
+                .expect("audit bytes")
+                .lines()
+            {
+                let event: serde_json::Value = serde_json::from_str(line).expect("audit event");
+                if event["event_type"] == "policy.decision" {
+                    decisions.push(event);
+                }
+            }
+        }
+    }
+    assert!(
+        !decisions.is_empty(),
+        "no policy.decision event was written"
+    );
+    for event in &decisions {
+        assert_eq!(event["outcome"]["status"], "started", "{event}");
+        assert_eq!(event["data"]["decision"], "require_approval", "{event}");
     }
 }

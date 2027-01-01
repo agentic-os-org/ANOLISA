@@ -2,6 +2,7 @@
 //! in-snapshot layout to state_dir/indexes/ and generate state.json.
 
 use std::fs;
+use std::io::{self, Read};
 use std::path::Path;
 
 use anyhow::Context;
@@ -30,6 +31,44 @@ pub enum LegacyMigrationOutcome {
     /// Legacy migration encountered an I/O or persistence failure and left legacy
     /// indexes intact; callers must not commit an incomplete `state.json`.
     Deferred,
+}
+
+enum LegacyIndexRead {
+    Content(String),
+    Skip(&'static str),
+}
+
+/// Open a legacy index without blocking on FIFOs or acquiring a controlling
+/// tty, then validate `is_file()` on the opened descriptor to close TOCTOU
+/// races after the caller's metadata checks.
+fn read_legacy_index(path: &Path, is_symlink: bool) -> io::Result<LegacyIndexRead> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOCTTY);
+    }
+    let mut file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && is_symlink => {
+            return Ok(LegacyIndexRead::Skip("dangling symlink"));
+        }
+        #[cfg(unix)]
+        Err(e)
+            if matches!(e.raw_os_error(), Some(libc::ENXIO | libc::EOPNOTSUPP))
+                && fs::metadata(path).is_ok_and(|m| !m.file_type().is_file()) =>
+        {
+            return Ok(LegacyIndexRead::Skip("non-regular file"));
+        }
+        Err(e) => return Err(e),
+    };
+    if !file.metadata()?.file_type().is_file() {
+        return Ok(LegacyIndexRead::Skip("non-regular file"));
+    }
+    let mut content = String::new();
+    file.read_to_string(&mut content)?;
+    Ok(LegacyIndexRead::Content(content))
 }
 
 /// Migrate old position index.json files to the new state_dir/indexes/ directory.
@@ -109,45 +148,78 @@ pub fn migrate_legacy_indexes_outcome(
                 continue;
             }
         };
-        if old_index_meta.is_dir() || old_index_path.is_dir() {
+        if old_index_meta.file_type().is_symlink() {
+            // Inspect the symlink target before calling open() so symlinked
+            // devices, unreadable FIFOs/sockets, and writer-blocked FIFOs are
+            // skipped without triggering driver open() side effects, EACCES
+            // deferral, or waking a waiting FIFO writer.
+            match fs::metadata(&old_index_path) {
+                Ok(meta) if meta.is_dir() => {
+                    warn!(
+                        "Migration: skipping directory at old index path {:?}",
+                        old_index_path
+                    );
+                    continue;
+                }
+                Ok(meta) if !meta.file_type().is_file() => {
+                    warn!(
+                        "Migration: skipping non-regular file at old index path {:?}",
+                        old_index_path
+                    );
+                    continue;
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    warn!(
+                        "Migration: skipping dangling symlink at old index path {:?}",
+                        old_index_path
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    warn!(
+                        "Migration: failed to inspect old index target {:?}: {}",
+                        old_index_path, e
+                    );
+                    retry_needed = true;
+                    continue;
+                }
+            }
+        } else if old_index_meta.is_dir() {
             warn!(
                 "Migration: skipping directory at old index path {:?}",
                 old_index_path
             );
             continue;
-        }
-
-        // Log migration start on first workspace that needs migration
-        if !logged_migration_start {
-            info!(
-                "Migrating from v0 layout: moving indexes from {:?} to {:?}",
-                snapshots_root, new_indexes_root
+        } else if !old_index_meta.file_type().is_file() {
+            warn!(
+                "Migration: skipping non-regular file at old index path {:?}",
+                old_index_path
             );
-            logged_migration_start = true;
+            continue;
         }
 
-        // Read old index
-        let content = match fs::read_to_string(&old_index_path) {
-            Ok(c) => c,
-            Err(e)
-                if e.kind() == std::io::ErrorKind::NotFound
-                    && old_index_meta.file_type().is_symlink() =>
-            {
-                warn!(
-                    "Migration: skipping dangling symlink at old index path {:?}",
-                    old_index_path
-                );
-                continue;
-            }
-            Err(e) => {
-                warn!(
-                    "Migration: failed to read old index file {:?}: {}",
-                    old_index_path, e
-                );
-                retry_needed = true;
-                continue;
-            }
-        };
+        // Read old index with non-blocking open and fd-level is_file() as a
+        // TOCTOU backstop if the entry changes after metadata inspection.
+        let content =
+            match read_legacy_index(&old_index_path, old_index_meta.file_type().is_symlink()) {
+                Ok(LegacyIndexRead::Content(c)) => c,
+                Ok(LegacyIndexRead::Skip(reason)) => {
+                    warn!(
+                        "Migration: skipping {} at old index path {:?}",
+                        reason, old_index_path
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    warn!(
+                        "Migration: failed to read old index file {:?}: {}",
+                        old_index_path, e
+                    );
+                    retry_needed = true;
+                    continue;
+                }
+            };
 
         let index: SnapshotIndex = match serde_json::from_str(&content) {
             Ok(idx) => idx,
@@ -159,6 +231,15 @@ pub fn migrate_legacy_indexes_outcome(
                 continue;
             }
         };
+
+        // Log migration start on first workspace with a valid legacy index.
+        if !logged_migration_start {
+            info!(
+                "Migrating from v0 layout: moving indexes from {:?} to {:?}",
+                snapshots_root, new_indexes_root
+            );
+            logged_migration_start = true;
+        }
 
         // Create new position directory and write it
         let new_index_dir = state_dir.join(INDEXES_DIR).join(&ws_id);
@@ -327,6 +408,7 @@ mod tests {
             governed_evidence: HashMap::new(),
             guarded_rollbacks: HashMap::new(),
             recovered_orphans: Default::default(),
+            owner_uid: None,
         }
     }
 
@@ -531,8 +613,9 @@ mod tests {
         let state_dir = tempfile::tempdir().unwrap();
         write_old_index(snap_dir.path(), "ws-a", &make_index("/a"));
 
-        let blocker = state_dir.path().join(format!("{}.tmp", crate::STATE_FILE));
-        fs::create_dir(&blocker).unwrap();
+        let state_path = state_dir.path().join(crate::STATE_FILE);
+        let blocker = state_path.join("non-empty");
+        fs::create_dir_all(&blocker).unwrap();
 
         let backend = MockBackend {
             data_root: snap_dir.path().to_path_buf(),
@@ -542,7 +625,7 @@ mod tests {
             migrate_legacy_indexes_outcome(&backend, state_dir.path()),
             LegacyMigrationOutcome::Deferred
         );
-        assert!(!state_dir.path().join(crate::STATE_FILE).exists());
+        assert!(state_path.is_dir());
         let legacy = snap_dir.path().join("ws-a").join(crate::INDEX_FILE);
         assert!(
             legacy.exists(),
@@ -550,6 +633,7 @@ mod tests {
         );
 
         fs::remove_dir(&blocker).unwrap();
+        fs::remove_dir(&state_path).unwrap();
         assert_eq!(
             migrate_legacy_indexes_outcome(&backend, state_dir.path()),
             LegacyMigrationOutcome::Migrated
@@ -776,5 +860,191 @@ mod tests {
         assert_eq!(sf.workspaces.len(), 1);
         assert_eq!(sf.workspaces[0].ws_id, "ws-only");
         assert!(!legacy.exists());
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed for {:?}", path);
+    }
+
+    #[cfg(unix)]
+    fn run_migration_bounded(
+        snapshots_root: PathBuf,
+        state_dir: PathBuf,
+    ) -> LegacyMigrationOutcome {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let backend = MockBackend {
+                data_root: snapshots_root.clone(),
+                snapshots_root,
+            };
+            let _ = tx.send(migrate_legacy_indexes_outcome(&backend, &state_dir));
+        });
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(outcome) => {
+                let _ = handle.join();
+                outcome
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                panic!("legacy index migration blocked on non-regular entries")
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("legacy index migration thread panicked")
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_regular_legacy_indexes_are_skipped_without_blocking() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::os::unix::net::UnixListener;
+
+        let snap_dir = tempfile::tempdir().unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        let external_dir = tempfile::tempdir().unwrap();
+
+        // Direct FIFO, symlinked FIFO, and unreadable symlinked FIFO.
+        let fifo_dir = snap_dir.path().join("ws-fifo");
+        fs::create_dir_all(&fifo_dir).unwrap();
+        let fifo_path = fifo_dir.join(crate::INDEX_FILE);
+        make_fifo(&fifo_path);
+
+        let fifo_target = external_dir.path().join("target.fifo");
+        make_fifo(&fifo_target);
+        let fifo_link_dir = snap_dir.path().join("ws-fifo-link");
+        fs::create_dir_all(&fifo_link_dir).unwrap();
+        let fifo_link = fifo_link_dir.join(crate::INDEX_FILE);
+        symlink(&fifo_target, &fifo_link).unwrap();
+
+        let fifo_000_target = external_dir.path().join("locked.fifo");
+        make_fifo(&fifo_000_target);
+        fs::set_permissions(&fifo_000_target, fs::Permissions::from_mode(0o000)).unwrap();
+        let fifo_000_link_dir = snap_dir.path().join("ws-fifo-000-link");
+        fs::create_dir_all(&fifo_000_link_dir).unwrap();
+        let fifo_000_link = fifo_000_link_dir.join(crate::INDEX_FILE);
+        symlink(&fifo_000_target, &fifo_000_link).unwrap();
+
+        // Direct Unix socket and symlinked Unix socket.
+        let sock_dir = snap_dir.path().join("ws-sock");
+        fs::create_dir_all(&sock_dir).unwrap();
+        let sock_path = sock_dir.join(crate::INDEX_FILE);
+        let _listener = UnixListener::bind(&sock_path).unwrap();
+
+        let sock_target = external_dir.path().join("target.sock");
+        let _ext_listener = UnixListener::bind(&sock_target).unwrap();
+        let sock_link_dir = snap_dir.path().join("ws-sock-link");
+        fs::create_dir_all(&sock_link_dir).unwrap();
+        let sock_link = sock_link_dir.join(crate::INDEX_FILE);
+        symlink(&sock_target, &sock_link).unwrap();
+
+        // Symlinked directory and symlinked device node.
+        let dir_target = external_dir.path().join("target-dir");
+        fs::create_dir_all(&dir_target).unwrap();
+        let dir_link_dir = snap_dir.path().join("ws-dir-link");
+        fs::create_dir_all(&dir_link_dir).unwrap();
+        let dir_link = dir_link_dir.join(crate::INDEX_FILE);
+        symlink(&dir_target, &dir_link).unwrap();
+
+        let dev_link_dir = snap_dir.path().join("ws-dev-link");
+        fs::create_dir_all(&dev_link_dir).unwrap();
+        let dev_link = dev_link_dir.join(crate::INDEX_FILE);
+        symlink(Path::new("/dev/zero"), &dev_link).unwrap();
+
+        // Standalone scans containing only a direct FIFO or symlinked FIFO
+        // must return NothingToMigrate without blocking.
+        let fifo_only_root = tempfile::tempdir().unwrap();
+        let fifo_only_state = tempfile::tempdir().unwrap();
+        let fifo_only_ws = fifo_only_root.path().join("ws-only-fifo");
+        fs::create_dir_all(&fifo_only_ws).unwrap();
+        let fifo_only_path = fifo_only_ws.join(crate::INDEX_FILE);
+        make_fifo(&fifo_only_path);
+        assert_eq!(
+            run_migration_bounded(
+                fifo_only_root.path().to_path_buf(),
+                fifo_only_state.path().to_path_buf(),
+            ),
+            LegacyMigrationOutcome::NothingToMigrate
+        );
+        assert!(!fifo_only_state.path().join(crate::STATE_FILE).exists());
+        assert!(fs::symlink_metadata(&fifo_only_path).is_ok());
+
+        let link_only_root = tempfile::tempdir().unwrap();
+        let link_only_state = tempfile::tempdir().unwrap();
+        let link_only_ws = link_only_root.path().join("ws-only-fifo-link");
+        fs::create_dir_all(&link_only_ws).unwrap();
+        let link_only_path = link_only_ws.join(crate::INDEX_FILE);
+        symlink(&fifo_target, &link_only_path).unwrap();
+        assert_eq!(
+            run_migration_bounded(
+                link_only_root.path().to_path_buf(),
+                link_only_state.path().to_path_buf(),
+            ),
+            LegacyMigrationOutcome::NothingToMigrate
+        );
+        assert!(!link_only_state.path().join(crate::STATE_FILE).exists());
+
+        // Mixed scan skips non-regular entries while migrating regular files
+        // and symlinks to regular files.
+        write_old_index(snap_dir.path(), "ws-good", &make_index("/good"));
+        let target_index = external_dir.path().join("linked-index.json");
+        fs::write(
+            &target_index,
+            serde_json::to_string_pretty(&make_index("/linked")).unwrap(),
+        )
+        .unwrap();
+        let reg_link_dir = snap_dir.path().join("ws-reg-link");
+        fs::create_dir_all(&reg_link_dir).unwrap();
+        let reg_link = reg_link_dir.join(crate::INDEX_FILE);
+        symlink(&target_index, &reg_link).unwrap();
+
+        let outcome = run_migration_bounded(
+            snap_dir.path().to_path_buf(),
+            state_dir.path().to_path_buf(),
+        );
+        fs::set_permissions(&fifo_000_target, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(outcome, LegacyMigrationOutcome::Migrated);
+
+        let sf = persist::load_state(state_dir.path()).unwrap().unwrap();
+        let mut ws_ids: Vec<_> = sf.workspaces.iter().map(|w| w.ws_id.as_str()).collect();
+        ws_ids.sort();
+        assert_eq!(ws_ids, vec!["ws-good", "ws-reg-link"]);
+        assert!(
+            fs::symlink_metadata(snap_dir.path().join("ws-good").join(crate::INDEX_FILE)).is_err()
+        );
+        assert!(fs::symlink_metadata(&reg_link).is_err());
+        assert!(target_index.is_file());
+        for kept in [
+            &fifo_path,
+            &fifo_link,
+            &fifo_000_link,
+            &sock_path,
+            &sock_link,
+            &dir_link,
+            &dev_link,
+        ] {
+            assert!(fs::symlink_metadata(kept).is_ok(), "missing {:?}", kept);
+        }
+
+        // Also exercise the TOCTOU backstop in read_legacy_index() directly.
+        assert!(matches!(
+            read_legacy_index(&fifo_link, true).unwrap(),
+            LegacyIndexRead::Skip("non-regular file")
+        ));
+        assert!(matches!(
+            read_legacy_index(&sock_link, true).unwrap(),
+            LegacyIndexRead::Skip("non-regular file")
+        ));
+        assert!(matches!(
+            read_legacy_index(&dev_link, true).unwrap(),
+            LegacyIndexRead::Skip("non-regular file")
+        ));
     }
 }

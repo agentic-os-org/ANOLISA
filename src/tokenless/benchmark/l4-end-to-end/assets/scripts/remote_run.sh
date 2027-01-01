@@ -663,7 +663,11 @@ PY
     # proxy: the proxy sees what it forwarded, the store sees what the agent was
     # actually billed for, and the two answer different questions.
     local report_candidate
-    report_candidate=$(mktemp "$out/.token-report.XXXXXX") || return 1
+    local disagreeing=""
+    if ! report_candidate=$(mktemp "$out/.token-report.XXXXXX"); then
+        note "  GUARD FAILED: cannot stage token report for arm $arm in $out"
+        return 1
+    fi
     if ! "$RUNNER" token-report \
             --profiles-dir "$out/run/openclaw-profiles" \
             --arm "$arm" \
@@ -676,7 +680,6 @@ PY
         #
         # The unique candidate belongs only to this attempt. A surviving report
         # from an earlier --redo cannot be mistaken for current exclusion evidence.
-        local disagreeing=""
         disagreeing=$(python3 - "$report_candidate" <<'PY'
 import json, sys
 try:
@@ -686,23 +689,29 @@ except Exception:
 print(" ".join(values) if isinstance(values, list) and all(isinstance(value, str) for value in values) else "")
 PY
 )
-        if [ -n "$disagreeing" ]; then
-            note "  token-report instance exclusions (per-turn vs aggregate mismatch): $disagreeing"
-        else
-            note "  token-report refused arm $arm; see $out/report.json"
+        if [ -z "$disagreeing" ]; then
+            note "  token-report refused arm $arm; see $SUMMARY"
             ok=0
             rm -f "$report_candidate"
             return 1
         fi
     fi
-    mv "$report_candidate" "$out/report.json" || return 1
+    # A plain mv into an existing directory succeeds without publishing the file.
+    if [ -d "$out/report.json" ] || ! mv "$report_candidate" "$out/report.json"; then
+        note "  GUARD FAILED: cannot publish token report for arm $arm at $out/report.json"
+        rm -f "$report_candidate"
+        return 1
+    fi
+    if [ -n "$disagreeing" ]; then
+        note "  token-report instance exclusions (per-turn vs aggregate mismatch): $disagreeing"
+    fi
 
     [ "$ok" -eq 1 ] || return 1
     return 0
 }
 
 # ---------------------------------------------------------------------------
-note "sweep repeat=$L4_REPEAT arms=$L4_ARMS instances=$INSTANCE_COUNT temperature=${L4_TEMPERATURE:-unset}"
+note "sweep repeat=$L4_REPEAT arms=$L4_ARMS instances=$INSTANCE_COUNT temperature=${L4_TEMPERATURE:-0}"
 note "runtime workers=$L4_WORKERS timeout=$L4_TIMEOUT pull_registry=$L4_PULL_REGISTRY"
 # A tree synced from a linked worktree carries no .git; remote_sync.sh then
 # records the revision beside it instead.

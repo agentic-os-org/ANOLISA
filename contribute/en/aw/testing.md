@@ -24,6 +24,22 @@ that commit.
 OpenClaw automation covers the official loader/Hook runner; validate complete Gateway model flow separately.
 Qoder SDK hosted MCP still requires manual container evidence. Report the actual boundary recorded in the manifest.
 
+## Check a tool policy against two deployments
+
+On Linux with the AW development prerequisites, run this from `src/aw`.
+The test uses local Python and Node applications and a synthetic Provider.
+
+```bash
+cargo test --locked -p aw-cli --test launch_service \
+  profile_launcher::profile_launch_uses_explicit_short_policy_binding -- --exact
+```
+
+For each explicit binding, the test checks the `tool.before` owner and effects
+in `aw plan`, then launches the application with the same short policy.
+It checks the returned value, denial before execution and one Provider call per
+attempt. A Python binding with an observe-only profile must fail admission.
+Static coverage alone leaves live readiness unknown.
+
 ## Qoder execution-asset coverage
 
 The `qoder-sdk` manifest target includes these required suites:
@@ -94,6 +110,43 @@ records and native messages/model requests are retained; runtime directories and
 the owned daemon container are removed. Multi-block/media, managed MCP and
 background PII result delivery require separate native acceptance.
 
+## Check native subagent identity
+
+Use the [probe](../../../src/aw/tests/subagent_probe.py) to check which parent
+call started each of two concurrent subagents of the same type. A loopback
+model issues both `Agent` calls in one turn. It waits for both child requests
+before it returns two distinct results. The probe uses a temporary home and
+workspace. It needs no model credentials or AW Service.
+
+On Linux, install Python 3.11 or later. Put the CLI under test on `PATH`.
+Run the corresponding command from the repository root.
+
+```bash
+python3 -B src/aw/tests/subagent_probe.py claude
+python3 -B src/aw/tests/subagent_probe.py kimi
+```
+
+Check that the JSON summary shows `parent_calls` and `child_results` equal to 2.
+The probe checks all callbacks in one native session.
+
+| CLI tested | `child_identity` | Native evidence |
+| --- | --- | --- |
+| Claude Code 2.1.228 | `linked` | Each `tool_use_id` has a distinct `PostToolUse.tool_response.agentId`. The same `agent_id` appears at `SubagentStart` and `SubagentStop`. |
+| Kimi Code CLI 2.10.0 | `unknown` | Each parent call has a `tool_call_id`. The two same-name children have no stable ID in their lifecycle callbacks. |
+
+Both report `terminal_status` as `unknown`. A launch acknowledgement or a
+message cannot confirm success, failure or cancellation. Never assign results
+by name, time, callback order or text.
+
+The probe exits with a nonzero status if requests do not overlap or callback
+counts are wrong. It also rejects conflicting IDs, duplicate stable IDs
+within one callback type and duplicate child results.
+Without stable child IDs, as in Kimi, a replay of one start can replace a
+lost start. The probe sees the same records as for two distinct starts and
+reports `child_identity=unknown`. Check the CLI version and native fields
+before using the mapping.
+The probe leaves the AW Hook catalog unchanged.
+
 ## One native target
 
 Use a clean, committed checkout with manifest-required Python, Node 24.16.0, uv 0.11.13 and SDK dependencies.
@@ -140,6 +193,40 @@ For input-submission cancellation, add `--fault cancel` to either runner command
 The test pauses the real daemon, observes the active scanner process, closes the
 native Query or stops the App turn, and verifies a cancelled service record,
 scanner exit and zero model requests. The nightly matrix requires both reports.
+
+## Python tool callback latency
+
+On Linux with Python 3.11+ and the AW build dependencies, run this optional
+comparison from the repository root with Cargo's default target directory.
+
+```bash
+cd src/aw
+cargo build --locked --release -p aw-cli --bin aw
+AW_TEST_BINARY="$PWD/target/release/aw" PYTHONPATH=sdk/python/src \
+  python3 -B sdk/python/tests/tool_latency.py --warmup 5 --samples 50
+```
+
+Keep `--warmup` plus `--samples` at or below 64 rounds. During observation,
+the two SDK paths each emit a before and an after callback per round.
+At 64 rounds the shared Scope reaches its limit of 256 recorded callbacks.
+Run the command again for more samples so every round includes audit work.
+
+Each round rotates the order of the same async tool called directly, through
+`SourceSession.wrap_tool` and through `ProfileSource`. The two SDK paths use
+one prepared session and a local Service. The tool is an in-memory test fixture.
+The timer covers invocation through result delivery, including the SDK event
+counter, local RPC and audit work. Startup, activation and log verification
+are outside the timer.
+
+The JSON output separates observation without Providers (`observe`) from
+`mutation`, which also runs three Python stdio operations per allowed call.
+The check verifies each tool execution, both callbacks, the effective input
+and the delivered result. It checks one denied call per SDK path under
+`mutation`. Counts include warm-ups. `rounds_ns` excludes warm-ups.
+`summary` reports nearest-rank p50 and p95 in nanoseconds for elapsed time
+and each SDK path's same-round difference from the direct call. Compare
+like configurations on the same machine. These results cover the fixture
+only and include the cost of its selected policy.
 
 ## Application-owned SDK package
 

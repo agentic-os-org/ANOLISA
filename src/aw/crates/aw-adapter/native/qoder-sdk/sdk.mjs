@@ -1,6 +1,6 @@
 /** Public Qoder Hooks use the canonical payload and effect adapters. */
 import { randomUUID } from "node:crypto";
-import { callbackFailure, enforcesTool, eventHooks, protectsResult, requiresBefore, resultInputJson } from "../shared/tool-hooks.mjs";
+import { acceptsToolReply, callbackFailure, enforcesTool, eventHooks, protectsResult, requiresBefore, resultInputJson } from "../shared/tool-hooks.mjs";
 import { invoke, callbackTimeoutMs } from "./callback.mjs";
 import { bindSkillQuery, noteSkillRead, resolveSkill } from "./skills.mjs";
 
@@ -43,7 +43,7 @@ function validRoutes(routes, events, skill) {
     if (
       !hook ||
       !events.includes(hook.event) ||
-      [hook.event_tools, hook.step_tools, hook.shadow?.event_tools, hook.shadow?.step_tools]
+      [hook.event_tools, hook.step_tools, hook.delivery_tools, hook.shadow?.event_tools, hook.shadow?.step_tools]
         .some(tools => tools !== undefined && (!Array.isArray(tools) || !tools.length ||
           tools.some(tool => typeof tool !== "string" || !tool))) ||
       (hook.skill_check && !skill) ||
@@ -133,7 +133,7 @@ function unavailableDecision(snapshot, name, tool) {
     return blocked ? deny("AW tool check failed") : {};
   }
   if (!protectedResult) return {};
-  // Only successful Post callbacks have a whole-result replacement slot.
+  // A returned failure takes a block reason instead of updatedToolOutput.
   if (name === "PostToolUseFailure")
     return { decision: "block", reason: "AW result check failed" };
   return { hookSpecificOutput: {
@@ -262,8 +262,15 @@ export function qoderOptions(task, options = {}) {
         }
         if (event === "tool.after" && payload.tool_input !== undefined) {
           const encoded = JSON.stringify(payload.tool_input);
-          if (resultInputJson(encoded, routes) !== encoded)
-            payload.tool_input = { aw_input_omitted: true };
+          if (resultInputJson(encoded, routes) !== encoded) {
+            const compact = { aw_input_omitted: true };
+            if (tool === "Bash" && name === "PostToolUseFailure") {
+              for (const key of ["pty", "run_in_background"]) {
+                if (typeof payload.tool_input[key] === "boolean") compact[key] = payload.tool_input[key];
+              }
+            }
+            payload.tool_input = compact;
+          }
         }
         if (event === "input.submit") payload.aw_turn_id = randomUUID();
         let response = {};
@@ -274,12 +281,12 @@ export function qoderOptions(task, options = {}) {
           started ??= hook;
           const result = await invoke({ scope: task }, hook, payload, signal);
           checkCancellation();
-          if (tool && !enforcesTool(hook, tool, "qoder-sdk", normalized)) continue;
-          if (
-            result.decision === "block" ||
-            result.hookSpecificOutput?.permissionDecision === "deny"
-          )
-            return result;
+          if (tool && !acceptsToolReply(hook, tool, "qoder-sdk", normalized)) continue;
+          if (result.decision === "block") {
+            if (event !== "tool.after") return result;
+            response = result;
+          }
+          if (result.hookSpecificOutput?.permissionDecision === "deny") return result;
           if (result.hookSpecificOutput) {
             if (
               event !== "tool.after" ||

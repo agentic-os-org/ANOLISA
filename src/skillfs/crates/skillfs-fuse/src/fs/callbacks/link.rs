@@ -2,7 +2,6 @@
 
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use fuser::{FileType, ReplyData, ReplyEntry, Request};
 use tracing::{debug, warn};
@@ -25,6 +24,15 @@ impl SkillFs {
         };
 
         let path_type = self.parse_fuse_path(Path::new(&path));
+        if let Some(key) = self.package_path(&path) {
+            return match self.package_node(key) {
+                Ok(skillfs_core::plugin::PackageNode::Link(target)) => {
+                    reply.data(target.as_os_str().as_bytes())
+                }
+                Ok(_) => reply.error(libc::EINVAL),
+                Err(e) => reply.error(e),
+            };
+        }
         match self.readlink_target(req, &path, &path_type) {
             Ok((target, relative_path))
                 if symlink_policy::target_stays_in_view(relative_path, &target) =>
@@ -418,7 +426,7 @@ impl SkillFs {
                         .with_caller(req.uid(), req.gid())
                         .with_detail(format!("class={} target={}", class_label, target_str)),
                 );
-                reply.entry(&Duration::from_secs(1), &attr, 0);
+                reply.entry(&self.mutation_attr_ttl(&path_type), &attr, 0);
             }
             Err(e) => {
                 let err = errno(&e);
@@ -761,7 +769,7 @@ impl SkillFs {
                             source_path_str, new_path_str
                         )),
                 );
-                reply.entry(&Duration::from_secs(1), &attr, 0);
+                reply.entry(&self.mutation_attr_ttl(&new_path_type), &attr, 0);
             }
             Err(e) => {
                 let err = errno(&e);

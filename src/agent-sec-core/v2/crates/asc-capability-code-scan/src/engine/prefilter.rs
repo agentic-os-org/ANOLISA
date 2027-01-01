@@ -33,7 +33,11 @@ impl Prefilter {
         Some(Self { candidates, exact })
     }
 
-    pub(super) fn find_all(&self, code: &str) -> Option<Vec<String>> {
+    pub(super) fn find_all(
+        &self,
+        code: &str,
+        keep: &mut dyn FnMut(&str, &str) -> bool,
+    ) -> Option<Vec<String>> {
         let mut evidence = Vec::new();
         let mut pos = 0;
         while let Some(candidate) = self.candidates.find_at(code, pos) {
@@ -49,7 +53,9 @@ impl Prefilter {
                 if found.start() != start || found.end() == start {
                     return None;
                 }
-                evidence.push(found.as_str().to_owned());
+                if keep(found.as_str(), &code[found.end()..]) {
+                    evidence.push(found.as_str().to_owned());
+                }
                 pos = found.end();
             } else {
                 // Drop just the first character, not the entire relaxed match:
@@ -118,7 +124,10 @@ mod tests {
             .collect();
         assert_eq!(expected, ["ab", "β", "ok"]);
         assert_eq!(
-            Prefilter::new(pattern).unwrap().find_all(code).unwrap(),
+            Prefilter::new(pattern)
+                .unwrap()
+                .find_all(code, &mut |_, _| true)
+                .unwrap(),
             expected
         );
     }
@@ -127,7 +136,12 @@ mod tests {
     fn unsupported_patterns_and_zero_width_matches_use_original_matcher() {
         assert!(Prefilter::new(r"(a)\1").is_none());
         assert!(Prefilter::new(r"(?>a|ab)c").is_none());
-        assert!(Prefilter::new(r"(?=a)").unwrap().find_all("a").is_none());
+        assert!(
+            Prefilter::new(r"(?=a)")
+                .unwrap()
+                .find_all("a", &mut |_, _| true)
+                .is_none()
+        );
     }
 
     #[test]
@@ -142,13 +156,19 @@ mod tests {
         let result = captures.get(0).unwrap();
         assert_eq!((result.start(), result.end()), (0, 0));
         assert!(captures.get(prefilter.exact.captures_len() - 1).is_none());
-        assert_eq!(prefilter.find_all(&code), Some(Vec::new()));
+        assert_eq!(
+            prefilter.find_all(&code, &mut |_, _| true),
+            Some(Vec::new())
+        );
     }
 
     #[test]
     fn appended_success_marker_preserves_references_inside_lookarounds() {
         let prefilter = Prefilter::new(r"(a)(?=\1)").unwrap();
-        assert_eq!(prefilter.find_all("ab aa"), Some(vec!["a".to_owned()]));
+        assert_eq!(
+            prefilter.find_all("ab aa", &mut |_, _| true),
+            Some(vec!["a".to_owned()])
+        );
     }
 
     #[test]
@@ -157,7 +177,7 @@ mod tests {
         assert!(code.len() >= 250_000 && code.len() < 262_144);
         let prefilter = Prefilter::new(r"a(?!b)").unwrap();
         let started = std::time::Instant::now();
-        let matches = prefilter.find_all(&code).unwrap();
+        let matches = prefilter.find_all(&code, &mut |_, _| true).unwrap();
         assert_eq!(matches, vec!["a"; 11_001]);
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
@@ -190,7 +210,7 @@ mod tests {
                 .map(|found| found.unwrap().as_str().to_owned())
                 .collect();
             assert_eq!(
-                prefilter.find_all(&code),
+                prefilter.find_all(&code, &mut |_, _| true),
                 Some(expected),
                 "{}",
                 rule.rule_id
@@ -228,7 +248,7 @@ mod tests {
                 .map(|found| found.unwrap().as_str().to_owned())
                 .collect();
             assert_eq!(
-                prefilter.find_all(&code),
+                prefilter.find_all(&code, &mut |_, _| true),
                 Some(expected),
                 "{}",
                 rule.rule_id

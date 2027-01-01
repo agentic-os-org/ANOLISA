@@ -1102,13 +1102,16 @@ impl CoreConfig {
         if let Ok(val) = std::env::var("COSH_APPROVAL_MODE") {
             self.agent.approval_mode = ApprovalMode::from_config(&val);
         }
-        if let Ok(val) = std::env::var("COSH_MODEL") {
+        // An empty or blank variable means "not set": it must not erase the
+        // configured model, provider or language.
+        let non_blank = |key: &str| std::env::var(key).ok().filter(|v| !v.trim().is_empty());
+        if let Some(val) = non_blank("COSH_MODEL") {
             self.ai.active_model = Some(val);
         }
-        if let Ok(val) = std::env::var("COSH_AI_PROVIDER") {
+        if let Some(val) = non_blank("COSH_AI_PROVIDER") {
             self.ai.active_provider = Some(val);
         }
-        if let Ok(val) = std::env::var("COSH_OUTPUT_LANGUAGE") {
+        if let Some(val) = non_blank("COSH_OUTPUT_LANGUAGE") {
             self.ai.output_language = Some(val);
         }
         if let Ok(val) = std::env::var("COSH_MAX_TURNS") {
@@ -1124,7 +1127,17 @@ impl CoreConfig {
     }
 
     pub(crate) fn resolve_named_provider(&self, provider_name: &str) -> ResolvedProvider {
+        self.resolve_named_provider_with_env(provider_name, |key| std::env::var(key).ok())
+    }
+
+    fn resolve_named_provider_with_env(
+        &self,
+        provider_name: &str,
+        env_var: impl Fn(&str) -> Option<String>,
+    ) -> ResolvedProvider {
         let provider_cfg = self.ai.providers.get(provider_name);
+        let non_empty = |val: String| (!val.trim().is_empty()).then_some(val);
+        let env_non_empty = |key: &str| env_var(key).and_then(non_empty);
 
         // SysOM's API host, kept deliberately separate from `base_url`.
         //
@@ -1136,19 +1149,22 @@ impl CoreConfig {
         let sysom_endpoint = provider_cfg
             .and_then(|p| p.sysom_endpoint.as_deref())
             .map(expand_env_vars)
+            .and_then(non_empty)
             .unwrap_or_default();
 
         let base_url = provider_cfg
             .and_then(|p| p.base_url.as_deref())
             .map(expand_env_vars)
-            .or_else(|| std::env::var("OPENAI_BASE_URL").ok())
+            .and_then(non_empty)
+            .or_else(|| env_non_empty("OPENAI_BASE_URL"))
             .unwrap_or_else(|| "https://dashscope.aliyuncs.com/compatible-mode/v1".to_string());
 
         let api_key = provider_cfg
             .and_then(|p| p.api_key.as_deref())
             .map(expand_env_vars)
-            .or_else(|| std::env::var("DASHSCOPE_API_KEY").ok())
-            .or_else(|| std::env::var("OPENAI_API_KEY").ok())
+            .and_then(non_empty)
+            .or_else(|| env_non_empty("DASHSCOPE_API_KEY"))
+            .or_else(|| env_non_empty("OPENAI_API_KEY"))
             .unwrap_or_default();
 
         let explicit_model = self
@@ -1180,19 +1196,22 @@ impl CoreConfig {
         let access_key_id = provider_cfg
             .and_then(|p| p.access_key_id.as_deref())
             .map(expand_env_vars)
-            .or_else(|| std::env::var("ALIBABA_CLOUD_ACCESS_KEY_ID").ok())
+            .and_then(non_empty)
+            .or_else(|| env_non_empty("ALIBABA_CLOUD_ACCESS_KEY_ID"))
             .unwrap_or_default();
 
         let access_key_secret = provider_cfg
             .and_then(|p| p.access_key_secret.as_deref())
             .map(expand_env_vars)
-            .or_else(|| std::env::var("ALIBABA_CLOUD_ACCESS_KEY_SECRET").ok())
+            .and_then(non_empty)
+            .or_else(|| env_non_empty("ALIBABA_CLOUD_ACCESS_KEY_SECRET"))
             .unwrap_or_default();
 
         let security_token = provider_cfg
             .and_then(|p| p.security_token.as_deref())
             .map(expand_env_vars)
-            .or_else(|| std::env::var("ALIBABA_CLOUD_SECURITY_TOKEN").ok());
+            .and_then(non_empty)
+            .or_else(|| env_non_empty("ALIBABA_CLOUD_SECURITY_TOKEN"));
 
         let explicit_cache = provider_cfg.and_then(|p| p.explicit_cache).unwrap_or(false);
 
@@ -1320,28 +1339,21 @@ pub fn persist_config_guarded_to_dir(
     persist_config_inner(config, dir, true)
 }
 
-/// Matches `[ai]` table and array-table headers and their dotted children,
-/// not lookalike sections such as `[aider]` or `[ai_drivers]`.
-/// Trailing whitespace or an inline comment after the closing bracket is accepted.
+/// Classifies complete table headers by their decoded root key.
+/// `None` is not a header; quoted dots remain part of a key rather than a path.
+fn ai_section_header(line: &str) -> Option<bool> {
+    let header = line.trim();
+    if !header.starts_with('[') {
+        return None;
+    }
+    let document: toml::Table =
+        toml::from_str(&format!("{header}\n__cosh_section_probe = 0\n")).ok()?;
+    Some(document.contains_key("ai"))
+}
+
+#[cfg(test)]
 fn is_ai_section_header(line: &str) -> bool {
-    let t = line.trim();
-    if let Some(array_header) = t.strip_prefix("[[") {
-        let Some((header, rest)) = array_header.split_once("]]") else {
-            return false;
-        };
-        let rest = rest.trim_start();
-        return (header == "ai" || header.starts_with("ai."))
-            && (rest.is_empty() || rest.starts_with('#'));
-    }
-    let Some(end) = t.find(']') else {
-        return false;
-    };
-    let rest = t[end + 1..].trim_start();
-    if !(rest.is_empty() || rest.starts_with('#')) {
-        return false;
-    }
-    let header = &t[..end + 1];
-    header == "[ai]" || header.starts_with("[ai.")
+    ai_section_header(line).unwrap_or(false)
 }
 
 fn persist_config_to_dir(config: &CoreConfig, dir: &std::path::Path) -> Result<(), String> {
@@ -1398,7 +1410,7 @@ fn persist_config_inner(
     preserved.push('\n');
 
     for (name, provider) in &config.user_ai.providers {
-        preserved.push_str(&format!("[ai.providers.{}]\n", name));
+        preserved.push_str(&format!("[ai.providers.{}]\n", render_toml_key(name)));
         if let Some(ref t) = provider.provider_type {
             preserved.push_str(&format!("type = \"{}\"\n", escape_toml_value(t)));
         }
@@ -1439,12 +1451,9 @@ fn persist_config_inner(
             preserved.push_str("explicit_cache = true\n");
         }
         if let Some(ref extra_params) = provider.extra_params {
-            // `toml::Value`'s Display renders a string containing newlines as a
-            // multi-line basic string, and `line`-based section scanning above
-            // ends `[ai]` at any line starting with `[`; a `[END]`-style line in
-            // such a value would be lifted out of the section and corrupt the
-            // file on the next save. Render the inline table single-line
-            // instead. JSON shapes TOML cannot express (null, integers above
+            // Keep generated inline values on one line rather than letting
+            // `toml::Value`'s Display choose multi-line basic strings. JSON
+            // shapes TOML cannot express (null, integers above
             // i64::MAX) fail conversion, so skip only this field instead of
             // dropping the whole provider section.
             match toml::Value::try_from(extra_params) {
@@ -1463,28 +1472,63 @@ fn persist_config_inner(
 }
 
 fn replace_ai_section(existing: &str, ai: &str, dir: &Path, guard: bool) -> Result<(), String> {
+    let mut original: toml::Table = toml::from_str(existing).map_err(|_| {
+        "Existing configuration is not valid TOML; leaving it unchanged".to_string()
+    })?;
+    let intended: toml::Table = toml::from_str(ai)
+        .map_err(|_| "AI configuration could not be encoded safely".to_string())?;
+    if intended.len() != 1 || !intended.contains_key("ai") {
+        return Err("AI configuration could not be encoded safely".to_string());
+    }
+
     let mut content = String::new();
     let mut in_ai_section = false;
     let mut multiline_quote = None;
+    let mut array_depth = 0;
     for line in existing.lines() {
-        if multiline_quote.is_none() && is_ai_section_header(line) {
-            in_ai_section = true;
-            continue;
+        if multiline_quote.is_none() && array_depth == 0 {
+            if let Some(is_ai) = ai_section_header(line) {
+                in_ai_section = is_ai;
+            }
         }
-        if multiline_quote.is_none() && in_ai_section && line.trim().starts_with('[') {
-            in_ai_section = false;
-        }
-        if !in_ai_section {
+        let standalone_comment =
+            multiline_quote.is_none() && array_depth == 0 && line.trim_start().starts_with('#');
+        if !in_ai_section || standalone_comment {
             content.push_str(line);
             content.push('\n');
         }
-        scan_toml_multiline_string(line, &mut multiline_quote);
+        scan_toml_value(line, &mut multiline_quote, &mut array_depth);
     }
     content.push_str(ai);
+
+    let mut proposed: toml::Table = toml::from_str(&content).map_err(|_| {
+        "Cannot safely replace AI settings in this TOML layout; leaving it unchanged".to_string()
+    })?;
+    let proposed_ai = proposed
+        .remove("ai")
+        .ok_or("AI configuration was not preserved; leaving it unchanged")?;
+    original.remove("ai");
+    let proposed_ai = toml::Table::from_iter([("ai".to_string(), proposed_ai)]);
+    if !config_tables_match(&intended, &proposed_ai)? || !config_tables_match(&original, &proposed)?
+    {
+        return Err(
+            "Cannot replace AI settings without changing other configuration; leaving it unchanged"
+                .to_string(),
+        );
+    }
     guarded::replace(dir, &dir.join("config.toml"), &content, guard)
 }
 
-fn scan_toml_multiline_string(line: &str, multiline_quote: &mut Option<u8>) {
+fn config_tables_match(left: &toml::Table, right: &toml::Table) -> Result<bool, String> {
+    // TOML NaN values are not equal to themselves; compare canonical encodings.
+    let left = toml::to_string(left)
+        .map_err(|_| "Configuration could not be compared safely".to_string())?;
+    let right = toml::to_string(right)
+        .map_err(|_| "Configuration could not be compared safely".to_string())?;
+    Ok(left == right)
+}
+
+fn scan_toml_value(line: &str, multiline_quote: &mut Option<u8>, array_depth: &mut usize) {
     let bytes = line.as_bytes();
     let mut offset = 0;
     let mut inline_quote = None;
@@ -1524,6 +1568,12 @@ fn scan_toml_multiline_string(line: &str, multiline_quote: &mut Option<u8>) {
                 inline_quote = Some(current);
                 offset += 1;
             }
+        } else if current == b'[' {
+            *array_depth += 1;
+            offset += 1;
+        } else if current == b']' {
+            *array_depth = array_depth.saturating_sub(1);
+            offset += 1;
         } else {
             offset += 1;
         }
@@ -1589,6 +1639,101 @@ fn escape_toml_value(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ai_header_recognition_uses_toml_key_boundaries() {
+        for header in [
+            "[ai]",
+            " [ ai . providers . example ] # comment",
+            "[\"ai\".providers.\"name]with.dot\"]",
+            "['ai'.providers.'name]]with.dot']",
+            "[[ ai . examples ]]",
+        ] {
+            assert!(is_ai_section_header(header), "{header}");
+        }
+        for header in [
+            "[aider]",
+            "[ai_drivers]",
+            "[\"ai.providers\"]",
+            "['ai.providers'.example]",
+            "value = '[ai]'",
+            "# [ai]",
+            "[ai] trailing",
+            "[ai",
+        ] {
+            assert!(!is_ai_section_header(header), "{header}");
+        }
+    }
+
+    #[test]
+    fn persist_replaces_quoted_and_spaced_ai_headers() {
+        for original in [
+            "[\"ai\"]\nactive_provider = 'old'\n[\"ai\" . providers . 'old]provider']\napi_key = 'old-key'\n",
+            "[ ai ]\nactive_provider = 'old'\n[[ ai . examples ]]\nname = 'old'\n",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            let unrelated = "[\"ai.providers\"]\nkeep = 'literal dotted key'\n[agent]\nmax_turns = 9\n";
+            std::fs::write(&path, format!("{original}{unrelated}")).unwrap();
+            let mut config = CoreConfig::default();
+            config.user_ai.active_provider = Some("new".to_string());
+
+            for _ in 0..3 {
+                persist_config_to_dir(&config, dir.path()).unwrap();
+                let content = std::fs::read_to_string(&path).unwrap();
+                let parsed: toml::Table = toml::from_str(&content).unwrap();
+                assert_eq!(parsed["ai"]["active_provider"].as_str(), Some("new"));
+                assert!(parsed["ai"].get("providers").is_none());
+                assert!(parsed["ai"].get("examples").is_none());
+                assert_eq!(
+                    parsed["ai.providers"]["keep"].as_str(),
+                    Some("literal dotted key")
+                );
+                assert_eq!(parsed["agent"]["max_turns"].as_integer(), Some(9));
+            }
+        }
+    }
+
+    #[test]
+    fn persist_round_trips_quoted_provider_names() {
+        for name in [
+            "example.com",
+            "my provider",
+            "name]with]]brackets",
+            "quote\"and\\slash",
+            "line\n[agent]\nmax_turns = 0",
+            "提供商",
+            "",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            std::fs::write(&path, "[agent]\nmax_turns = 9\n").unwrap();
+            let mut config = CoreConfig::default();
+            config.user_ai.active_provider = Some(name.to_string());
+            config.user_ai.providers.insert(
+                name.to_string(),
+                ProviderConfig {
+                    api_key: Some("fixture-key".to_string()),
+                    ..Default::default()
+                },
+            );
+
+            for _ in 0..3 {
+                persist_config_to_dir(&config, dir.path()).unwrap();
+                let content = std::fs::read_to_string(&path).unwrap();
+                let parsed: CoreConfig = toml::from_str(&content).unwrap();
+                assert_eq!(parsed.ai.active_provider.as_deref(), Some(name));
+                assert_eq!(parsed.ai.providers.len(), 1, "{name:?}");
+                assert_eq!(
+                    parsed.ai.providers[name].api_key.as_deref(),
+                    Some("fixture-key"),
+                    "{name:?}"
+                );
+                assert_eq!(parsed.agent.max_turns, 9);
+                config = CoreConfig::load_from_paths(None, Some(&path), None, false);
+            }
+        }
+    }
 
     #[test]
     fn default_config() {
@@ -2246,6 +2391,51 @@ model = "qwen-max"
     }
 
     #[test]
+    fn resolve_provider_empty_and_unset_env_fields_fall_back_to_env_chain() {
+        let toml_str = r#"
+[ai]
+active_provider = "p"
+active_model = "model-x"
+
+[ai.providers.p]
+type = "openai_compat"
+base_url = ""
+api_key = "${COSH_TEST_UNSET_API_KEY_14482}"
+access_key_id = "   "
+access_key_secret = "${COSH_TEST_UNSET_AK_SECRET_14482}"
+security_token = ""
+model = "model-x"
+"#;
+        let config: CoreConfig = toml::from_str(toml_str).unwrap();
+        let resolved = config.resolve_named_provider_with_env("p", |key| match key {
+            "OPENAI_BASE_URL" => Some("http://127.0.0.1:9999/v1".to_string()),
+            "DASHSCOPE_API_KEY" => Some("   ".to_string()),
+            "OPENAI_API_KEY" => Some("sk-env-fallback".to_string()),
+            "ALIBABA_CLOUD_ACCESS_KEY_ID" => Some("ak-env".to_string()),
+            "ALIBABA_CLOUD_ACCESS_KEY_SECRET" => Some("sk-env-secret".to_string()),
+            "ALIBABA_CLOUD_SECURITY_TOKEN" => Some("sts-env".to_string()),
+            _ => None,
+        });
+
+        assert_eq!(resolved.base_url, "http://127.0.0.1:9999/v1");
+        assert_eq!(resolved.api_key, "sk-env-fallback");
+        assert_eq!(resolved.access_key_id, "ak-env");
+        assert_eq!(resolved.access_key_secret, "sk-env-secret");
+        assert_eq!(resolved.security_token.as_deref(), Some("sts-env"));
+
+        // Blank OPENAI_BASE_URL also falls through to the DashScope default URL.
+        let default_url = config.resolve_named_provider_with_env("p", |key| match key {
+            "OPENAI_BASE_URL" => Some("".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            default_url.base_url,
+            "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        );
+        assert_eq!(default_url.security_token, None);
+    }
+
+    #[test]
     fn expand_env_vars_in_api_key() {
         std::env::set_var("TEST_COSH_KEY", "sk-from-env");
         let result = expand_env_vars("${TEST_COSH_KEY}");
@@ -2309,9 +2499,23 @@ active_model = "test-model"
         config2.apply_env_overrides();
         assert_eq!(config2.agent.max_turns, 50);
 
+        // Phase 3: empty or blank overrides keep the configured values
+        std::env::set_var("COSH_MODEL", "");
+        std::env::set_var("COSH_AI_PROVIDER", "  ");
+        std::env::set_var("COSH_OUTPUT_LANGUAGE", "");
+        let mut config3 = CoreConfig::default();
+        config3.ai.active_model = Some("qwen-plus".to_string());
+        config3.ai.active_provider = Some("work".to_string());
+        config3.ai.output_language = Some("en-US".to_string());
+        config3.apply_env_overrides();
+        assert_eq!(config3.ai.active_model.as_deref(), Some("qwen-plus"));
+        assert_eq!(config3.ai.active_provider.as_deref(), Some("work"));
+        assert_eq!(config3.ai.output_language.as_deref(), Some("en-US"));
+
         // Cleanup
         std::env::remove_var("COSH_APPROVAL_MODE");
         std::env::remove_var("COSH_MODEL");
+        std::env::remove_var("COSH_AI_PROVIDER");
         std::env::remove_var("COSH_MAX_TURNS");
         std::env::remove_var("COSH_OUTPUT_LANGUAGE");
     }

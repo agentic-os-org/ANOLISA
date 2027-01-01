@@ -20,6 +20,7 @@ use crate::bwrap_args::BwrapOptions;
 use crate::bwrap_args::create_bwrap_command_args;
 use crate::bwrap_args::exec_bwrap;
 use crate::bwrap_args::run_bwrap_in_child;
+use crate::error::SandboxError;
 use crate::policy::FileSystemSandboxPolicy;
 use crate::policy::NetworkSandboxPolicy;
 use crate::proxy::activate_proxy_routes_in_netns;
@@ -93,7 +94,7 @@ pub fn run_main() -> ! {
     } = SandboxCommand::parse();
 
     if command.is_empty() {
-        panic!("No command specified to execute.");
+        fail_usage("No command specified to execute.");
     }
 
     // Inner stage: apply seccomp/no_new_privs after bubblewrap has already
@@ -177,6 +178,7 @@ fn run_bwrap_with_proc_fallback(
             network_mode,
             supports_argv0,
         )
+        .unwrap_or_else(|err| fail_policy(&err))
     {
         // Keep the retry silent so sandbox-internal diagnostics do not leak into the
         // child process stderr stream.
@@ -193,7 +195,8 @@ fn run_bwrap_with_proc_fallback(
         sandbox_policy_cwd,
         options,
         supports_argv0,
-    );
+    )
+    .unwrap_or_else(|err| fail_policy(&err));
     exec_bwrap(bwrap_args.args, bwrap_args.preserved_files);
 }
 
@@ -249,21 +252,23 @@ fn build_bwrap_argv(
     sandbox_policy_cwd: &Path,
     options: BwrapOptions,
     supports_argv0: bool,
-) -> crate::bwrap_args::BwrapArgs {
+) -> crate::error::Result<crate::bwrap_args::BwrapArgs> {
     let mut bwrap_args = create_bwrap_command_args(
         inner,
         file_system_sandbox_policy,
         sandbox_policy_cwd,
         options,
-    )
-    .unwrap_or_else(|err| panic!("error building bubblewrap command: {err:?}"));
+    )?;
 
     if supports_argv0 {
-        let command_separator_index = bwrap_args
-            .args
-            .iter()
-            .position(|arg| arg == "--")
-            .unwrap_or_else(|| panic!("bubblewrap argv is missing command separator '--'"));
+        let command_separator_index = match bwrap_args.args.iter().position(|arg| arg == "--") {
+            Some(index) => index,
+            None => {
+                return Err(SandboxError::UnsupportedOperation(
+                    "bubblewrap argv is missing command separator '--'".to_string(),
+                ));
+            }
+        };
         bwrap_args.args.splice(
             command_separator_index..command_separator_index,
             ["--argv0".to_string(), "linux-sandbox".to_string()],
@@ -272,10 +277,10 @@ fn build_bwrap_argv(
 
     let mut argv = vec!["bwrap".to_string()];
     argv.extend(bwrap_args.args);
-    crate::bwrap_args::BwrapArgs {
+    Ok(crate::bwrap_args::BwrapArgs {
         args: argv,
         preserved_files: bwrap_args.preserved_files,
-    }
+    })
 }
 
 fn preflight_proc_mount_support(
@@ -283,15 +288,15 @@ fn preflight_proc_mount_support(
     file_system_sandbox_policy: &FileSystemSandboxPolicy,
     network_mode: BwrapNetworkMode,
     supports_argv0: bool,
-) -> bool {
+) -> crate::error::Result<bool> {
     let preflight_argv = build_preflight_bwrap_argv(
         sandbox_policy_cwd,
         file_system_sandbox_policy,
         network_mode,
         supports_argv0,
-    );
+    )?;
     let stderr = run_bwrap_in_child_capture_stderr(preflight_argv);
-    !is_proc_mount_failure(stderr.as_str())
+    Ok(!is_proc_mount_failure(stderr.as_str()))
 }
 
 fn build_preflight_bwrap_argv(
@@ -299,7 +304,7 @@ fn build_preflight_bwrap_argv(
     file_system_sandbox_policy: &FileSystemSandboxPolicy,
     network_mode: BwrapNetworkMode,
     supports_argv0: bool,
-) -> crate::bwrap_args::BwrapArgs {
+) -> crate::error::Result<crate::bwrap_args::BwrapArgs> {
     let preflight_command = vec![resolve_true_command()];
     build_bwrap_argv(
         preflight_command,
@@ -311,6 +316,16 @@ fn build_preflight_bwrap_argv(
         },
         supports_argv0,
     )
+}
+
+fn fail_usage(message: &str) -> ! {
+    eprintln!("linux-sandbox: {message}");
+    std::process::exit(2);
+}
+
+fn fail_policy(error: &SandboxError) -> ! {
+    eprintln!("linux-sandbox: {error}");
+    std::process::exit(1);
 }
 
 fn resolve_true_command() -> String {
@@ -533,6 +548,7 @@ mod tests {
             },
             true,
         )
+        .expect("bwrap args should build")
         .args;
         assert_eq!(
             argv,
@@ -569,6 +585,7 @@ mod tests {
             },
             false,
         )
+        .expect("bwrap args should build")
         .args;
         assert!(!argv.contains(&"--argv0".to_string()));
         assert!(!argv.contains(&"linux-sandbox".to_string()));
@@ -607,6 +624,7 @@ mod tests {
             },
             false,
         )
+        .expect("bwrap args should build")
         .args;
         assert!(argv.contains(&"--unshare-net".to_string()));
     }
@@ -623,6 +641,7 @@ mod tests {
             },
             false,
         )
+        .expect("bwrap args should build")
         .args;
         assert!(argv.contains(&"--unshare-net".to_string()));
     }
@@ -642,6 +661,7 @@ mod tests {
             mode,
             false,
         )
+        .expect("bwrap args should build")
         .args;
         assert!(argv.iter().any(|arg| arg == "--"));
     }
@@ -688,6 +708,58 @@ mod tests {
         });
 
         assert!(!args.iter().any(|arg| arg == "--proxy-route-spec"));
+    }
+
+    fn policy_from_json(json: &str) -> FileSystemSandboxPolicy {
+        serde_json::from_str(json).expect("policy json should parse")
+    }
+
+    #[test]
+    fn missing_writable_root_returns_error_instead_of_panicking() {
+        let policy = policy_from_json(
+            r#"{"kind":"restricted","entries":[{"path":{"type":"special","value":{"kind":"root"}},"access":"read"},{"path":{"type":"path","path":"/nonexistent/root"},"access":"write"}]}"#,
+        );
+        let error = build_bwrap_argv(
+            vec!["/bin/true".to_string()],
+            &policy,
+            Path::new("/tmp"),
+            BwrapOptions {
+                mount_proc: true,
+                network_mode: BwrapNetworkMode::FullAccess,
+            },
+            false,
+        )
+        .expect_err("nonexistent writable root must return an error");
+        assert!(
+            error
+                .to_string()
+                .contains("cannot resolve writable root /nonexistent/root"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn missing_policy_cwd_returns_error_instead_of_panicking() {
+        let policy = policy_from_json(
+            r#"{"kind":"restricted","entries":[{"path":{"type":"special","value":{"kind":"current_working_directory"}},"access":"write"}]}"#,
+        );
+        let error = build_bwrap_argv(
+            vec!["/bin/true".to_string()],
+            &policy,
+            Path::new("/nonexistent/cwd"),
+            BwrapOptions {
+                mount_proc: true,
+                network_mode: BwrapNetworkMode::FullAccess,
+            },
+            false,
+        )
+        .expect_err("nonexistent policy cwd must return an error");
+        assert!(
+            error
+                .to_string()
+                .contains("cannot resolve writable root /nonexistent/cwd"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]

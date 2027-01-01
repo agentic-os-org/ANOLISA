@@ -24,7 +24,10 @@ pub use channel::{DISABLE_MARKER_PATH, TelemetryChannel};
 pub use common::{ProductType, RegionInfo, RegionProbe, TelemetryConfig, TelemetryError};
 pub use legacy::{LegacyAccountsConfig, LegacyIlogtail};
 pub use ops::OpsLayout;
-pub use uploader::{Endpoint, FileOffset, Uploader, UploaderConfig, UploaderError};
+pub use uploader::{
+    Endpoint, FileOffset, TELEMETRY_WORKER_BIN, Uploader, UploaderConfig, UploaderError,
+    resident_worker_beside,
+};
 
 #[cfg(test)]
 pub(crate) use common::test_config;

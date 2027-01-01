@@ -503,33 +503,37 @@ class TestMcpToolDiscoveryDiagnostic:
         """Diagnostic: ce_runner.mcp_sandbox_tools module can be imported."""
         import ce_runner.mcp_sandbox_tools  # noqa: F401
 
-    def test_diag_mcp_sandbox_tools_starts_without_container(self):
+    def test_diag_mcp_sandbox_tools_starts_without_container(self, tmp_path):
         """Diagnostic: MCP sandbox tools process starts (even without container).
 
         The process should start and stay alive for stdin/stdout MCP transport,
         even if the sandbox URL is unreachable. Gateway starts the process and
         queries tools; tool *calls* will fail but *discovery* should succeed.
         """
+        task_yaml = tmp_path / "task.yaml"
+        task_yaml.write_text(f"task_id: {TEST_TASK_ID}\n", encoding="utf-8")
         proc = subprocess.Popen(
             [_PYTHON, "-m", "ce_runner.mcp_sandbox_tools",
-             "--sandbox-url", "http://localhost:99999",
-             "--task-yaml", TEST_TASK_YAML],
+             "--sandbox-url", "http://localhost:59999",
+             "--task-yaml", str(task_yaml)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        time.sleep(2)
+        try:
+            time.sleep(2)
 
-        poll = proc.poll()
-        if poll is not None:
-            stderr = proc.stderr.read().decode()
-            pytest.fail(
-                f"MCP sandbox process exited immediately (code={poll}). "
-                f"stderr: {stderr[:500]}"
-            )
-
-        proc.terminate()
-        proc.wait(timeout=5)
+            poll = proc.poll()
+            if poll is not None:
+                stderr = proc.stderr.read().decode()
+                pytest.fail(
+                    f"MCP sandbox process exited immediately (code={poll}). "
+                    f"stderr: {stderr[:500]}"
+                )
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=5)
         print("[OK] mcp_sandbox_tools process starts and stays alive")
 
     def test_diag_tool_naming_convention(self):
@@ -728,3 +732,331 @@ class TestReadMediaFrameWindow:
             type="text", text=f"{warning}\n\n{media[-1].text}")
         assert "WARNING" in media[-1].text
         assert "frame_count" in media[-1].text  # original summary preserved
+
+    def test_no_warning_when_fewer_frames_than_max_frames(self):
+        """Short video returning fewer frames than max_frames is EOF, not truncation."""
+        import ce_runner.mcp_sandbox_tools as mst
+
+        raw = self._truncated_response(last_ts=9.0, n_frames=10)
+        assert mst._coverage_warning(
+            raw, requested_end_time=30.0, max_frames=30, fps=1.0) is None
+
+    def test_coverage_warning_reports_actual_start_timestamp(self):
+        """Non-zero start_time slice reports min..max timestamps, not 0.0..max."""
+        import ce_runner.mcp_sandbox_tools as mst
+
+        frames = [
+            {
+                "index": i,
+                "timestamp_s": round(60.0 + i * 0.5, 3),
+                "mime_type": "image/png",
+                "image_b64": "ZmFrZQ==",
+            }
+            for i in range(30)
+        ]
+        raw = json.dumps({"media_type": "video", "frames": frames})
+        warning = mst._coverage_warning(
+            raw, requested_end_time=120.0, max_frames=30, fps=2.0)
+        assert warning is not None
+        assert "coverage 60.0-74.5s" in warning
+        assert "coverage 0.0-" not in warning
+
+    def test_align_max_frames_does_not_shrink_explicit_high_limit(self):
+        """Caller-requested max_frames above _MAX_SAFE_FRAMES must not be reduced."""
+        import ce_runner.mcp_sandbox_tools as mst
+
+        aligned = mst._align_max_frames(
+            max_frames=150, fps=2.0, start_time=0.0, end_time=100.0)
+        assert aligned == 150
+
+
+def _call_with_first_failure(monkeypatch, tool, failure):
+    import ce_runner.mcp_sandbox_tools as mst
+
+    attempts = []
+    delays = []
+
+    def handle(request):
+        attempts.append(request.url.path)
+        if len(attempts) == 1:
+            raise failure
+        return mst.httpx.Response(200, json={"ok": True})
+
+    client = mst.httpx.Client
+    monkeypatch.setattr(
+        mst.httpx,
+        "Client",
+        lambda **kw: client(transport=mst.httpx.MockTransport(handle), **kw),
+    )
+    monkeypatch.setattr(time, "sleep", delays.append)
+    reply = json.loads(mst._call_container("http://sandbox.test", tool, {}))
+    return reply, len(attempts), delays
+
+
+@pytest.mark.parametrize("tool", ["Bash", "Edit", "Write", "BrowserScreenshot"])
+@pytest.mark.parametrize("disconnect", ["protocol", "reset"])
+def test_bridge_does_not_replay_after_losing_a_reply(monkeypatch, tool, disconnect):
+    import httpx
+
+    failure = (
+        ConnectionResetError()
+        if disconnect == "reset"
+        else httpx.RemoteProtocolError("lost")
+    )
+    reply, attempts, delays = _call_with_first_failure(monkeypatch, tool, failure)
+    assert attempts == 1
+    assert delays == []
+    assert "may have completed" in reply["error"]
+
+
+@pytest.mark.parametrize(
+    "tool", ["Read", "Glob", "Grep", "ReadMedia", "Download", "Edit"]
+)
+def test_bridge_replay_keeps_safe_retries(monkeypatch, tool):
+    import httpx
+
+    # An Edit can still be retried if the connection was never established.
+    failure = (
+        httpx.ConnectError("offline")
+        if tool == "Edit"
+        else httpx.RemoteProtocolError("lost")
+    )
+    reply, attempts, delays = _call_with_first_failure(monkeypatch, tool, failure)
+    assert reply == {"ok": True}
+    assert attempts == 2
+    assert delays == [1]
+
+
+class TestContainerCallTimeoutsAndMediaHardening:
+    """Unit tests for _call_container timeout sizing, URL normalization, and screenshots."""
+
+    def test_bash_timeout_adds_grace_margin_and_exceeds_120s(self, monkeypatch):
+        """Bash HTTP timeout gives grace above timeout_seconds and honors >120s."""
+        import ce_runner.mcp_sandbox_tools as mst
+
+        observed: list[tuple[float, str, dict]] = []
+
+        class FakeResponse:
+            status_code = 200
+            text = '{"exit_code": 0}'
+            content = text.encode()
+
+        class FakeClient:
+            def __init__(self, timeout, **kwargs):
+                self._timeout = timeout
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def post(self, endpoint, json):
+                observed.append((self._timeout, endpoint, json))
+                return FakeResponse()
+
+        monkeypatch.setattr(mst.httpx, "Client", FakeClient)
+
+        mst._call_container(
+            "http://localhost:32778/",
+            "Bash",
+            {"command": "sleep 1", "timeout": 120000},
+        )
+        mst._call_container(
+            "http://localhost:32778",
+            "Bash",
+            {"command": "make test", "timeout": 300000},
+        )
+        mst._call_container(
+            "http://localhost:32778",
+            "Bash",
+            {"command": "echo ok", "timeout": 5000},
+        )
+
+        assert observed[0][0] == 150.0
+        assert observed[0][1] == "http://localhost:32778/exec"
+        assert observed[0][2]["timeout_seconds"] == 120
+        assert observed[1][0] == 330.0
+        assert observed[1][2]["timeout_seconds"] == 300
+        assert observed[2][0] == 120.0
+        assert observed[2][2]["timeout_seconds"] == 5
+
+    def test_browser_screenshot_timeout_scales_with_capture_duration(self):
+        """Long BrowserScreenshot capture windows receive sufficient HTTP timeout."""
+        import ce_runner.mcp_sandbox_tools as mst
+
+        timeout = mst._request_timeout_seconds(
+            "BrowserScreenshot", {"wait_seconds": 40.0, "frame_count": 4}
+        )
+        assert timeout == 190.0
+        assert mst._request_timeout_seconds(
+            "BrowserScreenshot", {"wait_seconds": True, "frame_count": 4}
+        ) == 120.0
+
+    def test_non_json_http_error_preserves_status_code(self, monkeypatch):
+        """Non-JSON 5xx responses return HTTP status and body excerpt instead of JSONDecodeError."""
+        import ce_runner.mcp_sandbox_tools as mst
+
+        class FakeResponse:
+            status_code = 502
+            text = "<html>Bad Gateway</html>"
+            content = text.encode()
+
+        class FakeClient:
+            def __init__(self, timeout, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def post(self, endpoint, json):
+                return FakeResponse()
+
+        monkeypatch.setattr(mst.httpx, "Client", FakeClient)
+
+        result = json.loads(
+            mst._call_container("http://localhost:32778", "Read", {"file_path": "/a"})
+        )
+        assert "502" in result["error"]
+        assert "Bad Gateway" in result["error"]
+
+    @pytest.mark.parametrize("bad", [
+        {"image_b64": {"error": "unavailable"}},
+        {"image_b64": "Yw==", "mime_type": ["image/png"]},
+    ])
+    def test_screenshot_keeps_page_and_other_images(self, bad):
+        import ce_runner.mcp_sandbox_tools as mst
+
+        raw = json.dumps({"title": "Demo", "frames": [
+            {"image_b64": "YQ==", "mime_type": "image/jpeg"},
+            bad,
+            {"image_b64": "Yg=="},
+        ]})
+        text, first, last = mst._format_browser_screenshot_result(raw)
+        assert text.text == "Title: Demo"
+        assert (first.data, first.mimeType) == ("YQ==", "image/jpeg")
+        assert (last.data, last.mimeType) == ("Yg==", "image/png")
+
+    @pytest.mark.parametrize("bad", [
+        {"image_b64": 42},
+        {"image_b64": "Yw==", "mime_type": True},
+    ])
+    def test_media_keeps_frame_metadata_when_an_image_is_invalid(self, bad):
+        import ce_runner.mcp_sandbox_tools as mst
+
+        raw = json.dumps({"frames": [
+            {"timestamp_s": 1, **bad},
+            {"timestamp_s": 2, "image_b64": "Yg==", "mime_type": "image/webp"},
+        ]})
+        image, summary = mst._build_media_result(raw)
+        assert (image.data, image.mimeType) == ("Yg==", "image/webp")
+        data = json.loads(summary.text)
+        assert data["frame_count"] == 2
+        assert [frame["timestamp_s"] for frame in data["frames"]] == [1, 2]
+        assert "image_b64" not in summary.text
+
+    def test_unusable_images_preserve_plain_text_fallback(self):
+        import ce_runner.mcp_sandbox_tools as mst
+
+        raw = json.dumps({"frames": [{"image_b64": ["invalid"]}]})
+        assert mst._build_media_result(raw) is None
+        (text,) = mst._format_browser_screenshot_result(raw)
+        assert text.text == raw
+
+    def test_browser_screenshot_preserves_errors_and_handles_null_frames(self):
+        """Error payloads with url are not swallowed, and frames: null does not crash."""
+        import ce_runner.mcp_sandbox_tools as mst
+        from mcp.types import ImageContent, TextContent
+
+        err_raw = json.dumps(
+            {"url": "http://localhost:8000", "error": "Navigation timeout", "frames": None}
+        )
+        err_result = mst._format_browser_screenshot_result(err_raw)
+        assert len(err_result) == 1
+        assert isinstance(err_result[0], TextContent)
+        assert "Navigation timeout" in err_result[0].text
+
+        null_frames_raw = json.dumps(
+            {"url": "http://localhost:8000", "title": "Demo", "frames": None}
+        )
+        null_result = mst._format_browser_screenshot_result(null_frames_raw)
+        assert len(null_result) == 1
+        assert isinstance(null_result[0], TextContent)
+        assert "Demo" in null_result[0].text
+
+        non_dict_raw = json.dumps(["unexpected"])
+        assert mst._format_browser_screenshot_result(non_dict_raw) == [
+            TextContent(type="text", text=non_dict_raw)
+        ]
+
+        ok_raw = json.dumps(
+            {
+                "url": "http://localhost:8000",
+                "frames": [
+                    "not-a-dict",
+                    {"image_b64": "ZmFrZQ==", "mime_type": "image/jpeg"},
+                ],
+            }
+        )
+        ok_result = mst._format_browser_screenshot_result(ok_raw)
+        assert len(ok_result) == 2
+        assert isinstance(ok_result[1], ImageContent)
+        actual_mime = getattr(ok_result[1], "mimeType", getattr(ok_result[1], "mime_type", None))
+        assert actual_mime == "image/jpeg"
+
+    def test_http_error_json_without_error_key_is_wrapped(self, monkeypatch):
+        """HTTP 4xx/5xx JSON payloads without an 'error' key must not look like success."""
+        import ce_runner.mcp_sandbox_tools as mst
+
+        responses = [
+            mst.httpx.Response(422, json={"detail": "missing path"}),
+            mst.httpx.Response(500, json={"error": "explicit container failure"}),
+            mst.httpx.Response(500, json=["raw-list-error"]),
+        ]
+        idx = 0
+
+        def handle(request):
+            nonlocal idx
+            resp = responses[idx]
+            idx += 1
+            return resp
+
+        client = mst.httpx.Client
+        monkeypatch.setattr(
+            mst.httpx,
+            "Client",
+            lambda **kw: client(transport=mst.httpx.MockTransport(handle), **kw),
+        )
+
+        wrapped_422 = json.loads(mst._call_container("http://sandbox.test", "Read", {}))
+        assert "422" in wrapped_422["error"]
+        assert wrapped_422["status_code"] == 422
+        assert wrapped_422["detail"] == {"detail": "missing path"}
+
+        preserved_500 = json.loads(mst._call_container("http://sandbox.test", "Read", {}))
+        assert preserved_500 == {"error": "explicit container failure"}
+
+        wrapped_list = json.loads(mst._call_container("http://sandbox.test", "Read", {}))
+        assert "500" in wrapped_list["error"]
+        assert wrapped_list["detail"] == ["raw-list-error"]
+
+    def test_read_media_helpers_ignore_non_finite_and_boolean_windows(self):
+        """Non-finite or boolean fps/timestamps must not raise OverflowError/ValueError."""
+        import ce_runner.mcp_sandbox_tools as mst
+
+        assert mst._align_max_frames(8, float("inf"), 0.0, 10.0) == 8
+        assert mst._align_max_frames(8, float("nan"), 0.0, 10.0) == 8
+        assert mst._align_max_frames(8, 1.0, 0.0, float("inf")) == 8
+        assert mst._align_max_frames(8, 1.0, float("-inf"), 10.0) == 8
+        assert mst._align_max_frames(8, True, 0.0, 10.0) == 8
+        assert mst._align_max_frames(8, 1e308, 0.0, 1e308) == mst._MAX_SAFE_FRAMES
+
+        raw = json.dumps({"frames": [{"timestamp_s": 0.0}, {"timestamp_s": 1.0}]})
+        assert mst._coverage_warning(raw, float("inf"), 2, 1.0) is None
+        assert mst._coverage_warning(raw, float("nan"), 2, 1.0) is None
+        assert mst._coverage_warning(raw, True, 2, 1.0) is None
+        warning = mst._coverage_warning(raw, 20.0, 2, float("inf"))
+        assert warning is not None and "20.0s" in warning

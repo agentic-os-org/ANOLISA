@@ -34,6 +34,8 @@
 
 ### 长期运行的守护进程
 
+先确认 `myapp` 用户和组、工作目录及可执行文件已就绪。下例让 systemd 在启动前创建专用的 `/var/lib/myapp` 和 `/var/log/myapp`，服务在 `ProtectSystem=strict` 下也能写入这两个目录。已有目录的权限可能被调整，属主或属组不匹配时还可能递归更改归属。不要直接套用到共享目录。
+
 ```ini
 # /etc/systemd/system/myapp.service
 [Unit]
@@ -54,7 +56,10 @@ RestartSec=5
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/lib/myapp /var/log/myapp
+StateDirectory=myapp
+StateDirectoryMode=0750
+LogsDirectory=myapp
+LogsDirectoryMode=0750
 PrivateTmp=true
 
 # 日志
@@ -67,6 +72,18 @@ WantedBy=multi-user.target
 ```
 
 ### 一次性任务（如备份）
+
+先确认 `backup` 用户和组存在，备份脚本可由该用户执行，且实际输出到 `/var/backups/db`。`ReadWritePaths=` 不会创建目录或授予文件权限。目录缺失时，服务可能在执行脚本前就报 `226/NAMESPACE`。
+
+首次手动启动或启用定时器前，先准备目录并以服务用户检查写入权限。已有目录请核对归属和访问范围。只有看到“备份目录检查通过”才继续，检查失败时先排查原因，避免直接修改已有备份的权限。
+
+```bash
+if sudo test ! -e /var/backups/db && sudo test ! -L /var/backups/db; then
+    sudo install -d -o backup -g backup -m 0700 /var/backups/db
+fi
+sudo -u backup sh -c 'test ! -L /var/backups/db && cd /var/backups/db && test -w .' &&
+    echo '备份目录检查通过'
+```
 
 ```ini
 # /etc/systemd/system/db-backup.service
@@ -96,8 +113,7 @@ StandardError=journal
 Restart=on-failure
 RestartSec=60
 
-[Install]
-WantedBy=multi-user.target
+# 由定时器触发，不需要 [Install]；否则启用服务后每次开机都会执行
 ```
 
 ---
@@ -108,7 +124,8 @@ WantedBy=multi-user.target
 # /etc/systemd/system/db-backup.timer
 [Unit]
 Description=每天 02:00 运行数据库备份
-Requires=db-backup.service
+# 不要写 Requires=db-backup.service：启用定时器和每次开机时都会立即执行一次备份
+# 定时器默认触发同名的 .service，其他名称用 [Timer] 中的 Unit= 指定
 
 [Timer]
 # 每天 02:00 运行
@@ -120,6 +137,13 @@ RandomizedDelaySec=300
 
 [Install]
 WantedBy=timers.target
+```
+
+只启用定时器，不要启用服务：
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now db-backup.timer
 ```
 
 ### OnCalendar 语法
@@ -167,10 +191,11 @@ sudo systemctl start db-backup.service
 | 选项 | 说明 |
 |------|------|
 | `NoNewPrivileges=true` | 禁止获取新特权 |
-| `ProtectSystem=strict` | 以只读方式挂载 /usr 和 /boot |
+| `ProtectSystem=strict` | 除 /dev、/proc、/sys 外，整个文件系统只读；需要写入的目录用 `ReadWritePaths=` 放行 |
+| `ProtectSystem=true` | 仅以只读方式挂载 /usr 和 /boot |
 | `ProtectHome=true` | 使 /home 不可见 |
 | `PrivateTmp=true` | 使用独立的 /tmp |
-| `ReadWritePaths=` | 允许写入的路径（白名单） |
+| `ReadWritePaths=` | 在只读沙盒中放行已有路径，仍需满足底层挂载和文件权限 |
 | `ProtectKernelTunables=true` | 保护 /proc 和 /sys |
 | `ProtectKernelModules=true` | 禁止加载内核模块 |
 

@@ -272,7 +272,7 @@ fn crash_child() {
         if scope.status == ScopeStatus::Deleting {
             repo.finish_scope_discovery(scope_id).unwrap();
         } else {
-            repo.sync_scope_instances(scope_id, &[input.scope.process])
+            repo.sync_scope_instances(scope_id, &[input.scope.instance.process().unwrap().clone()])
                 .unwrap();
             gate("binding_saved");
         }

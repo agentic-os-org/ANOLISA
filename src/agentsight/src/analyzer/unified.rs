@@ -2453,7 +2453,7 @@ data:{"usage":{"input_tokens":57,"output_tokens":3}}"#;
             "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"hi\"}}",
         )];
         // Single trailing `\n` without the blank `\n\n` terminator: `parse_stream`
-        // consumes the line yet leaves both `events` and `remaining` empty.
+        // retains the unframed tail in `remaining` without emitting an event.
         let continuation =
             b"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":42}}\n";
 

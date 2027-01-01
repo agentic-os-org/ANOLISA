@@ -199,7 +199,7 @@ impl ReportCommand {
         if !matches!(self.format.as_str(), "text" | "json") {
             return Err(io::Error::other("--format must be 'text' or 'json'"));
         }
-        if !self.last && self.session_id.as_deref().is_none_or(str::is_empty) {
+        if !self.last && self.session_id.is_none() {
             return Err(io::Error::other("specify --session-id or --last"));
         }
         let mut params = json!({});

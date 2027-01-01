@@ -1,9 +1,9 @@
 /** Native Bridge requests keep running when AW faults; only unverifiable tools are refused. */
 import assert from "node:assert/strict";
 import test from "node:test";
-import net from "node:net";
-import { once } from "node:events";
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { diagnostics } from "../../../typescript/src/transport.mjs";
+import { listenRpc } from "../../../typescript/tests/rpc-fixture.mjs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
@@ -42,28 +42,17 @@ async function service(directory, { protocol = "aw-sdk/v1" } = {}) {
     }
   };
   const endpoint = join(directory, "io.sock");
-  const listener = net.createServer(socket => {
-    let data = Buffer.alloc(0);
+  const close = await listenRpc(endpoint, (request, socket, send) => {
     socket.on("error", () => {});
-    socket.on("data", chunk => {
-      data = Buffer.concat([data, chunk]);
-      if (data.length < 4 || data.length < data.readUInt32BE(0) + 4) return;
-      const result = reply(JSON.parse(data.subarray(4)));
-      const body = Buffer.from(JSON.stringify({
-        api_version: "aw-service/v1alpha7",
-        identity: { generation: state.generation, config_revision: "c" }, result, error: null,
-      }));
-      const size = Buffer.alloc(4);
-      size.writeUInt32BE(body.length);
-      socket.end(Buffer.concat([size, body]));
+    send({
+      identity: { generation: state.generation, config_revision: "c" },
+      result: reply(request), error: null,
     });
   });
-  listener.listen(endpoint);
-  await once(listener, "listening");
-  await chmod(endpoint, 0o600);
   return Object.assign(state, {
+    endpoint,
+    close,
     attach(id) { state.intent = { request_id: id, state: "pending", intent: "attach" }; },
-    close: () => new Promise(resolve => listener.close(resolve)),
   });
 }
 
@@ -95,7 +84,7 @@ async function until(check) {
 }
 
 async function faultRuns(t, prepare) {
-  const output = t.mock.method(process.stderr, "write", () => true);
+  const output = t.mock.method(diagnostics, "write", () => true);
   const directory = await mkdtemp(join(tmpdir(), "aw-ds-faults-"));
   const fixture = await prepare(directory);
   const host = await bridge(directory, fixture.endpoint);
@@ -130,7 +119,7 @@ test("a missing Service lets both native Bridge requests reply", async t => {
 test("an incompatible Service before any policy lets both native Bridge requests reply", async t => {
   const { fixture, output } = await faultRuns(t, async directory => {
     const fake = await service(directory, { protocol: "aw-sdk/v0" });
-    return Object.assign(fake, { endpoint: join(directory, "io.sock"), async ready() {
+    return Object.assign(fake, { async ready() {
       fake.attach("first-intent");
       await until(() => fake.acks.length === 1);
     } });
@@ -144,7 +133,7 @@ test("a learned Task keeps its contract when the Service turns incompatible", as
   let learned = 0;
   const { fixture, output } = await faultRuns(t, async directory => {
     const fake = await service(directory);
-    return Object.assign(fake, { endpoint: join(directory, "io.sock"), async ready(host) {
+    return Object.assign(fake, { async ready(host) {
       fake.attach("attach");
       await until(() => fake.acks.length === 1);
       assert.equal(await host.runTask("learned", async () => {

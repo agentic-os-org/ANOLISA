@@ -468,7 +468,7 @@ impl RawCliChildGuard {
         let Some(mut child) = self.child.take() else {
             return;
         };
-        terminate_raw_cli_processes(child.id(), libc::SIGKILL);
+        RawCliProcesses::capture(child.id()).terminate(libc::SIGKILL);
         let _ = child.wait();
     }
 }
@@ -1087,20 +1087,24 @@ fn wait_for_raw_cli_output_with_readers(
     (stdout_reader, stderr_reader): RawCliOutputReaders,
 ) -> RawCliOutput {
     let pid = child.id();
+    let mut processes = RawCliProcesses::capture(pid);
     let status = match child.wait_timeout(RAW_CLI_TIMEOUT).expect("wait raw cli") {
         Some(status) => status,
         None => {
-            terminate_raw_cli_processes(pid, libc::SIGTERM);
+            // The relay is still alive here, so refresh the descendant snapshot
+            // before TERM and keep it for the complete escalation sequence.
+            processes = RawCliProcesses::capture(pid);
+            processes.terminate(libc::SIGTERM);
             thread::sleep(Duration::from_millis(100));
             if child
                 .try_wait()
                 .expect("poll raw cli after SIGTERM")
                 .is_none()
             {
-                terminate_raw_cli_processes(pid, libc::SIGKILL);
+                processes.terminate(libc::SIGKILL);
             }
             let status = child.wait().expect("wait killed raw cli");
-            terminate_raw_cli_processes(pid, libc::SIGKILL);
+            processes.terminate(libc::SIGKILL);
             let stdout = join_reader(stdout_reader, "stdout");
             let stderr = join_reader(stderr_reader, "stderr");
             panic!(
@@ -1113,9 +1117,9 @@ fn wait_for_raw_cli_output_with_readers(
         }
     };
 
-    terminate_raw_cli_processes(pid, libc::SIGTERM);
+    processes.terminate(libc::SIGTERM);
     thread::sleep(Duration::from_millis(50));
-    terminate_raw_cli_processes(pid, libc::SIGKILL);
+    processes.terminate(libc::SIGKILL);
     RawCliOutput {
         status,
         stdout: join_reader(stdout_reader, "stdout"),
@@ -1174,27 +1178,64 @@ fn join_reader(reader: JoinHandle<Vec<u8>>, label: &str) -> Vec<u8> {
         .unwrap_or_else(|_| panic!("join raw cli {label} reader"))
 }
 
-fn terminate_raw_cli_processes(pid: u32, signal: i32) {
-    terminate_process_group(pid, signal);
-    terminate_raw_session_processes(pid, signal);
+pub(crate) struct RawCliProcesses {
+    pid: u32,
+    descendants: Vec<i32>,
 }
 
-fn terminate_raw_session_processes(pid: u32, signal: i32) {
-    let marker = format!("cosh-shell-raw-session-{pid}/cosh-marker");
-    let Ok(output) = Command::new("ps").args(["-axo", "pid=,command="]).output() else {
-        return;
+impl RawCliProcesses {
+    pub(crate) fn capture(pid: u32) -> Self {
+        // The managed shell can outlive the relay in its own session. Capture
+        // the descendant tree before signalling the parent group, then retain
+        // it for the complete TERM/KILL escalation.
+        Self {
+            pid,
+            descendants: descendant_pids(pid),
+        }
+    }
+
+    pub(crate) fn terminate(&self, signal: i32) {
+        for child in &self.descendants {
+            terminate_pid(*child, signal);
+            terminate_pid(-*child, signal);
+        }
+        terminate_pid(self.pid as i32, signal);
+        terminate_process_group(self.pid, signal);
+    }
+}
+
+pub(crate) fn descendant_pids(root: u32) -> Vec<i32> {
+    let Ok(output) = Command::new("ps").args(["-axo", "pid=,ppid="]).output() else {
+        return Vec::new();
     };
     let text = String::from_utf8_lossy(&output.stdout);
-    for line in text.lines().filter(|line| line.contains(&marker)) {
-        let Some(raw_pid) = line.split_whitespace().next() else {
+    let mut children: std::collections::HashMap<i32, Vec<i32>> = std::collections::HashMap::new();
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(pid), Some(parent)) = (fields.next(), fields.next()) else {
             continue;
         };
-        let Ok(child_pid) = raw_pid.parse::<i32>() else {
+        let (Ok(pid), Ok(parent)) = (pid.parse::<i32>(), parent.parse::<i32>()) else {
             continue;
         };
-        terminate_pid(child_pid, signal);
-        terminate_pid(-child_pid, signal);
+        children.entry(parent).or_default().push(pid);
     }
+
+    let mut pending = vec![root as i32];
+    let mut seen = std::collections::HashSet::new();
+    let mut descendants = Vec::new();
+    while let Some(parent) = pending.pop() {
+        let Some(children) = children.get(&parent) else {
+            continue;
+        };
+        for child in children {
+            if seen.insert(*child) {
+                descendants.push(*child);
+                pending.push(*child);
+            }
+        }
+    }
+    descendants
 }
 
 fn terminate_process_group(pid: u32, signal: i32) {

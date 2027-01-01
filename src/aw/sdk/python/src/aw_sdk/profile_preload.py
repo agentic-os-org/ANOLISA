@@ -51,6 +51,8 @@ def _bootstrap(path: str) -> dict:
                 "timeoutMs",
                 "ready",
             }
+            or value.get("availability", "required")
+            not in ("required", "native_fallback")
             or ("descriptorFile" in value) != ("configFile" in value)
             or ("endpoint" in value and "descriptorFile" in value)
             or ("target" in value and not isinstance(value["target"], str))
@@ -112,7 +114,7 @@ class _Runtime:
 
     def start(self, descriptor: dict, cooperative: bool) -> None:
         self.source.cooperative = cooperative
-        self.call(
+        language = self.call(
             self.source.activate(
                 endpoint=descriptor["endpoint"],
                 target=descriptor["target"],
@@ -121,6 +123,16 @@ class _Runtime:
             )
         )
         if not cooperative:
+            error = language.instance.last_error
+            if (
+                self.source.availability == "native_fallback"
+                and isinstance(error, AwError)
+                and error.unavailable
+            ):
+                # A disconnected instance cannot become ready during input admission.
+                with self.source._lock:
+                    self.source._fail()
+                return
             self.scope = _Scope(self.source)
             self.source.default_request = self.scope.opened.result(
                 self.timeout_ms / 1000 + 1
@@ -136,13 +148,13 @@ class _Runtime:
                     self.scope.close().result(self.timeout_ms / 1000 + 1)
             finally:
                 self.call(self.source.teardown(self.timeout_ms))
-            if self.ready:
-                _receipt(self.ready, closed=True)
         finally:
             self.loop.call_soon_threadsafe(self.loop.stop)
             self.thread.join(self.timeout_ms / 1000)
             if self.thread.is_alive():
                 raise AwError("source_cleanup_unconfirmed")
+        if self.ready:
+            _receipt(self.ready, closed=True)
 
     def shutdown(self) -> None:
         if self.source.inherited:
@@ -151,8 +163,6 @@ class _Runtime:
             self.stop()
         except (Exception, KeyboardInterrupt):  # noqa: BLE001
             os.write(2, b"AW: source_cleanup_unconfirmed\n")
-            if self.source.availability == "required":
-                os._exit(1)
 
 
 def preload() -> ProcessProfile | None:
@@ -165,14 +175,16 @@ def preload() -> ProcessProfile | None:
     descriptor = None
     availability = value.get("availability", "required")
     if "descriptorFile" in value:
+        required = value.get("availability") == "required" or "ready" in value
         descriptor = load_descriptor(
             value.get("configFile"),
             value["descriptorFile"],
             SDK_PROFILE,
             value.get("target"),
-            requires_service=availability == "required",
         )
         availability = descriptor["availability"]
+        if required and availability != "required":
+            raise AwError("sdk_descriptor_profile_mismatch")
     elif "endpoint" in value:
         descriptor = {"endpoint": value["endpoint"], "target": value.get("target")}
 

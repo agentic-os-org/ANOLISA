@@ -7,60 +7,20 @@ import io
 import json
 import sys
 import threading
-import types
 import unittest
 from collections.abc import AsyncIterator, Iterator
 from contextlib import redirect_stdout
 from contextvars import ContextVar
 from importlib.metadata import PackageNotFoundError
-from typing import Any
 from unittest.mock import AsyncMock, patch
 from uuid import UUID
 
-from aw_sdk import AwError, Instance
+from aw_sdk import AwError
 from aw_sdk.profile_source import ProfileSource
-from aw_sdk.sources import LanguageSource, SourceDenied, SourceResultWithheld
-from source_fixture import FakeTask
-from test_profile_eval import capability, document, field, target
-
-MODULE = "aw_profile_runtime_demo"
-CONTINUE = {"decision": "continue", "coverage": "checked"}
-BLOCK = {"decision": "block", "coverage": "checked"}
-
-
-def tool_target(
-    name: str = "run",
-    *,
-    call: str = "async",
-    codec: str = "json",
-    result: dict[str, str] | None = None,
-    **extra: Any,
-) -> dict[str, Any]:
-    return target(
-        MODULE,
-        name,
-        call=call,
-        hooks={
-            "tool.before": capability(
-                "block", "replace_input", actions=("block", "report"), mode="control"
-            ),
-            "tool.after": capability(
-                "replace_result", actions=("withhold_result", "report"), mode="control"
-            ),
-        },
-        fields={
-            "tool_name": {"const": "run"},
-            "input": field("arg.0", codec),
-            "result": result or field("result", "json"),
-        },
-        **extra,
-    )
-
-
-def load_module() -> types.ModuleType:
-    module = types.ModuleType(MODULE)
-    sys.modules[MODULE] = module
-    return module
+from aw_sdk.sources import SourceDenied, SourceResultWithheld
+from profile_fixture import (
+    BLOCK, CONTINUE, MODULE, ProfileFixture, capability, document, field, target, tool_target,
+)
 
 
 class ProbeTests(unittest.TestCase):
@@ -114,67 +74,6 @@ class ProbeTests(unittest.TestCase):
         self.assertNotIn(profile["targets"][0]["module"], sys.modules)
 
 
-class ProfileFixture(unittest.IsolatedAsyncioTestCase):
-    def setUp(self) -> None:
-        self.module = load_module()
-        self.addCleanup(sys.modules.pop, MODULE, None)
-        metadata = patch("aw_sdk.profile_source.version", return_value="1.5.2")
-        metadata.start()
-        self.addCleanup(metadata.stop)
-        self.tasks: list[FakeTask] = []
-
-    def fake_language(
-        self, profile: ProfileSource, handler: Any, routes: list[dict] | None
-    ) -> LanguageSource:
-        source = LanguageSource(
-            Instance(
-                endpoint="/unused/aw.sock",
-                target="app",
-                availability=profile.availability,
-                capabilities=profile.capabilities,
-                install=lambda _: True,
-            )
-        )
-        source.instance.state = "ready"
-
-        negotiated = (
-            [
-                {"event": event, "step": "$aw.observe", "on_error": "report"}
-                for event in profile.hooks
-            ]
-            if routes is None
-            else routes
-        )
-        source.instance.connection = {"routes": {"hooks": negotiated}}
-
-        async def open_task(**options: Any) -> FakeTask:
-            task = FakeTask(handler)
-            task.routes["hooks"] = negotiated
-            self.tasks.append(task)
-            await source.instance.installed(task.routes, install=options.get("install"))
-            return task
-
-        source.connect = AsyncMock(return_value=True)
-        source.instance.task = open_task
-        return source
-
-    async def activate(
-        self,
-        declarations: list[dict],
-        handler: Any,
-        *,
-        routes: list[dict] | None = None,
-        origin: str = "builtin",
-        **options: Any,
-    ) -> ProfileSource:
-        profile = ProfileSource.probe(document(*declarations, origin=origin), **options)
-        self.addAsyncCleanup(profile.teardown)
-        profile.install()
-        profile.verify()
-        await profile.activate(self.fake_language(profile, handler, routes))
-        return profile
-
-
 class ProfileRuntimeTests(ProfileFixture):
     async def test_sync_stream_reserves_cleanup_before_first_native_step(self) -> None:
         identity = ContextVar("identity", default="first reader")
@@ -185,8 +84,7 @@ class ProfileRuntimeTests(ProfileFixture):
             yield "item"
 
         self.module.stream = stream
-        spec = tool_target("stream", call="sync_iter")
-        spec.update(hooks={"session.start": capability()}, fields={})
+        spec = target(MODULE, "stream", call="sync_iter")
         profile = await self.activate([spec], AsyncMock(return_value=CONTINUE))
         async with profile.request():
             chunks = self.module.stream()
@@ -560,17 +458,16 @@ class ProfileRuntimeTests(ProfileFixture):
                 try:
                     async with source.request():
                         delayed = cached({})
+                        with self.assertRaisesRegex(
+                            AwError, "source_cleanup_unconfirmed"
+                        ):
+                            await source.teardown(20)
                         if availability == "required":
-                            with self.assertRaisesRegex(
-                                AwError, "source_cleanup_unconfirmed"
-                            ):
-                                await source.teardown(20)
                             with self.assertRaisesRegex(AwError, "source_unavailable"):
                                 cached({})
                             with self.assertRaisesRegex(AwError, "source_unavailable"):
                                 await delayed
                         else:
-                            await source.teardown(20)
                             self.assertEqual(await cached({}), "native")
                             self.assertEqual(await delayed, "native")
                     self.assertIs(self.module.run, cached)
@@ -617,3 +514,49 @@ class ProfileRuntimeTests(ProfileFixture):
             self.module.other({})
         with self.assertRaisesRegex(AwError, "source_unavailable"):
             cached({})
+
+    async def test_positional_only_receiver_allows_matching_kwarg_input(self) -> None:
+        cases = (
+            (
+                "PosOnlyPermissionAgent",
+                "permission.request",
+                capability("block", "ask", actions=("report",), mode="control"),
+                {"on_approval_requested": lambda *_: "allow_once"},
+            ),
+            (
+                "PosOnlyToolAgent",
+                "tool.before",
+                capability("block", "replace_input", actions=("report",), mode="control"),
+                {},
+            ),
+        )
+        for cls_name, event, hook_cap, extra_opts in cases:
+            with self.subTest(event=event):
+                class PosOnlyAgent:
+                    async def run(agent, /, **kwargs):
+                        return (agent, kwargs["agent"]["payload"])
+
+                setattr(self.module, cls_name, PosOnlyAgent)
+                spec = target(
+                    MODULE,
+                    f"{cls_name}.run",
+                    call="async",
+                    hooks={event: hook_cap},
+                    fields={
+                        "tool_name": {"const": "run"},
+                        "input": field("kwarg.agent.payload", "json"),
+                    },
+                )
+                profile = await self.activate(
+                    [spec], AsyncMock(return_value=CONTINUE), **extra_opts
+                )
+                posonly_agent = PosOnlyAgent()
+                async with profile.request():
+                    result = await posonly_agent.run(
+                        agent={"payload": {"items": ["checked"]}}
+                    )
+                self.assertIs(result[0], posonly_agent)
+                self.assertEqual(result[1], {"items": ["checked"]})
+                task = self.tasks[-1]
+                self.assertEqual([name for name, _ in task.events], [event])
+                self.assertEqual(task.events[0][1]["input"], {"items": ["checked"]})

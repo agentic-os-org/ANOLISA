@@ -400,6 +400,10 @@ fn admission_error(access: &TrialAccess, error: AdmissionError) -> String {
 
 #[async_trait]
 impl ContentGenerator for TrialProvider {
+    fn replays_reasoning(&self) -> bool {
+        self.inner.replays_reasoning()
+    }
+
     fn model_context_window(&self, model: &str) -> Option<u64> {
         self.inner.model_context_window(model)
     }

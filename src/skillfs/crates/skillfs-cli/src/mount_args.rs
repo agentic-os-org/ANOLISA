@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use skillfs_fuse::security::SecurityConfig;
+use skillfs_fuse::security::audit::MAX_AUDIT_QUEUE_CAPACITY;
 
 use crate::help_text;
 
@@ -63,13 +64,15 @@ pub(super) struct Mount {
     #[arg(long, value_name = "PATH", help_heading = help_text::HEADING_OBSERVABILITY)]
     pub(super) audit_log: Option<PathBuf>,
 
-    /// Queue size for the audit writer thread.
+    /// Queue size for the audit writer thread (maximum 65536 events).
     ///
     /// `0` uses the built-in default. Only applies with `--audit-log`.
     #[arg(
         long,
         value_name = "N",
         default_value_t = 0,
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new()
+            .range(0..=MAX_AUDIT_QUEUE_CAPACITY as u64),
         help_heading = help_text::HEADING_OBSERVABILITY
     )]
     pub(super) audit_queue_capacity: usize,
@@ -85,7 +88,7 @@ pub(super) struct Mount {
     /// External command used by the legacy scan/resolve security flow.
     ///
     /// SkillFS appends `scan <skill_dir> --json` and
-    /// `resolve <skill_dir> --json`. Mutually exclusive with
+    /// `resolve <skill_dir> --json`. Requires `--security`. Mutually exclusive with
     /// `--activation-mode file`.
     #[arg(long, value_name = "COMMAND", help_heading = help_text::HEADING_SECURITY)]
     pub(super) decision_command: Option<String>,

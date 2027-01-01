@@ -1,4 +1,5 @@
 use std::io::Write;
+use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -17,6 +18,15 @@ pub struct PeerCredentials {
 impl PeerCredentials {
     pub(crate) const fn new(uid: u32, gid: u32, pid: u32) -> Self {
         Self { uid, gid, pid }
+    }
+
+    /// Builds transport peer credentials for fixture frames.
+    ///
+    /// Production transport always derives these values from the connected
+    /// socket; this constructor exists only under the `test-support` feature.
+    #[cfg(feature = "test-support")]
+    pub const fn for_test(uid: u32, gid: u32, pid: u32) -> Self {
+        Self::new(uid, gid, pid)
     }
 
     /// Returns the kernel-reported effective user ID.
@@ -71,11 +81,24 @@ impl DispatchControl {
     }
 }
 
+/// Stable process identity captured from a connected Unix socket.
+#[derive(Debug, Clone)]
+pub enum PeerPidfd {
+    /// A descriptor for the original peer, independent of numeric PID reuse.
+    Open(Arc<OwnedFd>),
+    /// The kernel does not expose a pidfd for the peer of a Unix socket.
+    Unsupported,
+    /// A supported lookup failed, so numeric PID lookup would be ambiguous.
+    Unavailable,
+}
+
 /// One bounded request frame and its trusted transport peer.
 #[derive(Debug, Clone)]
 pub struct DispatchRequest {
     /// Kernel-reported peer credentials captured before request decoding.
     pub peer: PeerCredentials,
+    /// Process-lifetime evidence obtained from the same socket as `peer`.
+    pub peer_pidfd: PeerPidfd,
     /// Request payload without the optional LF wire delimiter.
     pub payload: Vec<u8>,
     /// Deadline and cooperative cancellation signal for application dispatch.
@@ -149,6 +172,15 @@ pub trait ConnectionSession: Send {
     fn advance(&mut self, payload: &[u8]) -> Result<SessionStep, DispatchError>;
 }
 
+/// Execution budget and wire projection selected from a complete request frame.
+#[derive(Default)]
+pub struct DispatchOptions {
+    /// Uses the service default when omitted.
+    pub timeout: Option<std::time::Duration>,
+    /// Overrides only the response to an expired dispatch deadline.
+    pub timeout_encoder: Option<Arc<dyn RejectionEncoder>>,
+}
+
 /// Protocol adapter injected into the UDS service framework.
 ///
 /// Implementations decode request bytes, generate protocol request identities,
@@ -183,6 +215,14 @@ pub trait RequestDispatcher: Send + Sync + 'static {
     /// Implementations must perform bounded parsing only, never I/O or capability work.
     fn dispatch_timeout(&self, _payload: &[u8]) -> Option<std::time::Duration> {
         None
+    }
+
+    /// Selects a budget and optional timeout dialect in one bounded parse before dispatch.
+    fn dispatch_options(&self, payload: &[u8]) -> DispatchOptions {
+        DispatchOptions {
+            timeout: self.dispatch_timeout(payload),
+            timeout_encoder: None,
+        }
     }
 
     /// Dispatches one complete bounded request frame.

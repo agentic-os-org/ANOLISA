@@ -120,6 +120,13 @@ below.
 
 ### Migrate a legacy source-installed service
 
+Upgrades preserve SkillSec settings at the same configuration path. When moving
+from `install-core-v2` under `/usr` to the public source layout under `/usr/local`,
+use `sudo make -C src/agent-sec-core install-core PREFIX=/usr/local CONFIGDIR=/etc/agent-sec`
+to reuse the original configuration. If you change the configuration path, merge the
+old settings into the new file before switching units. Verify the active
+`--skillsec-config` path and check each protected Skill after restarting.
+
 Older versions of `build-all.sh` installed a complete unit at
 `/etc/systemd/system/agent-sec-core.service`. That file takes precedence over
 the new unit under `PREFIX/lib/systemd/system`; reloading or starting the
@@ -156,6 +163,10 @@ if sudo test -d /etc/systemd/system/agent-sec-core.service.d; then
 fi
 sudo diff -u /etc/systemd/system/agent-sec-core.service "$ASC_UNIT_FILE" || true
 ```
+
+If the old service relied on a missing file or omitted `enableDefaultSkillDirs`,
+set it to `true` in the new configuration to keep the same directory coverage.
+Check each required path with `agent-sec-cli skillsec show` after restarting.
 
 Also back up the configuration actually used by the old service. Review and
 merge its settings into the reported `CONFIGDIR/skillsec.json`, or deliberately
@@ -327,7 +338,7 @@ Set `PROMPT_SCANNER_HOOK_ENABLED=false` to skip prompt scanner hooks entirely.
 | `PROMPT_SCANNER_HOOK_ENABLED` | `true` | All six | Set to `false` to short-circuit the hook before input is read |
 | `PROMPT_SCANNER_MODE` | `observe` | Qoder, Codex, Qwen Code | `observe` audits silently; `deny` blocks prompt-scanner `warn` or `deny` findings. `ask` and `block` are not valid prompt-scanner modes. |
 | `PROMPT_SCANNER_SCAN_MODE` | `standard` | All six | Scan strength: `fast` / `standard` / `strict` |
-| `PROMPT_SCANNER_TIMEOUT` | `10` | Qoder, Codex, Qwen Code | Scanner timeout in seconds |
+| `PROMPT_SCANNER_TIMEOUT` | `10` | Qoder, Codex, Qwen Code | Scanner timeout in seconds; Codex falls back to `10` for non-positive values and caps values above `300` at `300` |
 
 cosh, Hermes, and OpenClaw do not read `PROMPT_SCANNER_MODE` or
 `PROMPT_SCANNER_TIMEOUT`. On those hosts the prompt policy comes from native
@@ -337,6 +348,10 @@ Qoder, Codex, and Qwen Code, use `PROMPT_SCANNER_MODE=deny` to block prompt
 scanner findings; `block` is rejected or treated as an unknown mode by those
 prompt hooks. See [Agent Hook Environment Variables](#agent-hook-environment-variables)
 for the full cross-host matrix.
+
+Qwen Code's prompt and code scanner hooks read UTF-8 scanner output regardless of the
+host locale. If the scanner output is invalid UTF-8 or a command contains a NUL byte,
+the hook returns `{}` and lets the operation continue.
 
 See the [Prompt Scanner User Guide](prompt-scanner.md) for full CLI options, verdict semantics, and
 Security Event details.
@@ -361,6 +376,9 @@ For per-agent hook environment variables and supported interaction modes, see [C
 ### Skill Ledger
 
 OS-level skill integrity tracking with Ed25519 signatures and append-only version chain.
+
+Before scanning or enforcing a Hook, check the [V2 directory scope](skillsec-v2.md#system-configuration-and-trust).
+New RPM and core source installations require explicit enrollment or opt-in to default discovery.
 
 **States:**
 
@@ -431,7 +449,7 @@ Detects personal information and credentials in text input.
 agent-sec-cli scan-pii --text "Contact alice@example.com" --source manual
 
 # Scan from stdin
-echo "my key is AKID1234567890" | agent-sec-cli scan-pii --stdin --format json
+echo "ALIBABA_CLOUD_ACCESS_KEY_ID=LTAI4G4W1RA4JXz2QhogRtPs" | agent-sec-cli scan-pii --stdin --format json
 
 # Scan from file
 agent-sec-cli scan-pii --input ./sample.log --source user_input
@@ -518,7 +536,26 @@ agent-sec-cli observability report --last
 agent-sec-cli observability report --session-id <id> --format json
 ```
 
+V2 `observability record` requires a date-time string with a timezone for
+`observedAt`, such as `"2030-01-02T03:04:05Z"`. If you previously supplied a Unix
+timestamp, convert it using the source unit (seconds or milliseconds) before
+sending it. Numbers and numeric strings are rejected without writing a record.
+
+V2 reports include records with an empty `runId`. Use `--session-id ""` to
+select a session with an empty `sessionId`. The `--last` option can also select
+that session.
+
 ### Security Events
+
+To reduce the SQLite page cache budget for the security event writer, set
+`AGENT_SEC_AUDIT_CACHE_KIB=512` in the V2 **daemon's** service environment.
+Restart the daemon and verify event recording and query latency under load.
+Smaller caches can increase disk I/O. The total process memory can exceed this
+budget. Readers, policy storage and observability retain their own settings.
+
+Valid values are integers from 1 to 65535 KiB. An invalid value produces a
+diagnostic and leaves the SQLite default in effect. Remove the variable and
+restart to restore the SQLite default.
 
 Query the security event store. In the V2 CLI the query goes through the system
 daemon, which scopes every read to the kernel-authenticated caller: each user
@@ -586,7 +623,18 @@ agent-sec-cli capabilities --agent hermes --capability code-scan
 agent-sec-cli capabilities --agent qwen --capability pii-check --output json
 ```
 
-Supported capability names are `code-scan`, `prompt-scan`, `pii-check`, `skill-ledger`, `observability`, and `sandbox` (Cosh only); plugin-internal IDs such as `scan-code`, `prompt-scan-user-input`, or `pii-scan-user-input` are rejected. Table output is grouped by Agent and includes only `CAPABILITY`, `ENABLED`, `MODE`, `SCAN_MODE`, `TIMEOUT(s)`, and `DIAGNOSTICS`; `MODE` is the hook interaction mode, while `SCAN_MODE` is the prompt scanner engine mode (`fast`, `standard`, or `strict`). JSON output uses the same user-facing fields and sanitized `env` entries containing only `effective` and `default` values. Neither format exposes hook matcher lists, source labels, Agent config contents, config paths, or raw environment variable values. Diagnostics name the invalid setting and fallback behavior without echoing the original value.
+Supported capability names are `code-scan`, `prompt-scan`, `pii-check`, `skill-ledger`, `observability`, and the Cosh-only capabilities `sandbox` and `intent-drift`; plugin-internal IDs such as `scan-code`, `prompt-scan-user-input`, or `pii-scan-user-input` are rejected. Table output is grouped by Agent and includes only `CAPABILITY`, `ENABLED`, `MODE`, `SCAN_MODE`, `TIMEOUT(s)`, and `DIAGNOSTICS`; `MODE` is the hook interaction mode, while `SCAN_MODE` is the prompt scanner engine mode (`fast`, `standard`, or `strict`). JSON output uses the same user-facing fields and sanitized `env` entries containing only `effective` and `default` values. Neither format exposes hook matcher lists, source labels, Agent config contents, config paths, or raw environment variable values. Diagnostics name the invalid setting and fallback behavior without echoing the original value.
+
+Run `agent-sec-cli capabilities --agent cosh --capability intent-drift --output json`
+to inspect the current CLI environment. The capability defaults to disabled.
+An exact `ASC_INTENT_DRIFT_MODE=observe` or `block` enables pre-action checks.
+`ASC_INTENT_DRIFT_AUDIT=1` independently enables background audits. With audit
+alone, the view reports `enabled` and mode `-`. The `env` entry for
+`ASC_INTENT_DRIFT_INCLUDE_CONTENT=1` shows permission to include screened
+excerpts. This switch alone leaves checks disabled. Values are case-sensitive
+and whitespace is significant. The five-second timeout covers `intent-drift`
+on prompts and proposals. The `intent-trajectory` hook has one second for
+outcomes and `Stop`.
 
 The configured L2 backend is a deliberate exception: a model name is only useful verbatim, so `PROMPT_SCANNER_L2_MODEL` is reported case-preserved (escaped and length-capped) as an `env` entry of `prompt-scan`. Its `default` — and the `effective` value when the variable is unset — is the default backend reported by the native scanner engine, and a name no backend supports is reported as configured plus a diagnostic, because the engine rejects it at construction and scans then fail rather than falling back. Because host hooks are fail-open on a failed scan, this diagnostic is usually the only place the misconfiguration is visible before prompts start flowing unscanned. It has no table column, so read it with `--capability prompt-scan --output json`.
 
@@ -634,6 +682,7 @@ adapter code actually reads (✓ = read by that host, ✗ = not read):
 | `OBSERVABILITY_TIMEOUT` | `5` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `AGENT_SEC_COSH_SANDBOX_ALL_SHELL` | `false` | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `AGENT_SEC_COSH_SANDBOX_PERMISSION_SOURCE` | `fixed` | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| [`AGENT_SEC_COSH_SANDBOX_APPROVAL_MODE`](sandbox.md#guardian) | `manual` | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `AGENT_SEC_COSH_SANDBOX_RUNTIME_PERMISSIONS` | unset | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ |
 
 `PROMPT_SCANNER_L2_MODEL` is marked `✓*` because no adapter reads it directly:
@@ -651,6 +700,11 @@ bundled Hermes configuration. For Hermes, an unset, empty, invalid, or
 non-positive `OBSERVABILITY_TIMEOUT` falls back to the observability capability
 `timeout`, bounded to at most `5`; a lower configured value therefore remains
 effective. Every integration caps a valid environment value above `5` at `5`.
+
+For Codex, `PROMPT_SCANNER_TIMEOUT` and `SKILL_LEDGER_TIMEOUT` are bounded:
+non-positive or invalid values fall back to their defaults (`10` and `5` seconds
+respectively), and valid values above `300` are capped at `300`. Other hosts
+retain their existing timeout semantics.
 
 Where a variable is not read by a host, that host's native configuration governs
 the behavior. For example OpenClaw takes its prompt policy from
@@ -780,6 +834,12 @@ timeout = 5
 policy = "observe"      # observe (default) | block
 ```
 
+Running `deploy.sh` or `anolisa adapter enable sec-core hermes` again keeps
+your `config.toml`, appends sections for capabilities it does not define, and
+writes the shipped defaults to `config.toml.dist`. Changed defaults in existing
+sections are not applied. `adapter enable` leaves a symlinked `config.toml`
+untouched, so add new sections to it yourself.
+
 `timeout` is a required key for every Hermes capability. `prompt-scan-user-input`
 is audit-only and does not register `transform_llm_output`; it has no `enable_block`
 or `policy` field. Hermes maps legacy `warn` / `ask` policies for PII Checker and
@@ -800,9 +860,13 @@ anolisa adapter enable sec-core qwencode
 
 The synchronous `PreToolUse` hook protects only model-triggered Qwen Code
 `skill` Tool calls for managed project (`.qwen/skills`) and user
-(`$QWEN_HOME/skills`, defaulting to `~/.qwen/skills`) skills. Scan or certify
-each skill first; these commands best-effort add its directory to
-`managedSkillDirs`:
+(`$QWEN_HOME/skills`, defaulting to `~/.qwen/skills`) skills.
+
+On V2, check the [daemon's directory scope](skillsec-v2.md#system-configuration-and-trust)
+before scanning. Fresh core installs disable default directory discovery. For
+paths outside the current scope, add the absolute Skill directories to
+`managedSkillDirs` and restart the daemon. Then scan or certify each Skill
+and check its status. Scanning cannot authorize a directory outside the scope.
 
 ```bash
 agent-sec-cli skill-ledger scan .qwen/skills/<skill>

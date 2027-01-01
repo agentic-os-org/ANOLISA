@@ -27,6 +27,7 @@ try {
       'react-jsx',
       '--esModuleInterop',
       'src/utils/apiClient.ts',
+      'src/utils/resources.ts',
       'src/utils/clipboard.ts',
       'src/utils/containmentLifecycle.ts',
       'src/utils/datetime.ts',
@@ -59,6 +60,7 @@ try {
     env: {
       ...process.env,
       AGENTSIGHT_API_CLIENT_BUILD: join(outputDir, 'utils', 'apiClient.js'),
+      AGENTSIGHT_RESOURCES_BUILD: join(outputDir, 'utils', 'resources.js'),
       AGENTSIGHT_CLIPBOARD_BUILD: join(outputDir, 'utils', 'clipboard.js'),
       AGENTSIGHT_CONTAINMENT_LIFECYCLE_BUILD: join(outputDir, 'utils', 'containmentLifecycle.js'),
       AGENTSIGHT_DATETIME_BUILD: join(outputDir, 'utils', 'datetime.js'),

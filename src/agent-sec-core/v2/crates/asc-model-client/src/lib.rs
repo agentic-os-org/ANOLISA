@@ -191,12 +191,22 @@ impl OllamaClient {
     /// unset would let a single request block for `timeout + 30s` when the
     /// host is unreachable rather than the configured budget.
     pub fn new(base_url: impl Into<String>, timeout: Duration) -> Self {
-        let base_url = base_url.into().trim_end_matches('/').to_string();
+        Self::build(&base_url.into(), timeout, false)
+    }
+
+    fn build(base_url: &str, timeout: Duration, from_request: bool) -> Self {
+        let base_url = base_url.trim_end_matches('/').to_string();
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(timeout)
             .timeout_read(timeout)
-            .timeout_write(timeout)
-            .build();
+            .timeout_write(timeout);
+        // A caller-selected local server must never redirect the daemon off-host.
+        let agent = if from_request {
+            agent.redirects(0)
+        } else {
+            agent
+        };
+        let agent = agent.build();
         OllamaClient { base_url, agent }
     }
 }
@@ -368,24 +378,55 @@ fn is_transient(err: &ureq::Error) -> bool {
 /// out-of-range timeout is logged and falls back to the default, matching the
 /// tolerant behaviour of the surrounding tooling.
 pub fn create_client() -> Result<Box<dyn ModelClient>, ModelServiceError> {
-    Ok(Box::new(ollama_from_env()?))
+    create_client_with_base_url(None)
 }
 
-/// Read the Ollama configuration from the environment.
-fn ollama_from_env() -> Result<OllamaClient, ModelServiceError> {
+/// Use a request-local Ollama origin without changing the process environment.
+///
+/// # Errors
+///
+/// Rejects invalid backend settings and non-loopback or non-origin overrides.
+pub fn create_client_with_base_url(
+    base_url: Option<&str>,
+) -> Result<Box<dyn ModelClient>, ModelServiceError> {
     let backend = env_or(ENV_BACKEND, DEFAULT_BACKEND);
     if backend != DEFAULT_BACKEND {
         return Err(ModelServiceError::Config(ConfigError::UnsupportedBackend(
             backend,
         )));
     }
-    let base_url = env_or(ENV_BASE_URL, DEFAULT_BASE_URL);
-    validate_base_url(&base_url)?;
+    let endpoint = if let Some(raw) = base_url {
+        // The wire value is untrusted. Only the client may choose the API path.
+        let url = Url::parse(raw).map_err(|error| {
+            ModelServiceError::Config(ConfigError::InvalidBaseUrl {
+                base_url: "<invalid>".to_owned(),
+                reason: error.to_string(),
+            })
+        })?;
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || url.path() != "/"
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(ModelServiceError::Config(ConfigError::InvalidBaseUrl {
+                base_url: url.origin().ascii_serialization(),
+                reason: "expected a loopback origin without credentials or path".to_owned(),
+            }));
+        }
+        validate_origin(&url, raw)?;
+        url.origin().ascii_serialization()
+    } else {
+        let url = env_or(ENV_BASE_URL, DEFAULT_BASE_URL);
+        validate_base_url(&url)?;
+        url
+    };
     let timeout_secs = timeout_secs_or_default(std::env::var(ENV_TIMEOUT).ok());
-    Ok(OllamaClient::new(
-        base_url,
+    Ok(Box::new(OllamaClient::build(
+        &endpoint,
         Duration::from_secs(timeout_secs),
-    ))
+        base_url.is_some(),
+    )))
 }
 
 /// Reject a base URL that is unparseable, whose scheme is not `http://` or
@@ -414,6 +455,10 @@ fn validate_base_url(base_url: &str) -> Result<(), ModelServiceError> {
             reason: error.to_string(),
         })
     })?;
+    validate_origin(&url, base_url)
+}
+
+fn validate_origin(url: &Url, base_url: &str) -> Result<(), ModelServiceError> {
     // `Url::parse` accepts any scheme, so `localhost:11434` parses with scheme
     // `localhost` rather than failing.
     if !matches!(url.scheme(), "http" | "https") {
@@ -421,7 +466,7 @@ fn validate_base_url(base_url: &str) -> Result<(), ModelServiceError> {
             base_url.to_owned(),
         )));
     }
-    if !is_loopback_host(&url) {
+    if !is_loopback_host(url) {
         return Err(ModelServiceError::Config(ConfigError::NonLoopbackBaseUrl(
             base_url.to_owned(),
         )));
@@ -661,6 +706,39 @@ mod tests {
             create_client().is_ok(),
             "the default loopback base_url must work out of the box"
         );
+    }
+
+    #[test]
+    fn request_endpoint_must_be_a_loopback_origin() {
+        for url in [
+            "http://127.0.0.1:18434/",
+            "https://[::1]:18434",
+            "http://localhost:11434",
+        ] {
+            assert!(create_client_with_base_url(Some(url)).is_ok(), "{url}");
+        }
+        for url in [
+            "http://remote.invalid",
+            "http://localhost@remote.invalid/",
+            "http://user:pass@localhost/",
+            "http://localhost/path",
+            "http://localhost/?key=value",
+            "http://localhost/#fragment",
+            "ftp://localhost",
+            "http://[",
+        ] {
+            assert!(create_client_with_base_url(Some(url)).is_err(), "{url}");
+        }
+    }
+
+    #[test]
+    fn request_endpoint_uses_the_selected_port() {
+        let (port, accepted, server) = spawn_counting_server(1);
+        let url = format!("http://127.0.0.1:{port}");
+        let client = create_client_with_base_url(Some(&url)).unwrap();
+        assert!(!client.check_model("missing"));
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+        server.join().unwrap();
     }
 
     #[test]

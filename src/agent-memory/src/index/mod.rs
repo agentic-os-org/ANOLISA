@@ -208,6 +208,12 @@ impl IndexHandle {
         store.count()
     }
 
+    /// Relative paths marked superseded in the index database.
+    pub fn superseded_paths(&self) -> Result<std::collections::HashSet<String>> {
+        let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        store.superseded_paths()
+    }
+
     /// Synchronously wait until at least `expected_min` files are indexed,
     /// up to `deadline_ms` milliseconds. Test helper — production callers
     /// should not need this since search is best-effort eventually-consistent.

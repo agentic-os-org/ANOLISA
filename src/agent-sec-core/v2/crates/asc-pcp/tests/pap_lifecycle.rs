@@ -274,7 +274,7 @@ fn deletion_retry_preserves_targets_then_removes_record_and_new_create_uses_fres
     asc_pap::ScopeBindingSink::sync_instances(
         &rig.pap,
         &scope.scope_id,
-        std::slice::from_ref(&spec.scope.process),
+        std::slice::from_ref(spec.scope.instance.process().unwrap()),
     )
     .unwrap();
     let fresh = rig.pap.list_bindings(100, 0).unwrap().items.remove(0);
@@ -306,7 +306,7 @@ fn spec_change_clears_prepared_but_keeps_previous_target_for_cleanup() {
     // Internal revision compatibility: persisted older revisions may still require cleanup.
     let mut next = ready.binding.clone();
     next.spec.binding_revision = Revision::new(2).unwrap();
-    next.spec.scope.process.start_time += 1;
+    next.spec.scope.instance.process_mut().unwrap().start_time += 1;
     next.status = BindingStatus::PendingApply.into();
     rig.repo
         .admit_binding_for_test(Some(&(&ready).into()), &next)
@@ -344,7 +344,13 @@ fn maximum_revision_allows_same_spec_retry_and_delete_but_rejects_spec_change() 
     assert_eq!(rig.apply().unwrap(), expected);
     let before = rig.state();
     let mut changed = before.binding.clone();
-    changed.spec.scope.process.start_time += 1;
+    changed
+        .spec
+        .scope
+        .instance
+        .process_mut()
+        .unwrap()
+        .start_time += 1;
     assert_eq!(
         rig.repo
             .admit_binding_for_test(Some(&(&before).into()), &changed),

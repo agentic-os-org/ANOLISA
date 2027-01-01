@@ -32,11 +32,14 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -55,6 +58,10 @@ VALID_MCP_PAYLOAD = json.dumps({"mcpServers": {"fresh": {"command": "uvx"}}})
 CLAUDE_MAIN_CALL = '\nmain "$@"\n'
 CLAUDE_NEW_KEY = "test-new-placeholder-token"
 CLAUDE_OLD_KEY = "test-old-placeholder-token"
+OPENCLAW_INSTALL_SCRIPT = SKILLS_ROOT / "ai" / "install-openclaw" / "scripts" / "install_openclaw.py"
+BASH = shutil.which("bash")
+BLOCK = ': > "$READY_FILE"\nsleep 30\n'
+PROLOGUE = "import os, signal, time\ndef _block(src, dst):\n    os.kill(os.getpid(), signal.SIGTERM)\n    time.sleep(5)\nos.replace = _block\n"
 
 
 def _mode_of(path: Path) -> int:
@@ -216,7 +223,7 @@ def _run_claude_write_config(
         encoding="utf-8",
     )
     py_dir = str(Path(sys.executable).resolve().parent)
-    env = {k: v for k, v in os.environ.items() if k != "CLAUDE_API_KEY"}
+    env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_API_KEY", "CLAUDE_CONFIG_DIR")}
     env["HOME"] = str(home_dir)
     env["PATH"] = f"{py_dir}:{os.environ.get('PATH', os.defpath)}"
     env["CLAUDE_API_KEY"] = api_key
@@ -466,6 +473,91 @@ class TestHermesConfigTemplatesSymlinkSafety(unittest.TestCase):
                 dotfiles_soul.read_text(encoding="utf-8"), "# User Custom Persona\n"
             )
 
+    def test_directory_symlinks_for_config_yaml_and_soul_md_are_replaced_atomically(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hermes_home = root / "hermes-home"
+            hermes_home.mkdir()
+            install_dir = root / "install-dir"
+            install_dir.mkdir()
+            (install_dir / "cli-config.yaml.example").write_text(
+                "model: replaced\n", encoding="utf-8"
+            )
+
+            config_target = root / "config-dir-target"
+            soul_target = root / "soul-dir-target"
+            config_target.mkdir()
+            soul_target.mkdir()
+            config_link = hermes_home / "config.yaml"
+            soul_link = hermes_home / "SOUL.md"
+            config_link.symlink_to(config_target, target_is_directory=True)
+            soul_link.symlink_to(soul_target, target_is_directory=True)
+
+            res = _run_hermes_copy_config_templates(root, hermes_home, install_dir)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+            self.assertEqual(list(config_target.iterdir()), [])
+            self.assertEqual(list(soul_target.iterdir()), [])
+            self.assertTrue(config_link.is_file() and not config_link.is_symlink())
+            self.assertTrue(soul_link.is_file() and not soul_link.is_symlink())
+            self.assertEqual(config_link.read_text(encoding="utf-8"), "model: replaced\n")
+            self.assertIn("# Hermes Agent Persona", soul_link.read_text(encoding="utf-8"))
+            self.assertEqual(_mode_of(config_link), 0o600)
+            self.assertEqual(_mode_of(soul_link), 0o600)
+            self.assertEqual(list(hermes_home.glob(".config.yaml.*")), [])
+            self.assertEqual(list(hermes_home.glob(".SOUL.md.*")), [])
+
+    def test_non_regular_config_yaml_and_soul_md_targets_are_rejected(self) -> None:
+        for filename in ("config.yaml", "SOUL.md"):
+            for kind in ("dir", "fifo"):
+                with self.subTest(filename=filename, kind=kind), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    hermes_home = root / "hermes-home"
+                    hermes_home.mkdir()
+                    install_dir = root / "install-dir"
+                    install_dir.mkdir()
+                    (install_dir / "cli-config.yaml.example").write_text(
+                        "model: template\n", encoding="utf-8"
+                    )
+                    target = hermes_home / filename
+                    if kind == "dir":
+                        target.mkdir()
+                        sentinel = target / "keep.txt"
+                        sentinel.write_text("keep\n", encoding="utf-8")
+                    else:
+                        os.mkfifo(target)
+
+                    res = _run_hermes_copy_config_templates(root, hermes_home, install_dir)
+                    self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+                    self.assertIn("expected a regular file", res.stdout + res.stderr)
+                    self.assertIn(filename, res.stdout + res.stderr)
+                    if kind == "dir":
+                        self.assertTrue(target.is_dir())
+                        self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep\n")
+                    else:
+                        self.assertTrue(stat.S_ISFIFO(target.lstat().st_mode))
+                    self.assertEqual(list(hermes_home.glob(f".{filename}.*")), [])
+
+    def test_directory_symlink_config_yaml_without_template_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hermes_home = root / "hermes-home"
+            hermes_home.mkdir()
+            install_dir = root / "install-dir"
+            install_dir.mkdir()
+            target_dir = root / "dir-target"
+            target_dir.mkdir()
+            config_link = hermes_home / "config.yaml"
+            config_link.symlink_to(target_dir, target_is_directory=True)
+
+            res = _run_hermes_copy_config_templates(root, hermes_home, install_dir)
+            self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("expected a regular file", res.stdout + res.stderr)
+            self.assertTrue(config_link.is_symlink())
+            self.assertEqual(list(target_dir.iterdir()), [])
+
 
 @unittest.skipUnless(os.name == "posix", "POSIX bash and file modes are required")
 @unittest.skipUnless(shutil.which("bash"), "bash is required")
@@ -521,6 +613,28 @@ class TestQwenPawSecretDirSymlinkSafety(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertTrue(res.stderr.strip(), "expected error diagnostic on stderr")
             self.assertEqual(_mode_of(external), 0o755)
+            self.assertEqual(list(external.iterdir()), [])
+
+    def test_symlinked_config_dir_is_rejected_before_bashrc_or_install(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            home.mkdir()
+            stubs = root / "stubs"
+            _create_qwenpaw_stubs(stubs)
+            (stubs / "qwenpaw").unlink()
+            bashrc = home / ".bashrc"
+            bashrc.write_text("# user config\n", encoding="utf-8")
+
+            external = root / "external-qwenpaw"
+            external.mkdir()
+            (home / ".qwenpaw").symlink_to(external)
+
+            res = _run_qwenpaw_setup(home, stubs)
+            self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("配置目录不能是符号链接", res.stderr)
+            self.assertEqual(bashrc.read_text(encoding="utf-8"), "# user config\n")
+            self.assertNotIn("[1/6]", res.stdout)
             self.assertEqual(list(external.iterdir()), [])
 
     def test_symlinked_providers_builtin_is_rejected_and_target_stays_untouched(
@@ -622,6 +736,155 @@ class TestClaudeCodeSymlinkSafety(unittest.TestCase):
             written = json.loads(settings_link.read_text(encoding="utf-8"))
             self.assertEqual(written["env"]["ANTHROPIC_AUTH_TOKEN"], CLAUDE_NEW_KEY)
             self.assertEqual(list(claude_dir.glob("*.tmp")), [])
+
+
+def _stub(bin_dir: Path, name: str, body: str) -> None:
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    path = bin_dir / name
+    path.write_text("#!/bin/sh\n" + body, encoding="utf-8", newline="\n")
+    path.chmod(0o755)
+
+
+def _spawn(argv: list[str], env: dict) -> subprocess.Popen:
+    return subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, start_new_session=True)
+
+
+def _signal(self, proc, ready: Path, sig: signal.Signals, want: int, check=None) -> None:
+    try:
+        deadline = time.monotonic() + 10
+        while not ready.exists() and time.monotonic() < deadline and proc.poll() is None:
+            time.sleep(0.02)
+        self.assertTrue(ready.exists(), f"blocking stub never ran: rc={proc.poll()}")
+        if check is not None:
+            check()
+        os.killpg(proc.pid, sig)
+        out, err = proc.communicate(timeout=15)
+    finally:
+        if proc.poll() is None:
+            proc.kill(); proc.wait(timeout=5)
+    self.assertEqual(proc.returncode, want, out + err)
+
+
+@unittest.skipUnless(os.name == "posix" and BASH, "requires POSIX and Bash")
+class InstallerStageSignalCleanupTests(unittest.TestCase):
+    def _claude(self, root: Path, stub: str, stub_body: str, tail: str, prep, extra: dict | None = None):
+        home = root / "home"
+        home.mkdir(); prep(home)
+        bins = root / "bin"; _stub(bins, stub, stub_body)
+        for tool in ("bash", "cat", "chmod", "dirname", "ln", "mkdir", "mktemp", "mv", "readlink", "rm", "sed", "sleep"):
+            src = shutil.which(tool)
+            if src and not (bins / tool).exists():
+                (bins / tool).symlink_to(src)
+        ready, driver = root / "ready", root / "driver.sh"
+        driver.write_text(CLAUDE_CODE_INSTALL_SCRIPT.read_text(encoding="utf-8").replace(CLAUDE_MAIN_CALL, "\n") + tail, encoding="utf-8")
+        env = {"HOME": str(home), "PATH": str(bins), "READY_FILE": str(ready), "LC_ALL": "C", **(extra or {})}
+        return _spawn([BASH, str(driver)], env), ready, home
+
+    def test_claude_npmrc_and_settings_stages_removed_on_signals(self) -> None:
+        def npmrc(home):
+            (home / ".npmrc").write_text("//registry.npmjs.org/:_authToken=npm_secret\nprefix=/opt/old\n", encoding="utf-8")
+            (home / ".npmrc").chmod(0o600)
+        for sig, want in ((signal.SIGHUP, 129), (signal.SIGINT, 130), (signal.SIGTERM, 143)):
+            with self.subTest(signal=sig.name, stage="npmrc"), tempfile.TemporaryDirectory() as tmp:
+                proc, ready, home = self._claude(
+                    Path(tmp), "grep", 'case "$1" in -iEv) : > "$READY_FILE"; sleep 30 ;; *) exit 0 ;; esac\n',
+                    "\nclear_nvm_conflicting_npm_prefix\n", npmrc)
+                _signal(self, proc, ready, sig, want, lambda: self.assertEqual(len(list(home.glob(".npmrc.tmp.*"))), 1))
+                self.assertEqual(list(home.glob(".npmrc.tmp.*")), [])
+                self.assertIn("_authToken", (home / ".npmrc").read_text(encoding="utf-8"))
+            with self.subTest(signal=sig.name, stage="settings"), tempfile.TemporaryDirectory() as tmp:
+                proc, ready, home = self._claude(
+                    Path(tmp), "mv", BLOCK, "\nwrite_config\n", lambda home: None,
+                    {"CLAUDE_API_KEY": "sk-test-placeholder-key", "CONFIG_WRITE_FAILED": "false"})
+                _signal(self, proc, ready, sig, want, lambda: self.assertEqual(len(list((home / ".claude").glob(".settings.json.*"))), 1))
+                self.assertEqual(list((home / ".claude").glob(".settings.json.*")), [])
+                self.assertFalse((home / ".claude" / "settings.json").exists())
+
+    def test_claude_embedded_merge_helper_removes_stage_on_sigterm(self) -> None:
+        code = re.search(r"<<'PYEOF'[^\n]*\n(.*?)\nPYEOF", CLAUDE_CODE_INSTALL_SCRIPT.read_text(encoding="utf-8"), re.S).group(1)
+        with tempfile.TemporaryDirectory() as tmp:
+            root, settings = Path(tmp), Path(tmp) / "settings.json"
+            res = subprocess.run([sys.executable, "-c", PROLOGUE + code, str(settings)],
+                                 env={"CLAUDE_SETTINGS_API_KEY": "sk-test-placeholder-key", "PATH": "/usr/bin:/bin"},
+                                 capture_output=True, text=True, timeout=15)
+            self.assertEqual(res.returncode, 143, res.stdout + res.stderr)
+            self.assertEqual(list(root.glob(".settings.json.*")), [])
+            self.assertFalse(settings.exists())
+
+    def test_hermes_node_tmpdir_and_env_stage_removed_on_sigterm(self) -> None:
+        body = HERMES_INSTALL_SCRIPT.read_text(encoding="utf-8").rstrip()
+        self.assertTrue(body.endswith("main"))
+        body = body[:-len("main")]
+        for site in ("node", "env"):
+            with self.subTest(site=site), tempfile.TemporaryDirectory() as tmp:
+                root, home, bins, tmpdir, ready = Path(tmp), Path(tmp) / "home", Path(tmp) / "bin", Path(tmp) / "tmp", Path(tmp) / "ready"
+                home.mkdir(); bins.mkdir(); tmpdir.mkdir()
+                env = {"HOME": str(home), "PATH": f"{bins}:/usr/local/bin:/usr/bin:/bin", "TMPDIR": str(tmpdir), "READY_FILE": str(ready)}
+                if site == "node":
+                    _stub(bins, "uname", "echo x86_64\n")
+                    _stub(bins, "curl", 'case "$*" in *" -o "*) out=""; while [ $# -gt 0 ]; do [ "$1" = "-o" ] && out="$2"; shift; done; printf x > "$out"; : > "$READY_FILE"; sleep 30 ;; *) printf "node-v22.1.0-linux-x64.tar.xz\\n" ;; esac\n')
+                    tail, target = f'\nDISTRO=linux\nOS=linux\nNODE_VERSION=22\nHAS_NODE=true\nHERMES_HOME="{home}/.hermes"\ninstall_node\n', tmpdir
+                else:
+                    install_dir = root / "install"
+                    install_dir.mkdir()
+                    (install_dir / ".env.example").write_text("OPENAI_API_KEY=\n", encoding="utf-8")
+                    _stub(bins, "cat", f'case "$1" in *.env.example) : > "$READY_FILE"; sleep 30 ;; esac\nexec {shutil.which("cat")} "$@"\n')
+                    tail, target = f'\nHERMES_HOME="{home}/.hermes"\nINSTALL_DIR="{install_dir}"\ncopy_config_templates\n', home / ".hermes"
+                harness = root / "run.sh"
+                harness.write_text(body + tail, encoding="utf-8")
+                proc = _spawn([BASH, str(harness)], env)
+                _signal(self, proc, ready, signal.SIGTERM, 143)
+                self.assertEqual(list(tmpdir.iterdir()), [])
+                self.assertEqual(list(target.glob(".*")) if target.exists() else [], [])
+                if site == "env":
+                    self.assertFalse((target / ".env").exists())
+
+    def test_qwenpaw_config_stage_and_markdown_stage_removed(self) -> None:
+        code = re.search(r'python3 - "\$SKILL_DIR/reference".*?<<\'PY\'\n(.*?)\nPY\n', QWENPAW_SETUP_SCRIPT.read_text(encoding="utf-8"), re.S).group(1)
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            qdir, providers = home / ".qwenpaw", home / ".qwenpaw.secret" / "providers"
+            (providers / "builtin").mkdir(parents=True); qdir.mkdir()
+            env = {"PATH": "/usr/bin:/bin", "QP_DINGTALK_CLIENT_ID": "ding-id", "QP_DINGTALK_CLIENT_SECRET": "ding-secret",
+                   "QP_DASHSCOPE_API_KEY": "sk-placeholder-key", "QP_MODEL_NAME": "qwen3-max"}
+            res = subprocess.run(
+                [sys.executable, "-c", PROLOGUE + code, str(SKILLS_ROOT / "ai/install-qwenpaw/reference"), str(qdir), str(providers)],
+                env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(res.returncode, 143, res.stdout + res.stderr)
+            self.assertEqual(list(qdir.iterdir()), [])
+            self.assertEqual([p.name for p in providers.rglob("*") if p.name.startswith(".")], [])
+        with tempfile.TemporaryDirectory() as tmp:
+            root, home, bins, ready = Path(tmp), Path(tmp) / "home", Path(tmp) / "bin", Path(tmp) / "ready"
+            home.mkdir()
+            for name, body in {"uv": "echo 'uv 0.6.0-stub'\n", "pgrep": "exit 1\n", "sleep": "exit 0\n", "curl": "printf 200\n",
+                               "qwenpaw": 'if [ "${1:-}" = --version ]; then echo qwenpaw-stub; exit 0; fi\nexit 0\n'}.items():
+                _stub(bins, name, body)
+            _stub(bins, "cp", f'case "$2" in *"/.qwenpaw/."*) : > "$READY_FILE"; sleep 30 ;; esac\nexec {shutil.which("cp")} "$@"\n')
+            victim = root / "victim"
+            victim.write_text("keep", encoding="utf-8")
+            env = {"HOME": str(home), "PATH": f"{bins}:/usr/local/bin:/usr/bin:/bin", "READY_FILE": str(ready), "LANG": "C.UTF-8", "tmp_pid": str(victim)}
+            proc = _spawn([BASH, str(QWENPAW_SETUP_SCRIPT), "sk-newkey", "ding-id", "ding-secret", "qwen3-max"], env)
+            _signal(self, proc, ready, signal.SIGTERM, 143)
+            self.assertEqual(list((home / ".qwenpaw").glob(".*.md.*")), [])
+            self.assertTrue(victim.exists())
+
+    def test_python_config_writers_remove_stage_on_sigterm(self) -> None:
+        for name, script in (("openclaw", OPENCLAW_INSTALL_SCRIPT), ("mcp", VALIDATE_MCP_SCRIPT)):
+            with self.subTest(writer=name), tempfile.TemporaryDirectory() as tmp:
+                root, config = Path(tmp), Path(tmp) / ("openclaw.json" if name == "openclaw" else "settings.json")
+                if name == "openclaw":
+                    argv = [str(script), "--api-key", "test-placeholder-key", "--skip-preflight", "--skip-install-openclaw", "--skip-gateway", "--config", str(config)]
+                else:
+                    config.write_text(json.dumps({"mcpServers": {"old": {"command": "echo", "env": {"TOKEN": "secret"}}}}), encoding="utf-8")
+                    argv = [str(script), json.dumps({"mcpServers": {"new": {"command": "echo"}}}), "--merge", str(config)]
+                driver = PROLOGUE + f"import runpy, sys\nsys.argv = {argv!r}\nrunpy.run_path({str(script)!r}, run_name='__main__')\n"
+                res = subprocess.run([sys.executable, "-c", driver], env={"HOME": str(root), "PATH": "/usr/bin:/bin"},
+                                     capture_output=True, text=True, timeout=20)
+                self.assertEqual(res.returncode, 143, res.stdout + res.stderr)
+                self.assertEqual([p.name for p in root.iterdir()], ["settings.json"] if name == "mcp" else [])
+                if name == "mcp":
+                    self.assertIn("TOKEN", config.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

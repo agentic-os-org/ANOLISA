@@ -72,8 +72,14 @@ fn read_checked(
             path.display()
         )));
     }
+    read_bounded(file, path, limit).map(Some)
+}
+
+fn read_bounded(file: File, path: &Path, limit: u64) -> Result<Vec<u8>, GatewayError> {
+    // The file may grow after the metadata check. Read one extra byte to
+    // distinguish a complete file at the limit from a truncated prefix.
     let mut bytes = Vec::new();
-    file.take(limit + 1)
+    file.take(limit.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|error| GatewayError::io("cannot read", path, &error))?;
     if bytes.len() as u64 > limit {
@@ -82,7 +88,7 @@ fn read_checked(
             path.display()
         )));
     }
-    Ok(Some(bytes))
+    Ok(bytes)
 }
 
 /// Reads a root-owned (or own) system file, following symlinks, such as a distribution trust store.
@@ -107,11 +113,7 @@ pub(crate) fn read_system_file(path: &Path, limit: u64) -> Result<Option<Vec<u8>
             path.display()
         )));
     }
-    let mut bytes = Vec::new();
-    file.take(limit)
-        .read_to_end(&mut bytes)
-        .map_err(|error| GatewayError::io("cannot read", path, &error))?;
-    Ok(Some(bytes))
+    read_bounded(file, path, limit).map(Some)
 }
 
 /// Replaces `directory/name` atomically with `bytes`, durably, with the given mode and owner.

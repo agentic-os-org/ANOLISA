@@ -1,21 +1,35 @@
 //! A held event owns one private approval snapshot until its execution owner resumes.
-use super::{policy::Execution, Runtime};
+use super::{event_loop::CallGuard, policy::Execution, Runtime};
 use crate::{public_projection::registry, rejected, Result};
 use aw_contracts::approval::{ApprovalDecision, VERSION};
+use aw_host::{ApprovalRelease, Host};
+use aw_provider::ReleaseOutcome;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Default)]
-pub(super) struct Broker(Mutex<BTreeMap<String, PendingApproval>>);
+pub(super) struct Broker {
+    entries: Mutex<BTreeMap<String, PendingApproval>>,
+    // Slow cleanup must leave foreground call slots available to other sessions.
+    releases: AtomicU64,
+    pub(super) release_audit_gaps: AtomicU64,
+    #[cfg(test)]
+    pub(super) expire_caller_on_resume: AtomicBool,
+    #[cfg(test)]
+    resolving: AtomicBool,
+    #[cfg(test)]
+    drop_release_writer: AtomicBool,
+}
 
 struct PendingApproval {
+    release: Option<Release>,
     request: Value,
     root: String,
     owner_revision: String,
@@ -29,6 +43,110 @@ struct PendingApproval {
     execution: Option<Execution>,
     delivered: bool,
     decision: Option<ApprovalDecision>,
+}
+
+struct Release {
+    // Keep the instance alive through Provider cleanup and the final audit write.
+    cleanup_unconfirmed: Arc<AtomicBool>,
+    owner_cancelled: Arc<AtomicBool>,
+    host: Arc<Host>,
+    message: ApprovalRelease,
+}
+
+impl Release {
+    fn failure(&self, error: &aw_host::Failure) -> &'static str {
+        match error {
+            aw_host::Failure::Transport(aw_exec::Error::DeadlineExceeded) => "deadline_exceeded",
+            aw_host::Failure::Transport(aw_exec::Error::Cleanup { .. }) => {
+                // The executor has relinquished the PID. No later exchange can prove cleanup.
+                self.cleanup_unconfirmed.store(true, Ordering::Release);
+                self.owner_cancelled.store(true, Ordering::Release);
+                "cleanup"
+            }
+            other => super::audit::failure_kind(other),
+        }
+    }
+}
+
+// Each stop has a precise audit reason and a Provider-facing outcome.
+#[derive(Clone, Copy)]
+struct Stop {
+    code: &'static str,
+    outcome: ReleaseOutcome,
+}
+
+const fn stop(code: &'static str, outcome: ReleaseOutcome) -> Stop {
+    Stop { code, outcome }
+}
+
+const REJECTED: Stop = stop("approval_rejected", ReleaseOutcome::Denied);
+const EXPIRED: Stop = stop("approval_expired", ReleaseOutcome::Expired);
+const CANCELLED: Stop = stop("approval_cancelled", ReleaseOutcome::Cancelled);
+const SNAPSHOT_CHANGED: Stop = stop("approval_snapshot_changed", ReleaseOutcome::Cancelled);
+
+/// Only the worker that removes a pending approval can take its release.
+#[derive(Default)]
+pub(super) struct Retirement {
+    stop: Option<Stop>,
+    release: Option<Release>,
+}
+
+impl Retirement {
+    fn take(&mut self, pending: &mut PendingApproval, stop: Stop) {
+        self.stop = Some(stop);
+        self.release = pending.release.take();
+    }
+
+    pub(super) fn cancel(&mut self) {
+        self.stop = Some(CANCELLED);
+    }
+
+    pub(super) fn skip_reason(&self) -> Option<&'static str> {
+        self.stop.map(|stop| stop.code)
+    }
+
+    pub(super) fn notify(self, runtime: &Runtime) {
+        let (Some(release), Some(Stop { outcome, .. })) = (self.release, self.stop) else {
+            return;
+        };
+        let approvals = &runtime.approvals;
+        let message = &release.message;
+        let deadline = Instant::now() + aw_host::RELEASE_TIMEOUT;
+        let failure = if let Some(_slot) =
+            CallGuard::reserve(&approvals.releases, runtime.limits.calls.min(8))
+        {
+            release
+                .host
+                .notify_approval_release(message, outcome, deadline)
+                .err()
+                .map(|error| release.failure(&error))
+        } else {
+            Some("release_limit")
+        };
+        // The event chain is already closed. Use the single-use approval ID for
+        // a separate, bounded observation that cannot poison the decision journal.
+        let key = &message.approval_id;
+        let plan = json!({"kind":"runtime_fact", "phase":"approval_release",
+            "event_id":message.event_id, "approval_id":key, "outcome":outcome,
+            "provider":message.provider, "step_id":message.step_id,
+            "invoke_request_id":message.invoke_request_id});
+        let recorded = runtime.audit.claim_observation(key, plan).and_then(|_| {
+            #[cfg(test)]
+            if approvals.drop_release_writer.load(Ordering::Relaxed) {
+                runtime.audit.release(key);
+            }
+            let status = if failure.is_some() { "error" } else { "ok" };
+            let result = runtime.audit.append_observation(
+                key,
+                json!({"phase":"closed","status":status,"failure":failure}),
+            );
+            runtime.audit.release(key);
+            result
+        });
+        if recorded.is_err() {
+            approvals.release_audit_gaps.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 impl PendingApproval {
@@ -73,7 +191,14 @@ fn response_outcome(
 
 impl Broker {
     fn entries(&self) -> Result<std::sync::MutexGuard<'_, BTreeMap<String, PendingApproval>>> {
-        self.0.lock().map_err(|_| rejected("state_poisoned"))
+        self.entries.lock().map_err(|_| rejected("state_poisoned"))
+    }
+
+    #[cfg(test)]
+    pub(super) fn expire_caller_if_requested(&self, event: &str) {
+        if self.expire_caller_on_resume.swap(false, Ordering::Relaxed) {
+            self.entries().unwrap().get_mut(event).unwrap().caller_until = Instant::now();
+        }
     }
 
     pub(super) fn holding(&self, event: &str) -> bool {
@@ -124,14 +249,21 @@ impl Runtime {
             *metadata = effect;
             return Ok(result);
         }
-        self.begin_approval(key, original, &effect, replacement, timeout, execution)
+        self.begin_approval(
+            key,
+            original,
+            (&effect, Some(&result["call"])),
+            replacement,
+            timeout,
+            execution,
+        )
     }
 
     pub(super) fn begin_approval(
         &self,
         event: &str,
         original: &Value,
-        metadata: &Value,
+        (metadata, origin): (&Value, Option<&Value>),
         replacement: Option<&super::input::Replacement>,
         timeout: Duration,
         execution: Option<&Execution>,
@@ -139,12 +271,15 @@ impl Runtime {
         let id = original["agent"]["instance_id"]
             .as_str()
             .ok_or_else(|| rejected("event_invalid"))?;
-        let root = {
+        let (root, owner_cancelled) = {
             let owners = self.owners.lock().map_err(|_| rejected("state_poisoned"))?;
             let owner = owners
                 .get(id)
                 .ok_or_else(|| rejected("approval_owner_required"))?;
-            owner.parent.as_deref().unwrap_or(id).to_owned()
+            (
+                owner.parent.as_deref().unwrap_or(id).to_owned(),
+                Arc::clone(&owner.cancelled),
+            )
         };
         let instances = self
             .instances
@@ -217,6 +352,26 @@ impl Runtime {
         let digest = registry()?
             .approval_request_digest(&request)
             .map_err(|_| rejected("approval_request_invalid"))?;
+        let release = origin
+            .filter(|_| original["name"] == "tool.before")
+            .and_then(|call| {
+                let provider = call["provider"].as_str()?;
+                if !instance.host.accepts_approval_release(provider) {
+                    return None;
+                }
+                Some(Release {
+                    cleanup_unconfirmed: Arc::clone(&instance.approval_cleanup_unconfirmed),
+                    owner_cancelled,
+                    host: Arc::clone(&instance.host),
+                    message: ApprovalRelease {
+                        provider: provider.to_owned(),
+                        invoke_request_id: call["request_id"].as_str()?.to_owned(),
+                        step_id: call["step_id"].as_str()?.to_owned(),
+                        event_id: event.to_owned(),
+                        approval_id: request_id.clone(),
+                    },
+                })
+            });
         let mut entries = self.approvals.entries()?;
         if cancelled.load(Ordering::Acquire) || entries.contains_key(event) {
             return Err(rejected("approval_unavailable"));
@@ -228,6 +383,7 @@ impl Runtime {
         entries.insert(
             event.into(),
             PendingApproval {
+                release,
                 request,
                 root,
                 owner_revision,
@@ -247,6 +403,11 @@ impl Runtime {
     }
 
     pub(super) fn approval_next(&self, root: &str, active: &[String]) -> Result<Value> {
+        if !crate::wire::valid_active_approvals(active) {
+            return Err(rejected("approval_active_invalid"));
+        }
+        let mut cancelled: std::collections::BTreeSet<_> =
+            active.iter().map(String::as_str).collect();
         let instances = self
             .instances
             .lock()
@@ -254,8 +415,6 @@ impl Runtime {
         let mut entries = self.approvals.entries()?;
         let now = Instant::now();
         let mut request = Value::Null;
-        let mut cancelled: std::collections::BTreeSet<_> =
-            active.iter().map(String::as_str).collect();
         for p in entries.values_mut().filter(|p| {
             p.root == root
                 && p.live(&instances)
@@ -272,6 +431,8 @@ impl Runtime {
                 p.delivered = true;
             }
         }
+        drop(entries);
+        drop(instances);
         Ok(json!({"request":request,"cancelled":cancelled}))
     }
 
@@ -310,6 +471,7 @@ impl Runtime {
         raw: &str,
         cwd: &Value,
         host_event: &aw_host::Event<'_>,
+        retirement: &mut Retirement,
     ) -> Result<Value> {
         let instances = self
             .instances
@@ -321,52 +483,72 @@ impl Runtime {
             .filter(|p| p.request["requestId"] == request_id)
             .ok_or_else(|| rejected("approval_unknown"))?;
         let now = Instant::now();
-        let reason = if !p.live(&instances)
+        let stop = if !p.live(&instances)
             || p.cancelled.load(Ordering::Acquire)
             || now >= p.caller_until
         {
-            "approval_cancelled"
+            Some(CANCELLED)
         } else if now >= p.expiry {
-            "approval_expired"
+            Some(EXPIRED)
         } else if p.caller_input != raw || p.request["toolCall"]["cwd"] != *cwd {
-            "approval_snapshot_changed"
+            Some(SNAPSHOT_CHANGED)
         } else {
             p.caller_until = now + CALLER_LEASE;
             match p.decision {
                 None => return Ok(json!({"approval_pending":request_id,"event_id":event})),
-                Some(ApprovalDecision::AllowOnce) => "allow_once",
-                Some(ApprovalDecision::RejectOnce) => "approval_rejected",
-                Some(ApprovalDecision::Cancelled) => "approval_cancelled",
+                Some(ApprovalDecision::AllowOnce) => None,
+                Some(ApprovalDecision::RejectOnce) => Some(REJECTED),
+                Some(ApprovalDecision::Cancelled) => Some(CANCELLED),
             }
         };
-        let p = entries
+        let mut p = entries
             .remove(event)
             .ok_or_else(|| rejected("approval_unknown"))?;
+        // Once removed, the approval cannot be discarded at retirement.
+        // Any failure before a decision reaches the caller cancels the check.
+        retirement.take(&mut p, CANCELLED);
         drop(entries);
         drop(instances);
         let id = p.request["instanceId"]
             .as_str()
             .ok_or_else(|| rejected("approval_unknown"))?;
-        self.check_execution_admission(id, p.execution.as_ref())?;
+        if let Err(error) = self.check_execution_admission(id, p.execution.as_ref()) {
+            p.cancelled.store(true, Ordering::Release);
+            self.resolve_approval(event, &p, Some(CANCELLED))?;
+            return Err(error);
+        }
         let instances = self
             .instances
             .lock()
             .map_err(|_| rejected("state_poisoned"))?;
         let live = p.live(&instances) && !p.cancelled.load(Ordering::Acquire);
-        let reason = if live { reason } else { "approval_cancelled" };
-        self.audit.append(event,json!({"phase":"approval_resolved","request_id":request_id,"digest":p.digest,"decision":reason}))?;
-        if reason == "allow_once"
-            && Instant::now() < p.expiry
-            && !p.cancelled.load(Ordering::Acquire)
-        {
-            host_event.resume_after_approval(p.opened.elapsed());
-            Ok(json!({"decision":"allow_once"}))
+        let stop = if live { stop } else { Some(CANCELLED) };
+        self.resolve_approval(event, &p, stop)?;
+        let stop = if let Some(stop) = stop {
+            stop
         } else {
-            p.cancelled.store(true, Ordering::Release);
-            Ok(
-                json!({"decision":"block","reason_code":if reason == "allow_once" {"approval_expired"} else {reason}}),
-            )
-        }
+            // Shutdown can cancel the call while the decision is being synced.
+            let interrupted = if p.cancelled.load(Ordering::Acquire) {
+                CANCELLED
+            } else if Instant::now() >= p.expiry {
+                EXPIRED
+            } else {
+                *retirement = Retirement::default();
+                host_event.resume_after_approval(p.opened.elapsed());
+                return Ok(json!({"decision":"allow_once"}));
+            };
+            self.audit.append(
+                event,
+                json!({
+                    "phase":"approval_resume_aborted", "request_id":request_id,
+                    "digest":p.digest, "decision":interrupted.code
+                }),
+            )?;
+            interrupted
+        };
+        p.cancelled.store(true, Ordering::Release);
+        retirement.stop = Some(stop);
+        Ok(json!({"decision":"block","reason_code":stop.code}))
     }
 
     pub(crate) fn cancel_undelivered_approval(&self, event: &str) {
@@ -377,12 +559,30 @@ impl Runtime {
         }
     }
 
-    pub(super) fn discard_approval(&self, event: &str) -> Result<()> {
-        if let Some(p) = self.approvals.entries()?.remove(event) {
-            self.audit.append(event,json!({"phase":"approval_resolved","request_id":p.request["requestId"],
-                "digest":p.digest,"decision":if Instant::now() >= p.expiry {"approval_expired"} else {"approval_cancelled"}}))?;
-        }
+    fn resolve_approval(&self, event: &str, p: &PendingApproval, stop: Option<Stop>) -> Result<()> {
+        #[cfg(test)]
+        self.approvals.resolving.store(true, Ordering::Release);
+        self.audit.append(
+            event,
+            json!({
+                "phase":"approval_resolved", "request_id":p.request["requestId"],
+                "digest":p.digest, "decision":stop.map_or("allow_once", |s| s.code)
+            }),
+        )?;
         Ok(())
+    }
+
+    pub(super) fn discard_approval(&self, event: &str, retirement: &mut Retirement) -> Result<()> {
+        let Some(mut p) = self.approvals.entries()?.remove(event) else {
+            return Ok(());
+        };
+        let stop = if Instant::now() >= p.expiry {
+            EXPIRED
+        } else {
+            CANCELLED
+        };
+        retirement.take(&mut p, stop);
+        self.resolve_approval(event, &p, Some(stop))
     }
 }
 
@@ -422,3 +622,7 @@ mod tests {
         .is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/fixtures/approval_retirement.rs"]
+mod retirement_tests;

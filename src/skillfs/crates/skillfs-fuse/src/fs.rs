@@ -5,6 +5,7 @@
 //! refactor contract, the trait impl is kept as one block and delegates
 //! to inherent methods on `SkillFs`.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -24,15 +25,16 @@ use crate::path::SkillLayout;
 use crate::security::{
     ActiveSkillResolver, InstallerStagingController, NoopEventSink, NotifyController,
     PendingInstallController, PostPublishGraceController, ProcessIdentityResolver,
-    QuietTimeoutController, RefreshController, RuntimeMetricsSink, SecurityPolicy, SkillEventSink,
-    SkillMetaProtectionPolicy, StagingMatcher, TrustedWriterConfig, default_identity_resolver,
-    lifecycle::is_reserved_lifecycle_name,
+    QuietTimeoutController, RefreshController, RuntimeMetricsSink, SecurityPolicy, SkillEventKind,
+    SkillEventSink, SkillMetaProtectionPolicy, StagingMatcher, TrustedWriterConfig,
+    default_identity_resolver, lifecycle::is_reserved_lifecycle_name,
 };
 use crate::sync::{SyncEvent, spawn_sync_worker};
 
 mod callbacks;
 mod discover;
 mod events;
+mod packages;
 mod paths;
 pub(crate) use paths::source_root_for_path;
 mod policy;
@@ -50,6 +52,8 @@ pub struct SkillFs {
     /// Physical source directory (where skillfs-views.toml lives).
     source: PathBuf,
     store: SharedSkillStore,
+    packages: Arc<skillfs_core::plugin::PackageStore>,
+    package_only: bool,
     handles: HandleManager,
     inodes: InodeManager,
     /// Ordered read-time transform pipeline applied to `SKILL.md` bytes.
@@ -69,6 +73,9 @@ pub struct SkillFs {
     max_skill_size: u64,
     /// View configuration loaded from skillfs-views.toml (if present).
     views_config: Option<ViewsConfig>,
+    /// Hermes enumerates physical directories. Only explicit secondary
+    /// assignments can hide a Skill, including Skills added after mount.
+    hermes_secondary_only: HashSet<String>,
     /// Optional reader-visible root for paths emitted by `skill-discover`.
     /// `None` keeps the physical source-path output used by local mounts.
     skill_discover_root: Option<PathBuf>,
@@ -198,6 +205,7 @@ impl SkillFs {
             in_place,
             transform_pipeline,
             None,
+            Default::default(),
         )
     }
 
@@ -212,9 +220,16 @@ impl SkillFs {
         in_place: bool,
         transform_pipeline: TransformPipeline,
         staging_matcher: Option<Arc<StagingMatcher>>,
+        packages: Arc<skillfs_core::plugin::PackageStore>,
     ) -> Self {
-        // Load views config from the source directory if present.
-        let views_config = ViewsConfig::load(&source);
+        // Disjoint roots make the first package an unambiguous identity
+        // for a mount without a writable source or legacy views.
+        let package_only = packages.iter().any(|(_, pkg)| pkg.root == source);
+        let views_config = if package_only {
+            None
+        } else {
+            ViewsConfig::load(&source)
+        };
         if views_config.is_some() {
             info!("loaded skillfs-views.toml from {}", source.display());
         }
@@ -257,12 +272,15 @@ impl SkillFs {
             mountpoint,
             source,
             store,
+            packages,
+            package_only,
             handles: HandleManager::new(),
             inodes: InodeManager::new(),
             transform_pipeline,
             transform_cache: transform_cache::TransformCache::default(),
             max_skill_size: skillfs_core::DEFAULT_MAX_SKILL_SIZE as u64,
             views_config,
+            hermes_secondary_only: HashSet::new(),
             skill_discover_root: None,
             source_dirfd,
             in_place,
@@ -292,12 +310,10 @@ impl SkillFs {
                 .allocate("/skills", FileType::Directory, FUSE_ROOT_ID);
         }
 
-        // L1: pre-allocate the inbox virtual root in both modes so
-        // root readdir/opendir snapshots include a stable inode for
-        // it. The inbox is always visible regardless of in-place vs
-        // normal layout.
-        fs.inodes
-            .allocate("/.skillfs-inbox", FileType::Directory, FUSE_ROOT_ID);
+        if !package_only {
+            fs.inodes
+                .allocate("/.skillfs-inbox", FileType::Directory, FUSE_ROOT_ID);
+        }
 
         fs
     }
@@ -531,6 +547,14 @@ impl SkillFs {
 
     pub fn with_skill_layout(mut self, layout: SkillLayout) -> Self {
         self.skill_layout = layout;
+        if let (SkillLayout::Hermes, Some(views)) = (layout, &self.views_config) {
+            self.hermes_secondary_only = views.all_assigned_skills();
+            if let Some(default) = views.default_view() {
+                for name in &default.skills {
+                    self.hermes_secondary_only.remove(name);
+                }
+            }
+        }
         self
     }
 
@@ -905,6 +929,9 @@ impl Filesystem for SkillFs {
         _lock_owner: Option<u64>,
         reply: fuser::ReplyWrite,
     ) {
+        if let Some(err) = self.package_errno(ino, None, libc::EROFS) {
+            return reply.error(err);
+        }
         self.write_impl(
             req,
             ino,
@@ -928,6 +955,9 @@ impl Filesystem for SkillFs {
         flags: i32,
         reply: fuser::ReplyCreate,
     ) {
+        if let Some(err) = self.package_mutation(req, SkillEventKind::Create, &[(parent, name)]) {
+            return reply.error(err);
+        }
         self.create_impl(req, parent, name, mode, umask, flags, reply)
     }
 
@@ -940,6 +970,9 @@ impl Filesystem for SkillFs {
         umask: u32,
         reply: ReplyEntry,
     ) {
+        if let Some(err) = self.package_mutation(req, SkillEventKind::Create, &[(parent, name)]) {
+            return reply.error(err);
+        }
         self.mkdir_impl(req, parent, name, mode, umask, reply)
     }
 
@@ -953,14 +986,23 @@ impl Filesystem for SkillFs {
         _rdev: u32,
         reply: ReplyEntry,
     ) {
+        if let Some(err) = self.package_mutation(req, SkillEventKind::Create, &[(parent, name)]) {
+            return reply.error(err);
+        }
         self.mknod_impl(req, parent, name, mode, umask, _rdev, reply)
     }
 
     fn unlink(&mut self, req: &Request, parent: u64, name: &std::ffi::OsStr, reply: ReplyEmpty) {
+        if let Some(err) = self.package_mutation(req, SkillEventKind::Delete, &[(parent, name)]) {
+            return reply.error(err);
+        }
         self.unlink_impl(req, parent, name, reply)
     }
 
     fn rmdir(&mut self, req: &Request, parent: u64, name: &std::ffi::OsStr, reply: ReplyEmpty) {
+        if let Some(err) = self.package_mutation(req, SkillEventKind::Delete, &[(parent, name)]) {
+            return reply.error(err);
+        }
         self.rmdir_impl(req, parent, name, reply)
     }
 
@@ -974,6 +1016,13 @@ impl Filesystem for SkillFs {
         flags: u32,
         reply: ReplyEmpty,
     ) {
+        if let Some(err) = self.package_mutation(
+            req,
+            SkillEventKind::Rename,
+            &[(parent, name), (newparent, newname)],
+        ) {
+            return reply.error(err);
+        }
         self.rename_impl(req, parent, name, newparent, newname, flags, reply)
     }
 
@@ -995,6 +1044,9 @@ impl Filesystem for SkillFs {
         _flags: Option<u32>,
         reply: ReplyAttr,
     ) {
+        if let Some(err) = self.package_errno(ino, None, libc::EROFS) {
+            return reply.error(err);
+        }
         self.setattr_impl(
             req, ino, mode, uid, gid, size, atime, mtime, _ctime, _fh, _crtime, _chgtime,
             _bkuptime, _flags, reply,
@@ -1013,6 +1065,11 @@ impl Filesystem for SkillFs {
         target: &std::path::Path,
         reply: ReplyEntry,
     ) {
+        if let Some(err) =
+            self.package_mutation(req, SkillEventKind::SymlinkAttempt, &[(parent, link_name)])
+        {
+            return reply.error(err);
+        }
         self.symlink_impl(req, parent, link_name, target, reply)
     }
 
@@ -1024,6 +1081,16 @@ impl Filesystem for SkillFs {
         newname: &std::ffi::OsStr,
         reply: ReplyEntry,
     ) {
+        if let Some(err) = self.package_mutation(
+            req,
+            SkillEventKind::HardlinkAttempt,
+            &[(newparent, newname)],
+        ) {
+            return reply.error(err);
+        }
+        if let Some(err) = self.package_errno(ino, None, libc::EROFS) {
+            return reply.error(err);
+        }
         self.link_impl(req, ino, newparent, newname, reply)
     }
 
@@ -1075,10 +1142,16 @@ impl Filesystem for SkillFs {
         size: u32,
         reply: ReplyXattr,
     ) {
+        if let Some(err) = self.package_errno(ino, None, libc::EOPNOTSUPP) {
+            return reply.error(err);
+        }
         self.getxattr_impl(req, ino, name, size, reply)
     }
 
     fn listxattr(&mut self, req: &Request, ino: u64, size: u32, reply: ReplyXattr) {
+        if let Some(err) = self.package_errno(ino, None, libc::EOPNOTSUPP) {
+            return reply.error(err);
+        }
         self.listxattr_impl(req, ino, size, reply)
     }
 
@@ -1092,10 +1165,16 @@ impl Filesystem for SkillFs {
         _position: u32,
         reply: ReplyEmpty,
     ) {
+        if let Some(err) = self.package_errno(ino, None, libc::EROFS) {
+            return reply.error(err);
+        }
         self.setxattr_impl(req, ino, name, value, flags, _position, reply)
     }
 
     fn removexattr(&mut self, req: &Request, ino: u64, name: &std::ffi::OsStr, reply: ReplyEmpty) {
+        if let Some(err) = self.package_errno(ino, None, libc::EROFS) {
+            return reply.error(err);
+        }
         self.removexattr_impl(req, ino, name, reply)
     }
 }

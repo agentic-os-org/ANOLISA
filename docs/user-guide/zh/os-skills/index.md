@@ -97,12 +97,33 @@ python3 ~/.copilot-shell/skills/install-openclaw/scripts/install_openclaw.py \
 跳过安装时，启动 Gateway 或安装 DingTalk 插件需要已有的 OpenClaw CLI。
 CLI 缺失会在依赖预检阶段退出，模型预检和配置修改都不会开始。
 如需只生成配置，将 `--skip-install-openclaw` 与 `--skip-gateway` 一起使用，
-且不要传入 `--install-dingtalk-plugin`。只生成配置和 `--dry-run` 预演
-仍可在没有 CLI 时使用。
+且不要传入 `--install-dingtalk-plugin`。此时依赖预检会跳过本机命令和安装权限检查。
+除非指定 `--skip-preflight`，写入前仍会执行模型预检。没有 CLI 时也可使用
+`--dry-run` 预演。
+
+多个本地安装进程会依次读取、合并和写入 OpenClaw 配置。在 POSIX 系统上，
+同一目录下的不同配置文件也会相互等待。如果等待约两秒后仍无法写入，
+等待的安装进程会提示 `OpenClaw config busy` 并退出，不改动配置或备份。
+等另一个安装进程结束后，再执行原命令。此机制不涵盖手动编辑或 Gateway 操作。
 
 ---
 
 ## 内核开发环境搭建
+
+在 Debian 或 Ubuntu 上，从仓库根目录运行以下命令，准备内核模块开发环境。
+安装脚本会更新 apt 软件包索引，并安装与运行内核匹配的头文件。
+
+```bash
+sudo bash src/os-skills/devops/kernel-dev/scripts/install-deps.sh
+bash src/os-skills/devops/kernel-dev/scripts/check-env.sh
+```
+
+检查脚本使用 `dpkg-query` 查询软件包，成功时显示 `All dependencies are installed!`。
+如果 dpkg 未报告错误，检查脚本会识别已安装且锁定版本的软件包。无需解除锁定。
+如果 apt 找不到匹配的头文件，请从内核提供方获取。编译模块前，再次运行检查脚本。
+
+编译上游内核时，`build-kernel.sh upstream` 会自行安装编译依赖。
+软件包索引更新或安装失败时，脚本会在编译前退出。SRPM 流程需要 Alinux4。
 
 在 Alinux4 上，从源码检出目录运行内核开发环境搭建脚本：
 

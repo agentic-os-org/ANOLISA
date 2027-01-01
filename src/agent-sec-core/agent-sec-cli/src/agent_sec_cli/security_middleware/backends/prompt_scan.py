@@ -1,5 +1,6 @@
 """prompt_scan backend — delegates to the native (Rust) prompt scanner."""
 
+import hashlib
 import json
 import logging
 from typing import Any
@@ -20,8 +21,66 @@ _NATIVE_UNAVAILABLE_MSG = (
 )
 
 
+def _audit_request(kwargs: dict[str, Any]) -> dict[str, Any]:
+    request = {
+        key: kwargs[key] for key in ("mode", "source", "model") if kwargs.get(key)
+    }
+    text = kwargs.get("text")
+    if isinstance(text, str):
+        request["text_sha256"] = hashlib.sha256(text.encode()).hexdigest()
+    return request
+
+
 class PromptScanBackend(BaseBackend):
     """Scan prompt text for injection / jailbreak attempts using the native scanner."""
+
+    def build_event_details(
+        self, result: ActionResult, kwargs: dict[str, Any]
+    ) -> dict[str, Any]:
+        # Client summaries, model explanations and errors may quote the prompt.
+        data = result.data
+        audited = {
+            key: data[key]
+            for key in (
+                "schema_version",
+                "ok",
+                "verdict",
+                "risk_level",
+                "threat_type",
+                "confidence",
+                "engine_version",
+                "elapsed_ms",
+                "engine_init_ms",
+                "scan_ms",
+                "input_truncated",
+                "input_bytes_scanned",
+                "degraded",
+                "layer_results",
+            )
+            if key in data
+        }
+        if isinstance(data.get("findings"), list):
+            findings = [
+                {"rule_id": item["rule_id"]}
+                for item in data["findings"]
+                if isinstance(item, dict) and isinstance(item.get("rule_id"), str)
+            ]
+            audited["findings"] = findings
+            verdict = data.get("verdict", "unknown")
+            audited["summary"] = f"Prompt scan {verdict} ({len(findings)} findings)"
+        details = {"request": _audit_request(kwargs), "result": audited}
+        if not result.success:
+            details.update(error="Prompt scan failed", error_type=result.error_type)
+        return details
+
+    def build_error_details(
+        self, exception: Exception, kwargs: dict[str, Any]
+    ) -> dict[str, Any]:
+        return {
+            "request": _audit_request(kwargs),
+            "error": "Prompt scan failed",
+            "error_type": type(exception).__name__,
+        }
 
     def execute(self, ctx: RequestContext, **kwargs: Any) -> ActionResult:
         text: str = kwargs.get("text", "")

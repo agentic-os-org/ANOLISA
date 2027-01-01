@@ -10,6 +10,7 @@
 pub mod authoring;
 pub mod binding;
 pub mod cedar;
+pub mod denial;
 pub mod error;
 pub mod identifiers;
 pub mod policy;

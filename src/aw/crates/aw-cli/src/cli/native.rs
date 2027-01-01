@@ -23,6 +23,8 @@ use std::{
 pub(super) struct Registration {
     handle: RegistrationHandle,
     policy_revision: String,
+    #[serde(default)]
+    pub(super) native_fallback: bool,
 }
 
 struct Files {
@@ -56,7 +58,7 @@ pub(super) fn prepare(args: &Arguments) -> Result<Exit> {
 
 pub(super) fn prepare_with(
     args: &Arguments,
-    command_override: Option<CommandSpec>,
+    command_override: Option<(CommandSpec, &[u8])>,
     publish: &mut dyn FnMut(&serde_json::Value) -> Result<()>,
 ) -> Result<Exit> {
     args.check(
@@ -73,9 +75,7 @@ pub(super) fn prepare_with(
         false,
     )?;
     let configuration = Path::new(args.required("--config")?).canonicalize()?;
-    let bytes =
-        crate::configuration::load(&configuration, args.flags.get("--binding").map(Path::new))?
-            .bytes;
+    let bytes = super::state_paths::launch_at(args, &configuration)?;
     let config = aw_config::Validator::new()?.parse(&bytes)?;
     let target = args.required("--agent")?;
     let agent = &config.as_value()["spec"]["agents"][target];
@@ -118,8 +118,12 @@ pub(super) fn prepare_with(
         environment: environment.clone(),
     };
     if name == "qoder" {
-        command = command_override
+        let (native, expected) = command_override
             .ok_or("Qoder preparation requires its installed native startup Hook")?;
+        if bytes != expected {
+            return Err("Qoder startup configuration changed during preparation".into());
+        }
+        command = native;
     } else if command_override.is_some() {
         return Err("native command override is Qoder-only".into());
     }
@@ -235,6 +239,7 @@ pub(super) fn prepare_with(
     };
     let snapshot = client.call(Operation::Registration { command }, deadline)?;
     let registration = Registration {
+        native_fallback: snapshot["native_fallback"] == true,
         handle: serde_json::from_value(snapshot["handle"].clone())?,
         policy_revision: snapshot["policy_revision"]
             .as_str()
@@ -392,18 +397,59 @@ pub(super) fn release(args: &Arguments) -> Result<Exit> {
         .registration
         .as_ref()
         .ok_or("not an application-owned binding")?;
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now()
+        + if registration.native_fallback {
+            super::hook::TRANSPORT_ALLOWANCE
+        } else {
+            Duration::from_secs(10)
+        };
     let client = Client::from_identity(&root.socket, root.binding.identity.clone());
-    client.call(
+    if let Err(error) = client.call(
         Operation::Registration {
             command: RegistrationCommand::Release {
                 handle: registration.handle.clone(),
             },
         },
         deadline,
-    )?;
+    ) {
+        if !registration.native_fallback || !unavailable(&error) {
+            return Err(error.into());
+        }
+        // An explicit release by the original worker ends local use. Service
+        // still owns remote cleanup and monitors this process until it exits.
+        let owner = &registration.handle.key.owner;
+        // SAFETY: getppid reads the application that invoked this CLI.
+        let pid = unsafe { libc::getppid() } as u32;
+        if pid != owner.pid
+            || ProcessIdentity::read(pid)?.metadata()["start_ticks"] != owner.start_ticks
+        {
+            return Err(error.into());
+        }
+        eprintln!("AW optional service release unconfirmed. Removing local assets only.");
+    }
     fs::remove_dir_all(directory)?;
     Ok(Exit::Code(0))
+}
+
+fn unavailable(error: &aw_service::Error) -> bool {
+    use std::io::ErrorKind;
+    match error {
+        aw_service::Error::Io(io) => matches!(
+            io.kind(),
+            ErrorKind::ConnectionRefused
+                | ErrorKind::NotFound
+                | ErrorKind::TimedOut
+                | ErrorKind::WouldBlock
+                | ErrorKind::ConnectionReset
+                | ErrorKind::BrokenPipe
+                | ErrorKind::UnexpectedEof
+                | ErrorKind::ConnectionAborted
+        ),
+        aw_service::Error::Rejected(code) => {
+            matches!(code.as_str(), "stale_service" | "deadline_exceeded")
+        }
+        _ => false,
+    }
 }
 
 pub(super) fn owned_directory(root: &HookBinding, path: &Path) -> Result<PathBuf> {
@@ -431,4 +477,56 @@ pub(super) fn owned_directory(root: &HookBinding, path: &Path) -> Result<PathBuf
         return Err("unsafe native asset directory".into());
     }
     Ok(directory.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_release_requires_optional_policy_and_original_owner() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("native-test");
+        DirBuilder::new().mode(0o700).create(&directory).unwrap();
+        let path = directory.join("binding.json");
+        // SAFETY: the test process stands in for the CLI.
+        let pid = unsafe { libc::getppid() } as u32;
+        let ticks = ProcessIdentity::read(pid).unwrap().metadata()["start_ticks"].clone();
+        let binding = json!({"identity":{"generation":"old","config_revision":"rev"},
+            "instance_id":"instance","target":"target","audit_key":"audit"});
+        let args = Arguments {
+            flags: [("--binding".into(), path.to_string_lossy().into_owned())].into(),
+            native: Vec::new(),
+        };
+        for (optional, start, allowed) in [
+            (false, ticks.clone(), false),
+            (true, json!("0"), false),
+            (true, ticks, true),
+        ] {
+            let data = json!({
+                "adapter":"agentscope","socket":root.path().join("missing.sock"),
+                "cwd":root.path(),"events":{},"binding":binding,
+                "registration":{"native_fallback":optional,"policy_revision":"rev",
+                    "handle":{"binding":binding,"key":{"request_id":"test",
+                        "owner":{"pid":pid,"start_ticks":start}}}}
+            });
+            use std::os::unix::fs::OpenOptionsExt;
+            let file = fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&path)
+                .unwrap();
+            serde_json::to_writer(file, &data).unwrap();
+            assert_eq!(release(&args).is_ok(), allowed);
+            assert_eq!(directory.exists(), !allowed);
+        }
+        assert!(unavailable(&aw_service::Error::Io(
+            std::io::ErrorKind::TimedOut.into()
+        )));
+        assert!(!unavailable(&aw_service::Error::Rejected(
+            "registration_owner".into()
+        )));
+    }
 }

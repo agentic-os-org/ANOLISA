@@ -247,6 +247,7 @@ pub fn propose_command(
             Err(
                 error @ (PolicyError::InvalidPath
                 | PolicyError::WildcardLiteral
+                | PolicyError::DirectoryScope
                 | PolicyError::Syntax
                 | PolicyError::Validation),
             ) if attempt < COMMAND_ATTEMPTS => {
@@ -259,6 +260,7 @@ pub fn propose_command(
             Err(
                 error @ (PolicyError::InvalidPath
                 | PolicyError::WildcardLiteral
+                | PolicyError::DirectoryScope
                 | PolicyError::UnsupportedPolicy),
             ) => {
                 check_deadline(deadline)?;

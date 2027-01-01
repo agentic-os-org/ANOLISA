@@ -82,3 +82,24 @@ fn user_pii_observes_risk_and_keeps_failures_separate() {
         "pii_not_configured"
     );
 }
+
+#[test]
+fn user_pii_respects_the_threshold_and_rejects_invalid_levels() {
+    let mut req = request();
+    req["event"]["input"]["text"] = json!("contact");
+    let warning = json!({"pii":true,"pii_warning":"contact"});
+    assert_eq!(
+        cli_response(req.clone(), warning.clone())["effects"][0]["type"],
+        "block"
+    );
+    req["config"]["pii"]["min_severity"] = json!("deny");
+    assert_eq!(
+        cli_response(req.clone(), warning)["effects"][0]["reason_code"],
+        "pii_pass"
+    );
+    req["config"]["pii"]["min_severity"] = json!("unknown");
+    assert_eq!(
+        run(req, Path::new("/unused-cli"))["error_code"],
+        "invalid_config"
+    );
+}

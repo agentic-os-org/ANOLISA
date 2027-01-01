@@ -293,6 +293,103 @@ when { context.input.program == "/usr/bin/cat" };
 }
 
 #[test]
+fn additional_directory_uses_the_same_subtree_for_binding_and_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let target = ApprovalTarget::Filesystem {
+        path: cwd.clone(),
+        right: FileRight::Read,
+        scope: None,
+        excluded_paths: vec![],
+    };
+    let prepared = asc_pep_runtime::PreparedInvocation::with_additions(
+        &AgentPrincipal { agent_type: None },
+        LaunchSpec {
+            cwd: cwd.clone(),
+            ..launch()
+        },
+        PermissionInput::parse("").unwrap(),
+        vec![target],
+    )
+    .unwrap();
+    let context = prepared.request.context;
+    assert!(matches!(context.additional_permissions.as_slice(),
+        [ApprovalTarget::Filesystem {path, right: FileRight::Read, scope: Some(FileScope::Subtree), ..}] if path == &cwd));
+    assert_eq!(
+        context.requested_permissions.execution.cwd_entry.as_ref(),
+        Some(&cwd)
+    );
+    let child = format!("{cwd}/report");
+    assert!(!allows(
+        &context.requested_permissions,
+        &child,
+        FileRight::Read
+    ));
+    let combined = context.combined_permissions().unwrap();
+    assert_eq!(combined.execution.cwd_entry, None);
+    assert!(allows(&combined, &child, FileRight::Read));
+    assert!(!allows(&combined, &child, FileRight::Write));
+}
+
+#[test]
+fn additions_require_a_supported_target_and_canonical_non_root_path() {
+    let file = |path: &str| ApprovalTarget::Filesystem {
+        path: path.into(),
+        right: FileRight::Read,
+        scope: None,
+        excluded_paths: vec![],
+    };
+    for targets in [
+        vec![],
+        vec![ApprovalTarget::Network; 33],
+        vec![ApprovalTarget::Execution {
+            original_request: true,
+        }],
+        vec![file("/")],
+        vec![file("relative")],
+    ] {
+        let result = asc_pep_runtime::PreparedInvocation::with_additions(
+            &AgentPrincipal { agent_type: None },
+            launch(),
+            PermissionInput::parse("").unwrap(),
+            targets,
+        );
+        assert!(matches!(
+            result,
+            Err(asc_pep_runtime::PepError::Unsupported(_)
+                | asc_pep_runtime::PepError::Validation(_))
+        ));
+    }
+}
+
+#[test]
+fn explicit_additions_cannot_restore_network_forbidden_by_the_candidate() {
+    let proposal = PermissionInput::parse(
+        r#"forbid(principal, action == SecCore::Action::"network.use", resource);"#,
+    )
+    .unwrap();
+    let result = asc_pep_runtime::PreparedInvocation::with_additions(
+        &AgentPrincipal { agent_type: None },
+        LaunchSpec {
+            cwd: "/tmp".into(),
+            ..launch()
+        },
+        proposal,
+        vec![ApprovalTarget::Network],
+    );
+    assert!(
+        matches!(result, Err(asc_pep_runtime::PepError::Authorization(message))
+        if message.contains("network exceeds request"))
+    );
+}
+
+#[test]
 fn explicit_denies_still_override_coarse_writes_and_network() {
     let permissions = resolve(
         r#"
@@ -1327,7 +1424,12 @@ fn task_policy_runtime_allows_narrow_case_one_launch() {
         .evaluate(&prepared.request, 100)
         .unwrap();
     assert_eq!(denied.verdict, DecisionVerdict::Deny);
-    assert!(denied.reason.contains(&launch.cwd));
+    assert_eq!(
+        denied.reason,
+        "Policy explicitly forbids file.read for the working directory."
+    );
+    assert!(!denied.reason.contains(&launch.cwd));
+    assert!(denied.effective_permissions.is_none());
     if std::env::var_os("ASC_SANDBOX_INTEGRATION").is_some() {
         assert!(
             helper.is_some(),

@@ -2,7 +2,6 @@
 
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use fuser::{FileType, ReplyEmpty, ReplyEntry, Request};
 use skillfs_core::{parser, store::adopt_directory_name};
@@ -20,6 +19,31 @@ use crate::sys::{
 };
 
 impl SkillFs {
+    // Discovery skips dot-prefixed directories. Only configured staging
+    // roots need an exact path here without becoming visible skills.
+    fn enforce_skill_dir_target(
+        &self,
+        req: &Request,
+        target: &PathType,
+        kind: SkillEventKind,
+    ) -> Option<i32> {
+        let PathType::SkillDir { skill_name } = target else {
+            return None;
+        };
+        if !skill_name.starts_with('.') || self.is_staging_skill_root(skill_name) {
+            return None;
+        }
+        self.emit_op_event(
+            req,
+            target,
+            kind,
+            SkillEventAction::Rejected,
+            Some(libc::EINVAL),
+            None,
+        );
+        Some(libc::EINVAL)
+    }
+
     pub(in crate::fs) fn mkdir_impl(
         &mut self,
         req: &Request,
@@ -85,6 +109,11 @@ impl SkillFs {
         {
             reply.error(errno);
             return;
+        }
+
+        if let Some(errno) = self.enforce_skill_dir_target(req, &path_type, SkillEventKind::Create)
+        {
+            return reply.error(errno);
         }
 
         // I4/H3: reject mkdir on hidden skills unless the path
@@ -312,7 +341,7 @@ impl SkillFs {
                     _ => {}
                 }
 
-                reply.entry(&Duration::from_secs(1), &attr, 0);
+                reply.entry(&self.mutation_attr_ttl(&path_type), &attr, 0);
             }
             Err(e) => {
                 warn!(op = "mkdir", path = %path_str, error = %e, "mkdir failed");
@@ -1301,6 +1330,12 @@ impl SkillFs {
             false
         };
 
+        if let Some(errno) =
+            self.enforce_skill_dir_target(req, &new_path_type, SkillEventKind::Rename)
+        {
+            return reply.error(errno);
+        }
+
         let old_physical = match self.resolve_physical_path(&old_path) {
             Some(p) => p,
             None => {
@@ -1355,6 +1390,24 @@ impl SkillFs {
             }
             _ => resolved_new_physical,
         };
+
+        // A category promotion claims the destination leaf even though the
+        // inbox only treats the first component as a Skill name.
+        if newname
+            .to_str()
+            .and_then(|name| self.packages.projected_package(name))
+            .is_some()
+            && self.source_root_for(&new_physical).is_some_and(|source| {
+                skillfs_core::store::would_load_categorized_skill(
+                    &source,
+                    &old_physical,
+                    &new_physical,
+                )
+            })
+        {
+            reply.error(libc::EROFS);
+            return;
+        }
 
         debug!(
             old = %old_path, new = %new_path,
@@ -1975,6 +2028,10 @@ impl SkillFs {
         mut new_entry: skillfs_core::SkillEntry,
         new_name: &str,
     ) -> Option<skillfs_core::store::LoadError> {
+        // The backing layout can change between rename validation and refresh.
+        if self.packages.projected_package(new_name).is_some() {
+            return None;
+        }
         adopt_directory_name(&mut new_entry, new_name);
         // Rename parsing records the manifest under the write path's
         // physical spelling, which addresses the source through the

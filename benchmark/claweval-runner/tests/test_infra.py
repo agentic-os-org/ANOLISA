@@ -46,6 +46,33 @@ class TestGatewayService:
         # Function should be callable
         assert callable(check_gateway)
 
+    def test_restart_gateway_fails_fast_on_nonzero_restart(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        """Non-zero gateway restart exit must fail immediately instead of probing stale health."""
+        import subprocess
+        from ce_runner import infra
+
+        cfg = tmp_path / "openclaw.json"
+        cfg.write_text('{"gateway": {"mode": "local"}}', encoding="utf-8")
+
+        monkeypatch.setattr(infra, "_gateway_env", lambda *_a, **_kw: {})
+        monkeypatch.setattr(infra, "_check_user_bus", lambda _env: None)
+        monkeypatch.setattr(infra.time, "sleep", lambda _s: None)
+        monkeypatch.setattr(
+            infra.subprocess,
+            "run",
+            lambda *a, **kw: subprocess.CompletedProcess(
+                args=["openclaw", "gateway", "restart"],
+                returncode=1,
+                stdout=b"",
+                stderr=b"systemctl restart failed",
+            ),
+        )
+        health_mock = MagicMock(return_value=MagicMock(status_code=200))
+        monkeypatch.setattr(infra.httpx, "get", health_mock)
+
+        assert infra.restart_gateway(str(cfg), 18789) is False
+        health_mock.assert_not_called()
+
 
 class TestMockServices:
     """Test mock service management."""
@@ -69,6 +96,57 @@ class TestMockServices:
 class TestSessionCleanup:
     """Test session cleanup logic."""
 
+    @pytest.fixture
+    def agent_tmp(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        from ce_runner import infra
+
+        def local_path(name: str) -> Path:
+            return tmp_path if name == "/tmp" else Path(name)
+
+        monkeypatch.setattr(infra, "Path", local_path)
+        return tmp_path
+
+    def test_cleanup_keeps_results_for_another_pid(self, agent_tmp: Path) -> None:
+        from ce_runner.infra import cleanup_session
+
+        session_id = "claweval-T001-1700000000-123"
+
+        def artifacts(sid: str) -> list[Path]:
+            return [
+                agent_tmp / f"openclaw_agent_result_{sid}.json",
+                agent_tmp / f"openclaw_agent_{sid}.err",
+                agent_tmp / f"openclaw_agent_result_{sid}_cont.json",
+                agent_tmp / f"openclaw_agent_{sid}_cont.err",
+            ]
+
+        own = artifacts(session_id)
+        other = artifacts(session_id + "4")
+        for path in own + other:
+            path.write_text(path.name, encoding="utf-8")
+
+        cleanup_session("", session_id)
+
+        assert all(not path.exists() for path in own)
+        for path in other:
+            assert path.read_text(encoding="utf-8") == path.name
+
+    def test_cleanup_continues_after_one_file_fails(
+        self, agent_tmp: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from ce_runner.infra import cleanup_session
+
+        blocked = agent_tmp / "openclaw_agent_result_trial.json"
+        blocked.mkdir()
+        remaining = agent_tmp / "openclaw_agent_result_trial_cont.json"
+        remaining.touch()
+
+        cleanup_session("", "trial")
+        cleanup_session("", "trial")
+
+        assert blocked.is_dir()
+        assert not remaining.exists()
+        assert blocked.name in capsys.readouterr().out
+
     def test_cleanup_session_file(self, tmp_path):
         """Cleanup removes session file."""
         from ce_runner.infra import cleanup_session
@@ -90,6 +168,29 @@ class TestSessionCleanup:
         
         # Should not raise
         cleanup_session(str(session_file))
+
+    def test_cleanup_escapes_glob_metacharacters_in_session_stem(self, tmp_path: Path) -> None:
+        """Session stems with glob metacharacters only delete their own sidecars."""
+        import os
+        from ce_runner.infra import cleanup_session
+
+        cases = [("task[1]", "checkpoint")]
+        if os.name == "posix":
+            cases.append(("task*", "deleted"))
+        for stem, sidecar_ext in cases:
+            case_dir = tmp_path / sidecar_ext
+            case_dir.mkdir()
+            session_file = case_dir / f"{stem}.jsonl"
+            own_sidecar = case_dir / f"{stem}.{sidecar_ext}"
+            other_file = case_dir / "task1.jsonl"
+            for path in (session_file, own_sidecar, other_file):
+                path.write_text(path.name, encoding="utf-8")
+
+            cleanup_session(str(session_file))
+
+            assert not session_file.exists()
+            assert not own_sidecar.exists(), f"{own_sidecar.name} should be removed"
+            assert other_file.exists(), f"unrelated {other_file.name} must be preserved"
 
 
 class TestPortManagement:

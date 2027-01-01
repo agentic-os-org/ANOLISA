@@ -234,8 +234,22 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
                 now_ms,
             );
         };
-        let start_command =
-            provider_dispatch_command(actor_id, "start", approval_id, prepared.revision, now_ms)?;
+        #[cfg(test)]
+        if std::mem::take(&mut self.expire_lease_before_provider_dispatch_start) {
+            self.active
+                .as_mut()
+                .ok_or_else(no_active_run)?
+                .lease_expires_at_ms = now_ms;
+        }
+        let dispatch_now_ms = refreshed_now_ms(now_ms)?;
+        self.require_active_lease_time(dispatch_now_ms)?;
+        let start_command = provider_dispatch_command(
+            actor_id,
+            "start",
+            approval_id,
+            prepared.revision,
+            dispatch_now_ms,
+        )?;
         let started = match self.coordinator.store.start_provider_permission_dispatch(
             &start_command,
             approval_id,
@@ -267,8 +281,39 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
             .ok_or_else(no_active_run)?
             .handle
             .resolve_provider_permission(&permission, runtime_decision);
-        let dispatched_at_ms = refreshed_now_ms(now_ms)?;
-        self.require_active_lease_time(dispatched_at_ms)?;
+        #[cfg(test)]
+        if std::mem::take(&mut self.expire_lease_after_provider_permission_write) {
+            self.active
+                .as_mut()
+                .ok_or_else(no_active_run)?
+                .lease_expires_at_ms = dispatch_now_ms;
+        }
+        let post_write_now = {
+            #[cfg(test)]
+            if self.fail_provider_post_write_clock {
+                Err(GatewayDaemonError::Protocol(
+                    "injected post-write clock failure".to_owned(),
+                ))
+            } else {
+                refreshed_now_ms(dispatch_now_ms)
+            }
+            #[cfg(not(test))]
+            refreshed_now_ms(dispatch_now_ms)
+        };
+        let dispatched_at_ms =
+            match post_write_now.and_then(|ts| self.require_active_lease_time(ts).map(|()| ts)) {
+                Ok(ts) => ts,
+                Err(_) => {
+                    return self.fail_unknown_provider_dispatch_with_time(
+                        runtime_lost_error(
+                            "provider_permission_lease_lost",
+                            "Provider permission response delivery lost its active lease",
+                        )?,
+                        dispatch_now_ms,
+                        false,
+                    );
+                }
+            };
         if let Err(error) = dispatch {
             return self.fail_unknown_provider_dispatch(error, dispatched_at_ms);
         }
@@ -311,6 +356,15 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
         error: ContractError,
         now_ms: u64,
     ) -> Result<SchedulerTick, GatewayDaemonError> {
+        self.fail_unknown_provider_dispatch_with_time(error, now_ms, true)
+    }
+
+    fn fail_unknown_provider_dispatch_with_time(
+        &mut self,
+        error: ContractError,
+        now_ms: u64,
+        refresh_clock: bool,
+    ) -> Result<SchedulerTick, GatewayDaemonError> {
         let run_id = self
             .active
             .as_ref()
@@ -335,6 +389,22 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
                     .to_owned(),
             ));
         }
-        self.finish_failed(error, refreshed_now_ms(now_ms)?)
+        if refresh_clock {
+            let settle_now_ms = {
+                #[cfg(test)]
+                if self.fail_provider_post_write_clock {
+                    Err(GatewayDaemonError::Protocol(
+                        "injected post-write clock failure".to_owned(),
+                    ))
+                } else {
+                    refreshed_now_ms(now_ms)
+                }
+                #[cfg(not(test))]
+                refreshed_now_ms(now_ms)
+            }?;
+            self.finish_failed(error, settle_now_ms)
+        } else {
+            self.finish_failed_forced(error, now_ms)
+        }
     }
 }

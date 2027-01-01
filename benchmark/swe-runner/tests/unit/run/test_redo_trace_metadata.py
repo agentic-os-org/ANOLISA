@@ -14,6 +14,7 @@
 
 """The next trace export must use the artifacts of the latest attempted case."""
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -24,11 +25,11 @@ from swe_runner.run.io.run_metadata import RunMetadataSnapshot
 from swe_runner.trace_extraction import ExtractionError, TraceCollectionPlan
 
 
-def write_session(profile: Path, case: str, session: str) -> None:
+def write_session(profile: Path, case: str, session: str, *, tokens: int = 5) -> None:
     path = profile / "agents" / case / "sessions" / f"{session}.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
-        json.dumps({"message": {"role": "assistant", "content": "recorded", "usage": {"input": 5}}}) + "\n",
+        json.dumps({"message": {"role": "assistant", "content": "recorded", "usage": {"input": tokens}}}) + "\n",
         encoding="utf-8",
     )
 
@@ -112,3 +113,57 @@ def test_partial_redo_mapping_uses_the_run_local_profile_for_the_new_session(tmp
     assert collected is not None
     assert {json.loads(file.read_bytes())["session_id"] for file in collected} == {"after", "untouched"}
     assert load_run_metadata(path)["openclaw_profile_dirs"] == {"case-b": str(other)}
+
+
+@pytest.mark.parametrize("suffix", ["", "-2"], ids=["digest", "retry"])
+def test_partial_redo_recovers_the_profile_owned_by_the_bound_case(tmp_path: Path, suffix: str) -> None:
+    store = RunOutputStore(tmp_path / "run")
+    root = store.output_dir / "openclaw-profiles"
+    first, second = "org-repo", "org/repo"
+    digest = hashlib.sha256(second.encode()).hexdigest()[:12]
+    sibling = root / first
+    allocated = root / f"{first}--{digest}{suffix}"
+    write_session(sibling, "agent", "retained", tokens=10)
+    write_session(allocated, "agent", "old")
+    for profile, owner in ((sibling, first), (allocated, second)):
+        (profile / ".swe-runner-instance-id").write_text(owner, encoding="utf-8")
+    persist(
+        store,
+        [first, second],
+        2,
+        {
+            "session_ids": {first: "retained", second: "old"},
+            "openclaw_profile_dirs": {first: str(sibling), second: str(allocated)},
+        },
+        10,
+    )
+    write_session(allocated, "agent", "new", tokens=100)
+    path = persist(store, [second], 1, {"session_ids": {second: "new"}}, 30)
+    assert load_run_metadata(path)["openclaw_profile_dirs"] == {first: str(sibling)}
+
+    collected = TraceCollectionPlan.resolve(run_metadata_path=path).collect(tmp_path / "analysis")
+    assert collected is not None
+    rows = [json.loads(file.read_bytes()) for file in collected]
+    assert sorted((r["session_id"], r["issue_id"], r["total_input_tokens"]) for r in rows) == [
+        ("new", second, 100),
+        ("retained", first, 10),
+    ]
+
+
+def test_partial_redo_skips_a_plain_profile_marked_for_another_case(tmp_path: Path) -> None:
+    store = RunOutputStore(tmp_path / "run")
+    sibling = tmp_path / "retained"
+    foreign = store.output_dir / "openclaw-profiles/org-repo"
+    write_session(sibling, "agent", "kept")
+    write_session(foreign, "agent", "reused")
+    (foreign / ".swe-runner-instance-id").write_text("org-repo", encoding="utf-8")
+    path = persist(
+        store,
+        ["other", "org/repo"],
+        2,
+        {"session_ids": {"other": "kept", "org/repo": "reused"}, "openclaw_profile_dirs": {"other": str(sibling)}},
+        10,
+    )
+    collected = TraceCollectionPlan.resolve(run_metadata_path=path).collect(tmp_path / "analysis")
+    assert collected is not None
+    assert [json.loads(file.read_bytes())["session_id"] for file in collected] == ["kept"]

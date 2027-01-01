@@ -103,7 +103,8 @@ def hook_case(
         "hermes": ".hermes",
         "openclaw": ".openclaw",
     }[host]
-    skill = home / folder / "skills/example"
+    dirname = "example-directory" if host == "qwen" else "example"
+    skill = home / folder / "skills" / dirname
     binary = shutil.which("agent-sec-cli")
     assert binary, "the real Rust CLI must be on PATH"
     router = tmp_path / "bin"
@@ -133,6 +134,8 @@ def hook_case(
         "XDG_DATA_HOME": str(home / ".local/share"),
         "CODEX_HOME": str(home / ".codex"),
         "QWEN_HOME": str(home / ".qwen"),
+        "QWEN_CODE_SYSTEM_SETTINGS_PATH": str(tmp_path / "system/settings.json"),
+        "QWEN_CODE_SYSTEM_DEFAULTS_PATH": str(tmp_path / "system/system-defaults.json"),
         "HERMES_HOME": str(home / ".hermes"),
         "AGENT_SEC_DAEMON_SOCKET": str(daemon.socket_path),
         "SKILLSEC_TEST_RUST_CLI": binary,
@@ -286,14 +289,15 @@ def _hook_events(case: HookCase) -> list[dict]:
 def _audit(case: HookCase) -> None:
     host, _, _, _, directory = case
     calls = _lines(directory / "calls.jsonl")
-    expected = (["init"] if host in INITIALIZERS else []) + [
+    lookup = ["resolve-qwen-skill"] if host == "qwen" else []
+    ledger = (["init"] if host in INITIALIZERS else []) + [
         "check" if host in CHECK_HOSTS else "show"
     ]
-    assert [call["command"] for call in calls] == expected
+    assert [call["command"] for call in calls] == lookup + ledger
     events = _hook_events(case)
-    assert len(events) == len(
-        calls
-    ), "each real Hook subprocess must have one final audit event"
+    assert sorted(event["pid"] for event in events) == sorted(
+        call["pid"] for call in calls[len(lookup) :]
+    ), "only daemon-backed Ledger commands emit final audit events"
     assert len({event["event_id"] for event in events}) == len(events)
     for event in events:
         assert event["event_type"] == "skill_ledger"
@@ -311,6 +315,11 @@ def test_real_ledger_states_reach_host_policy(hook_case: HookCase, status: str) 
         _allowed(output)
     else:
         _risk(hook_case[0], output)
+    if status == "drifted" and hook_case[0] == "qwen":
+        assert (
+            "Skill Ledger [drifted]"
+            in output["hookSpecificOutput"]["permissionDecisionReason"]
+        )
     _audit(hook_case)
 
 
@@ -377,6 +386,30 @@ def test_disabled_or_unmatched_hook_never_calls_cli(
     assert not (hook_case[1] / ".skill-meta").exists()
 
 
+@pytest.mark.parametrize("hook_case", ["qwen"], indirect=True)
+def test_qwen_settings_disabled_skill_stops_before_ledger_commands(
+    hook_case: HookCase,
+) -> None:
+    host, skill, daemon, env, directory = hook_case
+    assert host == "qwen"
+    settings = Path(env["QWEN_HOME"]) / "settings.json"
+    settings.write_text(
+        "{\n  // A same-named command may remain model-invocable.\n"
+        '  "skills": {"disabled": ["EXAMPLE"]}\n}\n',
+        encoding="utf-8",
+    )
+    before = daemon.request("skill-ledger", "status")["keys"]
+    output, stderr = _invoke(hook_case, policy="block")
+    _allowed(output)
+    assert '"code":"skill_disabled_by_settings"' in stderr
+    assert [call["command"] for call in _lines(directory / "calls.jsonl")] == [
+        "resolve-qwen-skill"
+    ]
+    assert not _hook_events(hook_case)
+    assert daemon.request("skill-ledger", "status")["keys"] == before
+    assert not (skill / ".skill-meta").exists()
+
+
 def test_daemon_unavailable_preserves_error_policy(hook_case: HookCase) -> None:
     host, _, _, env, directory = hook_case
     env["AGENT_SEC_DAEMON_SOCKET"] = str(directory / "missing.sock")
@@ -388,7 +421,10 @@ def test_daemon_unavailable_preserves_error_policy(hook_case: HookCase) -> None:
         _allowed(output)
         assert "skill-ledger" in stderr
     calls = _lines(directory / "calls.jsonl")
-    assert len(calls) == 1, "failed init must not continue to check/show"
+    if host == "qwen":
+        assert [call["command"] for call in calls] == ["resolve-qwen-skill", "init"]
+    else:
+        assert len(calls) == 1, "failed init must not continue to check/show"
     assert not _hook_events(hook_case)
 
 
@@ -478,7 +514,11 @@ def test_unresponsive_socket_preserves_timeout_policy(hook_case: HookCase) -> No
     else:
         _allowed(output)
         assert "skill-ledger" in stderr
-    assert len(_lines(directory / "calls.jsonl")) == 1
+    calls = _lines(directory / "calls.jsonl")
+    if host == "qwen":
+        assert [call["command"] for call in calls] == ["resolve-qwen-skill", "init"]
+    else:
+        assert len(calls) == 1
     assert not _hook_events(hook_case)
 
 

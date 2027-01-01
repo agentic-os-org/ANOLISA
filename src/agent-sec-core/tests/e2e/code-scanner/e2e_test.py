@@ -67,6 +67,10 @@ from testdata.scan_test_data import SCAN_TEST_CASES  # noqa: E402
 _CLI_BIN = shutil.which("agent-sec-cli")
 _CLI_MODE = "binary" if _CLI_BIN else "python -m"
 _SKIP_TELEMETRY_ENV = "CODE_SCANNER_E2E_SKIP_TELEMETRY"
+# Installed V2 lanes export CODE_SCANNER_E2E_RUNTIME=v2 from test-e2e-rpm-v2.
+# V1 keeps the regex fallback for non-llm modes, while V2 rejects unknown,
+# empty, and differently cased values as a usage error.
+_V2 = os.environ.get("CODE_SCANNER_E2E_RUNTIME") == "v2"
 
 
 def _telemetry_is_explicitly_skipped() -> bool:
@@ -919,14 +923,13 @@ class TestLlmMode:
 # ---------------------------------------------------------------------------
 # I. Mode dispatch
 #
-# The engine is selected case- and whitespace-insensitively: ``llm``, ``LLM``,
-# ``Llm`` and ``" llm "`` all reach the LLM engine.  That behaviour is pinned by
-# the unit suite, since this e2e cannot assert a successful LLM scan without a
-# model service.  Every non-``llm`` value -- a misspelling or a different engine
-# name -- still falls through to the regex engine instead of failing.  A rewrite
-# that validates ``mode`` as an enum would silently turn today's typo-tolerant
-# behaviour into an error, so the fallthrough is pinned here rather than left
-# implicit.
+# In V1, the engine is selected case- and whitespace-insensitively: ``llm``,
+# ``LLM``, ``Llm`` and ``" llm "`` all reach the LLM engine.  That V1 behaviour
+# is pinned by the unit suite, since this e2e cannot assert a successful LLM
+# scan without a model service.  For non-``llm`` values, the supported runtimes
+# keep distinct contracts: V1 falls through to the regex engine, while V2
+# rejects anything other than the exact values ``regex`` and ``llm`` with a
+# usage error.
 # ---------------------------------------------------------------------------
 
 _MODE_FALLTHROUGH_VALUES = ["regex", "bogus", "Regex", ""]
@@ -939,6 +942,15 @@ def _scan_payload(result: dict) -> dict:
 
 @pytest.mark.parametrize("mode", _MODE_FALLTHROUGH_VALUES)
 def test_non_llm_mode_matches_the_default_regex_result(mode: str) -> None:
+    if _V2 and mode != "regex":
+        proc = _run_scan("rm -rf /tmp/test", mode=mode)
+        assert proc.returncode == 1
+        assert proc.stdout == ""
+        assert (
+            proc.stderr.strip()
+            == f"Error: Invalid mode '{mode}'. Choose from: regex, llm"
+        )
+        return
     baseline = _parse_result(_run_scan("rm -rf /tmp/test"))
     actual = _parse_result(_run_scan("rm -rf /tmp/test", mode=mode))
     assert _scan_payload(actual) == _scan_payload(baseline)

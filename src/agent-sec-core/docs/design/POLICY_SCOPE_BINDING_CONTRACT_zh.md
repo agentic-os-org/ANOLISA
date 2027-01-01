@@ -98,7 +98,11 @@ Binding 不按后端拆分。revision 2 的 HTTP/文件混合 Policy 为同一�
 进程名称/path 是选择条件，具体执行实例是另一个字段。PID 实例至少区分 boot、PID
 namespace、PID、start time；发现、入队、重试和实际下发必须保持同一实例，不能在
 重试时重新解释为复用同一 PID 的新进程。进程退出或不再匹配由系统发起清理；局部
-扫描失败不能当作退出或清理完成。PID selector 固定首次发现的实例，不跟随 PID reuse；当前拒绝 cgroup assignment。
+扫描失败不能当作退出或清理完成。PID selector 固定首次发现的实例，不跟随 PID reuse。
+
+文件规则声明 `principal is SecCore::Cgroup` 时，PAP 从同一语句的正向等值条件派生 Scope。单机选择器 `cgroupId` 使用非根 cgroup 的十进制 ID 字符串。SecCore 核实内核对象后才创建 Binding，确认原对象消失或内核换代后不跟随 ID 复用。实际拦截还需要 Sight 支持单机登记。
+
+Kubernetes 选择器使用 `principal.kubernetes.containerName` 和可选的 `podUid`，两者须与防护侧部署配置一致。Scope 用部署提供的 Pod UID 和容器名选中业务容器。Binding 保存完整 containerd ID、内核 boot ID、cgroup 层级和 cgroup ID。业务容器重建后创建新 Binding，防护容器重启后重新核验同一安装。Policy 的持久化和保护生效分别查询，只有当前实例和期望策略 revision 对应的 Binding 达到 `READY` 才表示执行端确认安装。
 
 主机重启恢复时，当前 boot ID 与保存实例不同即证明旧实例已退出；首次扫描前经 PAP
 持久化其 Binding 删除意图，不受 PID metadata 读取失败影响。相同 boot 的实例继续遵循

@@ -108,21 +108,33 @@ class SettingsMergeTests(unittest.TestCase):
         return result.stdout + result.stderr
 
     def without_python3(self):
-        """Every /usr/bin tool except python* — a host that has no python3."""
+        """Every /usr/bin and /bin tool except python* — a host without python3."""
         curated = self.root / "no-python3"
         curated.mkdir(exist_ok=True)
-        for entry in Path("/usr/bin").iterdir():
-            if entry.name.startswith("python"):
+        for directory in ("/usr/bin", "/bin"):
+            path = Path(directory)
+            if not path.is_dir():
                 continue
-            target = curated / entry.name
-            if not target.exists():
-                target.symlink_to(entry)
+            for entry in path.iterdir():
+                if entry.name.startswith("python"):
+                    continue
+                target = curated / entry.name
+                if not os.path.lexists(target):
+                    target.symlink_to(entry)
         return str(curated)
 
     def assert_dashscope_env(self, document, api_key):
         self.assertEqual(document["env"]["ANTHROPIC_AUTH_TOKEN"], api_key)
         for key, value in EXPECTED_ENV.items():
             self.assertEqual(document["env"][key], value)
+
+    def assert_invalid_api_key_is_rejected(self, api_key, search_path=None):
+        original = json.dumps(EXISTING_SETTINGS)
+        self.write_settings(original)
+        result = self.run_installer(api_key, search_path=search_path)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.settings.read_text(encoding="utf-8"), original)
+        self.assertIn("control characters", self.output_of(result))
 
     # --- the reported defects --------------------------------------------
 
@@ -138,11 +150,40 @@ class SettingsMergeTests(unittest.TestCase):
         self.assert_dashscope_env(document, "sk-plain")
         self.assertEqual(len(self.backups()), 1, "the previous file must be backed up")
 
+    def test_existing_settings_with_utf8_bom_are_merged(self):
+        self.settings.parent.mkdir(parents=True, exist_ok=True)
+        bom_payload = b"\xef\xbb\xbf" + json.dumps(EXISTING_SETTINGS).encode("utf-8")
+        self.settings.write_bytes(bom_payload)
+        result = self.run_installer("sk-bom")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        raw_after = self.settings.read_bytes()
+        self.assertFalse(raw_after.startswith(b"\xef\xbb\xbf"))
+        document = json.loads(raw_after.decode("utf-8"))
+        self.assertEqual(document["permissions"], EXISTING_SETTINGS["permissions"])
+        self.assertEqual(document["statusLine"], EXISTING_SETTINGS["statusLine"])
+        self.assertEqual(document["env"]["KEEP_ME"], "yes")
+        self.assert_dashscope_env(document, "sk-bom")
+        backups = self.backups()
+        self.assertEqual(len(backups), 1, "the previous file must be backed up")
+        self.assertEqual(backups[0].read_bytes(), bom_payload)
+
     def test_api_key_with_quotes_and_backslashes_stays_loadable(self):
         self.write_settings("{}")
         result = self.run_installer(WEIRD_KEY)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_dashscope_env(self.read_settings(), WEIRD_KEY)
+
+    def test_api_key_surrounding_ascii_spaces_are_trimmed(self):
+        self.write_settings("{}")
+        result = self.run_installer("  sk-with spaces inside  ")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_dashscope_env(self.read_settings(), "sk-with spaces inside")
+
+    def test_api_key_trailing_newlines_are_rejected(self):
+        for api_key in ("sk-trailing-newline\n", "sk-trailing-space \n"):
+            with self.subTest(api_key=repr(api_key)):
+                self.assert_invalid_api_key_is_rejected(api_key)
 
     def test_merge_preserves_the_file_mode(self):
         # The token lives in this file; collapsing 0600 to the umask default is
@@ -192,10 +233,23 @@ class SettingsMergeTests(unittest.TestCase):
         self.write_settings(broken)
         result = self.run_installer("sk-broken")
 
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(self.settings.read_text(encoding="utf-8"), broken,
                          "a document the merge cannot read must not be overwritten")
         self.assertIn("untouched", self.output_of(result))
+        self.assertEqual(self.backups(), [],
+                         "a refused merge changed nothing, so it must not back anything up")
+
+    def test_duplicate_json_keys_are_left_alone(self):
+        duplicate = '{"env": {"A": "1"}, "env": {"B": "2"}}\n'
+        self.write_settings(duplicate)
+        result = self.run_installer("sk-dup")
+
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.settings.read_text(encoding="utf-8"), duplicate,
+                         "duplicate keys must not be silently dropped on merge")
+        self.assertIn("untouched", self.output_of(result))
+        self.assertIn("duplicate JSON key", self.output_of(result))
         self.assertEqual(self.backups(), [],
                          "a refused merge changed nothing, so it must not back anything up")
 
@@ -203,7 +257,7 @@ class SettingsMergeTests(unittest.TestCase):
         self.write_settings(json.dumps(EXISTING_SETTINGS))
         result = self.run_installer("sk-nopy", search_path=self.without_python3())
 
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(self.read_settings(), EXISTING_SETTINGS,
                          "without a JSON parser the four keys cannot be merged, so the file stays")
         self.assertIn("python3 not found", self.output_of(result))
@@ -216,12 +270,30 @@ class SettingsMergeTests(unittest.TestCase):
         # must still parse back to exactly what the operator typed.
         self.assert_dashscope_env(self.read_settings(), WEIRD_KEY)
 
+    def test_without_python3_surrounding_ascii_spaces_are_trimmed(self):
+        result = self.run_installer(
+            "  sk-no-python-with spaces inside  ", search_path=self.without_python3()
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_dashscope_env(
+            self.read_settings(), "sk-no-python-with spaces inside"
+        )
+
+    def test_without_python3_trailing_newlines_are_rejected(self):
+        search_path = self.without_python3()
+        for api_key in (
+            "sk-no-python-trailing-newline\n",
+            "sk-no-python-trailing-space \n",
+        ):
+            with self.subTest(api_key=repr(api_key)):
+                self.assert_invalid_api_key_is_rejected(api_key, search_path)
+
     def test_without_python3_a_key_with_control_characters_is_not_written(self):
         # The hand-rolled escaper covers `"` and `\` only; a raw control
         # character would still produce a document Claude Code refuses to load,
         # so the fallback must refuse rather than write one.
         result = self.run_installer("sk-bad\tkey", search_path=self.without_python3())
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, 1, result.stderr)
         self.assertFalse(self.settings.exists(),
                          "a key that cannot be escaped must not be written")
         self.assertIn("control characters", self.output_of(result))

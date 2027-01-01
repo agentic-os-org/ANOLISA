@@ -5,8 +5,12 @@
  * variables, merging with sensible defaults, and validating the result.
  */
 
+import path from "node:path";
 import type { PluginConfig } from "./types.js";
-import { validateCronExpr } from "./cron.js";
+import { dedupeCronSchedules, STALE_CRON_WARNING, trimCronPadding, validateCronExpr } from "./cron.js";
+import { resolveOpenClawStateDir } from "./state-dir.js";
+
+export { STALE_CRON_WARNING };
 
 /**
  * Outcome of extracting per-ws effective auto-cleanup state from a
@@ -98,7 +102,9 @@ export function parseWorkspaceCleanupJson(stdout: string): WorkspaceCleanupParse
 
 /** Default configuration values. */
 export const DEFAULT_CONFIG: PluginConfig = {
-  workspace: `${process.env.HOME ?? "/root"}/.openclaw/workspace`,
+  get workspace(): string {
+    return path.join(resolveOpenClawStateDir(), "workspace");
+  },
   autoCheckpoint: false,
   cronSchedules: [],
 };
@@ -131,18 +137,44 @@ export class PluginConfigManager {
   constructor(persistedConfig: Partial<PluginConfig> = {}) {
     this.config = { ...DEFAULT_CONFIG, ...persistedConfig };
     if (Array.isArray(this.config.cronSchedules)) {
-      const valid = this.config.cronSchedules.filter((e) => typeof e === "string" && validateCronExpr(e));
-      const skipped = this.config.cronSchedules.filter((e) => typeof e === "string" && !validateCronExpr(e));
+      const valid: string[] = [];
+      const skipped: unknown[] = [];
+      for (const entry of this.config.cronSchedules) {
+        if (typeof entry === "string") {
+          const trimmed = trimCronPadding(entry);
+          if (!trimmed) continue;
+          if (validateCronExpr(trimmed)) {
+            valid.push(trimmed);
+          } else {
+            skipped.push(entry);
+          }
+        } else if (entry !== null && entry !== undefined) {
+          skipped.push(entry);
+        }
+      }
       if (skipped.length > 0) {
         console.warn(`[ws-ckpt] Ignoring invalid cron expression(s): ${JSON.stringify(skipped)}`);
+        if (valid.length === 0) {
+          console.warn(`[ws-ckpt] No valid schedules remain. ${STALE_CRON_WARNING}`);
+        }
       }
-      this.config.cronSchedules = valid;
+      this.config.cronSchedules = dedupeCronSchedules(valid);
+    } else if (this.config.cronSchedules !== undefined) {
+      const actualType = this.config.cronSchedules === null ? "null" : typeof this.config.cronSchedules;
+      console.warn(`[ws-ckpt] Ignoring non-array cronSchedules (got ${actualType})`);
+      console.warn(`[ws-ckpt] ${STALE_CRON_WARNING}`);
+      this.config.cronSchedules = [];
     }
   }
 
   /** Return the resolved configuration. */
   public getConfig(): PluginConfig {
-    return { ...this.config, cronSchedules: this.config.cronSchedules?.slice() };
+    return {
+      ...this.config,
+      cronSchedules: Array.isArray(this.config.cronSchedules)
+        ? this.config.cronSchedules.slice()
+        : undefined,
+    };
   }
 
   /**

@@ -82,6 +82,17 @@ agent-sec-cli landlock --check --policy policy.cedar -- /bin/true
 agent-sec-cli landlock --check --best-effort --policy policy.cedar -- /bin/true
 ```
 
+`--policy` also accepts inline Cedar text or a Cedar source envelope as one
+argument. For example, to check a policy that allows reads across the filesystem,
+run the following command.
+
+```bash
+agent-sec-cli landlock --check --policy 'permit(principal, action == SecCore::Action::"file.read", resource);' -- /bin/true
+```
+
+Use a file for large policies or to keep policy text out of process arguments.
+Prefix a filename that looks like inline policy text with `./`.
+
 `--check` rehearses projection and kernel installation without executing the
 target. Its JSON lists the proposed path grants in `projected` and the
 projection outcomes in `diagnostics`. Exit status `0` confirms successful
@@ -91,6 +102,15 @@ To run the target, omit `--check`. For supervised launch, `--status-fd FD`
 writes newline-delimited reports to an inherited pipe. Read through EOF to
 receive any later exec failure.
 
+If a grant path crosses a symbolic link such as `/bin` on some systems, strict
+mode rejects it. `--best-effort` skips that grant without following the link,
+records a `skipped_grant` diagnostic and installs the remaining rules. It also
+skips unsupported character devices such as `/dev/urandom`. The existing
+`/dev/null` grant remains supported. If no grants remain, handled rights
+stay denied. An installed ruleset can still
+prevent the target from running. Use the real directory path when you intend
+to grant access there.
+
 ### Execution rules
 
 Use static Cedar `file.exec` rules to authorize exact executable paths or
@@ -99,9 +119,45 @@ its interpreter when applicable. The rules apply to the target and its
 descendants. An authorized interpreter can read a script as input when its
 read access allows that operation.
 
+For each directory tree, include both the directory and its descendants in
+the same rule, as in `resource.path == "/usr" || resource.path like "/usr/*"`.
+The policy printed by `agent-sec-cli policy default` uses this form for
+`/bin`, `/usr`, `/lib` and `/lib64`. It grants no execution under `/tmp`.
+In best-effort mode, review the diagnostics before running a workload.
+The default policy also contains read restrictions that Landlock cannot
+fully enforce, including patterns for private keys.
+
 Argument and working-directory predicates require runtime authorization.
 Strict mode rejects an applicable execution statement it cannot project.
 `--best-effort` keeps execution under Landlock and withholds unprojectable
 execution grants. If an execution restriction cannot be projected, it
 withholds all execution grants. A policy with no applicable execution
 statements preserves the workload's existing execution access.
+
+### Launch errors
+
+If the executable lacks an effective `file.exec` grant, the launcher names
+the path and suggests using an authorized program. When a matching Cedar
+`forbid` excludes that executable, its optional `@message` can explain why.
+For example, on a host where `/usr/bin/true` is a regular executable, run
+
+```bash
+agent-sec-cli landlock --policy '@message("Use the approved tool.") forbid(principal, action == SecCore::Action::"file.exec", resource is SecCore::File) when { resource.path == "/usr/bin/true" };' -- /usr/bin/true
+```
+
+```text
+agent-sec-cli: [Landlock] Cannot execute /usr/bin/true: Permission denied (os error 13). Cedar explicitly forbids file.exec. Use the approved tool.
+```
+
+If execution is already granted, check the interpreter and file permissions.
+For policy errors, check that grant paths exist. The existing JSON report
+carries the same hint in `error.message`. With Sandbox in `required` mode,
+startup requires an enabled Landlock ABI 3 or later. If Cosh inherits too
+many Landlock layers, the Shell tool returns this message before the command runs.
+
+```text
+Blocked by hook: [Landlock] Sandbox startup blocked: ruleset layer limit reached. Reduce nested Landlock sessions.
+```
+
+Start Cosh from a session with fewer nested Landlock launchers. These hints
+cover startup only.
