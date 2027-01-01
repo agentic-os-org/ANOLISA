@@ -122,7 +122,31 @@ def _publish_trace(staged: Path, target: Path) -> None:
             raise FileExistsError(target)
         staged.rename(target)
     finally:
-        reservation.rmdir()
+        try:
+            reservation.rmdir()
+        except OSError as exc:
+            # A stranded reservation only costs one number. A completed rename
+            # must still be returned to the caller for rollback.
+            logger.warning("Could not release trace reservation %s: %s", reservation, exc)
+
+
+def _withdraw_trace(target: Path, staged: os.stat_result) -> None:
+    """Withdraw our own publication without masking a later write failure."""
+    try:
+        current = target.lstat()
+        if (
+            not staged.st_ino
+            or not os.path.samestat(staged, current)
+            or staged.st_size != current.st_size
+            or staged.st_mtime_ns != current.st_mtime_ns
+        ):
+            logger.warning("Could not verify trace ownership; inspect %s before retrying", target)
+            return
+        target.unlink()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        logger.warning("Could not withdraw trace; inspect %s before retrying: %s", target, exc)
 
 
 def _stage_trace(stack: ExitStack, issue_dir: Path, session_data: dict[str, Any]) -> Path:
@@ -259,7 +283,16 @@ class OpenClawJsonlTraceRecorder:
             # Scan each directory once per window. A hint is not a reservation:
             # concurrent writers can still take a number before publication.
             next_indices: dict[Path, int] = {}
-            return [_publish_numbered_trace(directory, path, next_indices) for directory, path in pending]
+            published: list[Path] = []
+            with ExitStack() as rollback:
+                for directory, path in pending:
+                    # Both link and rename preserve the staged file's identity.
+                    identity = path.stat()
+                    target = _publish_numbered_trace(directory, path, next_indices)
+                    rollback.callback(_withdraw_trace, target, identity)
+                    published.append(target)
+                rollback.pop_all()
+            return published
 
 
 def record_openclaw_jsonl_traces_in_window(
