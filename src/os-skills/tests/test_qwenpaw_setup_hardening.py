@@ -14,6 +14,8 @@ Covers:
    validation without syntax errors or code injection.
 5. Temporary `QP_*` environment variables do not leak into the launched
    `qwenpaw app` process.
+6. Reruns preserve personal Markdown notes and only initialize missing
+   files or replace symlinks, leaving link targets untouched.
 """
 
 import json
@@ -271,6 +273,69 @@ class QwenPawSetupHardeningTestCase(unittest.TestCase):
             self.assertIn("JSON OK:", res.stdout)
             self.assertNotIn("JSON ERROR:", res.stdout)
 
+    def test_rerun_keeps_personalized_notes_and_empty_files(self):
+        names = ("AGENTS.md", "SOUL.md", "PROFILE.md", "MEMORY.md", "BOOTSTRAP.md", "HEARTBEAT.md")
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "user home"
+            home.mkdir()
+            stubs = Path(td) / "stubs"
+            _create_stubs(stubs)
+            workspace = home / ".qwenpaw"
+            initial = self._run_setup(home, stubs, "sk-testkey", "ding123", "secok")
+            self.assertEqual(initial.returncode, 0, msg=initial.stdout + initial.stderr)
+            notes = {}
+            for name in names:
+                note = workspace / name
+                self.assertEqual(note.read_bytes(), (SKILL_DIR / "reference" / name).read_bytes())
+                notes[name] = b"" if name == "HEARTBEAT.md" else ("My " + name).encode()
+                note.write_bytes(notes[name])
+                note.chmod(0o600)
+
+            rerun = self._run_setup(home, stubs, "sk-testkey", "ding123", "secok")
+            self.assertEqual(rerun.returncode, 0, msg=rerun.stdout + rerun.stderr)
+            for name, expected in notes.items():
+                with self.subTest(name=name):
+                    self.assertEqual((workspace / name).read_bytes(), expected)
+                    self.assertEqual(_mode_of(workspace / name), 0o600)
+                    self.assertIn("保留已有工作区文件: " + name, rerun.stdout)
+                    self.assertNotIn("初始化工作区文件: " + name, rerun.stdout)
+
+    def test_partial_workspace_keeps_notes_even_without_their_templates(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            home = tmp / "home"
+            workspace = home / ".qwenpaw"
+            workspace.mkdir(parents=True)
+            (workspace / "MEMORY.md").write_bytes(b"personal notes")
+            skill = tmp / "skill"
+            shutil.copytree(SKILL_DIR, skill)
+            (skill / "reference" / "MEMORY.md").unlink()
+            stubs = tmp / "stubs"
+            _create_stubs(stubs)
+            res = self._run_setup(
+                home, stubs, "sk-testkey", "ding123", "secok", script=skill / "scripts" / "setup.sh"
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+            self.assertEqual((workspace / "MEMORY.md").read_bytes(), b"personal notes")
+            self.assertEqual(
+                (workspace / "AGENTS.md").read_bytes(), (skill / "reference" / "AGENTS.md").read_bytes()
+            )
+            self.assertIn("保留已有工作区文件: MEMORY.md", res.stdout)
+            self.assertIn("初始化工作区文件: AGENTS.md", res.stdout)
+
+    def test_directory_in_place_of_a_note_stops_setup(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            directory = home / ".qwenpaw" / "PROFILE.md"
+            directory.mkdir(parents=True)
+            stubs = Path(td) / "stubs"
+            _create_stubs(stubs)
+            res = self._run_setup(home, stubs, "sk-testkey", "ding123", "secok")
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("工作区路径不是普通文件", res.stderr)
+            self.assertEqual(list(directory.iterdir()), [])
+            self.assertNotIn("[6/6]", res.stdout)
+
     def test_markdown_copy_replaces_symlinks_without_writing_targets(self):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -296,7 +361,11 @@ class QwenPawSetupHardeningTestCase(unittest.TestCase):
             self.assertEqual(external.read_text(encoding="utf-8"), "DO NOT OVERWRITE\n")
             self.assertFalse(dangling.is_symlink())
             self.assertTrue(dangling.is_file())
-            self.assertEqual(list(qwenpaw_dir.glob(".SOUL.md.*")), [])
+            self.assertFalse((tmp / "nonexistent-memory.md").exists())
+            for note in (soul, dangling):
+                self.assertEqual(note.read_bytes(), (SKILL_DIR / "reference" / note.name).read_bytes())
+                self.assertIn("初始化工作区文件: " + note.name, res.stdout)
+                self.assertEqual(list(qwenpaw_dir.glob("." + note.name + ".*")), [])
 
     def test_rejects_symlinked_qwenpaw_dir_without_writing_target(self):
         with tempfile.TemporaryDirectory() as td:
