@@ -157,6 +157,25 @@ const ActivityMetric: React.FC<{ label: string; value: number; locale: string }>
   </div>
 );
 
+// A slow read may span several polling ticks. Bound its lifetime independently
+// of the polling cadence, even if the transport ignores cancellation.
+async function withHealthDeadline<T>(
+  controller: AbortController,
+  request: Promise<T>,
+  failureMessage: string,
+): Promise<T> {
+  const { signal } = controller;
+  const timer = setTimeout(() => controller.abort(new Error(failureMessage)), 60_000);
+  const aborted = new Promise<never>((_, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+  });
+  try {
+    return await Promise.race([request, aborted]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 const AgentActivitySection: React.FC = () => {
   const { t } = useI18n();
   const locale = useLocaleTag();
@@ -174,7 +193,11 @@ const AgentActivitySection: React.FC = () => {
     const controller = new AbortController();
     abortControllerRef.current = controller;
     try {
-      const data = await fetchAgentHealth({ signal: controller.signal });
+      const data = await withHealthDeadline(
+        controller,
+        fetchAgentHealth({ signal: controller.signal }),
+        t('ah.requestFailed'),
+      );
       if (version !== pollVersionRef.current) return;
       setAgents(Array.isArray(data?.agents) ? data.agents : []);
       setWarnings(Array.isArray(data?.warnings) ? data.warnings : []);
@@ -194,7 +217,9 @@ const AgentActivitySection: React.FC = () => {
 
   useEffect(() => {
     void refresh();
-    const timer = setInterval(refresh, 30_000);
+    const timer = setInterval(() => {
+      if (!abortControllerRef.current) void refresh();
+    }, 30_000);
     return () => {
       clearInterval(timer);
       pollVersionRef.current += 1;
@@ -907,6 +932,54 @@ const AgentGroupCard: React.FC<{
   );
 };
 
+type Gateways = Map<number, AgentHealthStatus>;
+type BadgeRead = { controller: AbortController; gateways: Gateways };
+
+// A disappearing gateway must not regain an older response if its PID later
+// returns. Remove it from this snapshot as soon as we observe the change.
+function retainGateways(snapshot: Gateways, current: Gateways) {
+  const size = snapshot.size;
+  for (const [pid, previous] of snapshot) {
+    const next = current.get(pid);
+    if (!next || next.agent_name !== previous.agent_name || next.exe_path !== previous.exe_path) {
+      snapshot.delete(pid);
+    }
+  }
+  return snapshot.size !== size;
+}
+
+function agentNames(gateways: Gateways) {
+  return new Set(Array.from(gateways.values(), agent => agent.agent_name));
+}
+
+// Each feed may be slower than the process scan or its sibling. A request
+// stays useful while at least one of its original cards is still visible.
+async function pollBadge<T>(
+  pending: { current: BadgeRead | null },
+  gateways: Gateways,
+  read: (signal: AbortSignal) => Promise<T>,
+  publish: (data: T, retained: Gateways) => void,
+) {
+  if (pending.current) {
+    retainGateways(pending.current.gateways, gateways);
+    if (pending.current.gateways.size > 0) return;
+    pending.current.controller.abort();
+    pending.current = null;
+  }
+  if (!gateways.size) return;
+  const controller = new AbortController();
+  const request = { controller, gateways: new Map(gateways) };
+  pending.current = request;
+  try {
+    const data = await withHealthDeadline(controller, read(controller.signal), 'Badge request timed out');
+    if (pending.current === request) publish(data, request.gateways);
+  } catch {
+    // Badges are optional. A missing feed must not hide the process list.
+  } finally {
+    if (pending.current === request) pending.current = null;
+  }
+}
+
 const AgentStatusSection: React.FC<{ addToast: (msg: string) => void }> = ({ addToast }) => {
   const { t } = useI18n();
   const [agents, setAgents] = useState<AgentHealthStatus[]>([]);
@@ -926,13 +999,40 @@ const AgentStatusSection: React.FC<{ addToast: (msg: string) => void }> = ({ add
   const [latencyError, setLatencyError] = useState<string | null>(null);
   const latencyRequestIdRef = useRef(0);
   const latencyAbortRef = useRef<AbortController | null>(null);
-  // refresh() runs on a 10 s poll and after protection toggles; its follow-up
-  // fetches (bindings / pending cases) resolve even later. Without a version,
-  // a slow older round can land after a newer one and resurrect a just
-  // detached binding (the toggle flips back to "protected") or restore stale
-  // case counts. Same pattern as latencyRequestIdRef above.
   const refreshVersionRef = useRef(0);
   const refreshAbortRef = useRef<AbortController | null>(null);
+  const bindingsRef = useRef<BadgeRead | null>(null);
+  const casesRef = useRef<BadgeRead | null>(null);
+  const gatewaysRef = useRef<Gateways>(new Map());
+
+  const updateGateways = useCallback((gateways: AgentHealthStatus[]) => {
+    const current = new Map(gateways.map(agent => [agent.pid, agent]));
+    const previous = gatewaysRef.current;
+    gatewaysRef.current = current;
+    // Drop already displayed badges for departed cards, even if the next
+    // badge request fails. Case counts are shared by agent name.
+    if (retainGateways(previous, current)) {
+      const names = agentNames(previous);
+      setProtectionBindings(old => new Map([...old].filter(([pid]) => previous.has(pid))));
+      setPendingCasesByAgent(old => new Map([...old].filter(([name]) => names.has(name))));
+    }
+    setAgents(gateways);
+    return current;
+  }, []);
+
+  const cancelBadges = useCallback(() => {
+    for (const pending of [bindingsRef, casesRef]) {
+      pending.current?.controller.abort();
+      pending.current = null;
+    }
+  }, []);
+
+  const cancelRefresh = useCallback(() => {
+    refreshVersionRef.current += 1;
+    refreshAbortRef.current?.abort();
+    refreshAbortRef.current = null;
+    cancelBadges();
+  }, [cancelBadges]);
 
   const loadLatency = useCallback(async () => {
     const requestId = ++latencyRequestIdRef.current;
@@ -964,24 +1064,26 @@ const AgentStatusSection: React.FC<{ addToast: (msg: string) => void }> = ({ add
     }
   }, [rangeMs]);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (scheduled = false) => {
+    if (!scheduled) cancelBadges();
     const version = ++refreshVersionRef.current;
     refreshAbortRef.current?.abort();
     const controller = new AbortController();
     refreshAbortRef.current = controller;
     try {
       // Fetch all at once (including client/worker), then group by parent_pid under each main card
-      const data = await fetchAgentProcessHealth({
-        includeClients: true,
-        signal: controller.signal,
-      });
+      const data = await withHealthDeadline(
+        controller,
+        fetchAgentProcessHealth({ includeClients: true, signal: controller.signal }),
+        t('ah.requestFailed'),
+      );
       if (version !== refreshVersionRef.current) return;
       const agentRows = Array.isArray(data?.agents) ? data.agents : [];
-      setAgents(agentRows.filter(a => a.role === 'gateway'));
+      const gateways = agentRows.filter(a => a.role === 'gateway');
+      const current = updateGateways(gateways);
       setClientAgents(agentRows.filter(a => a.role !== 'gateway'));
       setLastScan(data.last_scan_time ?? 0);
-      void fetchEnforcementBindings().then(({ bindings }) => {
-        if (version !== refreshVersionRef.current) return;
+      void pollBadge(bindingsRef, current, fetchEnforcementBindings, ({ bindings }, retained) => {
         // 活跃 binding = pending/enforced/degraded；建立 root_pid → binding_id 映射用于停用保护
         const nextBindings = new Map<number, string>();
         for (const binding of bindings) {
@@ -989,23 +1091,24 @@ const AgentStatusSection: React.FC<{ addToast: (msg: string) => void }> = ({ add
           // Only track credential-protection bindings on Agent cards
           if (binding.request.policy_id !== CREDENTIAL_POLICY_ID) continue;
           const pid = binding.request.root_pid;
+          if (!retained.has(pid)) continue;
           // enforced 优先于 pending/degraded，避免同 pid 多 binding 时取错
           if (!nextBindings.has(pid) || binding.state === 'enforced') {
             nextBindings.set(pid, binding.request.binding_id);
           }
         }
         setProtectionBindings(nextBindings);
-      }).catch(() => undefined);
+      });
       // 同一加载流程内附带拉取风险案件，按 agent_id 分组统计待研判（open）数量
-      void fetchSecurityCases({ limit: 500 }).then((response) => {
-        if (version !== refreshVersionRef.current) return;
+      void pollBadge(casesRef, current, signal => fetchSecurityCases({ limit: 500 }, signal), (response, retained) => {
+        const names = agentNames(retained);
         const counts = new Map<string, number>();
         for (const riskCase of response.data.items) {
-          if (riskCase.status !== 'open') continue;
+          if (riskCase.status !== 'open' || !names.has(riskCase.agent_id)) continue;
           counts.set(riskCase.agent_id, (counts.get(riskCase.agent_id) ?? 0) + 1);
         }
         setPendingCasesByAgent(counts);
-      }).catch(() => undefined);
+      });
       setError(null);
       hasDataRef.current = true;
     } catch (e: unknown) {
@@ -1020,16 +1123,14 @@ const AgentStatusSection: React.FC<{ addToast: (msg: string) => void }> = ({ add
         setLoading(false);
       }
     }
-  }, [t]);
+  }, [t, cancelBadges, updateGateways]);
 
   const handleDelete = async (pid: number) => {
     try {
       await deleteAgentHealth(pid);
       // A poll started before this acknowledgement still contains the old PID.
-      refreshVersionRef.current += 1;
-      refreshAbortRef.current?.abort();
-      refreshAbortRef.current = null;
-      setAgents(prev => prev.filter(a => a.pid !== pid));
+      cancelRefresh();
+      updateGateways([...gatewaysRef.current.values()].filter(a => a.pid !== pid));
     } catch (e: any) {
       addToast(t('ah.deleteFailed', { msg: e.message }));
     }
@@ -1039,12 +1140,10 @@ const AgentStatusSection: React.FC<{ addToast: (msg: string) => void }> = ({ add
     setRestartingPids(prev => new Set(prev).add(pid));
     try {
       const result = await restartAgentHealth(pid);
-      refreshVersionRef.current += 1;
-      refreshAbortRef.current?.abort();
-      refreshAbortRef.current = null;
+      cancelRefresh();
       addToast(t('ah.restartSucceeded', { pid: result.new_pid }));
       // Remove the old entry from the local list immediately (the new PID appears within 30s)
-      setAgents(prev => prev.filter(a => a.pid !== pid));
+      updateGateways([...gatewaysRef.current.values()].filter(a => a.pid !== pid));
     } catch (e: any) {
       addToast(t('ah.restartFailed', { msg: e.message }));
     } finally {
@@ -1056,9 +1155,7 @@ const AgentStatusSection: React.FC<{ addToast: (msg: string) => void }> = ({ add
     }
   };
 
-  // Optimistically flip the toggle, then re-sync from the server: the new
-  // round's version also discards any in-flight older snapshot that predates
-  // the binding and would otherwise revert the toggle.
+  // An explicit refresh retires older badge reads before they can undo the toggle.
   const handleProtected = useCallback((pid: number, bindingId: string) => {
     setProtectionBindings(previous => new Map(previous).set(pid, bindingId));
     void refresh();
@@ -1081,14 +1178,14 @@ const AgentStatusSection: React.FC<{ addToast: (msg: string) => void }> = ({ add
 
   useEffect(() => {
     void refresh();
-    const timer = setInterval(refresh, 10_000);
+    const timer = setInterval(() => {
+      if (!refreshAbortRef.current) void refresh(true);
+    }, 10_000);
     return () => {
       clearInterval(timer);
-      refreshVersionRef.current += 1;
-      refreshAbortRef.current?.abort();
-      refreshAbortRef.current = null;
+      cancelRefresh();
     };
-  }, [refresh]);
+  }, [refresh, cancelRefresh]);
 
   useEffect(() => {
     void loadLatency();
@@ -1501,15 +1598,19 @@ const InterruptionSection: React.FC<{ addToast: (msg: string) => void }> = ({ ad
     try {
       const endNs = Date.now() * 1_000_000;
       const startNs = endNs - hours * 3600 * 1_000_000_000;
-      const data = await fetchInterruptions({
-        startNs,
-        endNs,
-        interruptionType: typeFilter || undefined,
-        severity: severityFilter || undefined,
-        resolved: unresolvedOnly ? false : undefined,
-        limit: 200,
-        signal: controller.signal,
-      });
+      const data = await withHealthDeadline(
+        controller,
+        fetchInterruptions({
+          startNs,
+          endNs,
+          interruptionType: typeFilter || undefined,
+          severity: severityFilter || undefined,
+          resolved: unresolvedOnly ? false : undefined,
+          limit: 200,
+          signal: controller.signal,
+        }),
+        t('ah.failedToLoad'),
+      );
       if (requestId !== loadRequestIdRef.current) return;
       setEvents(data);
       setError(null);
@@ -1537,7 +1638,8 @@ const InterruptionSection: React.FC<{ addToast: (msg: string) => void }> = ({ ad
     setError(null);
     void load(false);
     const timer = setInterval(() => {
-      void load(true);
+      // A resolve action also calls load(true) and must supersede an older read.
+      if (!loadAbortRef.current) void load(true);
     }, 30_000);
     return () => {
       clearInterval(timer);

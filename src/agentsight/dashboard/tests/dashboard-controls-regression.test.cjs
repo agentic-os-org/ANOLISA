@@ -1188,8 +1188,14 @@ for (const outcome of ['success', 'failure', 'unmount']) {
     global.clearInterval = () => {};
     t.after(() => { global.setInterval = previousInterval; global.clearInterval = previousClear; });
     const fixture = name => ({ agents: [{ agent_name: name, source: 'trajectories', trajectory_steps: 9, trajectory_tokens: 100, last_seen_ns: 0 }], warnings: [name] });
-    const cleanup = driver.render(AgentActivitySection).effects[0]();
+    const mount = driver.render(AgentActivitySection).effects[0];
+    const stop = mount();
     poll();
+    assert.equal(calls.fetchAgentHealth.length, 1, 'a tick must not supersede the active read');
+    // Restart the effect as StrictMode does to supersede the pending read.
+    stop();
+    assert.equal(calls.fetchAgentHealth[0].args[0].signal.aborted, true);
+    const cleanup = mount();
     calls.fetchAgentHealth[1].resolve(fixture('new-agent'));
     await settle();
     const snapshot = () => JSON.stringify(driver.render(AgentActivitySection).element);

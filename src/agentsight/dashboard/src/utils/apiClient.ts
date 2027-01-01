@@ -422,8 +422,10 @@ async function enforcementRequest<T>(path: string, init: RequestInit = {}): Prom
 export const fetchEnforcementHealth = () =>
   enforcementRequest<EnforcementHealth>('/api/enforcement/health');
 
-export const fetchEnforcementBindings = () =>
-  enforcementRequest<{ bindings: EnforcementBinding[] }>('/api/enforcement/bindings');
+export const fetchEnforcementBindings = (signal?: AbortSignal) =>
+  enforcementRequest<{ bindings: EnforcementBinding[] }>(
+    '/api/enforcement/bindings', signal ? { signal } : undefined,
+  );
 
 export const fetchEnforcementViolations = (limit = 100) =>
   enforcementRequest<{ violations: EnforcementViolation[] }>(
@@ -1780,15 +1782,16 @@ export async function securityFetch<T>(url: string): Promise<SecurityApiResponse
   return fetchSecurityApi<T>(url, false);
 }
 
-async function auditFetch<T>(url: string): Promise<SecurityApiResponse<T>> {
-  return fetchSecurityApi<T>(url, true);
+async function auditFetch<T>(url: string, signal?: AbortSignal): Promise<SecurityApiResponse<T>> {
+  return fetchSecurityApi<T>(url, true, signal);
 }
 
 async function fetchSecurityApi<T>(
   url: string,
   rejectHttpErrorBeforeState: boolean,
+  signal?: AbortSignal,
 ): Promise<SecurityApiResponse<T>> {
-  const res = await fetch(url, { credentials: 'same-origin' });
+  const res = await fetch(url, { credentials: 'same-origin', ...(signal && { signal }) });
   if (res.status === 401) {
     window.location.hash = '#/login';
     throw new Error('Authentication required');
@@ -1941,9 +1944,10 @@ export async function fetchAuditSessions(
 
 export async function fetchSecurityCases(
   params?: { limit?: number; offset?: number; agent_id?: string; status?: string; blocked?: boolean },
+  signal?: AbortSignal,
 ): Promise<SecurityApiResponse<SecurityPaginated<SecurityRiskCase>>> {
   return auditFetch<SecurityPaginated<SecurityRiskCase>>(
-    `${API_BASE}/api/audit/cases${buildQuery(params)}`,
+    `${API_BASE}/api/audit/cases${buildQuery(params)}`, signal,
   );
 }
 
