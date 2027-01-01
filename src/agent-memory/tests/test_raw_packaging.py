@@ -208,6 +208,62 @@ class RawPackaging(unittest.TestCase):
                 finally:
                     path.write_bytes(original)
 
+    def test_malformed_metadata_sections_fail_cleanly(self) -> None:
+        original = self.metadata.read_text(encoding="utf-8")
+        identity = original.split("[binaries]", 1)[0]
+        binary_hash = hashlib.sha256((self.bin / "agent-memory").read_bytes()).hexdigest()
+        plugin_hash = hashlib.sha256((self.plugin / "index.js").read_bytes()).hexdigest()
+        cases = [
+            (
+                identity + f'binaries = "nope"\n[plugin]\nsha256 = "{plugin_hash}"\n',
+                "build metadata binaries must be a table",
+            ),
+            (
+                identity
+                + f'[binaries]\nagent-memory = "{binary_hash}"\nplugin = "nope"\n',
+                "build metadata plugin must be a table",
+            ),
+            (
+                identity + "nested = " + "[" * 5000 + "]" * 5000 + "\n",
+                "cannot read build metadata",
+            ),
+        ]
+        for text, expected in cases:
+            with self.subTest(expected=expected):
+                self.metadata.write_text(text, encoding="utf-8")
+                error = self.run_package(success=False).stderr
+                self.assertIn("ERROR:", error)
+                self.assertIn(expected, error)
+                self.assertNotIn("Traceback", error)
+                self.assertEqual(list((self.work / "out").glob("*.tar.gz")), [])
+
+    def test_malformed_contract_platform_fails_cleanly(self) -> None:
+        contract_path = self.source / "packaging/anolisa/raw/component.toml.in"
+        original = contract_path.read_text(encoding="utf-8")
+        cases = [
+            (
+                original.replace('os = ["linux"]', 'os = "linux"'),
+                "raw contract platform os and arch must be lists of strings",
+            ),
+            (
+                original.replace('arch = ["x86_64", "aarch64"]', 'arch = "x86_64"'),
+                "raw contract platform os and arch must be lists of strings",
+            ),
+            (
+                original.replace('arch = ["x86_64", "aarch64"]', 'arch = ["x86_64", 1]'),
+                "raw contract platform os and arch must be lists of strings",
+            ),
+        ]
+        for text, expected in cases:
+            with self.subTest(expected=expected):
+                contract_path.write_text(text, encoding="utf-8")
+                error = self.run_package(success=False).stderr
+                self.assertIn("ERROR:", error)
+                self.assertIn(expected, error)
+                self.assertNotIn("Traceback", error)
+                self.assertEqual(list((self.work / "out").glob("*.tar.gz")), [])
+        contract_path.write_text(original, encoding="utf-8")
+
     def test_reject_unsafe_version_before_comparison(self) -> None:
         verify = runpy.run_path(str(PACKAGER))["release"].verify
         for version in (123, "", " ", "1 2", "1\x7f", '1"', "1\\", "1/2", "1&2"):

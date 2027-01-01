@@ -47,25 +47,50 @@ def package(args: argparse.Namespace) -> Path:
     plugin = (args.plugin_dir / "index.js").read_bytes()
     if not plugin:
         raise ValueError("plugin bundle is empty")
-    metadata = tomllib.loads(args.metadata.read_text(encoding="utf-8"))
+    try:
+        with args.metadata.open("rb") as stream:
+            metadata = tomllib.load(stream)
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, RecursionError) as error:
+        raise ValueError(f"cannot read build metadata: {error}") from error
     for key, expected in (
         ("version", version),
         ("target_os", "linux"),
         ("target_arch", args.target_arch),
     ):
-        if metadata[key] != expected:
+        if metadata.get(key) != expected:
             raise ValueError(f"build metadata {key} does not match {expected}")
-    if metadata["binaries"]["agent-memory"] != hashlib.sha256(blob).hexdigest():
+    binaries = metadata.get("binaries")
+    if not isinstance(binaries, dict):
+        raise ValueError("build metadata binaries must be a table")
+    if binaries.get("agent-memory") != hashlib.sha256(blob).hexdigest():
         raise ValueError("agent-memory hash does not match build metadata")
-    if metadata["plugin"]["sha256"] != hashlib.sha256(plugin).hexdigest():
+    plugin_metadata = metadata.get("plugin")
+    if not isinstance(plugin_metadata, dict):
+        raise ValueError("build metadata plugin must be a table")
+    if plugin_metadata.get("sha256") != hashlib.sha256(plugin).hexdigest():
         raise ValueError("plugin hash does not match build metadata")
-    contract = (
-        (root / "packaging/anolisa/raw/component.toml.in")
-        .read_text(encoding="utf-8")
-        .replace("@VERSION@", version)
-    )
-    platform = tomllib.loads(contract)["component"]["platform"]
-    if "linux" not in platform["os"] or args.target_arch not in platform["arch"]:
+    contract_path = root / "packaging/anolisa/raw/component.toml.in"
+    try:
+        contract = contract_path.read_text(encoding="utf-8").replace("@VERSION@", version)
+        contract_data = tomllib.loads(contract)
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, RecursionError) as error:
+        raise ValueError(f"cannot read raw contract: {error}") from error
+    component = contract_data.get("component")
+    if not isinstance(component, dict):
+        raise ValueError("raw contract component must be a table")
+    platform = component.get("platform")
+    if not isinstance(platform, dict):
+        raise ValueError("raw contract platform must be a table")
+    operating_systems = platform.get("os")
+    architectures = platform.get("arch")
+    if (
+        not isinstance(operating_systems, list)
+        or not all(isinstance(item, str) for item in operating_systems)
+        or not isinstance(architectures, list)
+        or not all(isinstance(item, str) for item in architectures)
+    ):
+        raise ValueError("raw contract platform os and arch must be lists of strings")
+    if "linux" not in operating_systems or args.target_arch not in architectures:
         raise ValueError("raw contract does not support target")
     files = {
         ".anolisa/component.toml": (contract.encode(), 0o644),
