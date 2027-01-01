@@ -65,7 +65,7 @@ def check_file(md: Path, root: Path) -> list[str]:
         target = match.group(1)
         if target.startswith(SKIP_PREFIXES):
             continue
-        path_part = unquote(target.split("#", 1)[0])
+        path_part = unquote(re.split(r"[?#]", target, maxsplit=1)[0])
         if not path_part:
             continue
         resolved = (md.parent / path_part).resolve()

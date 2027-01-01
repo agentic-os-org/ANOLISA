@@ -59,6 +59,22 @@ class DocsLinkCheckTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("missing%20file.md", result.stdout)
 
+    def test_query_and_fragment_do_not_change_the_local_filename(self):
+        (self.root / "docs" / "guide.md").touch()
+        (self.root / "docs" / "name?draft.md").touch()
+        doc = self.root / "docs" / "source.md"
+        doc.write_text(
+            "[view](guide.md?plain=1#section)\n"
+            "[same document](?plain=1)\n"
+            "[encoded question mark](name%3Fdraft.md?plain=1)\n"
+            "[missing](missing.md?plain=1#section)\n",
+            encoding="utf-8",
+        )
+        result = self.check_links()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("missing.md?plain=1#section", result.stdout)
+        self.assertEqual(result.stdout.count("broken link ->"), 1, result.stdout)
+
     def test_deleted_tracked_files_are_still_skipped(self):
         doc = self.root / "docs" / "deleted.md"
         doc.write_text("[broken](missing.md)\n", encoding="utf-8")
