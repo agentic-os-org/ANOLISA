@@ -93,6 +93,9 @@ class _FakeResult:
     def all(self) -> list[Any]:
         return []
 
+    def scalars(self) -> "_FakeResult":
+        return self
+
 
 class _FakeSession:
     def __init__(self) -> None:
@@ -122,6 +125,67 @@ class _FakeStore:
 
 def _compiled_sql(statement: Select[Any]) -> str:
     return str(statement.compile(compile_kwargs={"literal_binds": True})).lower()
+
+
+@pytest.mark.parametrize(
+    ("method", "args", "tie_breaker"),
+    [
+        ("list_sessions", (), "session_id"),
+        ("list_runs", ("session-A",), "run_id"),
+        ("list_events", ("session-A", "run-A"), "id"),
+    ],
+)
+def test_read_queries_explicitly_break_observed_at_ties(
+    method: str, args: tuple[str, ...], tie_breaker: str
+) -> None:
+    store = _FakeStore()
+    repo = ObservabilityEventRepository(store)  # type: ignore[arg-type]
+
+    getattr(repo, method)(*args)
+
+    # An ORDER BY that stops at observed_at leaves equal timestamps in an
+    # index-dependent order, so paged reads can wobble between refreshes.
+    sql = " ".join(_compiled_sql(store.session.statements[0]).split())
+    order = sql.split(" order by ", 1)[1]
+    assert order.endswith(f"observability_events.{tie_breaker} asc")
+
+
+def test_list_events_pagination_keeps_insertion_order_for_equal_timestamps(
+    writer: ObservabilitySqliteWriter, db_path: str
+) -> None:
+    for call_id in ("call-z", "call-a", "call-m"):
+        _seed(
+            writer,
+            hook="before_llm_call",
+            metrics={"prompt": "same timestamp"},
+            metadata_extra={"callId": call_id},
+        )
+    writer.close()
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("DROP INDEX idx_observability_session_run_observed_at_epoch")
+        conn.execute(
+            "CREATE INDEX idx_observability_tie_order_desc ON observability_events "
+            "(session_id, run_id, observed_at_epoch, id DESC)"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    store, repo = _open_repository(db_path)
+    try:
+        pages = [
+            repo.list_events("session-A", "run-1", limit=1, offset=offset)
+            for offset in range(3)
+        ]
+    finally:
+        store.close()
+
+    assert [[event.call_id for event in page] for page in pages] == [
+        ["call-z"],
+        ["call-a"],
+        ["call-m"],
+    ]
 
 
 # ---------------------------------------------------------------------------
