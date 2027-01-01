@@ -139,6 +139,38 @@ fn public_task_fails_when_the_reply_is_cut_short() {
 }
 
 #[test]
+fn public_text_output_shows_the_partial_reply_before_the_error() {
+    for (finish, text, stdout, code) in [
+        (
+            "length",
+            PARTIAL,
+            format!("{PARTIAL}\n"),
+            "response_truncated",
+        ),
+        (
+            "content_filter",
+            PARTIAL,
+            format!("{PARTIAL}\n"),
+            "response_filtered",
+        ),
+        ("length", "", String::new(), "response_truncated"),
+    ] {
+        let home = tempfile::tempdir().expect("temporary home");
+        let args = [
+            "--execution-profile=public-headless-v1",
+            "--output=text",
+            "hello",
+        ];
+        let (output, _) = run(home.path(), &args, text, finish);
+
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.starts_with(&format!("cosh: {code}: ")), "{stderr}");
+    }
+}
+
+#[test]
 fn public_task_fails_when_the_limit_leaves_no_text() {
     let home = tempfile::tempdir().expect("temporary home");
     let args = [

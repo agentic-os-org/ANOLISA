@@ -112,6 +112,16 @@ pub(crate) async fn run(args: &CliArgs) -> i32 {
         match result {
             Ok(answer) => emit_success(output, answer, deadline, &mut cancellation).await,
             Err(failure) => {
+                // JSONL has already streamed this text, and JSON keeps one result object.
+                if output == PublicOutput::Text && !failure.partial_reply.is_empty() {
+                    let partial = PublicResult {
+                        schema_version: 1,
+                        status: "failed",
+                        error_code: Some(failure.code),
+                        answer: failure.partial_reply,
+                    };
+                    let _ = emit_result(output, partial, deadline, &mut cancellation).await;
+                }
                 emit_failure(
                     output,
                     failure.code,
@@ -359,7 +369,10 @@ async fn run_task(
             format!("agent exceeded max turns ({limit})"),
             1,
         )),
-        Some(Ok(Err(failure))) => Err(failure),
+        Some(Ok(Err(mut failure))) => {
+            failure.partial_reply = engine.public_partial_reply();
+            Err(failure)
+        }
         Some(Err(_)) => {
             engine.provider.cancel();
             Err(timeout_failure(engine.public_cleanup_failed()))
@@ -488,6 +501,8 @@ struct Failure {
     code: &'static str,
     message: String,
     exit_code: i32,
+    /// Text the provider sent before it cut the final reply short.
+    partial_reply: String,
 }
 
 fn timeout_failure(cleanup_failed: bool) -> Failure {
@@ -508,6 +523,7 @@ impl Failure {
             code,
             message: message.into(),
             exit_code,
+            partial_reply: String::new(),
         }
     }
 }

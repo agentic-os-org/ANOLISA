@@ -238,8 +238,9 @@ generation limit ends with `max_turns`.
 
 When an OpenAI-compatible provider cuts the final reply short, the task fails
 with `response_truncated` (output token limit) or `response_filtered` (content
-filter). JSON output then carries the reason in `answer`. Use
-`--output jsonl` to also receive the partial text as `assistant_delta` records.
+filter). Text output still prints the partial reply to stdout and the error to
+stderr. JSON output carries the reason in `answer`. Use `--output jsonl` to also
+receive the partial text as `assistant_delta` records.
 
 Public mode does not load project runtime configuration, Hooks, or Extensions,
 and does not write a resumable transcript. It uses

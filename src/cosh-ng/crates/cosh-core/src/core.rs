@@ -209,6 +209,18 @@ impl CoshCore {
             .and_then(PublicHeadlessRuntime::terminal_code)
     }
 
+    /// Text of a final reply the provider cut short, or empty.
+    pub(crate) fn public_partial_reply(&self) -> String {
+        let incomplete = self.public.as_ref().is_some_and(|public| {
+            matches!(public.terminal, Some(PublicTerminalReason::Incomplete(_)))
+        });
+        self.messages
+            .last()
+            .filter(|message| incomplete && message.role == "assistant")
+            .map(|message| message.content.as_text())
+            .unwrap_or_default()
+    }
+
     pub(crate) fn is_public_headless(&self) -> bool {
         self.execution_profile.is_public_headless()
     }
@@ -1404,7 +1416,7 @@ impl CoshCore {
                         Some(reason.code()),
                     );
                     if let Some(public) = &mut self.public {
-                        public.terminal = Some(PublicTerminalReason::Other(reason.code()));
+                        public.terminal = Some(PublicTerminalReason::Incomplete(reason));
                     }
                     return Err(reason.message().to_string());
                 }
