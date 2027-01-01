@@ -459,25 +459,8 @@ static MODEL_MAPPING: Lazy<HashMap<&'static str, &'static str>> = Lazy::new(|| {
 /// assert_eq!(map_to_hf_model_id("meta-llama/Llama-2-7b"), "meta-llama/Llama-2-7b");
 /// ```
 pub fn map_to_hf_model_id(model_name: &str) -> &str {
-    if let Some(hf_id) = lookup_mapping(model_name) {
+    if let Some(hf_id) = resolve_known_mapping(model_name) {
         return hf_id;
-    }
-
-    // Gateways such as OpenRouter and LiteLLM name an API model with its
-    // vendor in front (`openai/gpt-4o`, `anthropic/claude-3.5-sonnet`). Those
-    // vendors publish no tokenizer repos for their API models, so the prefixed
-    // name is not a Hub ID: resolve the bare name through the table. A name
-    // the table does not know (`openai/gpt-oss-20b`) is a real repo and still
-    // passes through below.
-    if let Some((vendor, bare)) = model_name.split_once('/') {
-        if API_VENDOR_PREFIXES
-            .iter()
-            .any(|prefix| prefix.eq_ignore_ascii_case(vendor))
-        {
-            if let Some(hf_id) = lookup_mapping(bare) {
-                return hf_id;
-            }
-        }
     }
 
     // If already looks like a HF model ID (contains '/'), return as-is
@@ -490,6 +473,34 @@ pub fn map_to_hf_model_id(model_name: &str) -> &str {
     // the approximation is wrong for unrelated families, so production models
     // must be added to MODEL_MAPPING explicitly rather than fixed here.
     FALLBACK_HF_MODEL_ID
+}
+
+/// Resolve `model_name` through the mapping table, snapshot-date stripping,
+/// Claude family fallback, or gateway vendor prefixes (`openai/`, `google/`,
+/// etc.), without falling back to raw HF passthrough or `FALLBACK_HF_MODEL_ID`.
+fn resolve_known_mapping(model_name: &str) -> Option<&'static str> {
+    if let Some(hf_id) = lookup_mapping(model_name) {
+        return Some(hf_id);
+    }
+
+    // Gateways such as OpenRouter and LiteLLM name an API model with its
+    // vendor in front (`openai/gpt-4o`, `anthropic/claude-3.5-sonnet`). Those
+    // vendors publish no tokenizer repos for their API models, so the prefixed
+    // name is not a Hub ID: resolve the bare name through the table. A name
+    // the table does not know (`openai/gpt-oss-20b`) is a real repo and still
+    // passes through in `map_to_hf_model_id`.
+    if let Some((vendor, bare)) = model_name.split_once('/') {
+        if API_VENDOR_PREFIXES
+            .iter()
+            .any(|prefix| prefix.eq_ignore_ascii_case(vendor))
+        {
+            if let Some(hf_id) = lookup_mapping(bare) {
+                return Some(hf_id);
+            }
+        }
+    }
+
+    None
 }
 
 /// Vendors whose API models a gateway names as `<vendor>/<model>`, with no
@@ -573,24 +584,39 @@ fn without_snapshot_date(model_name: &str) -> Option<&str> {
     // generativelanguage's preview channel pins the day the preview was cut
     // (`gemini-2.5-pro-preview-06-05`), a date shape the branches above do not
     // match: the last two groups are a 2-digit month and day, not a 4-digit
-    // year. Strip the date and the `preview` label so the name resolves
-    // through the generation it previews.
-    (digits(month, 2) && digits(last, 2) && without_day.ends_with("-preview"))
-        .then(|| &without_day[..without_day.len() - "-preview".len()])
+    // year. Strip the date and the `preview` label (case-insensitively) so the
+    // name resolves through the generation it previews.
+    let preview_suffix_len = "-preview".len();
+    let preview_stem = without_day
+        .len()
+        .checked_sub(preview_suffix_len)
+        .and_then(|start| {
+            without_day
+                .get(start..)
+                .is_some_and(|suffix| suffix.eq_ignore_ascii_case("-preview"))
+                .then(|| &without_day[..start])
+        });
+    if digits(month, 2) && digits(last, 2) {
+        preview_stem
+    } else {
+        None
+    }
 }
 
 /// Check if a model name has a known mapping to HuggingFace.
+///
+/// Mirrors [`map_to_hf_model_id`]'s mapping resolution (exact, case-insensitive,
+/// snapshot/generation suffix stripping, Claude family rule, and API vendor
+/// prefixes), returning `false` for raw HuggingFace pass-through IDs and
+/// unknown fallback models.
 ///
 /// # Arguments
 /// * `model_name` - The model name to check
 ///
 /// # Returns
-/// `true` if the model name has a predefined mapping
+/// `true` if the model name resolves to a known mapping
 pub fn has_mapping(model_name: &str) -> bool {
-    MODEL_MAPPING.contains_key(model_name)
-        || MODEL_MAPPING
-            .keys()
-            .any(|k| k.to_lowercase() == model_name.to_lowercase())
+    resolve_known_mapping(model_name).is_some()
 }
 
 /// Get all known model name to HF ID mappings.
@@ -1293,6 +1319,55 @@ mod tests {
         assert!(has_mapping("gpt-4"));
         assert!(has_mapping("qwen-turbo"));
         assert!(!has_mapping("some-unknown-model"));
+    }
+
+    #[test]
+    fn test_mixed_case_preview_snapshot_dates_resolve_consistently() {
+        for name in [
+            "Gemini-2.5-Pro-Preview-06-05",
+            "GEMINI-2.5-PRO-PREVIEW-06-05",
+            "google/Gemini-2.5-Pro-Preview-06-05",
+            "gemini/GEMINI-2.5-FLASH-PREVIEW-04-17",
+        ] {
+            assert_eq!(map_to_hf_model_id(name), "unsloth/gemma-2-9b-it", "{name}");
+            assert!(has_mapping(name), "expected has_mapping({name}) == true");
+        }
+        assert_eq!(
+            without_snapshot_date("Gemini-2.5-Pro-Preview-06-05"),
+            Some("Gemini-2.5-Pro")
+        );
+    }
+
+    #[test]
+    fn test_has_mapping_matches_resolved_snapshots_vendors_and_claude_family() {
+        for mapped in [
+            "gpt-4o-2024-08-06",
+            "GPT-4O-2024-08-06",
+            "openai/gpt-4o",
+            "OpenAI/gpt-4o-2024-08-06",
+            "deepseek/deepseek-r1",
+            "google/gemini-2.5-pro",
+            "gemini-2.5-pro-002",
+            "gemini-2.5-pro-preview-06-05",
+            "claude-sonnet-4-5",
+            "anthropic/claude-opus-4-1-20250805",
+        ] {
+            assert!(
+                has_mapping(mapped),
+                "expected has_mapping({mapped}) == true"
+            );
+        }
+        for unmapped in [
+            "some-unknown-model",
+            "meta-llama/Llama-2-7b",
+            "openai/gpt-oss-20b",
+            "claude",
+        ] {
+            assert!(
+                !has_mapping(unmapped),
+                "expected has_mapping({unmapped}) == false"
+            );
+        }
     }
 
     /// `register_from_hf` loads `tokenizer.json`, which the Phi-3-small repo
