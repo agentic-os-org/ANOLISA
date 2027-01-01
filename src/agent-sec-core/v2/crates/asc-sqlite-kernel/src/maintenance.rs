@@ -173,13 +173,13 @@ fn mark_complete(marker_path: &Path, now: f64) -> Result<(), KernelError> {
     let tmp_path = marker_path.with_file_name(format!("{file_name}.{}.tmp", std::process::id()));
     let mut temp_cleanup = TempMarkerCleanup(Some(&tmp_path));
 
-    // Open the temp file itself: `NOFOLLOW` refuses a pre-planted symlink, so a
-    // hostile link cannot redirect the timestamp into a foreign file or make
-    // `fchmod` narrow a foreign file's mode. `TRUNC` (not `EXCL`) lets a
-    // crash-residue regular temp file self-heal after a pid reuse.
+    // Open the temp file itself: `NOFOLLOW` refuses a pre-planted symlink and
+    // `EXCL` refuses any pre-planted entry, hardlink included, so a hostile
+    // path cannot redirect the timestamp into a foreign file, truncate it or
+    // make `fchmod` narrow its mode. A crash-residue temp file is unlinked by
+    // `TempMarkerCleanup` and the next pass self-heals with a fresh entry.
     let mode = Mode::RUSR | Mode::WUSR;
-    let flags =
-        OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW;
     let fd = rustix::fs::open(&tmp_path, flags, mode).map_err(|error| {
         KernelError::io(
             "open",
@@ -188,8 +188,8 @@ fn mark_complete(marker_path: &Path, now: f64) -> Result<(), KernelError> {
         )
     })?;
     let mut file = fs::File::from(fd);
-    // Tighten by descriptor: a pre-existing regular temp file may carry a
-    // broader mode that must not survive the swap in.
+    // Pin the mode by descriptor so the swapped-in marker is always 0o600,
+    // independent of the process umask.
     fchmod(&file, mode).map_err(|error| {
         KernelError::io(
             "fchmod",
@@ -632,6 +632,78 @@ mod tests {
             fs::symlink_metadata(&tmp).is_err(),
             "the failed attempt must remove the planted link itself"
         );
+    }
+
+    #[test]
+    fn a_preplanted_hardlink_cannot_clobber_the_foreign_file() {
+        let dir = TempDir::new().expect("temp dir");
+        let db = dir.path().join("events.db");
+        let foreign = dir.path().join("foreign");
+        fs::write(&foreign, "foreign bytes\n").expect("seed");
+        fs::set_permissions(&foreign, fs::Permissions::from_mode(0o644)).expect("mode");
+        let marker = maintenance_marker_path(&db);
+        let tmp = marker.with_file_name(format!(
+            "{}.{}.tmp",
+            marker.file_name().expect("marker name").to_string_lossy(),
+            std::process::id()
+        ));
+        fs::hard_link(&foreign, &tmp).expect("plant tmp hardlink");
+
+        assert!(
+            !run_sqlite_maintenance_if_due(&db, Some(3600.0), Some(1000.0), always_ok),
+            "mark_complete must reject a pre-planted hardlink"
+        );
+        assert_eq!(
+            fs::read_to_string(&foreign).expect("foreign"),
+            "foreign bytes\n",
+            "the foreign inode must not be overwritten"
+        );
+        assert_eq!(
+            fs::metadata(&foreign)
+                .expect("foreign meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644,
+            "the foreign file's mode must be untouched"
+        );
+        assert!(!marker.exists(), "the gate must not advance");
+        assert!(
+            fs::symlink_metadata(&tmp).is_err(),
+            "the failed attempt must remove the planted hardlink entry"
+        );
+    }
+
+    #[test]
+    fn a_stale_marker_temp_file_is_removed_before_the_next_pass() {
+        let dir = TempDir::new().expect("temp dir");
+        let db = dir.path().join("events.db");
+        let marker = maintenance_marker_path(&db);
+        let tmp = marker.with_file_name(format!(
+            "{}.{}.tmp",
+            marker.file_name().expect("marker name").to_string_lossy(),
+            std::process::id()
+        ));
+        fs::write(&tmp, "partial timestamp").expect("leave a regular temp file after a crash");
+
+        let first = run_sqlite_maintenance_detailed(&db, Some(3600.0), Some(1000.0), always_ok);
+        assert!(matches!(first, MaintenanceOutcome::Failed(_)));
+        assert!(
+            !marker.exists(),
+            "the failed pass must not advance the gate"
+        );
+        assert_eq!(
+            fs::symlink_metadata(&tmp)
+                .expect_err("the failed pass must remove the stale temp file")
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        assert_eq!(
+            run_sqlite_maintenance_detailed(&db, Some(3600.0), Some(1001.0), always_ok),
+            MaintenanceOutcome::Ran
+        );
+        assert_eq!(read_last_maintenance(&marker), Some(1001.0));
     }
 
     #[test]
