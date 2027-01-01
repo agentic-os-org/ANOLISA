@@ -46,6 +46,19 @@ def run_closed_stdout(script: Path, args: tuple[str, ...]) -> subprocess.Complet
     return subprocess.CompletedProcess(proc.args, proc.returncode, b"", err)
 
 
+def run_with_fd1_closed_at_startup(
+    script: Path, args: tuple[str, ...]
+) -> subprocess.CompletedProcess:
+    proc = subprocess.Popen(
+        [sys.executable, "-B", str(script), *args],
+        cwd=script.parent,
+        stderr=subprocess.PIPE,
+        preexec_fn=lambda: os.close(1),
+    )
+    _, err = proc.communicate(timeout=60)
+    return subprocess.CompletedProcess(proc.args, proc.returncode, b"", err)
+
+
 def run_captured(script: Path, args: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
     return subprocess.run(
         [sys.executable, "-B", str(script), *args],
@@ -86,6 +99,27 @@ class DockerPrunePlanFd1ClosedTests(unittest.TestCase):
                     run_after_closing_fd1(DOCKER_PRUNE, args),
                     "error: cannot write prune plan:",
                 )
+
+    @unittest.skipUnless(os.name == "posix", "closing stdout needs POSIX descriptors")
+    def test_fd1_closed_at_startup_reports_one_diagnostic(self) -> None:
+        for args in ((),) + self.CASES:
+            with self.subTest(args=args):
+                result = run_with_fd1_closed_at_startup(DOCKER_PRUNE, args)
+                self.assert_reported(result, "error: cannot write prune plan:")
+                self.assertNotIn(b"usage:", result.stderr.lower())
+
+    @unittest.skipUnless(os.name == "posix", "closing stdout needs POSIX descriptors")
+    def test_usage_and_validation_errors_with_fd1_closed_at_startup_keep_status_two(
+        self,
+    ) -> None:
+        for args in (("--definitely-unknown-option",), ("--until", "not-a-cutoff")):
+            with self.subTest(args=args):
+                result = run_with_fd1_closed_at_startup(DOCKER_PRUNE, args)
+                errors = result.stderr.decode("utf-8", "replace")
+                self.assertEqual(result.returncode, 2, errors)
+                self.assertNotIn("cannot write", errors)
+                self.assertNotIn("Traceback", errors)
+                self.assertNotIn("Exception ignored", errors)
 
     def test_help_still_prints_on_a_healthy_stdout(self) -> None:
         result = run_captured(DOCKER_PRUNE, ("--help",))
