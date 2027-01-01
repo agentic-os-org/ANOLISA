@@ -43,7 +43,8 @@ Once you pick a track, follow [Issues, Roadmap & Claiming](workflow.md) to get s
 
 - **Linux distributions**: add distro detection and platform support (see [cosh-ng Adding Distributions](cosh-ng/adding-distros.md)) and improve RPM/DEB/raw packaging.
 - **Images & cloud environments**: contribute container base images, preinstalled OS images, or sandbox templates to the [Images and cloud services catalog](../../docs/user-guide/en/getting-started/images.md).
-- **Cross-platform subsets**: improve supported macOS/Windows workflows (`anolisa` CLI, `cosh-ng` limited mode, `agentsight` trajectory/Dashboard UI).
+- **macOS workflows** include the `anolisa` CLI, `cosh-ng` limited mode, and `agentsight` trajectory/Dashboard UI.
+- **Windows x64 workflows** include the native `tokenless` CLI and QwenWork adapter. Start with the [Windows build and test guide](../../docs/developer-guide/en/tokenless/windows.md#build-and-test-on-windows).
 
 ## 6. Core Systems and Architecture Evolution
 
