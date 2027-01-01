@@ -23,20 +23,23 @@ fn append_capped(buffer: &mut Vec<u8>, data: &[u8], capped: &mut bool) -> usize 
         .len()
         .min(MAX_RETAINED_PROCESS_OUTPUT_BYTES.saturating_sub(buffer.len()));
     buffer.extend_from_slice(&data[..take]);
+    if take == data.len() {
+        // Nothing was cut, even when this event filled the buffer exactly:
+        // keep every byte and let the first event that overflows freeze it.
+        return 0;
+    }
+    // Stop retaining after the first cut, even if backing off leaves room:
+    // later bytes would splice unrelated output across a discarded gap.
+    *capped = true;
     let mut removed = 0;
-    if buffer.len() == MAX_RETAINED_PROCESS_OUTPUT_BYTES {
-        // Stop retaining after the first cut, even if backing off leaves room:
-        // later bytes would splice unrelated output across a discarded gap.
-        *capped = true;
-        // Inspect the combined tail, since a UTF-8 sequence may start in an
-        // earlier event. Keep incomplete tails below the cap for the next event
-        // to complete; keep genuinely invalid bytes for the existing lossy read.
-        if let Some(start) = buffer.iter().rposition(|b| b & 0xC0 != 0x80) {
-            if let Err(error) = std::str::from_utf8(&buffer[start..]) {
-                if error.error_len().is_none() {
-                    removed = buffer.len() - start;
-                    buffer.truncate(start);
-                }
+    // Inspect the combined tail, since a UTF-8 sequence may start in an
+    // earlier event. Drop an incomplete tail that can no longer be completed;
+    // keep genuinely invalid bytes for the existing lossy read.
+    if let Some(start) = buffer.iter().rposition(|b| b & 0xC0 != 0x80) {
+        if let Err(error) = std::str::from_utf8(&buffer[start..]) {
+            if error.error_len().is_none() {
+                removed = buffer.len() - start;
+                buffer.truncate(start);
             }
         }
     }
