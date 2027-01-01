@@ -212,6 +212,43 @@ fn frozen_v1_activation_workflows_match() {
 }
 
 #[test]
+fn automatic_fallback_stops_at_blocked_version() {
+    for (older_version, blocked_id, denied_id) in
+        [(false, "v000001", "v000002"), (true, "v000002", "v000003")]
+    {
+        let f = Fixture::new(true);
+        if older_version {
+            f.certify("fixture", &json!([]));
+            fs::write(f.root.io_dir.join("main.sh"), "echo next\n").unwrap();
+        }
+        let passing = f.certify("fixture", &json!([]));
+        assert_eq!(passing["versionId"], blocked_id);
+        assert_eq!(passing["scanStatus"], "pass");
+        let blocked = f
+            .service
+            .decide(&f.root, DecisionAction::Block, None, None, deadline())
+            .unwrap();
+        assert_eq!(blocked["activation"]["exposureState"], "hidden");
+
+        fs::write(f.root.io_dir.join("main.sh"), "echo latest\n").unwrap();
+        let denied = f.certify(
+            "fixture",
+            &json!([{"rule":"review","level":"deny","message":"review required"}]),
+        );
+        assert_eq!(denied["versionId"], denied_id);
+        assert_eq!(denied["scanStatus"], "deny");
+        let activation = &denied["activation"];
+        let pending = asc_capability_skill_sec::activation::PENDING_TARGET;
+        assert_eq!(activation["activeVersionId"], Value::Null);
+        assert_eq!(activation["exposureState"], "pending");
+        assert_eq!(activation["target"], pending);
+        let contract: Value =
+            serde_json::from_slice(&fs::read(f.meta("activation.json")).unwrap()).unwrap();
+        assert_eq!(contract, json!({"schemaVersion":1,"target":pending}));
+    }
+}
+
+#[test]
 fn pending_publication_preserves_yaml_name_and_hides_denied_content() {
     let controls: String = ('\u{7f}'..='\u{9f}').collect();
     for name in [
