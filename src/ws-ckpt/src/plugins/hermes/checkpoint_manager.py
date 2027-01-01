@@ -30,6 +30,7 @@ _TIMEOUT_ERROR_RE = re.compile(
     r"\b(?:timed\s+out|command\s+timeout|"
     r"timeout\s+(?:occurred|reached|expired|exceeded))\b"
 )
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 WS_CKPT_BIN = "ws-ckpt"
 
@@ -41,6 +42,30 @@ class CommandOutput:
     exit_code: int
     stdout: str
     stderr: str
+
+
+def strip_ansi(text: str) -> str:
+    """Strip ANSI CSI escape sequences from CLI output."""
+    return _ANSI_ESCAPE_RE.sub("", text)
+
+
+def is_workspace_path_selector(workspace: str) -> bool:
+    """Return True when ``workspace`` is a filesystem path rather than a bare ID."""
+    return workspace in (".", "..") or "/" in workspace or "\\" in workspace
+
+
+def init_already_registered(output: CommandOutput) -> bool:
+    """Return True only when the CLI's first diagnostic confirms registration."""
+    if output.exit_code == 0:
+        return False
+    return strip_ansi(output.stderr).startswith("Error [AlreadyInitialized]:")
+
+
+def status_workspace_not_found(output: CommandOutput) -> bool:
+    """Return True only when the CLI's first diagnostic reports WorkspaceNotFound."""
+    if output.exit_code == 0:
+        return False
+    return strip_ansi(output.stderr).startswith("Error [WorkspaceNotFound]:")
 
 
 @dataclass
@@ -256,6 +281,14 @@ class CheckpointManager:
     # High-level operations
     # ------------------------------------------------------------------
 
+    def status_workspace(self, workspace: Optional[str] = None) -> CommandOutput:
+        """Query daemon status for a workspace.
+
+        Equivalent to: ws-ckpt status --workspace <ws>
+        """
+        target = workspace if workspace is not None else self._config.workspace
+        return self._run(["status", *cli_option_args("--workspace", target)])
+
     def init_workspace(self, workspace: Optional[str] = None) -> CommandOutput:
         """Initialize a workspace for ws-ckpt management.
 
@@ -404,7 +437,7 @@ def resolve_workspace_path(
         raise ValueError(
             f"Cannot resolve workspace {workspace!r}: workspace path contains NUL or control characters."
         )
-    if workspace in (".", "..") or "/" in workspace or "\\" in workspace:
+    if is_workspace_path_selector(workspace):
         if require_absolute_path_or_id and not Path(workspace).is_absolute():
             raise ValueError(config_hint)
         return workspace

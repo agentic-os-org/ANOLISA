@@ -12,7 +12,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from hermes.checkpoint_manager import get_manager
+from hermes.checkpoint_manager import CommandOutput, get_manager
 from hermes.tools import (
     _parse_workspace_policy_json,
     _render_workspace_policy,
@@ -957,10 +957,37 @@ class TestHandleWsCkptConfig:
         mgr = MagicMock()
         # Cron migration resolves the previous workspace as a real selector.
         mgr.config.workspace = "/old"
+        mgr.status_workspace.return_value = CommandOutput(0, "Daemon Status", "")
         mock_mgr.return_value = mgr
         result = json.loads(handle_ws_ckpt_config({"action": "update", "key": "workspace", "value": "/new"}))
         assert result["success"] is True
         assert "/new" in result["output"]
+        assert "Failed to verify" not in result["output"]
+        assert "Failed to initialize" not in result["output"]
+        mgr.status_workspace.assert_called_once_with(workspace="/new")
+        mgr.init_workspace.assert_not_called()
+
+    @patch("hermes.cron.CrontabManager.migrate", return_value=[])
+    @patch("hermes.tools._persist_plugin_yaml", return_value="")
+    @patch("hermes.tools.get_manager")
+    def test_workspace_update_already_registered_skips_init(
+        self, mock_mgr, _persist, mock_migrate
+    ):
+        mgr = MagicMock()
+        mgr.config.workspace = "/old"
+        mgr.config.cron_schedules = []
+        mgr.status_workspace.return_value = CommandOutput(0, "Daemon Status", "")
+        mock_mgr.return_value = mgr
+
+        result = json.loads(
+            handle_ws_ckpt_config({"action": "update", "key": "workspace", "value": "/new"})
+        )
+
+        assert result["success"] is True
+        assert result["output"] == "Config updated: workspace = /new"
+        mgr.status_workspace.assert_called_once_with(workspace="/new")
+        mgr.init_workspace.assert_not_called()
+        mock_migrate.assert_called_once_with("/old", "/new", [])
 
     @patch("hermes.tools._persist_plugin_yaml", return_value="error")
     @patch("hermes.tools.get_manager")
@@ -968,6 +995,8 @@ class TestHandleWsCkptConfig:
         mock_mgr.return_value = MagicMock()
         result = json.loads(handle_ws_ckpt_config({"action": "update", "key": "workspace", "value": "/new"}))
         assert result["success"] is False
+        mock_mgr.return_value.status_workspace.assert_not_called()
+        mock_mgr.return_value.init_workspace.assert_not_called()
 
     @patch("hermes.cron.CrontabManager.migrate", return_value=[])
     @patch("hermes.tools._persist_plugin_yaml", return_value="")
@@ -979,6 +1008,8 @@ class TestHandleWsCkptConfig:
         assert result["success"] is False
         assert "Refused" in result["error"]
         mock_mgr.return_value.set_workspace.assert_not_called()
+        mock_mgr.return_value.status_workspace.assert_not_called()
+        mock_mgr.return_value.init_workspace.assert_not_called()
         mock_migrate.assert_not_called()
         _persist.assert_not_called()
 
@@ -1037,12 +1068,189 @@ class TestHandleWsCkptConfig:
         mgr = MagicMock()
         mgr.config.workspace = "/old"
         mgr.config.cron_schedules = ["0 * * * *"]
+        mgr.status_workspace.return_value = CommandOutput(
+            1, "", "\x1b[31mError [WorkspaceNotFound]: workspace not found: /new\x1b[0m"
+        )
+        mgr.init_workspace.return_value = CommandOutput(0, "ok", "")
         mock_mgr.return_value = mgr
         result = json.loads(handle_ws_ckpt_config({"action": "update", "key": "workspace", "value": "  /new  "}))
         assert result["success"] is True
         _persist.assert_called_once_with(workspace="/new", cronSchedules=["0 * * * *"])
         mgr.set_workspace.assert_called_once_with("/new")
+        mgr.status_workspace.assert_called_once_with(workspace="/new")
+        mgr.init_workspace.assert_called_once_with(workspace="/new")
         mock_migrate.assert_called_once_with("/old", "/new", ["0 * * * *"])
+
+    @pytest.mark.parametrize(
+        "init_output",
+        [
+            CommandOutput(0, "initialized", ""),
+            CommandOutput(
+                1,
+                "",
+                "\x1b[31mError [AlreadyInitialized]: workspace is already registered: /new\x1b[0m",
+            ),
+        ],
+    )
+    @patch("hermes.cron.CrontabManager.migrate", return_value=[])
+    @patch("hermes.tools._persist_plugin_yaml", return_value="")
+    @patch("hermes.tools.get_manager")
+    def test_workspace_update_initializes_on_not_found_and_accepts_already_initialized(
+        self, mock_mgr, _persist, mock_migrate, init_output
+    ):
+        mgr = MagicMock()
+        mgr.config.workspace = "/old"
+        mgr.config.cron_schedules = []
+        mgr.status_workspace.return_value = CommandOutput(
+            1, "", "\x1b[31mError [WorkspaceNotFound]: workspace not found: /new\x1b[0m"
+        )
+        mgr.init_workspace.return_value = init_output
+        mock_mgr.return_value = mgr
+
+        result = json.loads(
+            handle_ws_ckpt_config({"action": "update", "key": "workspace", "value": "/new"})
+        )
+
+        assert result["success"] is True
+        assert result["output"] == "Config updated: workspace = /new"
+        mgr.status_workspace.assert_called_once_with(workspace="/new")
+        mgr.init_workspace.assert_called_once_with(workspace="/new")
+        mock_migrate.assert_called_once_with("/old", "/new", [])
+
+    @pytest.mark.parametrize(
+        ("workspace", "init_output", "expected_diag", "expected_cmd"),
+        [
+            (
+                "/tmp/already exists",
+                CommandOutput(1, "", "Error [InvalidPath]: path does not exist: /tmp/already exists"),
+                "path does not exist: /tmp/already exists",
+                "ws-ckpt init --workspace '/tmp/already exists'",
+            ),
+            (
+                "/missing",
+                CommandOutput(
+                    1,
+                    "",
+                    "Error [InternalError]: init failed at 'demo Error [AlreadyInitialized]:'",
+                ),
+                "init failed at 'demo Error [AlreadyInitialized]:'",
+                "ws-ckpt init --workspace /missing",
+            ),
+            (
+                "/missing",
+                CommandOutput(1, "stdout init failure.", "\x1b[31m\x1b[0m"),
+                "stdout init failure. Config saved",
+                "ws-ckpt init --workspace /missing",
+            ),
+            (
+                "/missing",
+                CommandOutput(2, "", ""),
+                "ws-ckpt init exited with code 2. Config saved",
+                "ws-ckpt init --workspace /missing",
+            ),
+        ],
+    )
+    @patch("hermes.cron.CrontabManager.migrate", return_value=["WARNING: cron migrate failed"])
+    @patch("hermes.tools._persist_plugin_yaml", return_value="")
+    @patch("hermes.tools.get_manager")
+    def test_workspace_update_warns_when_init_fails_and_keeps_saved_config(
+        self, mock_mgr, _persist, mock_migrate, workspace, init_output, expected_diag, expected_cmd
+    ):
+        mgr = MagicMock()
+        mgr.config.workspace = "/old"
+        mgr.config.cron_schedules = ["0 * * * *"]
+        mgr.status_workspace.return_value = CommandOutput(
+            1, "", f"Error [WorkspaceNotFound]: workspace not found: {workspace}"
+        )
+        mgr.init_workspace.return_value = init_output
+        mock_mgr.return_value = mgr
+
+        result = json.loads(
+            handle_ws_ckpt_config({"action": "update", "key": "workspace", "value": workspace})
+        )
+
+        assert result["success"] is True
+        output = result["output"]
+        assert f"Config updated: workspace = {workspace}" in output
+        assert "WARNING: Failed to initialize workspace" in output
+        assert expected_diag in output
+        assert f"`{expected_cmd}`" in output
+        assert ".." not in output
+        assert "WARNING: cron migrate failed" in output
+        assert output.index("Failed to initialize workspace") < output.index("cron migrate failed")
+        _persist.assert_called_once_with(workspace=workspace, cronSchedules=["0 * * * *"])
+        mgr.set_workspace.assert_called_once_with(workspace)
+        mgr.status_workspace.assert_called_once_with(workspace=workspace)
+        mgr.init_workspace.assert_called_once_with(workspace=workspace)
+        mock_migrate.assert_called_once_with("/old", workspace, ["0 * * * *"])
+
+    @pytest.mark.parametrize(
+        ("workspace", "status_output", "expected_diag"),
+        [
+            (
+                "/detached",
+                CommandOutput(
+                    1,
+                    "",
+                    "\x1b[31mError [InternalError]: workspace registered (ws_id=ws-123456) "
+                    "but the registered path is no longer a workspace symlink "
+                    "(Error [WorkspaceNotFound]: decoy); "
+                    "run 'ws-ckpt recover -w /detached' to restore, then re-init\x1b[0m",
+                ),
+                "ws-ckpt recover -w /detached",
+            ),
+            (
+                "/new",
+                CommandOutput(1, "", "Error [InternalError]: daemon is not running"),
+                "daemon is not running",
+            ),
+            (
+                "/restricted",
+                CommandOutput(1, "", "\x1b[31mError [PermissionDenied]: permission denied\x1b[0m"),
+                "Error [PermissionDenied]: permission denied",
+            ),
+            (
+                "/new",
+                CommandOutput(1, "stdout status error.", "\x1b[31m\x1b[0m"),
+                "stdout status error. Config saved",
+            ),
+            (
+                "/new",
+                CommandOutput(2, "", ""),
+                "ws-ckpt status exited with code 2. Config saved",
+            ),
+        ],
+    )
+    @patch("hermes.cron.CrontabManager.migrate", return_value=["WARNING: cron migrate failed"])
+    @patch("hermes.tools._persist_plugin_yaml", return_value="")
+    @patch("hermes.tools.get_manager")
+    def test_workspace_update_warns_on_non_not_found_status_without_calling_init(
+        self, mock_mgr, _persist, mock_migrate, workspace, status_output, expected_diag
+    ):
+        mgr = MagicMock()
+        mgr.config.workspace = "/old"
+        mgr.config.cron_schedules = ["0 * * * *"]
+        mgr.status_workspace.return_value = status_output
+        mock_mgr.return_value = mgr
+
+        result = json.loads(
+            handle_ws_ckpt_config({"action": "update", "key": "workspace", "value": workspace})
+        )
+
+        assert result["success"] is True
+        output = result["output"]
+        assert f"Config updated: workspace = {workspace}" in output
+        assert f"WARNING: Failed to verify workspace {workspace}:" in output
+        assert expected_diag in output
+        assert "ws-ckpt init" not in output
+        assert ".." not in output
+        assert "WARNING: cron migrate failed" in output
+        assert output.index("Failed to verify workspace") < output.index("cron migrate failed")
+        _persist.assert_called_once_with(workspace=workspace, cronSchedules=["0 * * * *"])
+        mgr.set_workspace.assert_called_once_with(workspace)
+        mgr.status_workspace.assert_called_once_with(workspace=workspace)
+        mgr.init_workspace.assert_not_called()
+        mock_migrate.assert_called_once_with("/old", workspace, ["0 * * * *"])
 
     # --- cronSchedules ---
     def test_cronSchedules_no_value(self):
@@ -1258,6 +1466,7 @@ class TestHandleWsCkptConfig:
         mock_mgr = MagicMock()
         mock_mgr.config.workspace = "/old"
         mock_mgr.config.cron_schedules = ["0 * * * *"]
+        mock_mgr.status_workspace.return_value = CommandOutput(0, "ok", "")
         with (
             patch("hermes.tools.get_manager", return_value=mock_mgr),
             patch("hermes.tools._persist_plugin_yaml", return_value=""),
@@ -1830,7 +2039,7 @@ class TestBareWorkspaceIdCwdGuard:
     def test_config_workspace_allows_bare_id_when_cwd_outside_and_preserves_selector(
         self, tmp_path, monkeypatch
     ):
-        mgr, _ws_dir, _sub_dir, outside_dir, _calls = self._setup_daemon_env(tmp_path, monkeypatch)
+        mgr, _ws_dir, _sub_dir, outside_dir, calls = self._setup_daemon_env(tmp_path, monkeypatch)
         mgr.set_workspace(str(outside_dir))
         monkeypatch.chdir(outside_dir)
 
@@ -1845,9 +2054,55 @@ class TestBareWorkspaceIdCwdGuard:
             )
 
         assert result["success"] is True
+        assert result["output"] == "Config updated: workspace = ws-default"
         assert mgr.config.workspace == "ws-default"
         mock_persist.assert_called_once_with(workspace="ws-default", cronSchedules=[])
         mock_migrate.assert_called_once_with(str(outside_dir), "ws-default", [])
+        assert [argv for argv in calls if argv[1] == "init"] == []
+        assert [argv for argv in calls if argv[1] == "status"] == [
+            ["ws-ckpt", "status", "--workspace", "ws-default", "--format", "json"],
+            ["ws-ckpt", "status", "--workspace", "ws-default"],
+        ]
+
+    def test_config_workspace_bare_id_status_not_found_does_not_fall_back_to_init(
+        self, tmp_path, monkeypatch
+    ):
+        import subprocess
+
+        mgr, _ws_dir, _sub_dir, outside_dir, calls = self._setup_daemon_env(tmp_path, monkeypatch)
+        mgr.set_workspace(str(outside_dir))
+        monkeypatch.chdir(outside_dir)
+
+        orig_run = subprocess.run
+
+        def race_unregister_run(argv, **kwargs):
+            if len(argv) >= 2 and argv[1] == "status" and "json" not in argv:
+                calls.append(list(argv))
+                return subprocess.CompletedProcess(
+                    argv,
+                    1,
+                    "",
+                    "\x1b[31mError [WorkspaceNotFound]: workspace not found: ws-default\x1b[0m",
+                )
+            return orig_run(argv, **kwargs)
+
+        monkeypatch.setattr(subprocess, "run", race_unregister_run)
+
+        with (
+            patch("hermes.tools._persist_plugin_yaml", return_value=""),
+            patch("hermes.cron.CrontabManager.migrate", return_value=[]),
+        ):
+            result = json.loads(
+                handle_ws_ckpt_config(
+                    {"action": "update", "key": "workspace", "value": "ws-default"}
+                )
+            )
+
+        assert result["success"] is True
+        assert "WARNING: Failed to verify workspace ws-default:" in result["output"]
+        assert "WorkspaceNotFound" in result["output"]
+        assert "ws-ckpt init" not in result["output"]
+        assert [argv for argv in calls if argv[1] == "init"] == []
 
     def test_path_selectors_add_no_status_lookup(self, tmp_path, monkeypatch):
         mgr, ws_dir, _sub_dir, outside_dir, calls = self._setup_daemon_env(tmp_path, monkeypatch)
@@ -1864,13 +2119,18 @@ class TestBareWorkspaceIdCwdGuard:
                     {"action": "update", "key": "autoCheckpoint", "value": "true"}
                 )
             )["success"] is True
+            assert not any(argv[1] == "status" for argv in calls)
             assert json.loads(
                 handle_ws_ckpt_config(
                     {"action": "update", "key": "workspace", "value": str(ws_dir)}
                 )
             )["success"] is True
 
-        assert not any(argv[1] == "status" for argv in calls)
+        assert not any(argv[1] == "status" and "json" in argv for argv in calls)
+        assert [argv for argv in calls if argv[1] == "status"] == [
+            ["ws-ckpt", "status", "--workspace", str(ws_dir)]
+        ]
+        assert [argv for argv in calls if argv[1] == "init"] == []
 
 
 class TestLeadingDashCliOptions:

@@ -433,6 +433,7 @@ def test_start_and_end_recover_from_lookup_errors_without_replaying_old_turn(
         )
     )
     adapter.configure("ws-default")
+    adapter.calls.clear()
     adapter.state.status_fail = mode == "fail"
     adapter.state.status_payload = payload
 
