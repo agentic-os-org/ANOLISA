@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import subprocess
 import sys
@@ -37,6 +38,8 @@ def readelf(binary: Path, *args: str) -> str:
     try:
         result = subprocess.run(
             ["readelf", *args, str(binary)],
+            # The header parser matches the English Machine and Type labels.
+            env={**os.environ, "LC_ALL": "C"},
             check=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

@@ -6,6 +6,8 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import io
+import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -72,6 +74,21 @@ class GlibcVerifierTests(unittest.TestCase):
                     result = error.code
                 calls = [call.args[1:] for call in reader.call_args_list]
         return result, output.getvalue(), calls
+
+    def test_readelf_uses_stable_labels_without_changing_parent_locale(self) -> None:
+        def localized(args, **kwargs):
+            env = kwargs.get("env", os.environ)
+            self.assertEqual(env["PATH"], os.environ["PATH"])
+            label = "Machine" if env.get("LC_ALL") == "C" else "系统架构"
+            return subprocess.CompletedProcess(args, 0, f"  {label}: AArch64\n", "")
+
+        with (
+            patch.dict(os.environ, {"LC_ALL": "zh_CN.UTF-8"}),
+            patch.object(subprocess, "run", side_effect=localized),
+        ):
+            header = glibc.readelf(Path("binary"), "-h")
+            self.assertIn("Machine: AArch64", header)
+            self.assertEqual(os.environ["LC_ALL"], "zh_CN.UTF-8")
 
     def test_static_executable_and_static_pie_on_both_architectures(self) -> None:
         for arch in glibc.MACHINES:
