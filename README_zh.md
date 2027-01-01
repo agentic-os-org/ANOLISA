@@ -252,30 +252,47 @@ AI PC 与云桌面、Agent 应用与框架、Agent 平台，以及 Agent 运行�
 
 以下示例通过一份配置同时启用安全检查与上下文优化。运行该示例前，请先按
 [AW 安装指南](https://agentic-os.sh/zh/docs/user-guide/aw/installation/)安装 Linux
-Preview 版的 `aw-all-in-one`，设置 `AW_PREFIX` 与 `PATH`，再按
-[安全后台准备步骤](https://agentic-os.sh/zh/docs/user-guide/aw/security/)启动 sec-core。
-CI 安装包要求使用 Linux x86_64 系统，且 glibc 版本不低于 2.39。你还需要安装
-Qoder CLI 1.1.64 或更新版本，并完成登录。
+Preview 版的 `aw-all-in-one`，设置 `AW_PREFIX` 与 `PATH`，并将
+`aw-provider-sec-core` 与 `aw-provider-tokenless` 两个 Provider 扩展包安装到
+`$AW_EXTENSION_PREFIX`。再安装 `agent-sec-cli` 与 `tokenless` 两个后端 CLI 并加入
+`PATH`，然后按[安全后台准备步骤](https://agentic-os.sh/zh/docs/user-guide/aw/security/)
+启动 sec-core。CI 安装包要求使用 Linux x86_64 系统，且 glibc 版本不低于 2.39。你还需要
+安装 Qoder CLI 1.1.64 或更新版本，并完成登录。
 
-请使用平时运行 Qoder 的用户账号执行以下命令，创建新的 `anolisa.yaml` 并启动
-Agent。示例中的 socket 路径用于连接安全指南中的本地试用后台；如果你要连接
-已有的其他安全后台，请将 `AW_SEC_SOCKET` 改为该服务实际使用的 socket 路径。
+请使用平时运行 Qoder 的用户账号执行以下命令。`AW_VERSION` 为安装包版本，
+`AW_TEMPLATE_DIR` 为解压后的 `aw-provider-sec-core` 目录内 `templates/` 的路径。
+示例中的 socket 路径用于连接安全指南中的本地试用后台；如果你要连接已有的其他
+安全后台，请将 `AW_SEC_SOCKET` 改为该服务实际使用的 socket 路径。
 
 ```bash
 export AW_HOME="$HOME/aw"
+export AW_VERSION="${AW_VERSION:-0.3.0}"
+export AW_EXTENSION_PREFIX="${AW_EXTENSION_PREFIX:-$HOME/.local/lib/aw/extensions}"
+export AW_TEMPLATE_DIR="$PWD/aw-provider-sec-core-$AW_VERSION-linux-$(uname -m)/templates"
 export AW_SEC_SOCKET=/run/aw-preview-sec/daemon.sock
 install -d -m 700 "$AW_HOME" "$AW_HOME/workspace"
-aw config init --prefix "$AW_PREFIX" \
+aw config init --prefix "$AW_EXTENSION_PREFIX" \
   --config "$AW_HOME/anolisa.yaml" --state-dir "$AW_HOME/anolisa-state" \
-  --qoder "$(command -v qodercli)" \
-  --provider sec-core+tokenless --socket "$AW_SEC_SOCKET"
+  --qoder "$(command -v qodercli)" --short \
+  --template "$AW_TEMPLATE_DIR/sec-core-tokenless.json" \
+  --template-var "PROVIDERS_DIR=$AW_EXTENSION_PREFIX/libexec/aw/providers" \
+  --template-var "SEC_CORE_CLI=$(command -v agent-sec-cli)" \
+  --template-var "TOKENLESS_CLI=$(command -v tokenless)" \
+  --template-var "SOCKET=$AW_SEC_SOCKET"
 aw config validate --config "$AW_HOME/anolisa.yaml"
+aw config show --config "$AW_HOME/anolisa.yaml" --agent qoder
 cd "$AW_HOME/workspace"
 aw run --config "$AW_HOME/anolisa.yaml" --agent qoder
 ```
 
-对于配置覆盖的工具调用，sec-core 在工具执行前进行安全检查。工具成功执行后，
-Tokenless 会尝试压缩受支持的文本结果。Agent 调用工具后，你可以打开另一个终端，
+`--short` 会把能力意图写入 `anolisa.yaml`，并在同目录生成私有的
+`anolisa.deployment.json`，记录 Provider 与目标绑定；目标或 Provider 路径变化时需要
+重新生成。`aw config show` 应列出 Qoder 上生效的 `scan_code` 与 `post_tool` 操作以及
+Provider 版本，预期输出见[配置指南](https://agentic-os.sh/zh/docs/user-guide/aw/configuration/)。
+
+对于配置覆盖的工具调用，sec-core 在工具执行前扫描 Shell 命令，发现违规或检查失败时
+拦截本次调用。工具成功执行后，Tokenless 会尽力压缩受支持的文本结果。该短策略不会启用
+命令改写、重试建议等其他 Tokenless 能力。Agent 调用工具后，你可以打开另一个终端，
 设置与启动 Agent 时所用终端相同的 `PATH` 和 `AW_HOME`，再运行以下命令查看运行记录：
 
 ```bash
