@@ -217,6 +217,97 @@ fn markdown_text_keeps_pipe_output_without_separator_as_text() {
 }
 
 #[test]
+fn markdown_table_without_outer_pipes_renders_as_table() {
+    // GFM tables may omit the outer pipes on every row, or on some rows
+    // only; the inner pipes still separate the cells.
+    let markdown =
+        "Command | Result\n--- | ---\ngit status | clean\n| pwd | /tmp\n\n- run a | b first";
+    let lines = RatatuiInlineRenderer::with_width(64).markdown_text_lines(markdown);
+    let text = lines.join("\n");
+
+    assert!(text.contains("┌ table"), "{text}");
+    assert!(text.contains("Command"), "{text}");
+    assert!(text.contains("git status"), "{text}");
+    assert!(text.contains("clean"), "{text}");
+    assert!(text.contains("pwd"), "{text}");
+    assert!(!text.contains("--- | ---"), "{text}");
+    assert!(!text.contains("git status | clean"), "{text}");
+    // A list item that merely contains a pipe stays a list item.
+    assert!(text.contains("• run a | b first"), "{text}");
+}
+
+#[test]
+fn markdown_table_without_outer_pipes_mismatched_cells_stays_text() {
+    // GFM requires the header and delimiter rows to have the same number
+    // of cells, also without outer pipes.
+    let markdown = "Command | Result | Extra\n--- | ---\ngit status | clean";
+    let text = RatatuiInlineRenderer::with_width(64)
+        .markdown_text_lines(markdown)
+        .join("\n");
+    assert!(!text.contains("\u{250c} table"), "{text}");
+    assert!(text.contains("Command | Result | Extra"), "{text}");
+}
+
+#[test]
+fn markdown_prose_with_pipe_joins_paragraph_without_separator() {
+    // A pipe line that is not a table keeps soft-wrapped paragraph
+    // joining, including a pipe inside inline code.
+    for markdown in [
+        "Use a | b\nand continue",
+        "Use `a | b`\nand continue",
+        "Intro text\nUse a | b\nand continue",
+    ] {
+        let lines = RatatuiInlineRenderer::with_width(64).markdown_text_lines(markdown);
+        assert_eq!(lines.len(), 1, "{markdown}: {lines:?}");
+        assert!(lines[0].contains("and continue"), "{markdown}: {lines:?}");
+        assert!(!lines[0].contains("\u{250c} table"), "{markdown}: {lines:?}");
+    }
+}
+
+#[test]
+fn markdown_pipe_lines_without_separator_stop_before_plain_prose() {
+    // Only pipe-led lines stay standalone; a prose line that merely
+    // contains a pipe keeps joining its paragraph.
+    let markdown = "leading\n| header |\nsome prose | with pipe\nand continue";
+    let lines = RatatuiInlineRenderer::with_width(64).markdown_text_lines(markdown);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("some prose | with pipe and continue")),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn markdown_table_without_outer_pipes_accepts_single_hyphen_delimiter() {
+    let markdown = "Command | Result\n- | -\ngit status | clean";
+    let text = RatatuiInlineRenderer::with_width(64)
+        .markdown_text_lines(markdown)
+        .join("\n");
+    assert!(text.contains("\u{250c} table"), "{text}");
+    assert!(!text.contains("- | -"), "{text}");
+    assert!(!text.contains("git status | clean"), "{text}");
+}
+
+#[test]
+fn markdown_table_without_outer_pipes_keeps_adjacent_prose_and_list_outside() {
+    // No blank lines: the prose before and the list item after the table
+    // stay outside it.
+    let markdown = "Intro text\nCommand | Result\n--- | ---\ngit status | clean\n- run a | b first";
+    let lines = RatatuiInlineRenderer::with_width(64).markdown_text_lines(markdown);
+    let text = lines.join("\n");
+    assert!(text.contains("\u{250c} table"), "{text}");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("Intro text") && !line.contains("Command")),
+        "{text}"
+    );
+    assert!(!text.contains("Command | Result"), "{text}");
+    assert!(text.contains("\u{2022} run a | b first"), "{text}");
+}
+
+#[test]
 fn markdown_text_table_keeps_escaped_pipes_inside_cells() {
     let markdown = "| 命令 | 说明 |\n\
         | --- | --- |\n\
@@ -575,6 +666,37 @@ fn markdown_stream_buffers_table_until_blank_line_or_finish() {
     assert!(text.contains("ps aux | grep cosh"), "{text}");
     assert!(text.contains("│ Done."), "{text}");
     assert!(!text.contains("| --- | --- | --- |"), "{text}");
+}
+
+#[test]
+fn markdown_stream_buffers_single_hyphen_table_after_prose_until_body() {
+    // "- | -" starts like a list item, but it is the table delimiter:
+    // flushing there would emit a header-only table and leave the body
+    // row as raw text. With prose before the table it must stay buffered
+    // until the body arrives, like a "--- | ---" delimiter does.
+    let renderer = RatatuiInlineRenderer::with_width(90);
+    let mut stream = renderer.stream_markdown_agent();
+    let mut output = Vec::new();
+
+    stream
+        .write_delta(&mut output, "Intro text\nCommand | Result\n- | -\n")
+        .unwrap();
+    let first = String::from_utf8(output.clone()).unwrap();
+    assert!(!first.contains("Command"), "{first}");
+
+    stream
+        .write_delta(&mut output, "git status | clean\n- run a | b first")
+        .unwrap();
+    stream.finish(&mut output, None).unwrap();
+    let text = String::from_utf8(output).unwrap();
+
+    assert!(text.contains("Intro text"), "{text}");
+    assert!(text.contains("\u{250c} table"), "{text}");
+    assert!(text.contains("git status"), "{text}");
+    assert!(text.contains("clean"), "{text}");
+    assert!(!text.contains("- | -"), "{text}");
+    assert!(!text.contains("git status | clean"), "{text}");
+    assert!(text.contains("\u{2022} run a | b first"), "{text}");
 }
 
 #[test]
