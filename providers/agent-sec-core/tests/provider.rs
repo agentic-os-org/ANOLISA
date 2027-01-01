@@ -25,6 +25,9 @@ mod startup;
 #[path = "provider/capabilities.rs"]
 mod capabilities;
 
+#[path = "provider/violations.rs"]
+mod violations;
+
 #[path = "provider/sandbox.rs"]
 mod sandbox;
 
@@ -221,6 +224,7 @@ fn offline_methods_and_after_observation_do_not_need_the_daemon() {
         json!([
             {"name":"check_skill","events":["tool.before","input.submit"],"effects":["observe","block"], "event_adapters":{"input.submit":["pi"]}},
             {"name":"check_session_dir","events":["tool.before"],"effects":["observe","block"]},
+            {"name":"inject_violation_reason","events":["tool.after"],"effects":["observe","replace_result"]},
             {"name":"scan_code","events":["tool.before"],"effects":["observe","block"]},
             {"name":"observe_tool","events":["tool.after"],"effects":["observe"]},
             {"name":"scan_prompt","events":["input.submit"],"effects":["observe","block"]},

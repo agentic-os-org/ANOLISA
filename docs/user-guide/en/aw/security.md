@@ -3,8 +3,9 @@
 [中文版](../../zh/aw/security.md)
 
 The `sec-core` Provider scans commands, user prompts, tool PII, and local Skills through AW Hooks on Linux.
-AW blocks risky calls or failed required checks before execution.
-The bundled template targets Qoder `Bash` (`native:qoder:Bash`) and OpenClaw `exec` (`native:openclaw:exec`). Scanning other tools requires explicit selectors and input mappings.
+For optional hints after a failed call, see [Explain tool failures](#explain-tool-failures).
+The bundled scanning template blocks risky calls or failed required checks before execution.
+It targets Qoder `Bash` (`native:qoder:Bash`) and OpenClaw `exec` (`native:openclaw:exec`). Scanning other tools for code requires explicit selectors and input mappings.
 AW Hook checks enforce policy inside native Hooks; deploy OS sandboxes separately.
 
 Unlisted tools, MCP calls, and newly added tools keep their native behavior and record `skipped` (which never grants permission). Native denials keep precedence. For selected tools, missing mappings, invalid inputs, timeouts, and backend errors block execution.
@@ -123,6 +124,20 @@ Remove native PreToolUse/PostToolUse PII hooks when AW owns those phases. See [T
 Other Agents:
 - **[OpenClaw](../../../developer-guide/en/aw/agents/openclaw.md#tool-result-replacement)**: Successful replacement updates both matching copies of `exec` output; with `on_error: report`, failures keep the original result.
 - **[DeepSeek Harness](../../../developer-guide/en/aw/agents/deepseek-harness.md)**: Strict output checks return a generic tool error when safe replacement or backend scanning fails.
+
+## Explain tool failures
+
+With a compatible Provider and the unreleased V2 diagnostic RPC, use
+[aw.violations.yaml](../../../../providers/agent-sec-core/examples/aw.violations.yaml)
+to enable only `inject_violation_reason`. Follow the
+[setup guide](../../../developer-guide/en/aw/providers/sec-core.md#tool-failure-diagnostics)
+for process identity and diagnostic permissions.
+
+When AW projects `error`, an `[AgentSecCore]` hint can follow the original error.
+It describes recent file denials in the process tree, possibly from another call.
+
+SecCore reasons can expose raw paths or internal details to the model and user.
+PII scanning is optional. To stop queries, restore the previous configuration.
 
 ## Check Skills before loading
 

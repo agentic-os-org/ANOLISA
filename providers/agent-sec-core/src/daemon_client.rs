@@ -1,7 +1,7 @@
-//! Strict sec-core V2 daemon wire protocol client backed by `aw_exec::uds`.
+//! Sec-core V2 RPC client backed by `aw_exec::uds`.
 
 use aw_exec::uds::{self, UdsError};
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -67,11 +67,11 @@ pub struct DaemonRequest {
 /// Success response envelope matching `asc_daemon_protocol::SuccessResponse`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SuccessResponse {
+pub struct SuccessResponse<T = Value> {
     /// Server-generated request correlation identifier.
     pub request_id: String,
     /// Method result payload.
-    pub result: Value,
+    pub result: T,
 }
 
 /// Error payload matching `asc_daemon_protocol::DaemonError`.
@@ -97,9 +97,9 @@ pub struct ErrorResponse {
 /// Untagged response envelope matching `asc_daemon_protocol::DaemonResponse`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
-pub enum DaemonResponse {
+pub enum DaemonResponse<T = Value> {
     /// Successful daemon RPC response.
-    Success(SuccessResponse),
+    Success(SuccessResponse<T>),
     /// Failed daemon RPC response.
     Error(ErrorResponse),
 }
@@ -124,9 +124,7 @@ pub fn build_request(
     if !is_supported_action_method(method) || !params.is_object() {
         return Err("invalid_daemon_request");
     }
-    let params_len = serde_json::to_vec(&params)
-        .map_err(|_| "invalid_daemon_request")?
-        .len();
+    let params_len = encode_json(&params)?.len();
     if params_len > MAX_BUSINESS_BYTES {
         return Err("daemon_frame_limit");
     }
@@ -144,8 +142,11 @@ pub fn build_request(
 /// # Errors
 /// Returns `"invalid_daemon_response"` on malformed JSON/empty `requestId` or `"daemon_failed"` on daemon errors.
 pub fn decode_response(line: &[u8]) -> Result<Value, &'static str> {
-    let response: DaemonResponse =
-        serde_json::from_slice(line).map_err(|_| "invalid_daemon_response")?;
+    decode_result(line)
+}
+
+fn decode_result<T: DeserializeOwned>(line: &[u8]) -> Result<T, &'static str> {
+    let response: DaemonResponse<T> = decode_json(line)?;
     match response {
         DaemonResponse::Success(ok) => {
             if ok.request_id.trim().is_empty() {
@@ -175,18 +176,14 @@ pub fn encode_bounded_request(request: &DaemonRequest) -> Result<(Vec<u8>, usize
     if !is_supported_action_method(&request.method) || !request.params.is_object() {
         return Err("invalid_daemon_request");
     }
-    let encoded = serde_json::to_vec(request).map_err(|_| "invalid_daemon_request")?;
+    let encoded = encode_json(request)?;
     let mut context_bytes = 0usize;
     if let Some(tc) = &request.trace_context {
-        let val_len = serde_json::to_vec(tc)
-            .map_err(|_| "invalid_daemon_request")?
-            .len();
+        let val_len = encode_json(tc)?.len();
         context_bytes = context_bytes.saturating_add(r#""traceContext":"#.len() + val_len + 1);
     }
     if let Some(compat) = &request.compatibility {
-        let val_len = serde_json::to_vec(compat)
-            .map_err(|_| "invalid_daemon_request")?
-            .len();
+        let val_len = encode_json(compat)?.len();
         context_bytes = context_bytes.saturating_add(r#""compatibility":"#.len() + val_len + 1);
     }
     let total_bytes = encoded.len().saturating_add(1);
@@ -234,14 +231,134 @@ pub(super) fn exchange(
         expected_daemon_uid(),
         MAX_RESPONSE_FRAME_BYTES,
     )
-    .map_err(|err| match err {
+    .map_err(transport_error)?;
+    decode_response(&line)
+}
+
+fn encode_json(value: &impl Serialize) -> Result<Vec<u8>, &'static str> {
+    serde_json::to_vec(value).map_err(|_| "invalid_daemon_request")
+}
+
+fn decode_json<T: DeserializeOwned>(line: &[u8]) -> Result<T, &'static str> {
+    serde_json::from_slice(line).map_err(|_| "invalid_daemon_response")
+}
+
+fn transport_error(err: UdsError) -> &'static str {
+    match err {
         UdsError::Timeout => "deadline_exceeded",
         UdsError::PeerRejected => "daemon_peer_auth_failed",
         UdsError::ResponseTooLarge => "daemon_response_limit",
         UdsError::InvalidTimeout => "invalid_daemon_request",
         UdsError::Unavailable | UdsError::InvalidFrame => "daemon_transport_error",
+    }
+}
+
+// Keep process queries out of the general action API. They carry no trace data.
+// Authenticate the server PID and recheck the managed process before writing.
+#[cfg(target_os = "linux")]
+pub(super) fn query_violations(
+    path: &Path,
+    uid: u32,
+    pid: u32,
+    deadline: std::time::Instant,
+    accept_peer: impl FnOnce(u32) -> bool,
+) -> Result<Vec<Denial>, &'static str> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Page {
+        #[serde(default)]
+        truncated: bool,
+        violations: Vec<Denial>,
+    }
+
+    let directory = path.parent().ok_or("invalid_daemon_request")?;
+    let path_error = |_| "daemon_transport_error";
+    let owner = directory.metadata().map_err(path_error)?;
+    let socket = path.symlink_metadata().map_err(path_error)?;
+    if directory.canonicalize().map_err(path_error)? != directory
+        || owner.uid() != uid
+        || !matches!(owner.mode() & 0o777, 0o700 | 0o750 | 0o755)
+        || !socket.file_type().is_socket()
+        || socket.uid() != uid
+    {
+        return Err("daemon_peer_auth_failed");
+    }
+    let frame = encode_json(&DaemonRequest {
+        method: "violations.query".into(),
+        params: serde_json::json!({"pid":pid}),
+        trace_context: None,
+        compatibility: None,
     })?;
-    decode_response(&line)
+    let timeout = deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .min(Duration::from_millis(250));
+    let line = uds::exchange_with_peer_pid(path, &frame, timeout, uid, 32 * 1024, accept_peer)
+        .map_err(transport_error)?;
+    let page: Page = decode_result(&line)?;
+    // A malformed tail invalidates even the reasons within the display limit.
+    if page.truncated || !page.violations.iter().all(Denial::valid) {
+        return Err("invalid_daemon_response");
+    }
+    Ok(page.violations)
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Denial {
+    binding_id: String,
+    policy_id: Option<String>,
+    policy_revision: u32,
+    operation: String,
+    resource: Option<Resource>,
+    pub(super) reason: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
+impl Denial {
+    fn valid(&self) -> bool {
+        matches!(self.operation.as_str(), "read" | "write" | "delete")
+            && self.policy_revision != 0
+            && uuid(&self.binding_id)
+            && self.policy_id.as_deref().is_none_or(uuid)
+            && self.resource.as_ref().is_none_or(Resource::valid)
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Resource {
+    name: String,
+    path_sha256: String,
+}
+
+#[cfg(target_os = "linux")]
+impl Resource {
+    fn valid(&self) -> bool {
+        !matches!(self.name.as_str(), "" | "." | "..")
+            && self.name.len() <= 64
+            && self
+                .name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+            && self.path_sha256.len() == 64
+            && self.path_sha256.bytes().all(|c| c.is_ascii_hexdigit())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn uuid(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                c == b'-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        })
 }
 
 #[cfg(not(feature = "testing"))]
@@ -310,11 +427,7 @@ fn build_trace_and_compat(
             tracestate,
             baggage,
         };
-        if serde_json::to_vec(&carrier)
-            .map_err(|_| "invalid_daemon_request")?
-            .len()
-            > MAX_CONTEXT_BYTES
-        {
+        if encode_json(&carrier)?.len() > MAX_CONTEXT_BYTES {
             return Err("daemon_frame_limit");
         }
         Some(carrier)

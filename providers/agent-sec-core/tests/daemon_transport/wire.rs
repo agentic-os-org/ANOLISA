@@ -95,6 +95,7 @@ fn daemon_client_rejects_unsupported_and_intent_methods() {
         "intent.propose",
         "intent.propose_command",
         "daemon.health",
+        "violations.query",
         "",
     ] {
         assert_eq!(

@@ -70,6 +70,10 @@ fn daemon_only_describe_omits_check_skill_until_cli_is_supplied() {
     };
     let ops_no_cli = describe("");
     assert!(ops_no_cli.contains("check_session_dir"));
+    assert_eq!(
+        ops_no_cli.contains("inject_violation_reason"),
+        cfg!(target_os = "linux")
+    );
     assert!(!ops_no_cli.contains("check_skill"));
     assert!(ops_no_cli.contains("scan_code"));
     assert!(ops_no_cli.contains("scan_prompt"));

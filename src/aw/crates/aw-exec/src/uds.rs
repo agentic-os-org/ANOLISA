@@ -34,6 +34,55 @@ pub fn exchange(
     expected_uid: Option<u32>,
     max_response_bytes: usize,
 ) -> Result<Vec<u8>, UdsError> {
+    exchange_checked(
+        socket,
+        request_line,
+        timeout,
+        max_response_bytes,
+        |stream| {
+            if let Some(uid) = expected_uid {
+                verify_peer_uid(stream, uid)?;
+            }
+            Ok(())
+        },
+    )
+}
+
+/// Check a Linux server's UID and its PID in the caller's view before writing.
+///
+/// # Errors
+/// Rejects invisible peers and failed checks, with the same deadline as [`exchange`].
+#[cfg(target_os = "linux")]
+pub fn exchange_with_peer_pid(
+    socket: &Path,
+    request_line: &[u8],
+    timeout: Duration,
+    expected_uid: u32,
+    max_response_bytes: usize,
+    accept_pid: impl FnOnce(u32) -> bool,
+) -> Result<Vec<u8>, UdsError> {
+    exchange_checked(
+        socket,
+        request_line,
+        timeout,
+        max_response_bytes,
+        |stream| {
+            let peer = linux_peer(stream, expected_uid)?;
+            if peer.pid <= 0 || !accept_pid(peer.pid as u32) {
+                return Err(UdsError::PeerRejected);
+            }
+            Ok(())
+        },
+    )
+}
+
+fn exchange_checked(
+    socket: &Path,
+    request_line: &[u8],
+    timeout: Duration,
+    max_response_bytes: usize,
+    check: impl FnOnce(&UnixStream) -> Result<(), UdsError>,
+) -> Result<Vec<u8>, UdsError> {
     if timeout.is_zero() {
         return Err(UdsError::Timeout);
     }
@@ -41,9 +90,7 @@ pub fn exchange(
         .checked_add(timeout)
         .ok_or(UdsError::InvalidTimeout)?;
     let mut stream = connect_bounded(socket, deadline)?;
-    if let Some(uid) = expected_uid {
-        verify_peer_uid(&stream, uid)?;
-    }
+    check(&stream)?;
     write_all_bounded(&stream, request_line, deadline)?;
     if !request_line.ends_with(b"\n") {
         write_all_bounded(&stream, b"\n", deadline)?;
@@ -193,6 +240,11 @@ fn check_connected(fd: libc::c_int) -> Result<(), UdsError> {
 
 #[cfg(target_os = "linux")]
 fn verify_peer_uid(stream: &UnixStream, expected_uid: u32) -> Result<(), UdsError> {
+    linux_peer(stream, expected_uid).map(|_| ())
+}
+
+#[cfg(target_os = "linux")]
+fn linux_peer(stream: &UnixStream, expected_uid: u32) -> Result<libc::ucred, UdsError> {
     let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     let rc = unsafe {
@@ -207,7 +259,7 @@ fn verify_peer_uid(stream: &UnixStream, expected_uid: u32) -> Result<(), UdsErro
     if rc != 0 || (len as usize) != std::mem::size_of::<libc::ucred>() || cred.uid != expected_uid {
         return Err(UdsError::PeerRejected);
     }
-    Ok(())
+    Ok(cred)
 }
 
 #[cfg(target_os = "macos")]
@@ -418,6 +470,29 @@ mod tests {
         .expect_err("peer uid mismatch must fail");
         assert_eq!(err, UdsError::PeerRejected);
         handle.join().expect("join");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn peer_pid_must_be_accepted_before_writing() {
+        let dir = TempDir::new("peer");
+        let sock = dir.path().join("daemon.sock");
+        let handle = serve_once(&sock, |mut stream| {
+            assert_eq!(stream.read(&mut [0; 1]).unwrap(), 0);
+        });
+        let reply = exchange_with_peer_pid(
+            &sock,
+            b"private",
+            Duration::from_secs(2),
+            current_uid(),
+            128,
+            |pid| {
+                assert_eq!(pid, std::process::id());
+                false
+            },
+        );
+        assert_eq!(reply.unwrap_err(), UdsError::PeerRejected);
+        handle.join().unwrap();
     }
 
     #[test]
