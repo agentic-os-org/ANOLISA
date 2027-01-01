@@ -1238,6 +1238,12 @@ python scripts/compare_batch_results.py \
   --output batch-comparison.csv
 ```
 
+Keep the output of `compare_batch_results.py`, `summarize_results.py` and
+`compare_session_trace_tokens.py` separate from the selected run's
+`batch_results.json`, `batch_summary.json`, `batch_checkpoint.json` and
+`session_map.json`. This includes links and missing files. Creating a CSV
+at the checkpoint path prevents resume from using legacy results.
+
 The dependency-free command joins the union of exact `task_id` values in sorted
 order. CSV columns are `task_id`, `outcome_change`, `baseline_status`,
 `candidate_status`, `baseline_score`, `candidate_score`, `score_delta`,

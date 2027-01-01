@@ -942,6 +942,11 @@ python scripts/compare_batch_results.py \
   --output batch-comparison.csv
 ```
 
+使用 `compare_batch_results.py`、`summarize_results.py` 或 `compare_session_trace_tokens.py`
+导出时，请避开所选运行目录中的 `batch_results.json`、`batch_summary.json`、
+`batch_checkpoint.json` 和 `session_map.json`，包括指向这些文件的链接。
+即使检查点不存在，也不能在该路径创建 CSV，否则续跑时无法读取旧版结果。
+
 该命令不需要外部依赖，按完整 `task_id` 的并集排序对齐。CSV 列为 `task_id`、
 `outcome_change`、`baseline_status`、`candidate_status`、`baseline_score`、
 `candidate_score`、`score_delta`、`baseline_trials`、`candidate_trials`、

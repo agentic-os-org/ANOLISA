@@ -250,6 +250,25 @@ def trial_report_path(directory: Path, trace: Path) -> Path:
     return directory / trace.with_suffix(".json").name
 
 
+def batch_artifacts(directory: Path) -> Iterator[Path]:
+    """Files read by batch analysis or resume, including optional inputs."""
+    for name in ("batch_results.json", "batch_summary.json", "batch_checkpoint.json", "session_map.json"):
+        yield directory / name
+
+
+def check_batch_output(output: Path, *batches: Path) -> None:
+    """Keep a single-file export separate from each selected batch."""
+    target = output.resolve()
+    for batch in batches:
+        # A link can select a batch outside the directory holding the link.
+        for directory in {batch.parent, batch.resolve().parent}:
+            for artifact in batch_artifacts(directory):
+                slot = artifact.resolve()
+                # Creating a missing checkpoint disables legacy resume.
+                if target == slot or slot in target.parents:
+                    raise ValueError(f"would overwrite input file {artifact}")
+
+
 def check_report_inputs(sources: list[Path], targets: list[Path]) -> None:
     """Reject a collision before the first report can replace an input."""
     # Index file identities once. An input can point at a regular output

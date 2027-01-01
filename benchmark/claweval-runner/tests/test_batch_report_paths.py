@@ -962,6 +962,50 @@ def test_summary_refuses_to_overwrite_inputs(
         assert path.read_bytes() == content
 
 
+@pytest.mark.parametrize("script", ["summarize_results", "compare_batch_results", "compare_session_trace_tokens"])
+@pytest.mark.parametrize("case", ["linked-output", "linked-input", "absent", "separate"])
+def test_export_preserves_selected_run_files(tmp_path: Path, script: str, case: str) -> None:
+    run = _batch(tmp_path, "daily", 100)
+    batch = run / "batch_results.json"
+    other = _batch(tmp_path, "other", 200) / "batch_results.json"
+    (run / "trial.jsonl").write_bytes(b'{"type":"trace_start"}\n')
+    if script == "compare_session_trace_tokens":
+        args = ["--root", str(tmp_path), "--run", "daily", "--csv"]
+    elif script == "compare_batch_results":
+        args = ["--baseline", str(other), "--candidate", str(batch), "--output"]
+    else:
+        args = ["-i", str(batch), "-f", "csv", "-o"]
+
+    output = run / "report.csv"
+    checkpoint = run / "batch_checkpoint.json"
+    if case == "absent":
+        output = checkpoint
+    elif case != "separate":
+        try:
+            if case == "linked-output":
+                checkpoint.write_bytes(b'{"version":1}')
+                output.symlink_to(checkpoint.name)
+            else:
+                output.write_bytes(b'{"total_tasks":1}')
+                (run / "batch_summary.json").symlink_to(output.name)
+        except OSError as error:
+            pytest.skip(f"symlink unavailable: {error}")
+
+    original = output.read_bytes() if output.exists() else None
+    result = subprocess.run(
+        [sys.executable, str(SCRIPTS / f"{script}.py"), *args, str(output)],
+        capture_output=True, check=False, timeout=20,
+    )
+    if case == "separate":
+        assert result.returncode == 0, result.stderr
+        assert output.read_bytes()
+    else:
+        assert result.returncode == (1 if script == "compare_batch_results" else 2)
+        assert b"batch_" in result.stderr and b"Traceback" not in result.stderr
+        assert (output.read_bytes() if output.exists() else None) == original
+        assert not result.stdout
+
+
 @pytest.mark.parametrize("script", ["summarize_results", "analyze"])
 def test_report_listing_error_preserves_trial_and_summary(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str
