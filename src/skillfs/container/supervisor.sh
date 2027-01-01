@@ -51,7 +51,8 @@ validate_helper() {
 	local name="$1"
 	local path="$2"
 	[[ "$path" == /* ]] || die "$name must be an absolute path, got '$path'"
-	[[ -x "$path" ]] || die "$name '$path' is missing or not executable"
+	[[ -f "$path" && -x "$path" ]] ||
+		die "$name '$path' is missing, not a regular file, or not executable"
 }
 
 validate_config() {
@@ -325,6 +326,9 @@ main() {
 			log "preflight failed with status $?"
 		fi
 
+		if ((terminating != 0)); then
+			break
+		fi
 		((failed_attempts += 1))
 		if ((failed_attempts >= 10#$MAX_FAILED_ATTEMPTS)); then
 			log "FAIL: exhausted $failed_attempts consecutive failed mount attempts"
