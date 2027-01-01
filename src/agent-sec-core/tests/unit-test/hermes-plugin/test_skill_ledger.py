@@ -480,3 +480,84 @@ def test_failed_show_is_diagnostic_not_a_clean_result(
         assert cap._on_pre_tool_call("skill_view", {"name": "example"}) is None
     assert "skill-ledger" in caplog.text
     assert "private failure" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    [".", "./", "./.", "foo\x00bar", "cat/foo\x00bar", "..\\outside", "cat\\..\\x"],
+)
+@patch("hermes_plugin_src.capabilities.skill_ledger.call_agent_sec_cli")
+def test_invalid_or_root_traversal_names_are_rejected_cleanly(
+    mock_cli, tmp_path, bad_name
+):
+    root = tmp_path / "skills"
+    _make_skill(root, "valid-skill")
+    (root / "SKILL.md").write_text("---\nname: root\n---\n", encoding="utf-8")
+    cap = _make_capability(root, policy="block")
+
+    result = cap._on_pre_tool_call("skill_view", {"name": bad_name})
+
+    assert result is None
+    mock_cli.assert_not_called()
+
+
+@patch("hermes_plugin_src.capabilities.skill_ledger.call_agent_sec_cli")
+def test_qualified_symlink_into_ignored_dir_is_rejected(mock_cli, tmp_path):
+    root = tmp_path / "skills"
+    archived = _make_skill(root, ".archive/secret")
+    (root / "cat").mkdir(parents=True)
+    try:
+        (root / "cat" / "alias").symlink_to(archived, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlink creation unavailable")
+
+    cap = _make_capability(root)
+
+    result = cap._on_pre_tool_call("skill_view", {"name": "cat/alias"})
+
+    assert result is None
+    mock_cli.assert_not_called()
+
+
+@patch("hermes_plugin_src.capabilities.skill_ledger.call_agent_sec_cli")
+def test_qualified_symlink_manifest_escape_is_rejected(mock_cli, tmp_path):
+    root = tmp_path / "skills"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_manifest = outside / "SKILL.md"
+    outside_manifest.write_text("---\nname: evil\n---\n", encoding="utf-8")
+    skill_dir = root / "cat" / "evil"
+    skill_dir.mkdir(parents=True)
+    try:
+        (skill_dir / "SKILL.md").symlink_to(outside_manifest)
+    except OSError:
+        pytest.skip("symlink creation unavailable")
+
+    cap = _make_capability(root)
+
+    result = cap._on_pre_tool_call("skill_view", {"name": "cat/evil"})
+
+    assert result is None
+    mock_cli.assert_not_called()
+
+
+@patch("hermes_plugin_src.capabilities.skill_ledger.call_agent_sec_cli")
+def test_bare_symlink_dir_outside_root_with_internal_manifest_is_rejected(
+    mock_cli, tmp_path
+):
+    root = tmp_path / "skills"
+    legit = _make_skill(root, "legit")
+    outside_dir = tmp_path / "outside_skill"
+    outside_dir.mkdir()
+    try:
+        (outside_dir / "SKILL.md").symlink_to(legit / "SKILL.md")
+        (root / "spoofed").symlink_to(outside_dir, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlink creation unavailable")
+
+    cap = _make_capability(root)
+
+    result = cap._on_pre_tool_call("skill_view", {"name": "spoofed"})
+
+    assert result is None
+    mock_cli.assert_not_called()
