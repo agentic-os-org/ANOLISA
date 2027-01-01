@@ -167,6 +167,58 @@ def _iter_jsonl(path: Path, *, warn: bool = True) -> Generator[dict[str, Any], N
             raise ExtractionError(f"OpenClaw session changed during analysis: {path}")
 
 
+def _message_timestamp_value(entry: dict[str, Any]) -> Any:
+    """Return the nested Pi message clock when the key is present."""
+    message = _entry_message(entry)
+    if "timestamp" not in message:
+        return None
+    return message.get("timestamp")
+
+
+def _message_timestamp_text_ns(text: str) -> int:
+    """Numeric message clocks are milliseconds; ISO text keeps its precision."""
+    if text.isascii() and text.isdigit():
+        return int(text) * 1_000_000
+    return parse_recorded_time(text)
+
+
+def _message_timestamp_instant(value: Any) -> int | None:
+    """Convert a native Pi message clock to nanoseconds."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("expected a timestamp, got a boolean")
+    if isinstance(value, int):
+        if value < 0:
+            return None
+        instant = value * 1_000_000
+    elif isinstance(value, float):
+        if not math.isfinite(value) or value < 0:
+            return None
+        fraction, whole = math.modf(value)
+        instant = int(whole) * 1_000_000 + round(fraction * 1_000_000)
+    elif isinstance(value, str) and value.strip():
+        instant = _message_timestamp_text_ns(value.strip())
+    else:
+        return None
+    ns_to_iso(instant)
+    return instant
+
+
+def _message_timestamp_ns(entry: dict[str, Any]) -> int | None:
+    """Use message.timestamp only when every envelope clock is unusable."""
+    value = _message_timestamp_value(entry)
+    try:
+        return _message_timestamp_instant(value)
+    except (ExtractionError, ValueError, OverflowError) as exc:
+        logger.warning(
+            "Skipping malformed OpenClaw timestamp field=message.timestamp value=%r error=%s",
+            value,
+            exc,
+        )
+        return None
+
+
 def _timestamp_ns(entry: dict[str, Any]) -> int | None:
     for key in _TIME_FIELDS:
         value = entry.get(key)
@@ -191,7 +243,7 @@ def _timestamp_ns(entry: dict[str, Any]) -> int | None:
             return instant
         except (ExtractionError, ValueError, OverflowError) as exc:
             logger.warning("Skipping malformed OpenClaw timestamp field=%s value=%r error=%s", key, value, exc)
-    return None
+    return _message_timestamp_ns(entry)
 
 
 def _entry_role(entry: dict[str, Any]) -> str | None:
