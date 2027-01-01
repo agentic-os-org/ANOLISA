@@ -7,7 +7,7 @@ use super::config::{flatten_hook_groups, ExtensionHooks};
 use super::manifest::parse_manifest;
 use super::source::{
     content_digest, ManagedInstallationMetadata, ManagedSourceKind, SourceError, StoreLock,
-    StorePaths, MANAGED_DIR, PAYLOAD_DIR,
+    StorePaths, MANAGED_DIR, PAYLOAD_DIR, STAGING_DIR,
 };
 use super::state::{self, SourceSelection, SourceSelectionRecord, StateOrigin};
 use super::variables::{hydrate_config, VariableContext};
@@ -475,6 +475,65 @@ impl ExtensionManager {
     /// Returns the selected catalog entries sorted by package identity.
     pub fn list(&self) -> &[Extension] {
         &self.extensions
+    }
+
+    /// Returns the most recently prepared install candidate from staging for `name`.
+    ///
+    /// Install consent fails closed while a required setting is unresolved, but
+    /// the candidate is not published, so settings mutations that only consult
+    /// the installed catalog can never configure it. Staging payloads were
+    /// already validated by preflight and survive both the pre-consent window
+    /// and the rollback after a rejected consent, so they are the authoritative
+    /// source of the candidate's declared settings.
+    ///
+    /// Each preflight for the same name leaves its own staging entry. Committing
+    /// one of them removes only that entry; older entries and their operation
+    /// records stay in staging. Operation ids are random, so the newest
+    /// `preparedAt` decides which candidate's declared settings apply; the
+    /// operation id only breaks an exact timestamp tie.
+    pub fn staged_extension(&self, name: &str) -> Option<Extension> {
+        let store = match &self.store_root_override {
+            Some(root) => StorePaths::new(root.clone()),
+            None => StorePaths::for_current_user().ok()?,
+        };
+        let staging_root = store.root.join(STAGING_DIR);
+        let entries = std::fs::read_dir(&staging_root).ok()?;
+        let mut matches: Vec<(chrono::DateTime<chrono::Utc>, String, Extension)> = Vec::new();
+        for entry in entries.flatten() {
+            let staged = entry.path();
+            if !staged.is_dir() {
+                continue;
+            }
+            let operation_id = entry.file_name().to_string_lossy().into_owned();
+            let Ok(operation) = super::installer::read_operation(&store, &operation_id) else {
+                continue;
+            };
+            let Ok(bytes) = std::fs::read(staged.join(MANAGED_INSTALL_METADATA_FILENAME)) else {
+                continue;
+            };
+            let Ok(metadata) = serde_json::from_slice::<ManagedInstallationMetadata>(&bytes) else {
+                continue;
+            };
+            let source = match metadata.source_kind {
+                ManagedSourceKind::PathCopy => ExtensionSourceKind::PathCopy,
+                ManagedSourceKind::Link => ExtensionSourceKind::Link,
+                ManagedSourceKind::GitHttps => ExtensionSourceKind::GitHttps,
+            };
+            let payload = staged.join(PAYLOAD_DIR);
+            if !payload.join(EXTENSION_CONFIG_FILENAME).exists() {
+                continue;
+            }
+            if let Ok(extension) = self.load_extension(&payload, source) {
+                if extension.name == name {
+                    matches.push((operation.prepared_at, operation_id, extension));
+                }
+            }
+        }
+        matches.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+        matches
+            .into_iter()
+            .map(|(_, _, extension)| extension)
+            .next()
     }
 
     /// Returns mutable entries to the runtime snapshot validator.
@@ -1173,6 +1232,139 @@ mod tests {
                 .iter()
                 .any(|hook| hook.name.as_deref() == Some("raw-guard"))
         );
+    }
+
+    #[test]
+    fn staged_extension_resolves_only_prepared_candidates() {
+        let (_temporary, user, system, states) = roots();
+        let source = tempfile::tempdir().unwrap();
+        fs::write(
+            source.path().join(EXTENSION_CONFIG_FILENAME),
+            r#"{
+                "schemaVersion":1,
+                "name":"example.required",
+                "version":"1.0.0",
+                "compatibility":{"cosh":">=0.12.0"},
+                "settings":[{
+                    "key":"apiKey",
+                    "type":"string",
+                    "description":"required key",
+                    "required":true
+                }]
+            }"#,
+        )
+        .unwrap();
+        let installer = ExtensionInstaller::new(user.clone(), states.clone());
+        let preflight = installer.preflight_path_copy(source.path()).unwrap();
+
+        // A staged package without an owning operation record is ignored.
+        let orphan = StorePaths::new(user.clone()).staging(&uuid::Uuid::new_v4().to_string());
+        fs::create_dir_all(orphan.join(PAYLOAD_DIR)).unwrap();
+        fs::write(
+            orphan.join(PAYLOAD_DIR).join(EXTENSION_CONFIG_FILENAME),
+            r#"{"schemaVersion":1,"name":"example.orphan","version":"1.0.0","compatibility":{"cosh":">=0.12.0"}}"#,
+        )
+        .unwrap();
+
+        let mut manager = ExtensionManager::new_isolated_with_state(
+            PathBuf::from("/workspace"),
+            Some(user.clone()),
+            Some(system),
+            states.clone(),
+        );
+        manager.refresh();
+        assert!(manager.list().is_empty());
+
+        let staged = manager
+            .staged_extension("example.required")
+            .expect("prepared candidate is resolvable");
+        assert_eq!(staged.name, "example.required");
+        assert_eq!(staged.source, ExtensionSourceKind::PathCopy);
+        assert_eq!(staged.settings.len(), 1);
+        assert!(staged.settings[0].required);
+        assert!(
+            manager.staged_extension("example.orphan").is_none(),
+            "staging without an operation record must not resolve"
+        );
+        assert!(manager.staged_extension("example.missing").is_none());
+
+        installer
+            .commit(&preflight.operation_id, &preflight.capability_fingerprint)
+            .unwrap();
+        manager.refresh();
+        assert!(
+            manager.staged_extension("example.required").is_none(),
+            "committed staging must no longer resolve"
+        );
+        assert_eq!(manager.list()[0].name, "example.required");
+    }
+
+    #[test]
+    fn staged_extension_prefers_most_recently_prepared_candidate() {
+        let (_temporary, user, system, states) = roots();
+        let source = tempfile::tempdir().unwrap();
+        fs::write(
+            source.path().join(EXTENSION_CONFIG_FILENAME),
+            r#"{
+                "schemaVersion":1,
+                "name":"example.required",
+                "version":"1.0.0",
+                "compatibility":{"cosh":">=0.12.0"},
+                "settings":[{
+                    "key":"apiKey",
+                    "type":"string",
+                    "description":"old key",
+                    "required":true
+                }]
+            }"#,
+        )
+        .unwrap();
+        let installer = ExtensionInstaller::new(user.clone(), states.clone());
+        let older = installer.preflight_path_copy(source.path()).unwrap();
+
+        fs::write(
+            source.path().join(EXTENSION_CONFIG_FILENAME),
+            r#"{
+                "schemaVersion":1,
+                "name":"example.required",
+                "version":"1.1.0",
+                "compatibility":{"cosh":">=0.12.0"},
+                "settings":[{
+                    "key":"token",
+                    "type":"string",
+                    "description":"new key",
+                    "required":true
+                }]
+            }"#,
+        )
+        .unwrap();
+        let newer = installer.preflight_path_copy(source.path()).unwrap();
+        assert_ne!(older.operation_id, newer.operation_id);
+
+        // Pin the preparation order so the result never depends on UUID order.
+        let older_path = StorePaths::new(user.clone()).operation(&older.operation_id);
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&fs::read(&older_path).unwrap()).unwrap();
+        record["preparedAt"] = serde_json::Value::String(
+            (chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339(),
+        );
+        fs::write(&older_path, serde_json::to_vec(&record).unwrap()).unwrap();
+
+        let mut manager = ExtensionManager::new_isolated_with_state(
+            PathBuf::from("/workspace"),
+            Some(user.clone()),
+            Some(system),
+            states,
+        );
+        manager.refresh();
+        assert!(manager.list().is_empty());
+
+        let staged = manager
+            .staged_extension("example.required")
+            .expect("prepared candidate is resolvable");
+        assert_eq!(staged.version, "1.1.0");
+        assert_eq!(staged.settings.len(), 1);
+        assert_eq!(staged.settings[0].key, "token");
     }
 
     #[cfg(unix)]

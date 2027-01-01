@@ -2,8 +2,19 @@ use super::*;
 use std::sync::mpsc;
 
 const HOOK_TIMEOUT_MS: u64 = 2_000;
-const HOOK_START_TIMEOUT_SECS: u64 = 10;
+// Fail-fast bound for a hook that never starts. The hook starts only once
+// the shell has rendered the command's output and closed the block, so a
+// loaded runner can legitimately take many seconds here; the bound must still
+// leave room for the kill and marker checks inside the session timeout.
+const HOOK_START_TIMEOUT_SECS: u64 = 20;
 const MARKER_DELAY_SECS: u64 = 5;
+// Latest instant after the hook starts by which the shell must have killed
+// the hook process group: the configured timeout plus one second of slack,
+// tight enough to fail a timeout that regresses by a second. Every hook
+// script starts a sleeper that writes `KILL_DEADLINE_MARKER` at this point,
+// so the marker's absence proves the kill happened in time.
+const KILL_DEADLINE_SECS: u64 = HOOK_TIMEOUT_MS / 1_000 + 1;
+const KILL_DEADLINE_MARKER: &str = "kill-deadline.marker";
 
 /// Best-effort SIGKILL of recorded PIDs and their groups so a failed
 /// assertion does not leak processes into CI.
@@ -126,30 +137,86 @@ fn hook_status_count(output: &str, label: &str) -> usize {
         .expect("hook status count")
 }
 
-fn spawn_hook_session(
-    home: &Path,
-    command: &[u8],
-) -> (thread::JoinHandle<String>, mpsc::Receiver<()>) {
+/// Owns the raw CLI session thread running a hook command. The session's
+/// `exit` is withheld until [`HookSession::finish`] (or drop) releases it, so
+/// a hook that starts slowly on a loaded host cannot lose to the session
+/// exiting first. Dropping the guard releases the session and joins it, so a
+/// failing assertion never leaves the session or its hook for later tests.
+struct HookSession {
+    session: Option<thread::JoinHandle<String>>,
+    release_exit: Option<mpsc::Sender<()>>,
+}
+
+impl HookSession {
+    /// Lets the session exit and returns its captured output.
+    fn finish(&mut self) -> String {
+        self.release_exit.take();
+        self.session
+            .take()
+            .expect("hook session thread")
+            .join()
+            .expect("join raw CLI hook session")
+    }
+}
+
+impl Drop for HookSession {
+    fn drop(&mut self) {
+        self.release_exit.take();
+        if let Some(session) = self.session.take() {
+            let _ = session.join();
+        }
+    }
+}
+
+fn spawn_hook_session(home: &Path, command: &[u8]) -> (HookSession, mpsc::Receiver<()>) {
     let home = home.to_path_buf();
     let command = command.to_vec();
     let (session_started_tx, session_started_rx) = mpsc::channel();
+    let (release_exit_tx, release_exit_rx) = mpsc::channel();
     let session = thread::spawn(move || {
         let home = home.to_string_lossy().into_owned();
         // These tests measure hook deadlines after observing the hook PID.
         // Keep startup outside the independent hook-start watchdog and away
         // from competing raw CLI sessions.
-        run_raw_cli_serial_with_args_env_and_delayed_input_after_ready(
+        run_raw_cli_serial_with_args_env_and_input_steps_after_ready(
             "fake",
             &[],
             &[("HOME", home.as_str())],
             vec![
-                (command, Duration::ZERO),
-                (b"exit\n".to_vec(), Duration::from_millis(2_500)),
+                RawCliInputStep::Bytes(command),
+                RawCliInputStep::WaitForRelease(release_exit_rx),
+                RawCliInputStep::Bytes(b"exit\n".to_vec()),
             ],
             session_started_tx,
         )
     });
-    (session, session_started_rx)
+    (
+        HookSession {
+            session: Some(session),
+            release_exit: Some(release_exit_tx),
+        },
+        session_started_rx,
+    )
+}
+
+/// Observes the hook's recorded PIDs and installs the process cleanup before
+/// any assertion on them can fail. Panics with the session output when the
+/// hook did not start within the fail-fast bound.
+fn observe_hook_pids(
+    session: &mut HookSession,
+    pid_file: &Path,
+    count: usize,
+) -> (Vec<i32>, HookPidCleanup) {
+    match wait_for_pids(pid_file, count) {
+        Some(pids) => {
+            let cleanup = HookPidCleanup(pids.clone());
+            (pids, cleanup)
+        }
+        None => {
+            let output = session.finish();
+            panic!("hook did not record {count} PID(s) before timeout:\n{output}");
+        }
+    }
 }
 
 fn large_hook_input_command() -> Vec<u8> {
@@ -680,23 +747,60 @@ fn process_can_run(pid: i32) -> bool {
     }
 }
 
-fn assert_process_gone(pid: i32, context: &str) {
-    let gone = (0..125).any(|_| {
-        if process_can_run(pid) {
-            thread::sleep(Duration::from_millis(20));
-            false
-        } else {
-            true
+/// Sleeps until `not_before`. Absence checks must not run early just because
+/// the session finished quickly; running late is harmless because absence
+/// persists, and a loaded runner can delay this thread by seconds.
+fn wait_until(not_before: std::time::Instant) {
+    let now = std::time::Instant::now();
+    if now < not_before {
+        thread::sleep(not_before - now);
+    }
+}
+
+/// Whether the hook process group was killed by the kill deadline.
+///
+/// The hook script starts a sleeper that writes `marker` when the deadline
+/// passes, so the marker's absence proves the whole group, which shares one
+/// process group, was dead by then. This holds no matter when the test thread
+/// gets to look; sampling the PIDs cannot prove it, because a starved test
+/// thread may only observe a process after the deadline however early it died.
+/// The PIDs must also be gone now.
+fn killed_by_deadline(marker: &Path, pids: &[i32]) -> Result<(), String> {
+    if marker.exists() {
+        return Err(format!(
+            "hook process group outlived the {KILL_DEADLINE_SECS}s kill deadline"
+        ));
+    }
+    for pid in pids {
+        if process_can_run(*pid) {
+            return Err(format!("process {pid} survived the kill deadline"));
         }
-    });
-    assert!(gone, "process {pid} survived {context}");
+    }
+    Ok(())
+}
+
+/// Runs [`killed_by_deadline`] once the deadline has certainly passed.
+fn assert_killed_by_deadline(
+    home: &Path,
+    pids: &[i32],
+    ready_at: std::time::Instant,
+    context: &str,
+) {
+    wait_until(ready_at + Duration::from_millis(KILL_DEADLINE_SECS * 1_000 + 500));
+    killed_by_deadline(&home.join(KILL_DEADLINE_MARKER), pids)
+        .unwrap_or_else(|error| panic!("{error}: {context}"));
+}
+
+/// The sleeper line shared by every hook script under test.
+fn kill_deadline_sleeper(home: &Path) -> String {
+    format!(
+        "(sleep {KILL_DEADLINE_SECS}; : > '{}') </dev/null >/dev/null 2>&1 &\n",
+        home.join(KILL_DEADLINE_MARKER).display()
+    )
 }
 
 fn assert_marker_never_written(marker: &Path, ready_at: std::time::Instant, context: &str) {
-    let deadline = ready_at + Duration::from_millis(5_500);
-    if std::time::Instant::now() < deadline {
-        thread::sleep(deadline - std::time::Instant::now());
-    }
+    wait_until(ready_at + Duration::from_millis(MARKER_DELAY_SECS * 1_000 + 500));
     assert!(!marker.exists(), "grandchild survived {context}");
 }
 
@@ -706,23 +810,20 @@ fn raw_cli_external_hook_timeout_kills_grandchildren() {
     let marker = home.join("marker");
     let pid_file = home.join("pids");
     let body = format!(
-        "#!/bin/sh\n# cosh-hook: group-kill-hook\n# match-commands: echo\n# timeout: {HOOK_TIMEOUT_MS}ms\n(sleep {MARKER_DELAY_SECS}; : > '{}') &\necho $$ $! > '{}'\nsleep 30\n",
+        "#!/bin/sh\n# cosh-hook: group-kill-hook\n# match-commands: echo\n# timeout: {HOOK_TIMEOUT_MS}ms\n{}(sleep {MARKER_DELAY_SECS}; : > '{}') &\necho $$ $! > '{}'\nsleep 30\n",
+        kill_deadline_sleeper(&home),
         marker.display(),
         pid_file.display()
     );
     install_user_hook(&home, "group_kill.sh", &body);
 
-    let (session, session_started) = spawn_hook_session(&home, b"echo hook-group-kill\n");
+    let (mut session, session_started) = spawn_hook_session(&home, b"echo hook-group-kill\n");
     session_started.recv().expect("raw CLI session to start");
-    let pids = wait_for_pids(&pid_file, 2);
+    let (pids, _cleanup) = observe_hook_pids(&mut session, &pid_file, 2);
     let ready_at = std::time::Instant::now();
-    let output = session.join().expect("join raw CLI hook session");
-    let pids = pids.unwrap_or_else(|| panic!("hook did not record PIDs before timeout:\n{output}"));
-    let _cleanup = HookPidCleanup(pids.clone());
+    let _ = session.finish();
+    assert_killed_by_deadline(&home, &pids, ready_at, "the external hook timeout");
 
-    for pid in pids {
-        assert_process_gone(pid, "the external hook timeout");
-    }
     assert_marker_never_written(&marker, ready_at, "the external hook timeout");
     let _ = fs::remove_dir_all(&home);
 }
@@ -732,7 +833,8 @@ fn raw_cli_external_hook_ignoring_large_stdin_respects_deadline() {
     let home = temp_shell_home("external-hook-large-stdin");
     let pid_file = home.join("pid");
     let body = format!(
-        "#!/bin/sh\n# cosh-hook: ignore-stdin-hook\n# match-commands: printf\n# timeout: {HOOK_TIMEOUT_MS}ms\necho $$ > '{}'\nsleep 30\n",
+        "#!/bin/sh\n# cosh-hook: ignore-stdin-hook\n# match-commands: printf\n# timeout: {HOOK_TIMEOUT_MS}ms\n{}echo $$ > '{}'\nsleep 30\n",
+        kill_deadline_sleeper(&home),
         pid_file.display()
     );
     install_user_hook(&home, "ignore_stdin.sh", &body);
@@ -740,20 +842,17 @@ fn raw_cli_external_hook_ignoring_large_stdin_respects_deadline() {
     // Keep the serialized hook input larger than a pipe buffer without an
     // oversized output line, which bounded retention replaces fail-closed.
     let command = large_hook_input_command();
-    let (session, session_started) = spawn_hook_session(&home, &command);
+    let (mut session, session_started) = spawn_hook_session(&home, &command);
     session_started.recv().expect("raw CLI session to start");
-    let pids = wait_for_pids(&pid_file, 1);
+    let (pids, _cleanup) = observe_hook_pids(&mut session, &pid_file, 1);
     let ready_at = std::time::Instant::now();
-    let output = session.join().expect("join raw CLI hook session");
-    let pids =
-        pids.unwrap_or_else(|| panic!("hook did not record its PID before timeout:\n{output}"));
-    let _cleanup = HookPidCleanup(pids.clone());
-
-    assert!(
-        ready_at.elapsed() < Duration::from_secs(4),
-        "blocked stdin exceeded the hook deadline:\n{output}"
+    let _ = session.finish();
+    assert_killed_by_deadline(
+        &home,
+        &pids,
+        ready_at,
+        "the external hook stdin-write timeout",
     );
-    assert_process_gone(pids[0], "the external hook stdin-write timeout");
     let _ = fs::remove_dir_all(&home);
 }
 
@@ -763,25 +862,25 @@ fn raw_cli_external_hook_stdout_holder_is_killed() {
     let marker = home.join("marker");
     let pid_file = home.join("pids");
     let body = format!(
-        "#!/bin/sh\n# cosh-hook: stdout-holder-hook\n# match-commands: echo\n# timeout: {HOOK_TIMEOUT_MS}ms\n(sleep {MARKER_DELAY_SECS}; : > '{}') &\necho $$ $! > '{}'\nexit 0\n",
+        "#!/bin/sh\n# cosh-hook: stdout-holder-hook\n# match-commands: echo\n# timeout: {HOOK_TIMEOUT_MS}ms\n{}(sleep {MARKER_DELAY_SECS}; : > '{}') &\necho $$ $! > '{}'\nexit 0\n",
+        kill_deadline_sleeper(&home),
         marker.display(),
         pid_file.display()
     );
     install_user_hook(&home, "stdout_holder.sh", &body);
 
-    let (session, session_started) = spawn_hook_session(&home, b"echo hook-stdout-holder\n");
+    let (mut session, session_started) = spawn_hook_session(&home, b"echo hook-stdout-holder\n");
     session_started.recv().expect("raw CLI session to start");
-    let pids = wait_for_pids(&pid_file, 2);
+    let (pids, _cleanup) = observe_hook_pids(&mut session, &pid_file, 2);
     let ready_at = std::time::Instant::now();
-    let output = session.join().expect("join raw CLI hook session");
-    let pids = pids.unwrap_or_else(|| panic!("hook did not record PIDs before timeout:\n{output}"));
-    let _cleanup = HookPidCleanup(pids.clone());
-
-    assert!(
-        ready_at.elapsed() < Duration::from_secs(4),
-        "stdout drain waited for the grandchild:\n{output}"
+    let _ = session.finish();
+    assert_killed_by_deadline(
+        &home,
+        &pids,
+        ready_at,
+        "the external hook output-drain timeout",
     );
-    assert_process_gone(pids[1], "the external hook output-drain timeout");
+
     assert_marker_never_written(&marker, ready_at, "the output-drain timeout");
     let _ = fs::remove_dir_all(&home);
 }
@@ -792,26 +891,55 @@ fn raw_cli_external_hook_stdin_holder_is_killed() {
     let marker = home.join("marker");
     let pid_file = home.join("pids");
     let body = format!(
-        "#!/bin/sh\n# cosh-hook: stdin-holder-hook\n# match-commands: printf\n# timeout: {HOOK_TIMEOUT_MS}ms\nexec 3<&0\n(sleep {MARKER_DELAY_SECS}; : > '{}') <&3 >/dev/null 2>&1 &\necho $$ $! > '{}'\nexit 0\n",
+        "#!/bin/sh\n# cosh-hook: stdin-holder-hook\n# match-commands: printf\n# timeout: {HOOK_TIMEOUT_MS}ms\n{}exec 3<&0\n(sleep {MARKER_DELAY_SECS}; : > '{}') <&3 >/dev/null 2>&1 &\necho $$ $! > '{}'\nexit 0\n",
+        kill_deadline_sleeper(&home),
         marker.display(),
         pid_file.display()
     );
     install_user_hook(&home, "stdin_holder.sh", &body);
 
     let command = large_hook_input_command();
-    let (session, session_started) = spawn_hook_session(&home, &command);
+    let (mut session, session_started) = spawn_hook_session(&home, &command);
     session_started.recv().expect("raw CLI session to start");
-    let pids = wait_for_pids(&pid_file, 2);
+    let (pids, _cleanup) = observe_hook_pids(&mut session, &pid_file, 2);
     let ready_at = std::time::Instant::now();
-    let output = session.join().expect("join raw CLI hook session");
-    let pids = pids.unwrap_or_else(|| panic!("hook did not record PIDs before timeout:\n{output}"));
-    let _cleanup = HookPidCleanup(pids.clone());
+    let _ = session.finish();
+    assert_killed_by_deadline(&home, &pids, ready_at, "the external hook stdin timeout");
 
-    assert!(
-        ready_at.elapsed() < Duration::from_secs(4),
-        "stdin delivery waited for the grandchild:\n{output}"
-    );
-    assert_process_gone(pids[1], "the external hook stdin timeout");
     assert_marker_never_written(&marker, ready_at, "the stdin timeout");
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn raw_cli_external_hook_kill_deadline_rejects_a_late_kill() {
+    // A timeout longer than the kill deadline lets the sleeper write the
+    // marker, so the deadline check must reject this kill as late even
+    // though the hook is eventually killed.
+    let home = temp_shell_home("external-hook-late-kill");
+    let pid_file = home.join("pid");
+    let body = format!(
+        "#!/bin/sh\n# cosh-hook: late-kill-hook\n# match-commands: echo\n# timeout: {}ms\n{}echo $$ > '{}'\nsleep 30\n",
+        KILL_DEADLINE_SECS * 1_000 + 1_000,
+        kill_deadline_sleeper(&home),
+        pid_file.display()
+    );
+    install_user_hook(&home, "late_kill.sh", &body);
+
+    let (mut session, session_started) = spawn_hook_session(&home, b"echo hook-late-kill\n");
+    session_started.recv().expect("raw CLI session to start");
+    let (pids, _cleanup) = observe_hook_pids(&mut session, &pid_file, 1);
+    let ready_at = std::time::Instant::now();
+    wait_until(ready_at + Duration::from_millis(KILL_DEADLINE_SECS * 1_000 + 500));
+    let deadline_marker = home.join(KILL_DEADLINE_MARKER);
+    assert!(
+        deadline_marker.exists(),
+        "sleeper did not reach the deadline"
+    );
+    let result = killed_by_deadline(&deadline_marker, &pids);
+    let _ = session.finish();
+    assert!(
+        result.is_err(),
+        "a kill after the deadline passed the deadline check"
+    );
     let _ = fs::remove_dir_all(&home);
 }

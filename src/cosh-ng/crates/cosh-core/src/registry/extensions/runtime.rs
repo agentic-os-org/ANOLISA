@@ -340,6 +340,7 @@ pub(super) async fn handle_extension_settings(
         .iter()
         .find(|extension| extension.name == name)
         .cloned()
+        .or_else(|| ext_manager.staged_extension(name))
     else {
         return registry_error(request_id, &format!("extension not found: {name}"));
     };
