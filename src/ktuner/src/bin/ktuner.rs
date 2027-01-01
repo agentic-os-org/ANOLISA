@@ -87,6 +87,15 @@ enum Commands {
     },
     /// List disks and queue readings without running a diagnosis
     Disks,
+    /// Sample live read and write rates for named block devices without tuning
+    DiskIo {
+        /// Milliseconds between disk statistics reads (1 to 60000)
+        #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..=60000))]
+        interval_ms: u64,
+        /// Exact names from /proc/diskstats, in the desired report order
+        #[arg(required = true)]
+        devices: Vec<String>,
+    },
     /// Roll back all applied changes, one or more recorded parameters, or
     /// the recorded entries of a category
     Rollback {
@@ -110,6 +119,9 @@ enum Commands {
         drifted: bool,
     },
 }
+
+#[path = "ktuner/disk_io.rs"]
+mod disk_io;
 
 fn main() {
     // README's JSON output contract: "Errors go to stderr as JSON." A usage
@@ -168,6 +180,13 @@ fn main() {
         Commands::Fix { param, dry_run } => cmd_fix(&param, dry_run),
         Commands::Why { params } => cmd_why(&params),
         Commands::Disks => cmd_disks(),
+        Commands::DiskIo {
+            interval_ms,
+            devices,
+        } => disk_io::sample(&devices, interval_ms).and_then(|report| {
+            print_json(&report)?;
+            Ok(0)
+        }),
         Commands::Rollback {
             params,
             category,
