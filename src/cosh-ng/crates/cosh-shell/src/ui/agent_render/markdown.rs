@@ -251,14 +251,20 @@ fn lines_from_markdown(text: &str) -> Vec<MarkdownLine> {
             continue;
         }
 
-        if is_table_row(line) {
-            if let Some((rows, next_idx)) = markdown_table_at(&raw_lines, idx) {
-                lines.push(MarkdownLine::Table(rows));
-                idx = next_idx;
-                continue;
-            }
+        if let Some((rows, next_idx)) = markdown_table_at(&raw_lines, idx) {
+            lines.push(MarkdownLine::Table(rows));
+            idx = next_idx;
+            continue;
+        }
 
-            while idx < raw_lines.len() && is_table_row(raw_lines[idx]) {
+        if is_table_row(line) && line.trim_start().starts_with('|') {
+            // Pipe output without a separator row stays as standalone
+            // lines; prose that merely contains a pipe falls through to
+            // the paragraph joining below.
+            while idx < raw_lines.len()
+                && raw_lines[idx].trim_start().starts_with('|')
+                && is_table_row(raw_lines[idx])
+            {
                 lines.push(MarkdownLine::Text(inline_text(raw_lines[idx].trim_end())));
                 idx += 1;
             }
@@ -280,7 +286,10 @@ fn lines_from_markdown(text: &str) -> Vec<MarkdownLine> {
             let mut paragraph = Vec::new();
             while idx < raw_lines.len() {
                 let paragraph_line = raw_lines[idx].trim_end();
-                if paragraph_line.trim().is_empty() || starts_markdown_block(paragraph_line) {
+                if paragraph_line.trim().is_empty()
+                    || starts_markdown_block(paragraph_line)
+                    || markdown_table_at(&raw_lines, idx).is_some()
+                {
                     break;
                 }
                 paragraph.push(paragraph_line.trim_start().to_string());
@@ -324,8 +333,33 @@ fn trim_outer_blank(text: &str) -> &str {
 }
 
 pub(super) fn is_table_row(line: &str) -> bool {
-    let trimmed = line.trim();
-    trimmed.starts_with('|') && trimmed.ends_with('|') && trimmed.matches('|').count() >= 2
+    if !has_cell_pipe(line) {
+        return false;
+    }
+    // A list item, heading or quote that merely contains a pipe is that
+    // block, not a table row. A separator row written without outer pipes
+    // ("- | -") starts like a list item, so it is exempt.
+    if list_item(line).is_some() || heading(line).is_some() || block_quote_item(line).is_some() {
+        return split_table_cells(table_row_body(line))
+            .iter()
+            .all(|cell| is_table_separator_cell(cell.trim()));
+    }
+    true
+}
+
+/// Whether the line has a pipe that separates table cells. GFM tables may
+/// omit the outer pipes ("Name | Value" over "--- | ---"), so any
+/// unescaped pipe counts; `\|` is a literal pipe inside a cell.
+fn has_cell_pipe(line: &str) -> bool {
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            chars.next_if_eq(&'|');
+        } else if ch == '|' {
+            return true;
+        }
+    }
+    false
 }
 
 pub(super) fn is_table_separator_row(line: &str) -> bool {
@@ -510,7 +544,7 @@ fn block_quote_item(line: &str) -> Option<String> {
 fn starts_markdown_block(line: &str) -> bool {
     code_fence_opening(line).is_some()
         || is_indented_code_line(line)
-        || is_table_row(line)
+        || (line.trim_start().starts_with('|') && is_table_row(line))
         || block_quote_item(line).is_some()
         || list_item(line).is_some()
         || heading(line).is_some()

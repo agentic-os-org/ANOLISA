@@ -105,6 +105,13 @@ impl StableSplitScan {
 }
 
 fn complete_markdown_line_can_flush(line: &str) -> bool {
+    // A separator row written without outer pipes ("- | -") starts like a
+    // list item, but flushing at the delimiter would cut the table off
+    // before its body. A standard "--- | ---" delimiter is never a flush
+    // candidate; keep the single-hyphen form buffered the same way.
+    if is_table_separator_row(line) {
+        return false;
+    }
     let trimmed = line.trim_start();
     heading_line(trimmed)
         || block_quote_line(trimmed)
