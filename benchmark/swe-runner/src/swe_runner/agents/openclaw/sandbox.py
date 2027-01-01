@@ -38,6 +38,7 @@ from swe_runner.agents.openclaw.config import (
     resolve_openclaw_state_dir_from_env,
 )
 from swe_runner.common.commands import CommandResult, run_command
+from swe_runner.common.dataset_json import loads_unique_json, unique_fields
 from swe_runner.common.dataset_registry import expand_home_path
 from swe_runner.common.path_validation import (
     has_control_chars,
@@ -585,11 +586,15 @@ def _read_plugin_manifest_id(manifest: Path) -> str | None:
     try:
         raw_text = manifest.read_text(encoding="utf-8-sig")
         try:
-            data = json.loads(raw_text)
+            data = loads_unique_json(raw_text, source=str(manifest), decoder=json.loads)
         except json.JSONDecodeError:
             import json5
 
-            data = json5.loads(raw_text)
+            data = json5.loads(
+                raw_text,
+                allow_duplicate_keys=False,
+                object_pairs_hook=lambda pairs: unique_fields(pairs, str(manifest)),
+            )
     except (OSError, ValueError, RecursionError, RuntimeError):
         return None
     if isinstance(data, dict):
@@ -873,7 +878,7 @@ def _extract_sandbox_explain_json(stdout: str, *, agent_id: str) -> dict[str, ob
         raise RuntimeError(f"OpenClaw sandbox explain returned invalid JSON for {agent_id}")
 
     try:
-        direct = json.loads(stripped)
+        direct = loads_unique_json(stripped, source="sandbox explain", decoder=json.loads)
     except RecursionError as exc:
         raise RuntimeError(f"OpenClaw sandbox explain returned invalid JSON for {agent_id}") from exc
     except json.JSONDecodeError:
@@ -885,7 +890,7 @@ def _extract_sandbox_explain_json(stdout: str, *, agent_id: str) -> dict[str, ob
             return direct
         raise RuntimeError(f"OpenClaw sandbox explain returned invalid JSON for {agent_id}")
 
-    decoder = json.JSONDecoder()
+    decoder = json.JSONDecoder(object_pairs_hook=lambda pairs: unique_fields(pairs, "sandbox explain"))
     objects: list[dict[str, object]] = []
     pos = 0
     length = len(text)

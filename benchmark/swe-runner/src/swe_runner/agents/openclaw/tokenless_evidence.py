@@ -48,6 +48,7 @@ from swe_runner.agents.openclaw.evidence_probes import (
     string_bool,
     write_evidence_json,
 )
+from swe_runner.common.dataset_json import loads_unique_json
 from swe_runner.common.path_validation import resolve_io_path
 from swe_runner.run.io.artifacts import RunArtifacts
 
@@ -99,7 +100,7 @@ def _extract_exec_command(arguments: object) -> str | None:
         if not stripped:
             return None
         try:
-            arguments = json.loads(stripped)
+            arguments = loads_unique_json(stripped, source="exec arguments", decoder=json.loads)
         except (ValueError, RecursionError):
             return None
     if not isinstance(arguments, dict):
@@ -915,7 +916,7 @@ def _read_sqlite_session_events(
                 raw_event = bytes(raw_event).decode("utf-8-sig")
             elif isinstance(raw_event, str):
                 raw_event = raw_event.removeprefix("\ufeff")
-            item = json.loads(raw_event)
+            item = loads_unique_json(raw_event, source="session event", decoder=json.loads)
         except (ValueError, TypeError, RecursionError):
             partial = True
             continue

@@ -39,6 +39,7 @@ import urllib.request
 from pathlib import Path
 
 from swe_runner.agents.openclaw.evidence_probes import safe_is_file
+from swe_runner.common.dataset_json import loads_unique_json
 from swe_runner.common.path_validation import has_control_chars, resolve_file_path
 
 logger = logging.getLogger(__name__)
@@ -163,7 +164,7 @@ def resolve_proxy_url(config_path: Path | str) -> str | None:
     if not safe_is_file(resolved_config_path):
         return None
     try:
-        config = json.loads(resolved_config_path.read_text(encoding="utf-8-sig"))
+        config = loads_unique_json(resolved_config_path.read_text(encoding="utf-8-sig"), source=str(resolved_config_path), decoder=json.loads)
     except (OSError, UnicodeDecodeError, ValueError, RecursionError):
         return None
     if not isinstance(config, dict):
@@ -221,7 +222,7 @@ def fetch_proxy_counters(proxy_url: str) -> dict[str, object]:
             if isinstance(status, int) and not isinstance(status, bool) and not (200 <= status < 300):
                 snapshot["error"] = f"HTTPError: HTTP {status}"
                 return snapshot
-            payload = json.loads(response.read().decode("utf-8-sig"))
+            payload = loads_unique_json(response.read().decode("utf-8-sig"), source="proxy stats", decoder=json.loads)
     except (http.client.HTTPException, OSError, ValueError, UnicodeDecodeError, RecursionError) as exc:
         snapshot["error"] = f"{type(exc).__name__}: {exc}"
         return snapshot

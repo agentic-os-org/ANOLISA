@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from swe_runner.agents.openclaw.identifiers import safe_session_component
+from swe_runner.common.dataset_json import loads_unique_json
 from swe_runner.common.path_validation import has_control_chars, is_link_or_junction, resolve_io_path
 
 logger = logging.getLogger(__name__)
@@ -116,7 +117,7 @@ def _json_line_records(path: Path) -> Iterator[dict[str, Any] | None]:
                 continue
             try:
                 line = raw_line.decode("utf-8") if isinstance(raw_line, bytes) else raw_line
-                item = json.loads(line)
+                item = loads_unique_json(line, source=str(path), decoder=json.loads)
             except (ValueError, RecursionError):
                 yield None
                 continue
@@ -258,7 +259,7 @@ def read_json_file(path: Path | None) -> dict[str, object]:
     if path is None or not exists:
         return summary
     try:
-        content = json.loads(path.read_text(encoding="utf-8-sig"))
+        content = loads_unique_json(path.read_text(encoding="utf-8-sig"), source=str(path), decoder=json.loads)
     except (OSError, UnicodeDecodeError, ValueError, RecursionError):
         return summary
     if isinstance(content, dict):
@@ -284,7 +285,7 @@ def plugin_config_probe(config_path: Path | None, plugin_id: str) -> dict[str, o
     if config_path is None or not exists:
         return summary
     try:
-        config = json.loads(config_path.read_text(encoding="utf-8-sig"))
+        config = loads_unique_json(config_path.read_text(encoding="utf-8-sig"), source=str(config_path), decoder=json.loads)
     except (OSError, UnicodeDecodeError, ValueError, RecursionError):
         return summary
     if not isinstance(config, dict):
