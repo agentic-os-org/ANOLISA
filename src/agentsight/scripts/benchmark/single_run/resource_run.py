@@ -25,6 +25,9 @@ HERE = Path(__file__).resolve().parent
 COMPONENT = HERE.parents[2]
 # Report safety-stop reference only; the CI gate lines come from check_resource_limits.
 REPORT_RSS_TARGET_MIB = 350.0
+# Mirrors DEFAULT_RING_BUFFER_MB in src/agentsight/src/config.rs so the
+# recorded settings match what AgentSight applies when the config omits it.
+DEFAULT_RING_BUFFER_MB = 64
 RSS_AVERAGE_GATE_MIB = float(LIMITS["rss_average_mib"][1])
 RSS_PEAK_GATE_MIB = float(LIMITS["rss_peak_mib"][1])
 
@@ -445,6 +448,20 @@ def render_ab_comparison(output: Path) -> tuple[Path | None, str | None]:
     return report_path, None
 
 
+def apply_runtime_limits(config: dict, args: Any) -> None:
+    """Write the effective runtime limits into the run configuration."""
+    limits = config.setdefault("runtime_limits", {})
+    limits["connection_capacity"] = args.connection_capacity
+    if args.ring_buffer_mb is not None:
+        limits["ring_buffer_mb"] = args.ring_buffer_mb
+    elif limits.get("ring_buffer_mb") is None:
+        limits["ring_buffer_mb"] = DEFAULT_RING_BUFFER_MB
+    if args.cpu_budget_percent is not None:
+        limits["cpu_budget_percent"] = args.cpu_budget_percent
+    elif limits.get("cpu_budget_percent") is None:
+        limits["cpu_budget_percent"] = 25
+
+
 def main() -> int:
     """Prepare all inputs before measuring, then report and reclaim owned worktrees."""
     args = arguments(COMPONENT)
@@ -471,13 +488,7 @@ def main() -> int:
         "deny": [],
     }
     config["https"], config["http"] = [], []
-    config.setdefault("runtime_limits", {})["connection_capacity"] = args.connection_capacity
-    if args.ring_buffer_mb is not None:
-        config["runtime_limits"]["ring_buffer_mb"] = args.ring_buffer_mb
-    if args.cpu_budget_percent is not None:
-        config["runtime_limits"]["cpu_budget_percent"] = args.cpu_budget_percent
-    elif config["runtime_limits"].get("cpu_budget_percent") is None:
-        config["runtime_limits"]["cpu_budget_percent"] = 25
+    apply_runtime_limits(config, args)
     cache = cache_directory()
     ensure_python(cache, HERE, sys.argv[1:], run_logged, require_venv=privileged)
     output = (
@@ -538,7 +549,7 @@ def main() -> int:
             {
                 **{name: getattr(args, name) for name in flags},
                 "connection_capacity": args.connection_capacity,
-                "ring_buffer_mb": config["runtime_limits"].get("ring_buffer_mb", 32),
+                "ring_buffer_mb": config["runtime_limits"]["ring_buffer_mb"],
                 "cpu_budget_percent": config["runtime_limits"]["cpu_budget_percent"],
                 "mode": "ffi" if args.ffi else "cli",
                 "ffi_api": args.ffi_api if args.ffi else None,

@@ -199,9 +199,10 @@ comparison INVALID.
 
 `--ring-buffer-mb N` overrides the configured eBPF ring buffer size in MiB.
 `N` must be a positive power of two, such as 32 or 64. Without this option,
-the value from `--config` is preserved (32 MiB in the default configuration).
+the value from `--config` is preserved; when the config omits it the runner
+records AgentSight's default of 64 MiB.
 Keep this size identical in both A/B runs; enlarging the buffer changes the
-memory baseline. For simultaneous large requests, a 64 MiB run can check whether
+memory baseline. For simultaneous large requests, a 128 MiB run can check whether
 the default buffer is too small. The report prints the chosen size.
 
 Compare the last commit with the current working tree, including staged,

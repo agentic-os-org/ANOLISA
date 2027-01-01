@@ -367,7 +367,7 @@ credential 状态；外部 tokenless 库只读且由 tokenless 管理。
 | `pid_cache_size` | 1,024 | PID → agent_name LRU 缓存 |
 | `max_connection_body_mb` | 8 | 单 HTTP 连接 body 缓冲上限 |
 | `connection_idle_timeout_secs` | 60 | HTTP 连接 idle 超时 |
-| `ring_buffer_mb` | 32 | eBPF Ring Buffer 大小（必须为 2 的幂） |
+| `ring_buffer_mb` | 64 | eBPF Ring Buffer 大小（必须为 2 的幂） |
 
 ## 11. Design Docs
 
