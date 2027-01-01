@@ -104,6 +104,35 @@ fn v1_scanner_and_analyze_fixtures_preserve_findings_and_coverage() {
             case["code"][0]["metadata"]["evidence"] = evidence.clone();
             case["analyze"]["scanners"][0]["findings"][0]["metadata"]["evidence"] = evidence;
         }
+        // Keep V1 evidence frozen while asserting V2 fail-closed NUL-byte handling for asset.txt.
+        if case["name"] == "file-metadata" {
+            let metadata = json!({
+                "source": "cisco-skill-scanner-static-only",
+                "analyzer": "StaticAnalyzer",
+                "severity": "medium",
+                "category": "scanner_error",
+                "title": "File decode error",
+                "remediation": "Store text-like Skill files as plain UTF-8 text without NUL bytes."
+            });
+            case["static"].as_array_mut().unwrap().push(json!({
+                "rule": "file-decode-error",
+                "level": "warn",
+                "message": "File contains NUL bytes and could not be statically scanned.",
+                "metadata": metadata.clone(),
+                "file": "asset.txt"
+            }));
+            case["analyze"]["status"] = json!("error");
+            case["analyze"]["coverage_complete"] = json!(false);
+            case["analyze"]["scanners"][1]["status"] = json!("error");
+            case["analyze"]["scanners"][1]["coverage_complete"] = json!(false);
+            case["analyze"]["scanners"][1]["errors"] = json!([{
+                "code": "file-decode-error",
+                "file": "asset.txt",
+                "message": "File contains NUL bytes and could not be statically scanned.",
+                "metadata": metadata
+            }]);
+            case["exit_code"] = json!(1);
+        }
         let (_temporary, root) = skill();
         materialize(&root, &case);
         let results = ScannerRegistry::default()
@@ -574,4 +603,181 @@ fn leading_whitespace_bash_scripts_do_not_exhaust_scanners() {
             assert!(scans[1].findings.is_empty(), "{:?}", scans[1].findings);
         }
     }
+}
+
+#[test]
+fn nul_bytes_in_ordinary_text_files_report_incomplete_coverage() {
+    for (name, bytes) in [
+        ("notes.txt", b"hello\0world\n".as_slice()),
+        ("guide.md", b"# Guide\n\0hidden\n".as_slice()),
+        ("config.json", b"{\"a\": \"\0\"}\n".as_slice()),
+        ("settings.yaml", b"key: val\0ue\n".as_slice()),
+    ] {
+        let (_temporary, root) = skill();
+        fs::write(root.join(name), bytes).unwrap();
+        let result = analyze(&root, deadline()).unwrap();
+        assert_eq!(result.exit_code, 1, "{name}: {:?}", result.data);
+        assert_eq!(result.data["status"], "error", "{name}");
+        assert_eq!(result.data["coverage_complete"], false, "{name}");
+        let static_scanner = result.data["scanners"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == "static-scanner")
+            .unwrap();
+        assert_eq!(static_scanner["coverage_complete"], false, "{name}");
+        assert_eq!(static_scanner["status"], "error", "{name}");
+        assert!(
+            static_scanner["errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["code"] == "file-decode-error" && e["file"] == name),
+            "{name}: missing file-decode-error in {:?}",
+            static_scanner["errors"]
+        );
+    }
+}
+
+#[test]
+fn nul_bytes_in_code_files_report_incomplete_coverage() {
+    for (name, bytes) in [
+        ("helper.js", b"// \0\nconsole.log('hi');\n".as_slice()),
+        ("helper.py", b"# \0\nprint('hi')\n".as_slice()),
+        ("helper.sh", b"#!/bin/sh\n# \0\necho hi\n".as_slice()),
+    ] {
+        let (_temporary, root) = skill();
+        fs::write(root.join(name), bytes).unwrap();
+        let result = analyze(&root, deadline()).unwrap();
+        assert_eq!(result.exit_code, 1, "{name}: {:?}", result.data);
+        assert_eq!(result.data["status"], "error", "{name}");
+        assert_eq!(result.data["coverage_complete"], false, "{name}");
+        let static_scanner = result.data["scanners"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == "static-scanner")
+            .unwrap();
+        assert_eq!(static_scanner["coverage_complete"], false, "{name}");
+        assert!(
+            static_scanner["errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["code"] == "file-decode-error" && e["file"] == name),
+            "{name}: missing file-decode-error in {:?}",
+            static_scanner["errors"]
+        );
+    }
+}
+
+#[test]
+fn nul_bytes_in_extensionless_binary_report_binary_finding_and_incomplete_coverage() {
+    let (_temporary, root) = skill();
+    fs::write(root.join("bin_tool"), b"\x7fELF\0\x01\x02").unwrap();
+    let result = analyze(&root, deadline()).unwrap();
+    assert_eq!(result.exit_code, 1, "{:?}", result.data);
+    assert_eq!(result.data["status"], "error");
+    assert_eq!(result.data["coverage_complete"], false);
+    let static_scanner = result.data["scanners"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "static-scanner")
+        .unwrap();
+    assert_eq!(static_scanner["coverage_complete"], false);
+    assert_eq!(static_scanner["status"], "error");
+    assert!(
+        static_scanner["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["rule"] == "suspicious-binary-asset" && f["file"] == "bin_tool"),
+        "missing suspicious-binary-asset finding: {:?}",
+        static_scanner["findings"]
+    );
+    assert!(
+        static_scanner["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["code"] == "file-decode-error" && e["file"] == "bin_tool"),
+        "missing file-decode-error in errors: {:?}",
+        static_scanner["errors"]
+    );
+}
+
+#[test]
+fn clean_text_code_and_extensionless_files_still_pass() {
+    let (_temporary, root) = skill();
+    fs::write(root.join("notes.txt"), "clean text\n").unwrap();
+    fs::write(root.join("guide.md"), "# Guide\nClean markdown.\n").unwrap();
+    fs::write(root.join("config.json"), "{\"ok\": true}\n").unwrap();
+    fs::write(root.join("settings.yaml"), "ok: true\n").unwrap();
+    fs::write(root.join("helper.js"), "console.log('ok');\n").unwrap();
+    fs::write(root.join("helper"), "#!/bin/sh\necho ok\n").unwrap();
+
+    let result = analyze(&root, deadline()).unwrap();
+    assert_eq!(result.exit_code, 0, "{:?}", result.data);
+    assert_eq!(result.data["status"], "pass", "{:?}", result.data);
+    assert_eq!(result.data["coverage_complete"], true);
+    for scanner in result.data["scanners"].as_array().unwrap() {
+        assert_eq!(scanner["coverage_complete"], true, "{scanner:?}");
+        assert!(
+            scanner["errors"].as_array().unwrap().is_empty(),
+            "{scanner:?}"
+        );
+    }
+}
+
+#[test]
+fn nul_byte_incomplete_scan_downgrades_signed_manifest_to_warn() {
+    use asc_capability_skill_sec::{
+        ManagedSkillDir, ScanOptions, SkillRoot, SkillSecConfig, SkillSecService,
+    };
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let state = base.join("state");
+    fs::create_dir(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let skill_dir = base.join("nul-sign-skill");
+    fs::create_dir(&skill_dir).unwrap();
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: nul-sign-skill\ndescription: test\n---\nClean skill.\n",
+    )
+    .unwrap();
+    fs::write(skill_dir.join("notes.txt"), "clean text\n").unwrap();
+
+    let service = SkillSecService::new(
+        SkillSecConfig {
+            ownership_isolation: false,
+            default_skill_dirs: Vec::new(),
+            state_dir: state,
+            managed_skill_dirs: vec![ManagedSkillDir::new(&skill_dir).unwrap()],
+        },
+        ScannerRegistry::default(),
+    )
+    .unwrap();
+    service.initialize().unwrap();
+    let root = SkillRoot::direct(skill_dir.clone()).unwrap();
+
+    let clean_scan = service
+        .scan(&root, &ScanOptions::default(), deadline())
+        .unwrap();
+    assert_eq!(clean_scan["scanStatus"], "pass", "{clean_scan:?}");
+
+    fs::write(skill_dir.join("notes.txt"), b"payload\0hidden\n").unwrap();
+    let nul_scan = service
+        .scan(&root, &ScanOptions::default(), deadline())
+        .unwrap();
+    assert_eq!(nul_scan["scanStatus"], "warn", "{nul_scan:?}");
+
+    let activated = service.activate(&root, deadline()).unwrap();
+    assert_eq!(activated["status"], "warn", "{activated:?}");
+    assert_eq!(activated["latestStatus"], "warn", "{activated:?}");
+    assert_eq!(activated["exposureState"], "active", "{activated:?}");
+    assert_eq!(activated["policy"], "pass_warn_only", "{activated:?}");
 }
