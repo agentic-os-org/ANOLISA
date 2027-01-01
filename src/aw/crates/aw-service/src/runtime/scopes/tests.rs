@@ -281,6 +281,7 @@ fn owner_death_before_dispatch(during_audit: bool) {
                     (&cancelled, &context, None),
                     (sender.clone(), receiver),
                     false,
+                    event.deadline(),
                     true,
                     None,
                     false,

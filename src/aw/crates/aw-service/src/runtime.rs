@@ -486,7 +486,7 @@ impl Runtime {
                             } else {
                                 let _ = ready.send(Ok(json!(handle)));
                             }
-                            runtime.event_loop((&thread_key, &instance_id, &candidate), &event, (&cancelled, &context, execution.as_ref()), (sender, receiver), automatic, ordered, approval_timeout, prompt_selected);
+                            runtime.event_loop((&thread_key, &instance_id, &candidate), &event, (&cancelled, &context, execution.as_ref()), (sender, receiver), automatic, deadline, ordered, approval_timeout, prompt_selected);
                         }
                         Err(error) => { let _ = ready.send(Err(error)); }
                     }

@@ -29,6 +29,7 @@ impl Runtime {
         lease: (&AtomicBool, &evidence::Cell, Option<&policy::Execution>),
         (sender, receiver): (SyncSender<Job>, Receiver<Job>),
         automatic: bool,
+        caller_deadline: Instant,
         ordered: bool,
         approval_timeout: Option<std::time::Duration>,
         prompt_selected: bool,
@@ -43,6 +44,8 @@ impl Runtime {
         let completed_steps = AtomicU64::new(0);
         let final_reply = Mutex::new(None);
         let completed_mask = AtomicU64::new(0);
+        let failed_mask = AtomicU64::new(0);
+        let tail_active = AtomicBool::new(false);
         let callbacks = event.callback_steps();
         // Some native completion observers arrive after result delivery.
         // Only writers depend on earlier writers on those entrypoints.
@@ -65,6 +68,27 @@ impl Runtime {
                 self.reserve_shadow(key, automatic && !replays_stop),
                 Ordering::Release,
             );
+        };
+        let fail_step = |bit| {
+            failed_mask.fetch_or(bit, Ordering::Release);
+            approval_denied.store(true, Ordering::Release);
+            if let Ok(mut state) = rewrite.lock() {
+                state.denied = true;
+            }
+        };
+        let publish = |reply: SyncSender<Result<Value>>, result: Result<Value>| {
+            // Retirement can block on audit or registry locks. Check the caller
+            // at the send boundary, after the normal lease fence has closed.
+            let result = if result.is_ok()
+                && automatic
+                && writers.count_ones() > 1
+                && (self.stopped.load(Ordering::Acquire) || Instant::now() >= caller_deadline)
+            {
+                Err(rejected("event_cancelled_or_expired"))
+            } else {
+                result
+            };
+            let _ = reply.send(result);
         };
         let deliver = |reply: SyncSender<Result<Value>>, result| {
             // Publish the native replies in the same order as settlement. The
@@ -95,16 +119,30 @@ impl Runtime {
                 // or the event thread itself on a send to its own queue.
                 let _ = sender.try_send(Job::Wake);
             } else {
-                let _ = reply.send(result);
+                publish(reply, result);
             }
         };
         thread::scope(|scope| {
             let mut children = Vec::new();
             let mut shadow_worker = None;
+            let mut settle_until = None;
             while !self.stopped.load(Ordering::Acquire) && !cancelled.load(Ordering::Acquire) {
                 let pending = holding();
-                if !pending && Instant::now() >= event.deadline() {
-                    break;
+                let deadline = settle_until.unwrap_or_else(|| event.deadline());
+                if !pending && Instant::now() >= deadline {
+                    // Only an active writer with a checked predecessor may finish
+                    // cleanup and delivery. Host keeps the execution deadline.
+                    if settle_until.is_some()
+                        || !tail_active.load(Ordering::Acquire)
+                        || !event.has_checked_predecessor()
+                        || Instant::now() >= caller_deadline
+                    {
+                        break;
+                    }
+                    settle_until = Some(
+                        caller_deadline.min(deadline + aw_exec::COOPERATIVE_CHILD_CLEANUP_GRACE),
+                    );
+                    continue;
                 }
                 let callbacks_done = completed_steps.load(Ordering::Acquire) == step_count;
                 if !automatic
@@ -128,8 +166,7 @@ impl Runtime {
                 let job = match receiver.recv_timeout(if pending {
                     std::time::Duration::from_millis(20)
                 } else {
-                    event
-                        .deadline()
+                    deadline
                         .saturating_duration_since(Instant::now())
                         .min(std::time::Duration::from_millis(20))
                 }) {
@@ -297,6 +334,8 @@ impl Runtime {
                         // Admission caps events at 64 steps, so every step has a bit.
                         let bit = 1u64 << index;
                         let writer = writers & bit != 0;
+                        let tail_writer = automatic && writer && writers & (bit - 1) != 0;
+                        let tail_active = &tail_active;
                         let predecessors = if ordered {
                             bit - 1
                         } else if writer {
@@ -305,10 +344,7 @@ impl Runtime {
                             0
                         };
                         let overload = |reply| {
-                            approval_denied.store(true, Ordering::Release);
-                            if let Ok(mut state) = rewrite.lock() {
-                                state.denied = true;
-                            }
+                            fail_step(bit);
                             completed_mask.fetch_or(bit, Ordering::Release);
                             deliver(reply, Err(self.overload("call_limit")));
                         };
@@ -319,6 +355,7 @@ impl Runtime {
                         };
                         let deliver = &deliver;
                         let completed_mask = &completed_mask;
+                        let failed_mask = &failed_mask;
                         let rewrite = &rewrite;
                         let replaces_input = callbacks[index].execution.replaces_input();
                         let approval_denied = &approval_denied;
@@ -332,13 +369,19 @@ impl Runtime {
                                 }
                                 while completed_mask.load(Ordering::Acquire) & predecessors != predecessors
                                 {
-                                    if Instant::now() >= event.deadline()
+                                    if (Instant::now() >= event.deadline()
+                                        && !(tail_writer && tail_active.load(Ordering::Acquire)))
                                         || cancelled.load(Ordering::Acquire)
                                         || self.stopped.load(Ordering::Acquire)
                                     {
                                         return Err(rejected("event_cancelled_or_expired"));
                                     }
                                     thread::sleep(std::time::Duration::from_millis(2));
+                                }
+                                // Service failures can complete a dependency without
+                                // reaching Host's result chain.
+                                if writer && failed_mask.load(Ordering::Acquire) & predecessors != 0 {
+                                    return Err(rejected("result_predecessor_failed"));
                                 }
                                 self.check_execution_admission(instance_id, execution)?;
                                 self.audit
@@ -357,6 +400,9 @@ impl Runtime {
                                         "status":"ok", "call":{"step_id":step}}),
                                     )?;
                                     return Ok(audit::shadow_reply());
+                                }
+                                if tail_writer && Instant::now() < event.deadline() {
+                                    tail_active.store(true, Ordering::Release);
                                 }
                                 let mut invocation = match native_environment {
                                     Some(environment) => {
@@ -412,7 +458,14 @@ impl Runtime {
                                 // Retained expiry replies and adoption errors have no audited
                                 // execution failure to acknowledge to a resident client.
                                 if writer && writers.count_ones() > 1 {
-                                    result = result_reply(event, result, index + 1 == step_count as usize)?;
+                                    if automatic && cancelled.load(Ordering::Acquire) {
+                                        return Err(rejected("event_cancelled_or_expired"));
+                                    }
+                                    result = result_reply(
+                                        event,
+                                        result,
+                                        index + 1 == step_count as usize,
+                                    )?;
                                 }
                                 if execution_failed && result["status"] == "error" {
                                     result["execution_failed"] = json!(true);
@@ -427,10 +480,14 @@ impl Runtime {
                                 Ok(result)
                             })();
                             if result.is_err() {
-                                approval_denied.store(true,Ordering::Release);
-                                if let Ok(mut state) = rewrite.lock() {
-                                    state.denied = true;
-                                }
+                                fail_step(bit);
+                            }
+                            // Writers are serialized. Leave settlement armed if the
+                            // worker reached expiry before the event loop woke up.
+                            if tail_writer
+                                && (result.is_err() || Instant::now() < event.deadline())
+                            {
+                                tail_active.store(false, Ordering::Release);
                             }
                             completed_mask.fetch_or(bit, Ordering::Release);
                             drop(call);
@@ -489,7 +546,7 @@ impl Runtime {
                 let retired = completed
                     .as_ref()
                     .map_err(|_| rejected("event_retirement_failed"));
-                let _ = reply.send(retired.and(result));
+                publish(reply, retired.and(result));
             }
             if let Some(reply) = close {
                 let _ = reply

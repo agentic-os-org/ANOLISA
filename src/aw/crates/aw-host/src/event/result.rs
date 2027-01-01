@@ -5,7 +5,10 @@ use crate::{Error, Failure, FailureAction, Invocation, StepOutput};
 use aw_core::admission::AdmittedStep;
 use serde_json::{json, Value};
 use std::{
-    sync::{Mutex, MutexGuard},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex, MutexGuard,
+    },
     time::Instant,
 };
 
@@ -15,6 +18,7 @@ pub(super) struct Chain {
     withhold_on_fault: bool,
     withhold_unprojected: bool,
     state: Mutex<ResultState>,
+    checked_predecessor: AtomicBool,
 }
 
 /// Outcome of the result writers that have run for this event.
@@ -52,6 +56,11 @@ impl Event<'_> {
     /// Rejects a poisoned event state.
     pub fn result_state(&self) -> Result<ResultState, Error> {
         Ok(self.results.state()?.clone())
+    }
+
+    /// Whether the current writer started with a previously checked result.
+    pub fn has_checked_predecessor(&self) -> bool {
+        self.results.checked_predecessor.load(Ordering::Acquire)
     }
 
     /// Native callbacks needed to enforce this event or open a shadow-only event.
@@ -116,9 +125,13 @@ impl Chain {
             .map_err(|_| Error::Invalid("result view poisoned"))
     }
 
-    pub(super) fn withheld(&self) -> Result<bool, Error> {
+    pub(super) fn begin_writer(&self) -> Result<bool, Error> {
+        let state = self.state()?;
+        // Settlement can change Checked to Withheld before Service sees expiry.
+        self.checked_predecessor
+            .store(matches!(*state, ResultState::Checked(_)), Ordering::Release);
         Ok(matches!(
-            *self.state()?,
+            *state,
             ResultState::Withheld | ResultState::Deferred(_)
         ))
     }
@@ -258,7 +271,7 @@ mod tests {
                 Some(FailureAction::Report),
             )
             .unwrap();
-        assert!(fault.withheld().unwrap());
+        assert!(fault.begin_writer().unwrap());
         assert!(matches!(
             *fault.state().unwrap(),
             ResultState::Deferred("fault")
@@ -318,7 +331,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        assert!(media.withheld().unwrap());
+        assert!(media.begin_writer().unwrap());
         assert!(matches!(
             *media.state().unwrap(),
             ResultState::Deferred("unprojected")
