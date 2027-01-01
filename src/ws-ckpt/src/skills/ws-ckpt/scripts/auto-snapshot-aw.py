@@ -156,6 +156,8 @@ def main():
             confirmation = args.confirm_preview
             if confirmation is None:
                 preview = json.loads(run(provider, *command, "--preview"))
+                if not isinstance(preview, dict) or "current_workspace" not in preview:
+                    raise RuntimeError("AW Provider returned an invalid bind preview")
                 if preview["current_workspace"] not in (None, args.workspace):
                     print(json.dumps({"confirmation_required": True, "preview": preview}, ensure_ascii=False))
                     return 0
