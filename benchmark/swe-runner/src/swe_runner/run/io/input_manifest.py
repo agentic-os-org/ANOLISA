@@ -39,7 +39,7 @@ from swe_runner.run.io.manifest_records import (
     text_record,
 )
 from swe_runner.run.prompting.prompt_resources import resolve_builtin_skill_path, resolve_custom_prompt_path
-from swe_runner.run.workspace.docker_refs import get_docker_image_name
+from swe_runner.run.workspace.docker_refs import get_docker_image_name, normalize_image_name
 from swe_runner.run.workspace.git import get_git_revision, get_git_status_porcelain
 
 logger = logging.getLogger(__name__)
@@ -196,7 +196,7 @@ def build_input_manifest(*, agent_name: str, prepared: PreparedAgentRun, manifes
             continue
         files[file_key] = copy.deepcopy(file_value)
 
-    explicit_image = artifacts.docker_image_name.strip() if artifacts.docker_image_name else ""
+    explicit_image = normalize_image_name(artifacts.docker_image_name or "")
     docker_image_name = explicit_image or get_docker_image_name(instance)
 
     manifest: dict[str, Any] = {

@@ -93,7 +93,6 @@ def test_image_has_registry_rejects_lowercase_namespaces_and_invalid_hosts(image
         ("example/repo:tag", "mirror.local", "mirror.local/example/repo:tag"),
         ("swebench/repo:tag", "mirror.local", "mirror.local/swebench/repo:tag"),
         ("Example_/repo:tag", "mirror.local", "mirror.local/Example_/repo:tag"),
-        ("Bad Host/repo:tag", "mirror.local", "mirror.local/Bad Host/repo:tag"),
         ("Éxample/repo:tag", "mirror.local", "mirror.local/Éxample/repo:tag"),
         ("Example.com/repo:tag", "mirror.local", "mirror.local/repo:tag"),
         ("Example:5000/repo:tag", "mirror.local", "mirror.local/repo:tag"),
@@ -106,3 +105,8 @@ def test_build_pull_image_name_strips_uppercase_registry(
     expected: str,
 ) -> None:
     assert build_pull_image_name(image_name, pull_registry) == expected
+
+
+def test_build_pull_image_name_rejects_internal_whitespace_in_repository() -> None:
+    with pytest.raises(ValueError, match="internal whitespace"):
+        build_pull_image_name("Bad Host/repo:tag", "mirror.local")

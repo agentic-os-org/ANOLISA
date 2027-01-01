@@ -21,9 +21,15 @@ import re
 from pathlib import Path
 
 from swe_runner.common.models import SWEInstance
+from swe_runner.common.path_validation import has_control_chars
 
 _DOMAIN_LABEL_RE = re.compile(r"\A[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\Z")
 _WHITESPACE_RE = re.compile(r"\s")
+_ASCII_WHITESPACE_TABLE = str.maketrans("", "", "\t\n\r\v\f")
+
+
+def _has_disallowed_control_chars(value: str) -> bool:
+    return has_control_chars(value.translate(_ASCII_WHITESPACE_TABLE))
 
 
 def safe_docker_name(name: str) -> str:
@@ -49,6 +55,8 @@ def default_workspace_root(instance_id: str) -> Path:
 
 def normalize_image_name(image_name: str) -> str:
     """Trim surrounding padding without accepting whitespace inside a Docker reference."""
+    if _has_disallowed_control_chars(image_name):
+        raise ValueError("Docker image name must not contain control characters")
     image = image_name.strip()
     if _WHITESPACE_RE.search(image):
         raise ValueError("Docker image name must not contain internal whitespace")
@@ -132,6 +140,8 @@ def _is_explicit_registry_component(first_component: str) -> bool:
 
 def image_has_registry(image_name: str) -> bool:
     """Return whether an image name starts with a valid explicit registry component."""
+    if _has_disallowed_control_chars(image_name):
+        return False
     stripped = image_name.strip()
     if "/" not in stripped or _WHITESPACE_RE.search(stripped):
         return False
@@ -144,6 +154,8 @@ def image_has_registry(image_name: str) -> bool:
 def build_pull_image_name(image_name: str, pull_registry: str | None) -> str:
     """Return the image reference used for docker pull."""
     image = normalize_image_name(image_name)
+    if pull_registry and _has_disallowed_control_chars(pull_registry):
+        raise ValueError("Docker pull registry must not contain control characters")
     if not image or not pull_registry:
         return image
 

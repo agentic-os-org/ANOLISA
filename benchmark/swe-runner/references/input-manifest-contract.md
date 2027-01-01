@@ -43,3 +43,15 @@ The collision check compares the full path, not only the display prefix, so
 IDs that share a readable prefix remain distinct through their digest
 component. Existing callers that pass unique IDs receive the same mapping in
 the original iteration order.
+
+## Runtime image name
+
+The manifest records `runtime.docker_image_name` through the Docker reference
+helpers. An explicit `docker_image_name` metadata value is normalized with
+`normalize_image_name()`: surrounding whitespace padding is removed, while
+internal whitespace or control characters other than ASCII whitespace padding
+raise `ValueError` before a manifest is serialized. A blank or padding-only
+explicit value keeps the fallback to `get_docker_image_name(instance)`; a value
+containing only control characters is invalid rather than blank. The fallback
+path applies the same control-character and whitespace checks to explicit
+instance image fields and derived instance IDs.
