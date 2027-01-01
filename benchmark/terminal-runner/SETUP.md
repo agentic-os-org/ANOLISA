@@ -48,3 +48,8 @@ and `bin/activate` before activation. It then checks pip and the Python
 version in `.venv` before cloning or switching `harbor/` or `dataset/`.
 If the interpreter is older than 3.12, recreate `.venv` with Python 3.12
 or newer and rerun setup.
+
+Keep `harbor/` and `dataset/` in separate Git worktrees. If one directory
+links to the other, setup stops before switching refs so the dataset
+checkout cannot change the Harbor version installed by pip. Separate
+worktrees of the same repository are supported.

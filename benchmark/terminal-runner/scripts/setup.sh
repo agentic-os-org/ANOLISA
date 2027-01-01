@@ -349,6 +349,12 @@ else
     echo "==> Cloning harbor from $HARBOR_URL ..."
     git clone -- "$HARBOR_URL" "$ROOT_DIR/harbor"
 fi
+# Check after cloning too: a dangling dataset link can now resolve to Harbor.
+# Separate worktrees of the same repository can select refs independently.
+if [[ "$ROOT_DIR/harbor" -ef "$ROOT_DIR/dataset" ]]; then
+    echo "ERROR: harbor/ and dataset/ refer to the same Git worktree; installation stopped." >&2
+    exit 1
+fi
 if ! checkout_ref "$ROOT_DIR/harbor" "$HARBOR_REF"; then
     echo "ERROR: could not select Harbor ref '$HARBOR_REF'; installation stopped." >&2
     exit 1
