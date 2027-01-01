@@ -1,9 +1,45 @@
+use std::io::Read;
+use std::os::fd::AsFd;
+use std::path::Path;
+
 use crate::audit::{AuditEntry, fallback_query_mode, sanitized_query_path};
 use crate::error::{MemoryError, Result};
 use crate::index::SearchHit;
 use crate::service::MemoryService;
 
 const TOOL: &str = "memory_search";
+
+/// Annotate retained hits exactly once from the current on-disk body.
+///
+/// Index search paths intentionally leave `suspicious` unset so detection is
+/// not repeated for every candidate row before `top_k` truncation. The tool
+/// boundary applies it only to returned hits and reads up to the indexable
+/// file size limit, so every indexed body is inspected in full. This keeps
+/// the annotation independent of `max_read_bytes` and consistent with
+/// `memory_get_context`; truncating at `max_read_bytes` could miss payloads
+/// sitting past the first MiB of an otherwise indexable file.
+fn annotate_suspicious_from_disk(svc: &MemoryService, hits: &mut [SearchHit]) {
+    let cap = crate::index::extractor::MAX_INDEXABLE_BYTES;
+    for hit in hits {
+        if hit.suspicious {
+            continue;
+        }
+        let Ok(file) = crate::safe_fs::open_read(svc.mount.root_fd.as_fd(), Path::new(&hit.path))
+        else {
+            // Fail open: `suspicious` is advisory and must not hide the hit,
+            // but make an unreadable indexed row observable.
+            tracing::warn!(path = %hit.path, "memory_search could not open hit for suspicious annotation");
+            continue;
+        };
+        let mut body = Vec::new();
+        if let Err(error) = file.take(cap).read_to_end(&mut body) {
+            tracing::warn!(path = %hit.path, %error, "memory_search could not read hit for suspicious annotation");
+            continue;
+        }
+        let text = String::from_utf8_lossy(&body);
+        hit.suspicious = crate::safety::looks_like_prompt_injection(&text);
+    }
+}
 
 fn audit_index_error(
     svc: &MemoryService,
@@ -125,9 +161,10 @@ pub fn memory_search(
     match mode {
         "bm25" => {
             // Category is filtered in SQL before LIMIT.
-            let hits = index
+            let mut hits = index
                 .search_scoped(query, top_k.max(1), scope_ref, category)
                 .map_err(|e| audit_index_error(svc, "bm25", query, e))?;
+            annotate_suspicious_from_disk(svc, &mut hits);
             index
                 .check_search_health()
                 .map_err(|e| audit_index_error(svc, mode, query, e))?;
@@ -172,11 +209,12 @@ pub fn memory_search(
                     tracing::debug!(
                         "{mode} requested but no embedding provider — falling back to bm25"
                     );
-                    let hits = index
+                    let mut hits = index
                         .search_scoped(query, top_k.max(1), scope_ref, category)
                         .map_err(|e| {
                             audit_index_error(svc, &fallback_query_mode(mode), query, e)
                         })?;
+                    annotate_suspicious_from_disk(svc, &mut hits);
                     index
                         .check_search_health()
                         .map_err(|e| audit_index_error(svc, mode, query, e))?;
@@ -225,7 +263,8 @@ pub fn memory_search(
             index
                 .check_search_health()
                 .map_err(|e| audit_index_error(svc, mode, query, e))?;
-            let hits = filter_by_category(hits, category);
+            let mut hits = filter_by_category(hits, category);
+            annotate_suspicious_from_disk(svc, &mut hits);
             let tokens = hits
                 .iter()
                 .map(|h| h.snippet.len() as u64 / 4 + h.path.len() as u64 / 4)

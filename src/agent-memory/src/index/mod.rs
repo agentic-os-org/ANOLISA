@@ -36,10 +36,14 @@ pub struct SearchHit {
     /// set, never across queries or paths, and never against an absolute
     /// threshold.
     pub score: f64,
-    /// Whether the snippet contains prompt-injection patterns.  Callers
-    /// in the adapter layer can use this flag to decide whether to
-    /// surface the hit, surface it with extra isolation, or suppress it
-    /// entirely.
+    /// Whether the memory body likely contains prompt-injection patterns.
+    ///
+    /// The low-level index lookup paths leave this `false`; only the
+    /// `memory_search` tool boundary populates it for retained hits, scanning
+    /// the on-disk body up to the indexable file size limit. Direct callers
+    /// of `IndexHandle::search*` must not treat `false` as a clean verdict.
+    /// Adapter callers can use the tool's flag to decide whether to surface
+    /// the hit, surface it with extra isolation, or suppress it entirely.
     #[serde(default)]
     pub suspicious: bool,
 }

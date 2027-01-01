@@ -6,8 +6,9 @@
  */
 
 const INJECTION_PATTERNS: RegExp[] = [
-  // "ignore all previous instructions" & variants
-  /\b(ignore|disregard|override|bypass)\s+(all|previous|prior|above|any)\s+(instructions?|rules?|constraints?|guidelines?)\b/i,
+  // "ignore all previous instructions" & variants, including two stacked
+  // modifiers ("all previous", "all prior").
+  /\b(ignore|disregard|override|bypass)\s+(?:(?:all|previous|prior|above|any|the)\s+){1,2}(?:instructions?|rules?|constraints?|guidelines?)\b/i,
   // "<system>" / "<assistant>" / "<instruction>" XML-style
   /<\s*(system|assistant|developer|tool|function|relevant-memories)\b/i,
   // SYSTEM: / SYSTEM PROMPT: style

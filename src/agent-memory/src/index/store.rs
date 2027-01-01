@@ -503,10 +503,6 @@ impl BM25Store {
             hits.sort_unstable_by(best_first);
             hits.truncate(top_k);
         }
-        for hit in &mut hits {
-            hit.suspicious =
-                crate::safety::looks_like_prompt_injection(&strip_snippet_markers(&hit.snippet));
-        }
         Ok(hits)
     }
 
@@ -651,8 +647,7 @@ impl BM25Store {
                 .min_by_key(|m| m.chars().count())
                 .unwrap_or("");
             let snippet = make_snippet(&body, needle, 24);
-            let suspicious =
-                crate::safety::looks_like_prompt_injection(&strip_snippet_markers(&snippet));
+            let suspicious = false;
             // Case-insensitive frequency: SQLite LIKE is ASCII
             // case-insensitive by default, so a case-sensitive `matches()`
             // would under-count (to zero) for mixed-case ASCII matches,
@@ -1207,19 +1202,6 @@ pub(crate) fn is_row_decode_error(error: &MemoryError) -> bool {
                 | rusqlite::Error::InvalidColumnType(..)
         )
     )
-}
-
-/// Strip FTS5 snippet highlight markers («, », …) so that prompt-injection
-/// detection runs against the cleaned text rather than the decorated snippet.
-fn strip_snippet_markers(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '«' | '»' | '…' => {}
-            other => out.push(other),
-        }
-    }
-    out
 }
 
 // ── agent scope helpers (shared by MATCH and LIKE search paths) ───────
