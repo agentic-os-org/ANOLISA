@@ -12,8 +12,11 @@ use serde_json::Value;
 use super::workspace_fs::{WorkspaceFile, WorkspaceFs, WorkspaceNode};
 use super::{Tool, ToolContext, ToolKind, ToolResult};
 
-const MAX_FILES: usize = 100;
+/// Directory entries visited while collecting candidates.
+const MAX_ENTRIES: usize = 100_000;
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
+/// Bytes read across all candidates, so a broad search cannot run unbounded.
+const MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_MATCHES: usize = 100;
 const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 const IGNORE_RULE_WARNING: &str =
@@ -100,6 +103,17 @@ fn grep_workspace(
         Err(error) => return Ok(ToolResult::error(error)),
     };
 
+    search_node(node, &matcher, &include, cwd, workspace, MAX_TOTAL_BYTES)
+}
+
+fn search_node(
+    node: WorkspaceNode,
+    matcher: &Regex,
+    include: &Option<IncludeMatcher>,
+    cwd: &Path,
+    workspace: &WorkspaceFs,
+    max_total_bytes: u64,
+) -> Result<ToolResult, String> {
     let respect_ignores = match include.as_ref() {
         Some(pattern) => pattern.excluded,
         None => true,
@@ -110,11 +124,11 @@ fn grep_workspace(
             let cwd_relative = workspace.resolve_user_path(cwd, "")?;
             let walked = workspace.walk_relative_file_paths(
                 directory,
-                MAX_FILES,
+                MAX_ENTRIES,
                 respect_ignores,
                 |path| {
                     let include_path = path_relative_to_cwd(&cwd_relative, path);
-                    include_file(&include, &include_path)
+                    include_file(include, &include_path)
                 },
             )?;
             (
@@ -134,7 +148,14 @@ fn grep_workspace(
     if ignore_incomplete {
         file_errors.push(IGNORE_RULE_WARNING.to_string());
     }
+    let mut remaining_bytes = max_total_bytes;
+    let mut searched_files = 0_usize;
+    let mut files_skipped = discovery_truncated;
     for input in files {
+        if remaining_bytes == 0 {
+            files_skipped = true;
+            break;
+        }
         let file = match input {
             GrepInput::Opened(file) => file,
             GrepInput::Relative(relative_path) => {
@@ -161,12 +182,14 @@ fn grep_workspace(
                 }
             }
         };
+        searched_files += 1;
         let scan = scan_file(
             file,
-            &matcher,
+            matcher,
             MAX_MATCHES.saturating_sub(matches),
             MAX_OUTPUT_BYTES.saturating_sub(output.len()),
         );
+        remaining_bytes = remaining_bytes.saturating_sub(scan.bytes_read);
         if scan.binary {
             continue;
         }
@@ -183,24 +206,20 @@ fn grep_workspace(
         }
     }
 
+    let truncated = files_skipped || match_truncated || output_truncated || input_truncated;
     if matches == 0 {
-        if discovery_truncated
-            || match_truncated
-            || output_truncated
-            || input_truncated
-            || !file_errors.is_empty()
-        {
-            output.push_str("No matches found in the searched subset.\n");
-            if discovery_truncated || match_truncated || output_truncated || input_truncated {
-                output.push_str("\n[additional grep results omitted by output limits]\n");
-            }
-            append_file_errors(&mut output, &file_errors);
-            return Ok(ToolResult::success(output));
+        if !truncated && file_errors.is_empty() {
+            return Ok(ToolResult::success("No matches found."));
         }
-        return Ok(ToolResult::success("No matches found."));
+        output.push_str("No matches found in the searched subset.\n");
     }
-    if discovery_truncated || match_truncated || output_truncated || input_truncated {
+    if truncated {
         output.push_str("\n[additional grep results omitted by output limits]\n");
+    }
+    if files_skipped {
+        output.push_str(&format!(
+            "[searched {searched_files} files, not all; narrow 'path' or 'include' to cover the rest]\n"
+        ));
     }
     append_file_errors(&mut output, &file_errors);
     Ok(ToolResult::success(output))
@@ -307,6 +326,7 @@ struct FileScan {
     output_truncated: bool,
     input_truncated: bool,
     binary: bool,
+    bytes_read: u64,
     error: Option<String>,
 }
 
@@ -370,6 +390,7 @@ fn scan_file(
         max_output_bytes,
         retained_len,
     );
+    scan.bytes_read = raw.len() as u64;
     if scan.error.is_none() {
         scan.error = read_error;
     }
@@ -415,6 +436,7 @@ fn scan_reader<R: BufRead>(
             break;
         }
         if line.contains(&0) {
+            searched_bytes += read as u64;
             binary = true;
             output.clear();
             matches = 0;
@@ -479,6 +501,7 @@ fn scan_reader<R: BufRead>(
         output_truncated,
         input_truncated,
         binary,
+        bytes_read: searched_bytes,
         error: read_error,
     }
 }
@@ -717,23 +740,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn grep_reports_when_no_match_result_is_incomplete() {
+    async fn grep_searches_past_one_hundred_files() {
         let directory = tempfile::tempdir().unwrap();
-        for index in 0..=MAX_FILES {
-            std::fs::write(directory.path().join(format!("{index:03}.txt")), "text\n").unwrap();
+        for index in 0..150 {
+            let text = if index == 149 { "needle\n" } else { "text\n" };
+            std::fs::write(directory.path().join(format!("{index:03}.txt")), text).unwrap();
         }
 
-        let result = GrepTool
-            .invoke(
-                serde_json::json!({"pattern": "not-present", "path": "."}),
-                &test_ctx_in(directory.path()),
-            )
-            .await
-            .unwrap();
+        for (pattern, expected) in [
+            ("needle", "149.txt:1:needle"),
+            ("absent", "No matches found."),
+        ] {
+            let result = GrepTool
+                .invoke(
+                    serde_json::json!({"pattern": pattern, "path": "."}),
+                    &test_ctx_in(directory.path()),
+                )
+                .await
+                .unwrap();
 
-        assert!(!result.is_error);
-        assert!(result.output.contains("searched subset"));
-        assert!(result.output.contains("additional grep results omitted"));
+            assert!(!result.is_error, "{}", result.output);
+            assert!(result.output.contains(expected), "{}", result.output);
+            assert!(!result.output.contains("omitted"), "{}", result.output);
+        }
+    }
+
+    #[test]
+    fn grep_reports_files_left_out_by_the_total_read_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        for index in 0..3 {
+            std::fs::write(directory.path().join(format!("{index}.txt")), "text\n").unwrap();
+        }
+        let search = |max_total_bytes| {
+            let workspace = WorkspaceFs::new(directory.path()).unwrap();
+            let node = workspace.open_node(directory.path(), ".").unwrap();
+            search_node(
+                node,
+                &Regex::new("needle").unwrap(),
+                &None,
+                directory.path(),
+                &workspace,
+                max_total_bytes,
+            )
+            .unwrap()
+            .output
+        };
+
+        let partial = search(10);
+        assert!(partial.contains("searched subset"), "{partial}");
+        assert!(partial.contains("searched 2 files, not all"), "{partial}");
+        assert_eq!(search(15), "No matches found.");
     }
 
     #[tokio::test]
@@ -915,7 +971,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn grep_skips_hidden_and_gitignored_trees_before_file_limits() {
+    async fn grep_skips_hidden_and_gitignored_trees_before_match_limits() {
         let directory = tempfile::tempdir().unwrap();
         mark_git_repository(directory.path());
         let hidden = directory.path().join(".cache");
@@ -925,7 +981,7 @@ mod tests {
         std::fs::create_dir(&ignored).unwrap();
         std::fs::create_dir(&source).unwrap();
         std::fs::write(directory.path().join(".gitignore"), "build/\n").unwrap();
-        for index in 0..=MAX_FILES {
+        for index in 0..=MAX_MATCHES {
             std::fs::write(hidden.join(format!("{index:03}.txt")), "hit\n").unwrap();
             std::fs::write(ignored.join(format!("{index:03}.txt")), "hit\n").unwrap();
         }
@@ -976,7 +1032,7 @@ mod tests {
         let generated = directory.path().join("src/generated");
         std::fs::create_dir_all(&generated).unwrap();
         std::fs::write(directory.path().join(".gitignore"), "src/generated/\n").unwrap();
-        for index in 0..=MAX_FILES {
+        for index in 0..=MAX_MATCHES {
             std::fs::write(generated.join(format!("{index:03}.rs")), "hit\n").unwrap();
         }
         std::fs::write(directory.path().join("src/main.rs"), "hit\n").unwrap();
