@@ -654,15 +654,21 @@ function optionalArray(value: unknown, accepts: (item: unknown) => boolean): boo
   return value == null || (Array.isArray(value) && value.every(accepts));
 }
 
-function isAtifContentPart(value: unknown): boolean {
-  return isRecord(value) && typeof value.type === 'string';
+function isAtifMessage(value: unknown): boolean {
+  if (value == null || typeof value === 'string') return true;
+  return Array.isArray(value) && value.every(part => isRecord(part) && (
+    (part.type === 'text' && typeof part.text === 'string' && part.source == null)
+    || (part.type === 'image' && part.text == null && isRecord(part.source)
+      && typeof part.source.path === 'string'
+      && typeof part.source.media_type === 'string'
+      && ['image/jpeg', 'image/png', 'image/gif', 'image/webp'].includes(part.source.media_type))
+  ));
 }
 
 function isAtifStep(value: unknown): boolean {
   if (!isRecord(value) || !Number.isSafeInteger(value.step_id) || (value.step_id as number) < 0
     || typeof value.source !== 'string'
-    || !(value.message == null || typeof value.message === 'string'
-      || (Array.isArray(value.message) && value.message.every(isAtifContentPart)))
+    || !isAtifMessage(value.message)
     || !optionalStrings(value, ['timestamp', 'model_name', 'reasoning_content'])) return false;
   if (!optionalArray(value.tool_calls, call => isRecord(call)
     && typeof call.tool_call_id === 'string' && typeof call.function_name === 'string')) return false;
