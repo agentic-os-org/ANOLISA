@@ -85,6 +85,18 @@ def read_predictions(path):
     return submitted, score_hash, window_hash
 
 
+class _EvaluationObject(dict):
+    """记录每个对象内重复的评分字段，仅读取报告顶层的标记。"""
+
+    def __init__(self, pairs):
+        super().__init__()
+        self.repeated_verdict = None
+        for key, value in pairs:
+            if key in ("resolved_ids", "error_ids") and key in self:
+                self.repeated_verdict = key
+            self[key] = value
+
+
 def verified_score(root, repeat, arm, selected, submitted, predictions_hash):
     evaluation = root / "eval" / f"repeat-{repeat}-arm-{arm.name.split('-', 1)[1]}"
     marker = evaluation / ".eval-complete"
@@ -100,7 +112,11 @@ def verified_score(root, repeat, arm, selected, submitted, predictions_hash):
     matches = list((evaluation / "evaluate").glob(f"*.{completed[1]}.json"))
     if len(matches) != 1:
         raise ReportError("L4 完成标记没有唯一对应的评分报告")
-    report = read_json(matches[0])
+    report = read_json(matches[0], object_pairs_hook=_EvaluationObject)
+    if not isinstance(report, _EvaluationObject):
+        raise ReportError("L4 评分报告必须是对象")
+    if report.repeated_verdict is not None:
+        raise ReportError(f"L4 评分报告 {report.repeated_verdict} 字段重复")
     resolved = report.get("resolved_ids")
     if (
         not isinstance(resolved, list)

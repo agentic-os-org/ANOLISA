@@ -20,9 +20,10 @@ def json_input_bytes(path: Path) -> bytes:
     return path.read_bytes().removeprefix(BOM_UTF8)
 
 
-def read_json(path):
+def read_json(path, *, object_pairs_hook=None):
     try:
-        return json.loads(json_input_bytes(Path(path)).decode("utf-8"))
+        text = json_input_bytes(Path(path)).decode("utf-8")
+        return json.loads(text, object_pairs_hook=object_pairs_hook)
     except (OSError, ValueError) as error:
         # 文件可能含身份信息，错误只报告类型，不展示内容或绝对路径。
         raise ReportError(f"输入文件不可读取：{type(error).__name__}") from error
