@@ -1339,6 +1339,55 @@ def _prompt_media_loads(first: dict) -> Iterator[dict]:
         }
 
 
+def _tool_result_image_blocks(content: list[Any]) -> list[dict[str, Any]]:
+    """Copy image blocks from a tool result without changing their payload."""
+    images = []
+    for block in content:
+        if not isinstance(block, dict) or block.get("type") != "image":
+            continue
+        images.append({
+            "type": "image",
+            "data": block.get("data", ""),
+            "mime_type": block.get("mime_type") or block.get("mimeType", "image/jpeg"),
+            "source_path": block.get("source_path"),
+        })
+    return images
+
+
+def _tool_result_image_message(
+    trace_id: str, timestamp: str, images: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+    """Keep tool-result visual evidence on a separate user trace message."""
+    if not images:
+        return None
+    return {
+        "type": "message",
+        "trace_id": trace_id,
+        "message": {
+            "role": "user",
+            "content": images,
+            "reasoning_content": None,
+        },
+        "usage": {"input_tokens": 0, "output_tokens": 0},
+        "timestamp": timestamp,
+    }
+
+
+def _is_tool_followup_message(
+    event: dict[str, Any], image_events: set[int]
+) -> bool:
+    """Identify synthetic user rows that continue a tool result."""
+    if event.get("type") != "message":
+        return False
+    if id(event) in image_events:
+        return True
+    content = event.get("message", {}).get("content", [])
+    if not isinstance(content, list) or not content:
+        return False
+    first = content[0]
+    return isinstance(first, dict) and first.get("type") == "tool_result"
+
+
 def _restore_usage_counts(message: dict, line: str) -> None:
     """Recover decimal counts before a rounded float can look like an integer."""
     usage = message.get("usage")
@@ -1487,6 +1536,7 @@ def convert_session_to_trace(
     wall_end = None
 
     body_events = []
+    image_events: set[int] = set()
     calls_by_message: dict[int, list[tuple[str, dict]]] = defaultdict(list)
 
     tools = _validate_tools_list(task.get("tools"))
@@ -1825,6 +1875,12 @@ def convert_session_to_trace(
                 "usage": {"input_tokens": 0, "output_tokens": 0},
                 "timestamp": timestamp,
             })
+            image_message = _tool_result_image_message(
+                trace_id, timestamp, _tool_result_image_blocks(content)
+            )
+            if image_message is not None:
+                body_events.append(image_message)
+                image_events.add(id(image_message))
 
     # Match the native loop's tool-use order before the stable time sort.
     # Otherwise a late success can look like recovery from a later failure.
@@ -1895,7 +1951,7 @@ def convert_session_to_trace(
         content = msg.get("content", [])
         if msg.get("role") == "user":
             # Trace conversion wraps tool results in synthetic user messages.
-            if content and content[0].get("type") == "tool_result":
+            if _is_tool_followup_message(event, image_events):
                 continue
             if not saw_reply and total_turns:
                 raise ValueError("Session ends with an unanswered user follow-up")
