@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import json
 import math
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -36,7 +37,9 @@ def resource_stats(rows: list[dict[str, str]], start: float, end: float) -> dict
     """Weight CPU by interval overlap; RSS peaks remain sampled point measurements."""
     rss: list[float] = []
     cpu: list[float] = []
-    cpu_seconds = covered = 0.0
+    # The gate compares unrounded averages with inclusive limits. Accumulate
+    # the collector's decimal readings without order-dependent float drift.
+    cpu_percent_seconds = covered = Decimal(0)
     complete = True
     rss_complete = True
     previous_end: float | None = None
@@ -80,20 +83,22 @@ def resource_stats(rows: list[dict[str, str]], start: float, end: float) -> dict
             complete = False
             continue
         cpu.append(value)
-        cpu_seconds += value / 100 * overlap
-        covered += overlap
+        weight = Decimal(str(overlap))
+        cpu_percent_seconds += Decimal(str(value)) * weight
+        covered += weight
         previous_end = interval_end
+    rss_total = sum(Decimal(str(value)) for value in rss)
     return {
-        "rss_average_mib": sum(rss) / len(rss) if rss else None,
+        "rss_average_mib": float(rss_total / len(rss)) if rss else None,
         "rss_peak_mib": max(rss) if rss else None,
         "samples": len(rss),
         "rss_samples_valid": rss_complete and bool(rss),
-        "cpu_average_pct": cpu_seconds / covered * 100 if covered else None,
+        "cpu_average_pct": float(cpu_percent_seconds / covered) if covered else None,
         "cpu_p95_pct": percentile(cpu),
         "cpu_peak_pct": max(cpu) if cpu else None,
-        "cpu_seconds": cpu_seconds if cpu else None,
+        "cpu_seconds": float(cpu_percent_seconds / 100) if cpu else None,
         "cpu_samples": len(cpu),
-        "cpu_measurement_seconds": covered,
+        "cpu_measurement_seconds": float(covered),
         "cpu_samples_valid": complete and bool(cpu),
     }
 
