@@ -60,3 +60,14 @@ def test_real_growth_fails_the_frozen_soak_threshold(tmp_path: Path) -> None:
     )
     outcome = campaign_evaluation.evaluate(summary, campaign_data(tmp_path)["thresholds"], "soak")
     assert "rss_slope_mb_per_hour" in outcome["failed"]
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_utf8_signature_preserves_first_metric_column(tmp_path, compressed):
+    import gzip
+
+    data = "timestamp,rss_mb\n0,10\n60,20\n120,30\n".encode("utf-8-sig")
+    path = tmp_path / ("metrics.csv.gz" if compressed else "metrics.csv")
+    path.write_bytes(gzip.compress(data) if compressed else data)
+    summary = render_report.summarize_resources(path)
+    assert summary["rss_mb"]["slope_per_hour"] == pytest.approx(600)

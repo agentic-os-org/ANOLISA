@@ -147,7 +147,7 @@ def number(row: dict[str, Any], key: str | None) -> float | None:
 def read_metrics(path: Path) -> tuple[list[str], list[float | None], dict[str, list[float | None]]]:
     """Return relative timestamps and every interesting numeric column."""
     try:
-        with path.open(newline="", encoding="utf-8") as handle:
+        with path.open(newline="", encoding="utf-8-sig") as handle:
             rows = list(csv.DictReader(handle))
     except OSError as error:
         raise SystemExit(f"cannot read {path}: {error}") from error
