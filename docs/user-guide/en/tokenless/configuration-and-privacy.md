@@ -529,6 +529,11 @@ rewritten to `toon` (only the info word is replaced; the remaining attributes ke
 their text and order); an unclosed fence or an unbalanced document protects its
 remainder.
 
+Mixed compression skips recognized HTML documents and browser snapshots,
+even when their compressor is disabled or the content comes from a file.
+For example, `cat page.html` preserves a JSON example inside `<pre>`.
+A plain text report read from disk can still contain compressible JSON regions.
+
 Include the opening tag when reading a range of lines from a web page.
 Mixed compression leaves the contents of `script`, `style`, `textarea`,
 `title`, `xmp`, `noscript`, `iframe`, `noembed` and `noframes` intact.
