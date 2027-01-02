@@ -223,6 +223,7 @@ def test_one(target: dict, timeout: float, max_tokens: int) -> dict:
             api_key=target["api_key"],
             base_url=target["base_url"],
             timeout=timeout,
+            max_retries=0,
         )
         resp = client.chat.completions.create(
             model=target["model_id"],

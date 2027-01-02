@@ -446,3 +446,32 @@ def test_run_fails_closed_when_url_parsing_fails(script_mod, capsys):
     assert "alice" not in out
     assert "s3cr3t" not in out
     assert "<invalid-url>" in out
+
+
+def test_test_one_disables_openai_sdk_retries(script_mod):
+    import types
+    from unittest.mock import MagicMock
+
+    captured = {}
+
+    class FakeOpenAI:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+            resp = MagicMock()
+            resp.choices = [MagicMock(message=MagicMock(content="pong"))]
+            self.chat = MagicMock()
+            self.chat.completions.create.return_value = resp
+
+    fake_openai = types.ModuleType("openai")
+    fake_openai.OpenAI = FakeOpenAI
+    target = {
+        "role": "model",
+        "api_key": "sk-1234567890abcd",
+        "base_url": "https://api.example.com/v1",
+        "model_id": "m1",
+    }
+    with patch.dict(sys.modules, {"openai": fake_openai}):
+        res = script_mod.test_one(target, timeout=7.5, max_tokens=4)
+    assert res["ok"] is True
+    assert captured["timeout"] == 7.5
+    assert captured["max_retries"] == 0
