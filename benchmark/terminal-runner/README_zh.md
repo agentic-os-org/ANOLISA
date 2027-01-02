@@ -152,6 +152,10 @@ harbor run \
 External agent 将 `-m` 指定的模型写入本次试验的配置。宿主机的
 `agents.defaults.model` 可以是模型名称，也可以是带有 `primary` 和
 `fallbacks` 的对象。对于对象形式，试验会替换 `primary`，并保留原有的备用模型。
+如果选中的 agent 单独配置了模型，试验也会覆盖该模型；其他 agent 和宿主机配置不变。
+
+如果 OpenClaw（如 2026.4.14）在第一轮开始前拒绝 `--model` 参数，运行器会去掉
+该参数重试，使用本次试验配置中选定的模型。其他错误不会触发这次兼容性重试。
 
 Provider 覆盖会从 `--agent-env`（或宿主机环境）读取 `<PROVIDER>_BASE_URL`
 与 `<PROVIDER>_API_KEY`。仅提供 `<PROVIDER>_API_KEY` 而未设置
