@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -15,6 +16,9 @@ from typing import Any, Literal, TypeVar
 from anolisa_tokenless._native import _StatsQuery
 
 _T = TypeVar("_T")
+_MAX_RECORD_ID = (1 << 63) - 1
+_MAX_USIZE = (sys.maxsize << 1) | 1
+_MAX_NATIVE_COUNT = min(_MAX_RECORD_ID, _MAX_USIZE)
 
 
 class StatsNotFoundError(LookupError):
@@ -385,7 +389,7 @@ class TokenlessStats:
             raise ValueError("session_id must not be empty")
         if tool_use_id is not None and not tool_use_id:
             raise ValueError("tool_use_id must not be empty")
-        _validate_limit(limit)
+        _validate_limit(limit, sqlite_bound=False)
         _validate_context(context)
         sort = StatsDiffSort(sort)
         value = self._native.diff_json(
@@ -457,21 +461,40 @@ def _load_json(value: str) -> Any:
     return json.loads(value)
 
 
-def _validate_limit(limit: int | None, *, optional: bool = False) -> None:
+def _validate_limit(
+    limit: int | None, *, optional: bool = False, sqlite_bound: bool = True
+) -> None:
     if limit is None and optional:
         return
-    if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
-        raise ValueError("limit must be a positive integer")
+    ceiling = _MAX_NATIVE_COUNT if sqlite_bound else _MAX_USIZE
+    if (
+        not isinstance(limit, int)
+        or isinstance(limit, bool)
+        or not 0 < limit <= ceiling
+    ):
+        raise ValueError(f"limit must be a positive integer up to {ceiling}")
 
 
 def _validate_record_id(record_id: int) -> None:
-    if not isinstance(record_id, int) or isinstance(record_id, bool) or record_id <= 0:
-        raise ValueError("record_id must be a positive integer")
+    if (
+        not isinstance(record_id, int)
+        or isinstance(record_id, bool)
+        or not 0 < record_id <= _MAX_RECORD_ID
+    ):
+        raise ValueError(
+            f"record_id must be a positive integer up to {_MAX_RECORD_ID}"
+        )
 
 
 def _validate_context(context: int) -> None:
-    if not isinstance(context, int) or isinstance(context, bool) or context < 0:
-        raise ValueError("context must be a non-negative integer")
+    if (
+        not isinstance(context, int)
+        or isinstance(context, bool)
+        or not 0 <= context <= _MAX_USIZE
+    ):
+        raise ValueError(
+            f"context must be a non-negative integer up to {_MAX_USIZE}"
+        )
 
 
 def _parse_savings(value: Mapping[str, Any]) -> StatsSavings:
