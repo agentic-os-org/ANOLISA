@@ -45,7 +45,7 @@ the source files untouched and writes both reports as UTF-8 without a BOM.
 |---|---|---|
 | L1 | Current `compression_rate --json` canonical aggregates; optional row-based `component_cases`, `component_domains` or Headroom component-worker JSON | Legacy byte estimates are displayed only in a separate source-aggregate table, never reconstructed as measured rows, independent N or provider billing. Row-based candidates are not production acceptance. Duplicate measurements keep known retention counts once. Conflicting counts stop generation before either report is written. |
 | L2 | Current `report.json` category aggregates, or row-based `measurements.json` schema 1/2 (`text_store` references in schema 2) | The aggregate table shows how many retention checks passed out of the total recorded for each category. Aggregate-only input is not reconstructed into samples. Row inputs combine repeated timings per exact processing condition; distinct RTK commands stay separate. Duplicate measurements keep known retention counts once. Conflicting counts stop generation before either report is written. |
-| L3 | `report.json` with scenarios and optional sibling `lifecycle.json` | Source-document fingerprints keep different runs separate. Native scenarios and capability overlays have separate savings and paired comparisons. Rows with neither origin flag form a separate group labelled 场景来源未记录 (origin unrecorded). When present, `headroom_native` and `capability_overlay` must be booleans. If both are present they must be opposite, or report generation stops with a row error. Lifecycle supplies actual input/output identity and mode. Only confirmed non-empty string entry arrays count as applicable; gap rows retain token counts but no efficacy, fact or model scores. Without lifecycle, model scores cannot be bound. Shared reference timing is labelled. Conflicting retention counts for duplicate scenarios within one document stop generation. |
+| L3 | `report.json` with scenarios and optional sibling `lifecycle.json` | Source-document fingerprints keep different runs separate. Native scenarios and capability overlays have separate savings and paired comparisons. Rows with neither origin flag form a separate group labelled 场景来源未记录 (origin unrecorded). When present, `headroom_native` and `capability_overlay` must be booleans. If both are present they must be opposite, or report generation stops with a row error. Lifecycle supplies actual input/output identity and mode. Only confirmed non-empty string entry arrays count as applicable; gap rows retain token counts but no efficacy, fact or model scores. Without lifecycle, model scores cannot be bound. A present invalid companion or a digest mismatch stops generation with status 2. Shared reference timing is labelled. Conflicting retention counts for duplicate scenarios within one document stop generation. |
 | L4 | Root containing `out/repeat-N/arm-X`, optional `eval/`; or collected host directories with that layout | Selection, prediction digest and matching scoring evidence determine solved counts. Each resolved ID must occur in the selected tasks and in the predictions matching that digest. Object-form predictions use a non-empty nested `instance_id` when present, otherwise the dictionary key; list-form entries require a unique, nonblank `instance_id`; colliding or blank identities are refused. Missing recorded run identity is explicit: evidence fingerprints identify an input window, not a stable production run; cumulative metadata and duplicate observations remain visible. Invalid recorded IDs are refused. Missing scoring stays unscored; a partial evaluation whose submitted task is listed in `error_ids` also stays unscored, and completed zero-prediction tasks stay in the denominator. |
 
 For L2 rows with `input_ref` or `output_ref`, omit the corresponding inline
@@ -55,6 +55,19 @@ only empty stored text. On a mismatch the Python reader exits with status 2
 before writing either report and identifies the zero-based row and field.
 The separate Rust L1 shared-evidence reader uses the referenced input without
 comparing a redundant inline value.
+
+New L3 runs put a lowercase hexadecimal `report_sha256` in `lifecycle.json`
+for the `report.json` bytes from the same run. The reader ignores a single
+leading UTF-8 BOM but otherwise requires the original bytes, including line
+endings and indentation. New primary reports declare `lifecycle_binding`;
+a stale companion from an earlier release fails the binding check.
+A genuinely absent companion still permits report-only input without model
+scores. A present unreadable or non-regular companion (including a dangling
+symbolic link), or a binding mismatch, exits with status 2 before writing
+either report. Copy both files together without rewriting the JSON.
+Companion schema version 2 covers both formats; binding guarantees apply to
+new digest-bearing pairs only. Unmarked legacy pairs retain their existing
+matching rules without verification of their run association.
 
 The reporting PR works independently against the current aggregate producers;
 row-based formats are optional and require the version of the producer that

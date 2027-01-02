@@ -235,6 +235,9 @@ pipelines. Only an explicitly approved model run may enable the semantic probe.
 missing originals stay visible as unverified backend evidence, not certified
 product deletion. Store initialization and per-key read failures preserve all
 recognized keys with unknown originals, without discarding successful reads.
+New runs also include lowercase hexadecimal `report_sha256`, computed from the
+primary JSON bytes written by the runner. Companion schema version 2 spans
+both legacy and digest-bearing formats.
 CCR markers are matched inside decoded string values, including
 markers at the end of content and before newlines; JSON escaping and unrelated
 metadata cannot remove recognized references. Text retention checks one decoded
@@ -243,7 +246,12 @@ ordinary content allows formatting retries, while diagnostics,
 tool/parameter identity and path-like needles stay exact. Escaped Markdown paths
 can therefore remain conservative false negatives, not unconditional equivalence.
 The primary JSON and Markdown reports record `tokenless_mode`,
-`comparison_status` and the declared schema retrieval tool. Lifecycle evidence
+`comparison_status` and the declared schema retrieval tool. The primary JSON
+also declares `lifecycle_binding: "report-sha256"`; keep it and its companion
+together without reformatting, changing line endings or reserializing the JSON
+(e.g. with `jq`). The reader tolerates a single leading UTF-8 BOM, but otherwise
+requires the original bytes. See the [reporting guide](../reporting/README.md)
+for exit status and legacy/report-only behavior. Lifecycle evidence
 includes BeforeModel dispositions and each Runtime outcome's stash statistics.
 The source/asset revision remains attached to each result. Local scoring vectors
 under `tests/vectors/` have no dependency on an unsubmitted evaluator package;

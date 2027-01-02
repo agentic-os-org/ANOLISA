@@ -4,6 +4,7 @@
 
 import json
 from pathlib import Path
+from stat import S_ISREG
 
 from .model import ReportError, Row, count, digest, number, read_json
 from .terms import L3_NATIVE, L3_OVERLAY
@@ -306,11 +307,36 @@ def l3_origin(raw, index):
 
 def l3(path):
     path = Path(path)
-    doc = read_json(path)
+    lifecycle_path = path.with_name("lifecycle.json")
+    try:
+        # lstat distinguishes a missing entry from a dangling symbolic link.
+        lifecycle_path.lstat()
+    except FileNotFoundError:
+        has_companion = False
+    except OSError as error:
+        raise ReportError("L3 生命周期文件不可读取") from error
+    else:
+        has_companion = True
+        try:
+            regular_file = S_ISREG(lifecycle_path.stat().st_mode)
+        except OSError as error:
+            raise ReportError("L3 生命周期文件不可读取") from error
+        if not regular_file:
+            raise ReportError("L3 生命周期文件必须是可读的常规文件")
+    lifecycle = read_json(lifecycle_path) if has_companion else {}
+    expected_sha256 = None
+    if isinstance(lifecycle, dict) and "report_sha256" in lifecycle:
+        expected_sha256 = lifecycle["report_sha256"]
+        if not isinstance(expected_sha256, str):
+            raise ReportError("L3 生命周期文件的 report_sha256 必须是 SHA-256 十六进制字符串")
+    doc = read_json(path, expected_sha256=expected_sha256)
     if not isinstance(doc.get("scenarios"), list):
         raise ReportError("L3 输入缺少 scenarios；请使用 report.json")
-    lifecycle_path = path.with_name("lifecycle.json")
-    lifecycle = read_json(lifecycle_path) if lifecycle_path.is_file() else {}
+    if "lifecycle_binding" in doc:
+        if doc["lifecycle_binding"] != "report-sha256":
+            raise ReportError("L3 主报告的 lifecycle_binding 无法识别")
+        if has_companion and expected_sha256 is None:
+            raise ReportError("L3 生命周期文件缺少主报告要求的 report_sha256")
     # 不存在详细过程文件时保留测量结果，但不套用无法核实的模型测题分数。
     entries = lifecycle.get("rows", []) if isinstance(lifecycle, dict) else lifecycle
     hashes, output_hashes = {}, {}

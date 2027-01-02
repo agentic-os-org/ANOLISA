@@ -4,6 +4,8 @@
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use sha2::{Digest, Sha256};
+
 #[test]
 fn independent_runtime_modes_keep_comparison_and_semantic_unmeasured() {
     let stamp = SystemTime::now()
@@ -33,12 +35,16 @@ fn independent_runtime_modes_keep_comparison_and_semantic_unmeasured() {
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
-        let report: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(output.join("report.json")).unwrap())
-                .unwrap();
+        let report_bytes = std::fs::read(output.join("report.json")).unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&report_bytes).unwrap();
         let evidence: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(output.join("lifecycle.json")).unwrap())
                 .unwrap();
+        assert_eq!(
+            evidence["report_sha256"],
+            format!("{:x}", Sha256::digest(&report_bytes))
+        );
+        assert_eq!(report["lifecycle_binding"], "report-sha256");
         assert!(report["summary"]["headroom"].is_null());
         assert!(report["summary"]["probe_model"].is_null());
         assert_eq!(evidence["comparison_status"], "not_executed");
