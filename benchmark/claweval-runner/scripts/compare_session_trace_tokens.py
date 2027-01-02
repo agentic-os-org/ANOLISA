@@ -397,6 +397,49 @@ def trace_totals(path: Path, *, turns: _TurnAudit | None = None) -> dict:
     return out
 
 
+def _mapping_path_key(value: str) -> str:
+    """Normalize a session-map reference so Windows and POSIX separators agree."""
+    normalized = value.replace("\\", "/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    return normalized
+
+
+def _entry_task_trial(item: dict[str, Any]) -> tuple[str, int] | None:
+    """Return a valid positive task/trial owner from one session-map entry."""
+    task, trial = item.get("task_id"), item.get("trial")
+    if not isinstance(task, str) or not task.strip() or type(trial) is not int or trial < 1:
+        return None
+    return task, trial
+
+
+def _complete_pair_paths(
+    pairs: list[tuple],
+) -> tuple[dict[str, tuple], dict[str, tuple]]:
+    """Index complete same-stem pairs by the map references they own."""
+    sessions: dict[str, tuple] = {}
+    traces: dict[str, tuple] = {}
+    for pair in pairs:
+        _, session, trace = pair
+        if session is None or trace is None:
+            continue
+        sessions[f"sessions/{session.name}"] = pair
+        traces[trace.name] = pair
+    return sessions, traces
+
+
+def _entry_claims_complete_pair(
+    source: str,
+    target: str,
+    complete_sessions: dict[str, tuple],
+    complete_traces: dict[str, tuple],
+) -> bool:
+    """Return True when a map entry names an already paired same-stem trial."""
+    session_pair = complete_sessions.get(source)
+    trace_pair = complete_traces.get(target)
+    return session_pair is not None and session_pair is trace_pair
+
+
 def _join_worker_copies(
     run_dir: Path, pairs: list[tuple], header_tasks: dict[str, Any]
 ) -> list[tuple]:
@@ -430,6 +473,7 @@ def _join_worker_copies(
 
     # Look up only local files already discovered by the audit. Do not
     # open original_session_path or resolve paths supplied by an archive.
+    complete_sessions, complete_traces = _complete_pair_paths(pairs)
     by_session: Counter[str] = Counter()
     by_trace: Counter[str] = Counter()
     by_trial: Counter[tuple[str, int]] = Counter()
@@ -437,28 +481,35 @@ def _join_worker_copies(
     for item in entries:
         if not isinstance(item, dict):
             continue
-        source, target = item.get("session_file"), item.get("trace_file")
-        if not isinstance(source, str) or not isinstance(target, str):
+        source_raw, target_raw = item.get("session_file"), item.get("trace_file")
+        if not isinstance(source_raw, str) or not isinstance(target_raw, str):
             continue
+        source = _mapping_path_key(source_raw)
+        target = _mapping_path_key(target_raw)
         by_session[source] += 1
         by_trace[target] += 1
-        if source not in sessions or target not in traces:
+        owner = _entry_task_trial(item)
+        if owner is None:
             continue
-        task, trial = item.get("task_id"), item.get("trial")
-        if not isinstance(task, str) or not task or type(trial) is not int or trial < 1:
+        task, trial = owner
+        key = (task, trial)
+        if _entry_claims_complete_pair(source, target, complete_sessions, complete_traces):
+            # A direct same-stem pair keeps priority over a worker recovery.
+            by_trial[key] += 1
+            continue
+        if source not in sessions or target not in traces:
             continue
         # Batch worker and converter choose independent random suffixes.
         worker, _, session_suffix = sessions[source][0].rpartition("_")
-        owner, _, trace_suffix = traces[target][0].rpartition("_")
+        owner_stem, _, trace_suffix = traces[target][0].rpartition("_")
         if (
             session_suffix
             and trace_suffix
             and worker == f"{task}_t{trial}"
-            and owner == task
+            and owner_stem == task
             and header_tasks.get(target, task) == task
         ):
             # A retry can leave two complete pairs with distinct filenames.
-            key = (task, trial)
             by_trial[key] += 1
             candidates.append((source, target, key))
 
