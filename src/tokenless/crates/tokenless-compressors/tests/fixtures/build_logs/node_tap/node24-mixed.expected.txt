@@ -1,0 +1,121 @@
+TAP version 13
+Node TAP passing tests (number, duration_ms, name): {"rows":24}
+["1","13.7098","serializes job state and keeps item order 01"]
+["2","0.656","serializes job state and keeps item order 02"]
+["3","0.3201","serializes job state and keeps item order 03"]
+["4","0.2667","serializes job state and keeps item order 04"]
+["5","0.3068","serializes job state and keeps item order 05"]
+["6","0.2147","serializes job state and keeps item order 06"]
+["7","0.2014","serializes job state and keeps item order 07"]
+["8","0.1645","serializes job state and keeps item order 08"]
+["9","3.0452","serializes job state and keeps item order 09"]
+["10","0.6291","serializes job state and keeps item order 10"]
+["11","0.3767","serializes job state and keeps item order 11"]
+["12","0.2265","serializes job state and keeps item order 12"]
+["13","0.1193","serializes job state and keeps item order 13"]
+["14","0.1427","serializes job state and keeps item order 14"]
+["15","0.1109","serializes job state and keeps item order 15"]
+["16","0.2963","serializes job state and keeps item order 16"]
+["17","0.1524","serializes job state and keeps item order 17"]
+["18","0.1332","serializes job state and keeps item order 18"]
+["19","0.1654","serializes job state and keeps item order 19"]
+["20","0.1995","serializes job state and keeps item order 20"]
+["21","0.1541","serializes job state and keeps item order 21"]
+["22","0.1266","serializes job state and keeps item order 22"]
+["23","0.1232","serializes job state and keeps item order 23"]
+["24","0.1784","serializes job state and keeps item order 24"]
+# Subtest: preserves actionable diagnostic metadata
+    # Subtest: keeps checkpoint labels
+    not ok 1 - keeps checkpoint labels
+      ---
+      duration_ms: 6.158
+      type: 'test'
+      location: 'C:\\fixtures\\node-tap\\mixed.test.mjs:18:16'
+      failureType: 'testCodeFailure'
+      error: |-
+        Expected values to be strictly deep-equal:
+        + actual - expected
+        
+          {
+            label: 'recovery-2026',
+        +   status: 'restored'
+        -   status: 'retained'
+          }
+        
+      code: 'ERR_ASSERTION'
+      name: 'AssertionError'
+      expected:
+        status: 'retained'
+        label: 'recovery-2026'
+      actual:
+        status: 'restored'
+        label: 'recovery-2026'
+      operator: 'deepStrictEqual'
+      stack: |-
+        TestContext.<anonymous> (file:///C:/fixtures/node-tap/mixed.test.mjs:19:12)
+        Test.runInAsyncScope (node:async_hooks:214:14)
+        Test.run (node:internal/test_runner/test:1106:25)
+        Test.start (node:internal/test_runner/test:1003:17)
+        TestContext.test (node:internal/test_runner/test:378:20)
+        TestContext.<anonymous> (file:///C:/fixtures/node-tap/mixed.test.mjs:18:16)
+        Test.runInAsyncScope (node:async_hooks:214:14)
+        Test.run (node:internal/test_runner/test:1106:25)
+        Test.processPendingSubtests (node:internal/test_runner/test:788:18)
+        Test.postRun (node:internal/test_runner/test:1235:19)
+      ...
+    # Subtest: skips a disabled backend
+    ok 2 - skips a disabled backend # SKIP backend disabled
+      ---
+      duration_ms: 0.5821
+      type: 'test'
+      ...
+    # Subtest: tracks the fallback implementation
+    ok 3 - tracks the fallback implementation # TODO pending migration
+      ---
+      duration_ms: 0.2812
+      type: 'test'
+      ...
+    1..3
+not ok 25 - preserves actionable diagnostic metadata
+  ---
+  duration_ms: 10.5525
+  type: 'test'
+  location: 'C:\\fixtures\\node-tap\\mixed.test.mjs:17:1'
+  failureType: 'subtestsFailed'
+  error: '1 subtest failed'
+  code: 'ERR_TEST_FAILURE'
+  ...
+Node TAP passing tests (number, duration_ms, name): {"rows":24}
+["26","0.4358","serializes job state and keeps item order 25"]
+["27","0.1285","serializes job state and keeps item order 26"]
+["28","0.1437","serializes job state and keeps item order 27"]
+["29","0.1258","serializes job state and keeps item order 28"]
+["30","0.1238","serializes job state and keeps item order 29"]
+["31","0.1762","serializes job state and keeps item order 30"]
+["32","0.1495","serializes job state and keeps item order 31"]
+["33","0.1435","serializes job state and keeps item order 32"]
+["34","0.1589","serializes job state and keeps item order 33"]
+["35","0.1231","serializes job state and keeps item order 34"]
+["36","0.2006","serializes job state and keeps item order 35"]
+["37","0.1306","serializes job state and keeps item order 36"]
+["38","0.1021","serializes job state and keeps item order 37"]
+["39","0.0895","serializes job state and keeps item order 38"]
+["40","0.7965","serializes job state and keeps item order 39"]
+["41","0.1605","serializes job state and keeps item order 40"]
+["42","0.1686","serializes job state and keeps item order 41"]
+["43","0.3997","serializes job state and keeps item order 42"]
+["44","0.137","serializes job state and keeps item order 43"]
+["45","0.2476","serializes job state and keeps item order 44"]
+["46","0.6513","serializes job state and keeps item order 45"]
+["47","0.157","serializes job state and keeps item order 46"]
+["48","0.1854","serializes job state and keeps item order 47"]
+["49","0.2221","serializes job state and keeps item order 48"]
+1..49
+# tests 52
+# suites 0
+# pass 48
+# fail 2
+# cancelled 0
+# skipped 1
+# todo 1
+# duration_ms 482.5368

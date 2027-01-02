@@ -629,6 +629,37 @@ PreTool RTK behavior; this feature does not add a command-rewriting exemption or
 invoke RTK from PostTool. Local corpus and adapter replay results are not evidence
 of live-Agent, whole-task or billing savings.
 
+### Node.js TAP test output
+
+Tokenless can compact consecutive passing Node.js TAP test records through PostTool
+`build_log_reduction` with `lossless` recoverability. For complete logs matching the
+built-in reporter layout, each JSON row stores the test number, the original
+`duration_ms` text, and the name. To expand a row, substitute those fields
+in this record and use the compact block's line ending. The header ends with `{"rows":N}`,
+so expand exactly the next N rows. The preceding command echo and text after the
+TAP summary are preserved by the layout, including an omitted final newline.
+
+```text
+# Subtest: NAME
+ok NUMBER - NAME
+  ---
+  duration_ms: DURATION
+  type: 'test'
+  ...
+```
+
+For blocks headed `Node TAP passing tests without type lines`, expand the duration
+directly before the closing `...` line.
+
+The two-line banner from `npm test` is also preserved. The first line must be
+`> test` or `> name@version test` and the second must start with `> node --test`
+followed by a space or the end of the line. A single quoted line does not qualify.
+
+Failures, nested results, skip and TODO directives, and the TAP footer stay verbatim.
+
+If a host appends a previous compact block or its header after the TAP summary,
+Tokenless skips TAP compaction so expanding the result cannot change that text.
+
 ### Gradle build output
 
 Recognized successful Gradle output compacts repeated task headers through the

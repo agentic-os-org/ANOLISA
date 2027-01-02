@@ -238,6 +238,16 @@ class HookParity(unittest.TestCase):
                     self.assertIn(expected_header, compact)
                     self.assertNotIn("tokenless retrieve", compact)
 
+    def test_node_tap_keeps_shell_metadata_and_uses_existing_replacement_slots(self):
+        for name in ("node20-passing", "node24-mixed"):
+            with self.subTest(fixture=name):
+                self._assert_lossless_build_log_envelope(
+                    f"crates/tokenless-compressors/tests/fixtures/build_logs/node_tap/{name}.txt",
+                    "node --test --test-reporter=tap",
+                    f"node-tap-{name}",
+                    "Node TAP passing tests",
+                )
+
     def test_maven_keeps_shell_metadata_and_uses_existing_replacement_slots(self):
         self._assert_lossless_build_log_envelope(
             "crates/tokenless-compressors/tests/fixtures/build_logs/maven/jsoup_batch.txt",
