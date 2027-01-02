@@ -14,7 +14,6 @@ import html
 import json
 import math
 import re
-from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
@@ -952,6 +951,74 @@ def resource_leak_section(summary: dict[str, Any]) -> str:
 """
 
 
+@dataclass(frozen=True)
+class _Fit:
+    """Means and centred sums for one group of RSS samples."""
+
+    count: int = 0
+    x: float = 0.0
+    y: float = 0.0
+    xx: float = 0.0
+    xy: float = 0.0
+
+    def merge(self, other: _Fit) -> _Fit:
+        if not other.count:
+            return self
+        if not self.count:
+            return other
+        n = self.count + other.count
+        dx, dy = other.x - self.x, other.y - self.y
+        fraction = other.count / n
+        weight = self.count * fraction
+        return _Fit(
+            n,
+            self.x + dx * fraction,
+            self.y + dy * fraction,
+            self.xx + other.xx + weight * dx * dx,
+            self.xy + other.xy + weight * dx * dy,
+        )
+
+
+def _rolling_fits(
+    pairs: list[tuple[float, float]], warmup: float, window: float
+) -> tuple[list[float], list[float]]:
+    """Fit inclusive windows over sorted samples in amortised linear time."""
+    times: list[float] = []
+    slopes: list[float] = []
+    first = split = added = stop = 0
+    for end, _ in pairs:
+        if end < warmup + window:
+            continue
+        while first < len(pairs) and pairs[first][0] < end - window:
+            first += 1
+        # Include every sample tied at the right edge, even for its first output.
+        while stop < len(pairs) and pairs[stop][0] <= end:
+            stop += 1
+        if stop - first < 3:
+            continue
+
+        # Keep suffix fits on [first, split) and a growing fit on [split, stop).
+        # Rebuild only when the old suffix is gone. Each sample enters each
+        # side at most once, and no expired moments need to be subtracted.
+        if first >= split:
+            split = added = stop
+            origin_x, origin_y = pairs[split - 1]
+            suffixes = [_Fit()]
+            for i in range(split - 1, first - 1, -1):
+                x, y = pairs[i]
+                suffixes.append(suffixes[-1].merge(_Fit(1, x - origin_x, y - origin_y)))
+            right = _Fit()
+        while added < stop:
+            x, y = pairs[added]
+            right = right.merge(_Fit(1, x - origin_x, y - origin_y))
+            added += 1
+        fit = suffixes[split - first].merge(right)
+        if fit.xx:
+            times.append(end)
+            slopes.append(fit.xy / fit.xx * 3600.0)
+    return times, slopes
+
+
 def warmup_slope(
     times: Sequence[float | None],
     values: Sequence[float | None],
@@ -967,18 +1034,16 @@ def warmup_slope(
         return None, [], []
     sample_times, sample_values = zip(*pairs)
     post_slope = slope_per_hour(sample_times, sample_values)
-    chronological = all(left <= right for left, right in pairwise(sample_times))
+    if all(left <= right for left, right in pairwise(sample_times)):
+        return post_slope, *_rolling_fits(pairs, warmup, window)
+
+    # Preserve input order for out-of-order captures.
     rolling_times: list[float] = []
     rolling_values: list[float] = []
     for time in sample_times:
         if time < warmup + window:
             continue
-        if chronological:
-            first = bisect_left(sample_times, time - window)
-            stop = bisect_right(sample_times, time)
-            subset = pairs[first:stop]
-        else:
-            subset = [(a, b) for a, b in pairs if time - window <= a <= time]
+        subset = [(a, b) for a, b in pairs if time - window <= a <= time]
         if len(subset) < 3:
             continue
         window_times, window_values = zip(*subset)
