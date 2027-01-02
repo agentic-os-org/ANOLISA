@@ -363,6 +363,8 @@ impl BM25Store {
         self.search_scoped(query, top_k, exclude_cold, None, None)
     }
 
+    const SNIPPET: &'static str = "snippet(files_fts, 1, '«', '»', '…', 16)";
+
     /// Search with an optional, case-sensitive agent scope.
     /// - `None` or `Some("shared")` searches all agents.
     /// - `isolated:<id>` matches only that exact agent ID.
@@ -429,7 +431,7 @@ impl BM25Store {
         }
 
         // ── BM25 / FTS5 MATCH path (all terms ≥ 3 chars) ──────────────
-        let match_query = literal_fts_query(&tokens, " ");
+        let mut match_query = literal_fts_query(&tokens, " ");
         // Agent scope filter: when set, only return results from the specified agent.
         // Use parameterised binding (`?3`) rather than `format!()` so an
         // attacker-controlled `MCP_CLIENT_NAME` cannot escape the literal.
@@ -444,17 +446,17 @@ impl BM25Store {
         // Only a constant time boost preserves the FTS5 ordering. Otherwise
         // stream all eligible matches without sorting by the wrong score.
         let rerank = self.time_decay_alpha != 0.0 && self.time_decay_lambda != 0.0;
-        let (order, limit) = if rerank {
-            ("", usize::MAX)
+        let (order, limit, snippet) = if rerank {
+            ("", usize::MAX, "''")
         } else {
-            ("ORDER BY rank, f.path", top_k)
+            ("ORDER BY rank, f.path", top_k, Self::SNIPPET)
         };
         let sql = format!(
             r#"
             SELECT f.path,
-                   snippet(files_fts, 1, '«', '»', '…', 16) AS snip,
+                   {snippet} AS snip,
                    bm25(files_fts) AS rank,
-                   f.mtime_ms
+                   f.mtime_ms, f.rowid
             FROM files_fts
             JOIN files f ON f.rowid = files_fts.rowid
             WHERE files_fts MATCH ?1 {cold_filter} {superseded_filter} {agent_filter}
@@ -463,14 +465,21 @@ impl BM25Store {
             LIMIT ?2
         "#
         );
-        let mut stmt = self.conn.prepare(&sql)?;
+        // A concurrent indexer may replace a file and reuse its rowid. Read
+        // ranks and snippets in the same snapshot, reusing an existing one.
+        let snapshot = if rerank && self.conn.is_autocommit() {
+            Some(self.conn.unchecked_transaction()?)
+        } else {
+            None
+        };
+        let mut stmt = self.conn.prepare_cached(&sql)?;
         let now_ms = Utc::now().timestamp_millis();
-        let best_first = |a: &SearchHit, b: &SearchHit| {
+        let best_first = |(_, a): &(i64, SearchHit), (_, b): &(i64, SearchHit)| {
             b.score
                 .total_cmp(&a.score)
                 .then_with(|| a.path.cmp(&b.path))
         };
-        let mut search = |query: &str| -> Result<Vec<SearchHit>> {
+        let mut search = |query: &str| -> Result<Vec<(i64, SearchHit)>> {
             let bind = match_bind(query, limit, &agent_param, &category_param);
             let mut rows = stmt.query(rusqlite::params_from_iter(bind.iter()))?;
             let mut hits = Vec::new();
@@ -479,12 +488,13 @@ impl BM25Store {
                 // are higher-is-better, including the additive recency boost.
                 let relevance = -row.get::<_, f64>(2)?;
                 let decay = time_decay_at(row.get(3)?, self.time_decay_lambda, now_ms);
-                hits.push(SearchHit {
+                let hit = SearchHit {
                     path: row.get(0)?,
                     snippet: row.get(1)?,
                     score: relevance + self.time_decay_alpha * decay,
                     suspicious: false,
-                });
+                };
+                hits.push((row.get(4)?, hit));
                 // Bound retained candidates just as in vector search.
                 if hits.len() == top_k.saturating_mul(2) {
                     hits.select_nth_unstable_by(top_k, best_first);
@@ -497,17 +507,49 @@ impl BM25Store {
         let mut hits = search(&match_query)?;
         // Fall back to partial matches only when no row matches all terms.
         if hits.is_empty() && tokens.len() > 1 {
-            hits = search(&literal_fts_query(&tokens, " OR "))?;
+            match_query = literal_fts_query(&tokens, " OR ");
+            hits = search(&match_query)?;
         }
-        if rerank {
+        if rerank && !hits.is_empty() {
+            if hits.len() > top_k {
+                hits.select_nth_unstable_by(top_k, best_first);
+                hits.truncate(top_k);
+            }
+            self.fill_match_snippets(&match_query, &mut hits)?;
             hits.sort_unstable_by(best_first);
-            hits.truncate(top_k);
         }
-        for hit in &mut hits {
+        if let Some(tx) = snapshot {
+            tx.commit()?;
+        }
+        for (_, hit) in &mut hits {
             hit.suspicious =
                 crate::safety::looks_like_prompt_injection(&strip_snippet_markers(&hit.snippet));
         }
-        Ok(hits)
+        Ok(hits.into_iter().map(|(_, hit)| hit).collect())
+    }
+
+    // Use the actual MATCH expression (including any OR retry) so FTS5
+    // highlights the same terms. The caller restores score order afterwards.
+    fn fill_match_snippets(&self, query: &str, hits: &mut [(i64, SearchHit)]) -> Result<()> {
+        hits.sort_unstable_by_key(|(id, _)| *id);
+        let ids: Vec<_> = hits.iter().map(|(id, _)| *id).collect();
+        // A single JSON parameter avoids SQLite's bind limit. Unary + keeps
+        // SQLite from restarting the FTS cursor for each member of the IN list.
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT rowid, {} FROM files_fts
+             WHERE files_fts MATCH ?1 AND +rowid IN (SELECT value FROM json_each(?2))
+             ORDER BY rowid",
+            Self::SNIPPET
+        ))?;
+        let mut rows = stmt.query(params![query, serde_json::to_string(&ids)?])?;
+        for (id, hit) in hits {
+            let row = rows.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            if row.get::<_, i64>(0)? != *id {
+                return Err(rusqlite::Error::QueryReturnedNoRows.into());
+            }
+            hit.snippet = row.get(1)?;
+        }
+        Ok(())
     }
 
     /// LIKE-based substring fallback for queries that the trigram tokenizer
@@ -2665,6 +2707,44 @@ mod tests {
         // Lambda = 0 → no decay, always 1.0
         let no_decay = super::time_decay(now_ms - 1000 * 86_400_000, 0.0);
         assert_eq!(no_decay, 1.0);
+    }
+
+    #[test]
+    fn reranked_snippets_follow_the_winning_files() {
+        let mut s = BM25Store::open_in_memory_with(1.0, 1.0, true).unwrap();
+        s.upsert("z.md", i64::MAX, 11, "bravo orbit", None).unwrap();
+        for i in 0..10 {
+            s.upsert(&format!("{i}.md"), 0, 5, "orbit", None).unwrap();
+        }
+        s.upsert("a.md", i64::MAX, 11, "alpha orbit", None).unwrap();
+
+        // Equal scores put the two newest rows in reverse rowid order.
+        // The OR retry must highlight with the expression that actually hit.
+        for query in ["orbit", "orbit absentword"] {
+            let hits = s.search(query, 2, true).unwrap();
+            assert_eq!(hits.len(), 2);
+            assert_eq!(hits[0].path, "a.md");
+            assert_eq!(hits[0].snippet, "alpha «orbit»");
+            assert_eq!(hits[1].path, "z.md");
+            assert_eq!(hits[1].snippet, "bravo «orbit»");
+        }
+    }
+
+    #[test]
+    fn reranked_search_respects_an_existing_read_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("index.db");
+        let mut writer = BM25Store::open_for_test(&db).unwrap();
+        writer.upsert("log.md", 0, 9, "old orbit", None).unwrap();
+        let reader = BM25Store::open_for_test(&db).unwrap();
+        let tx = reader.conn.unchecked_transaction().unwrap();
+        let search = || reader.search("orbit", 1, true).unwrap().remove(0).snippet;
+
+        assert_eq!(search(), "old «orbit»");
+        writer.upsert("log.md", 1, 9, "new orbit", None).unwrap();
+        assert_eq!(search(), "old «orbit»");
+        tx.commit().unwrap();
+        assert_eq!(search(), "new «orbit»");
     }
 
     #[test]
