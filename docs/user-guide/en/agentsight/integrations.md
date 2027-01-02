@@ -84,7 +84,9 @@ Anything else works too — add a rule, as described in
   each project directory's `.project_root` marker. The collector replays the CLI's correction records
   (`$rewindTo`, `$patch`, `$set`) before converting, so a collected trajectory matches the
   conversation the CLI itself would resume; sub-agent transcripts nested under the parent session id
-  are collected as sub-agent trajectories.
+  are collected as sub-agent trajectories. A question consisting only of an uploaded image or file
+  keeps its place in the history. Its preview shows the CLI's display text when available, or
+  `[attachment]`. Attachment bytes and file URIs stay out of the generated preview.
 - **Hermes** trajectories are also available without eBPF. The trajectory collector opens
   `$HERMES_HOME/state.db` read-only, converts active messages, reasoning, tool calls, tool results,
   and session Token totals to ATIF v1.7, and follows committed SQLite WAL updates. When `scan_dirs`
