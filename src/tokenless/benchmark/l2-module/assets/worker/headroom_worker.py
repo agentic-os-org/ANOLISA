@@ -130,7 +130,7 @@ def main() -> int:
             continue
         try:
             req = json.loads(line)
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             _emit({"id": None, "error": f"bad request: {exc}"})
             continue
         if not isinstance(req, dict):

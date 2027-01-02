@@ -44,21 +44,25 @@ class ContentRouter:
 
 
 @pytest.fixture()
-def worker(tmp_path):
+def worker_env(tmp_path: Path) -> dict[str, str]:
     stub_root = tmp_path / "stubs"
     transforms = stub_root / "headroom" / "transforms"
     transforms.mkdir(parents=True)
     (transforms / "content_router.py").write_text(_ROUTER_STUB, encoding="utf-8")
     (stub_root / "headroom" / "__init__.py").touch()
     (transforms / "__init__.py").touch()
-    env = dict(os.environ, PYTHONPATH=str(stub_root))
+    return dict(os.environ, PYTHONPATH=str(stub_root))
+
+
+@pytest.fixture()
+def worker(worker_env: dict[str, str]):
     proc = subprocess.Popen(
         [sys.executable, str(WORKER)],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        env=env,
+        env=worker_env,
     )
     try:
         yield proc
@@ -101,6 +105,45 @@ def test_unparseable_request_gets_error_response_and_worker_survives(worker):
     resp = _read(worker)
     assert resp["id"] == "ok3"
     assert "error" not in resp
+
+
+def test_decoder_limits_preserve_next_request(worker_env: dict[str, str]) -> None:
+    # Decoder limits vary by Python build. Exercise both failures in one process.
+    bootstrap = """\
+import json
+import runpy
+import sys
+from unittest.mock import patch
+
+decode = json.loads
+
+def limited(line):
+    if line == "deep":
+        raise RecursionError("depth")
+    if line == "large":
+        raise ValueError("digits")
+    return decode(line)
+
+with patch.object(json, "loads", side_effect=limited):
+    runpy.run_path(sys.argv[1], run_name="__main__")
+"""
+    valid = json.dumps({"id": "next", "content": "hello"})
+    result = subprocess.run(
+        [sys.executable, "-c", bootstrap, str(WORKER)],
+        input=f"deep\nlarge\n{valid}\n",
+        env=worker_env,
+        text=True,
+        capture_output=True,
+        timeout=10,
+        check=True,
+    )
+    ready, deep, large, followup = map(json.loads, result.stdout.splitlines())
+    assert ready["ready"] is True
+    for response in (deep, large):
+        assert response["id"] is None
+        assert response["error"].startswith("bad request:")
+    assert followup["id"] == "next"
+    assert "error" not in followup
 
 
 def test_non_object_request_gets_error_response_and_worker_survives(worker):
