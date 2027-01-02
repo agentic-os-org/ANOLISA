@@ -122,7 +122,7 @@ impl Log for AgentsightLogger {
     fn enabled(&self, metadata: &Metadata) -> bool {
         self.filter
             .lock()
-            .expect("log filter lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .enabled(metadata)
     }
 
@@ -132,7 +132,7 @@ impl Log for AgentsightLogger {
         if !self
             .filter
             .lock()
-            .expect("log filter lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .matches(record)
         {
             return;
@@ -140,12 +140,31 @@ impl Log for AgentsightLogger {
 
         let line = format_record(record);
         let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = writeln!(writer, "{line}");
+        write_line(&mut *writer, &line, &mut io::stderr().lock());
     }
 
     fn flush(&self) {
         let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = writer.flush();
+        flush_writer(&mut *writer, &mut io::stderr().lock());
+    }
+}
+
+fn write_line(writer: &mut impl Write, line: &str, diagnostics: &mut impl Write) {
+    if let Err(error) = writeln!(writer, "{line}") {
+        // Write directly to stderr to avoid recursively invoking this logger.
+        let _ = writeln!(
+            diagnostics,
+            "agentsight: failed to write log record: {error}"
+        );
+    }
+}
+
+fn flush_writer(writer: &mut impl Write, diagnostics: &mut impl Write) {
+    if let Err(error) = writer.flush() {
+        let _ = writeln!(
+            diagnostics,
+            "agentsight: failed to flush log output: {error}"
+        );
     }
 }
 
@@ -159,6 +178,9 @@ fn format_record(record: &Record) -> String {
         chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ"),
         record.level(),
     );
+    if record.target() != record.module_path().unwrap_or_default() {
+        let _ = write!(line, " target={}", record.target());
+    }
     if let Some(path) = record.module_path() {
         let _ = write!(line, " {path}");
     }
@@ -181,6 +203,60 @@ mod tests {
 
         let filter = default_filter(true);
         assert_eq!(filter.filter(), LevelFilter::Debug);
+    }
+
+    #[test]
+    fn formatter_omits_default_target_and_preserves_custom_target() {
+        let default_target_record = Record::builder()
+            .args(format_args!("default target"))
+            .level(log::Level::Info)
+            .target("agentsight::logging")
+            .module_path_static(Some("agentsight::logging"))
+            .build();
+        let default_target_line = format_record(&default_target_record);
+        assert!(!default_target_line.contains("target="));
+        assert!(default_target_line.contains("agentsight::logging"));
+
+        let record = Record::builder()
+            .args(format_args!("storage operation failed"))
+            .level(log::Level::Error)
+            .target("agentsight::storage::sqlite")
+            .module_path_static(Some("agentsight::logging"))
+            .build();
+
+        let line = format_record(&record);
+
+        assert!(line.contains("target=agentsight::storage::sqlite"));
+        assert!(line.contains("storage operation failed"));
+    }
+
+    #[test]
+    fn output_failures_are_reported_to_diagnostics() {
+        struct FailingWriter;
+
+        impl Write for FailingWriter {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "sink closed"))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "sink closed"))
+            }
+        }
+
+        let mut diagnostics = Vec::new();
+        write_line(&mut FailingWriter, "record", &mut diagnostics);
+        assert!(
+            String::from_utf8_lossy(&diagnostics)
+                .contains("failed to write log record: sink closed")
+        );
+
+        diagnostics.clear();
+        flush_writer(&mut FailingWriter, &mut diagnostics);
+        assert!(
+            String::from_utf8_lossy(&diagnostics)
+                .contains("failed to flush log output: sink closed")
+        );
     }
 
     #[test]
@@ -212,10 +288,8 @@ mod tests {
     /// After intentionally poisoning filter and writer mutexes,
     /// reconfigure / log / flush should still operate via poison recovery.
     ///
-    /// NOTE: `enabled()` uses `expect()`, not `unwrap_or_else`, so calling
-    /// `log()` with a poisoned filter would panic. We poison the writer first,
-    /// exercise it through log+flush (filter stays healthy so enabled() works),
-    /// then poison the filter separately to exercise reconfigure's filter path.
+    /// `enabled()`, `log()`, and `reconfigure()` recover poisoned mutexes so
+    /// logging and reconfiguration remain operational after either mutex is poisoned.
     #[test]
     fn poison_recovery_filter_and_writer_still_operational() {
         let logger = AgentsightLogger::new(default_filter(true), open_log_writer(None));
@@ -240,12 +314,28 @@ mod tests {
         // flush() uses writer.lock().unwrap_or_else(|e| e.into_inner())
         logger.flush();
 
-        // Now poison the filter to exercise reconfigure's filter poison path
+        // Poison the filter too; logging and reconfiguration must recover it.
         let result2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _f = logger.filter.lock().unwrap();
             panic!("intentional poison");
         }));
         assert!(result2.is_err(), "Filter mutex should be poisoned");
+
+        assert!(
+            logger.enabled(
+                &log::Metadata::builder()
+                    .level(log::Level::Info)
+                    .target("test")
+                    .build()
+            )
+        );
+        logger.log(
+            &log::Record::builder()
+                .args(format_args!("filter poison recovery"))
+                .level(log::Level::Info)
+                .target("test")
+                .build(),
+        );
 
         // reconfigure() uses unwrap_or_else for both filter and writer locks
         logger.reconfigure(default_filter(false), open_log_writer(None));
