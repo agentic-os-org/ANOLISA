@@ -385,7 +385,9 @@ def run(args: argparse.Namespace) -> int:
                 args.output_dir.parent / "clients-ready.json",
                 {
                     "pids": [
-                        json.loads((args.output_dir / f"ready-{i}.json").read_text())["pid"]
+                        json.loads(
+                            (args.output_dir / f"ready-{i}.json").read_text(encoding="utf-8")
+                        )["pid"]
                         for i in range(args.agents)
                     ],
                     "request_ids": [f"preflight-{args.run_id}-{i}" for i in range(args.agents)],

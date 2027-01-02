@@ -50,13 +50,13 @@ def main() -> None:
     )
     rendered = []
     for name, destination, mode in outputs:
-        text = (templates / name).read_text()
+        text = (templates / name).read_text(encoding="utf-8")
         for placeholder, value in replacements.items():
             text = text.replace(placeholder, value)
         rendered.append((destination, mode, text))
     for destination, mode, text in rendered:
         destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_text(text)
+        destination.write_text(text, encoding="utf-8")
         destination.chmod(mode)
 
 
