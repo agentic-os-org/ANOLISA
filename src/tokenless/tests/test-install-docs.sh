@@ -805,8 +805,10 @@ has "$OPENCLAW_ADAPTER_UNINSTALL" '$OPENCLAW_STATE_DIR/openclaw.json' \
   "openclaw checks its profile even when plugin directories are absent"
 has "$OPENCLAW_ADAPTER_UNINSTALL" "registration cannot be confirmed gone" \
   "openclaw keeps the receipt when the CLI cannot confirm deregistration"
-has "$CODEX_ADAPTER_UNINSTALL" 'CODEX_HOME:-$HOME/.codex' \
+has "$CODEX_ADAPTER_UNINSTALL" 'CODEX_HOME:-' \
   "codex checks its own config when the CLI cannot be queried"
+has "$CODEX_ADAPTER_UNINSTALL" 'CODEX_CONFIG="$CODEX_HOME_DIR/config.toml"' \
+  "codex derives its config path once, so the dry run and the real run read the same file"
 has "$CODEX_ADAPTER_UNINSTALL" "registration cannot be confirmed gone" \
   "codex fails closed rather than reporting a missing CLI as deregistered"
 has "$HERMES_ADAPTER_UNINSTALL" "cannot be confirmed removed" \
