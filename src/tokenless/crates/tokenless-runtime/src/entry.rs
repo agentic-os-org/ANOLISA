@@ -1303,6 +1303,10 @@ fn anchor_rtk_prefix_with_outcomes(
 /// RTK can preserve arbitrary configured transparent prefixes before its
 /// wrapper. The first divergence in each rewritten segment locates the
 /// inserted wrapper without replacing `rtk` arguments in that prefix.
+/// When a wrapped command begins with the bytes `rtk` (such as `rtk-lint`),
+/// the byte-level common prefix ends right after the inserted `rtk`, so
+/// tokens ending at `insertion_floor` are still accepted unless the original
+/// segment already has a bare `rtk` word at the same trimmed offset.
 /// Backtick and double-quoted command substitutions are left untouched
 /// because they require the host parser.
 fn inserted_rtk_offsets(original: &str, rewritten: &str) -> Vec<usize> {
@@ -1312,27 +1316,29 @@ fn inserted_rtk_offsets(original: &str, rewritten: &str) -> Vec<usize> {
         bare_rtk_offsets_by_segment(rewritten).iter().enumerate()
     {
         let original_segment = original_segments.get(segment_index);
-        let original_count = original_segment.map_or(0, |(_, tokens)| tokens.len());
-        if tokens.len() > original_count {
+        let original_tokens = original_segment.map_or(&[][..], |(_, tokens)| tokens.as_slice());
+        if tokens.len() > original_tokens.len() {
             let original_start = original_segment.map_or(original.len(), |(start, _)| *start);
             let original_suffix = &original[original_start..];
             let rewritten_suffix = &rewritten[*rewritten_start..];
             let original_trimmed = original_suffix.trim_start();
             let rewritten_trimmed = rewritten_suffix.trim_start();
+            let original_trim_start =
+                original_start + (original_suffix.len() - original_trimmed.len());
+            let rewritten_trim_start =
+                rewritten_start + (rewritten_suffix.len() - rewritten_trimmed.len());
             let common_prefix_len = original_trimmed
                 .bytes()
                 .zip(rewritten_trimmed.bytes())
                 .take_while(|(original, rewritten)| original == rewritten)
                 .count();
-            let insertion_floor = rewritten_start
-                + (rewritten_suffix.len() - rewritten_trimmed.len())
-                + common_prefix_len;
-            offsets.extend(
-                tokens
-                    .iter()
-                    .copied()
-                    .find(|offset| *offset + 3 > insertion_floor),
-            );
+            let insertion_floor = rewritten_trim_start + common_prefix_len;
+            offsets.extend(tokens.iter().copied().find(|offset| {
+                *offset + 3 > insertion_floor
+                    || (*offset + 3 == insertion_floor
+                        && !original_tokens
+                            .contains(&(original_trim_start + (*offset - rewritten_trim_start))))
+            }));
         }
     }
     offsets
