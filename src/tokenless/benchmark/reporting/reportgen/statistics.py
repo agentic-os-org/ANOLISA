@@ -2,6 +2,7 @@
 # Licensed under the Apache License, Version 2.0.
 """对已有样本计算描述统计，不把重复测量当作独立样本。"""
 
+import math
 import random
 import statistics
 from copy import deepcopy
@@ -14,23 +15,58 @@ def percentile(values, share):
     position = (len(values) - 1) * share
     left = int(position)
     right = min(left + 1, len(values) - 1)
-    return values[left] + (values[right] - values[left]) * (position - left)
+    fraction = position - left
+    span = values[right] - values[left]
+    if math.isinf(span):
+        # Finite paired differences can have opposite signs and overflow the span.
+        return values[left] * (1 - fraction) + values[right] * fraction
+    return values[left] + span * fraction
+
+
+def _mean(values):
+    try:
+        return statistics.fmean(values)
+    except OverflowError:
+        # A sum can overflow even when its average is finite.
+        return float(statistics.mean(values))
+
+
+def finite_median(values):
+    """Return a median without overflowing a finite middle pair."""
+    ordered = sorted(values)
+    if not ordered:
+        raise statistics.StatisticsError("no median for empty data")
+    middle = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[middle]
+    lower, upper = ordered[middle - 1], ordered[middle]
+    midpoint = (lower + upper) / 2
+    if math.isinf(midpoint):
+        return _mean((lower, upper))
+    return midpoint
+
+
+def mean_and_ci95(values):
+    """Compute the mean and bootstrap interval of a nonempty sample."""
+    mean = _mean(values)
+    if len(values) == 1:
+        return mean, None
+    rng = random.Random(42)
+    samples = [_mean(rng.choices(values, k=len(values))) for _ in range(1000)]
+    return mean, [percentile(samples, 0.025), percentile(samples, 0.975)]
 
 
 def describe(values):
     if not values:
         return None
-    rng = random.Random(42)
-    samples = sorted(statistics.fmean(rng.choices(values, k=len(values))) for _ in range(1000))
+    mean, interval = mean_and_ci95(values)
     return {
         "n": len(values),
-        "mean": statistics.fmean(values),
-        "median": statistics.median(values),
+        "mean": mean,
+        "median": finite_median(values),
         "std": statistics.stdev(values) if len(values) > 1 else None,
         "iqr": [percentile(values, 0.25), percentile(values, 0.75)],
-        "ci95": [percentile(samples, 0.025), percentile(samples, 0.975)]
-        if len(values) > 1
-        else None,
+        "ci95": interval,
     }
 
 
@@ -63,6 +99,6 @@ def summary(rows):
         "weighted": 1 - after / before if before else None,
         "rates": describe([row.rate for row in measured]),
         "latency_ms": describe(
-            [statistics.median(row.latency_ms) for row in measured if row.latency_ms]
+            [finite_median(row.latency_ms) for row in measured if row.latency_ms]
         ),
     }
