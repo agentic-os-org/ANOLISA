@@ -2383,4 +2383,130 @@ mod tests {
         let tips = generate_optimization_tips(true, 0, 0.0, 0, 0, &[]);
         assert!(tips.is_empty());
     }
+
+    #[actix_web::test]
+    async fn token_savings_skips_empty_and_oversized_tool_call_ids() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let tmp =
+            std::env::temp_dir().join(format!("test_token_savings_bad_id_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let db_path = setup_genai_db(&tmp);
+        let oversized_id = "x".repeat(1025);
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let tool_json = format!("[\"\", \"{oversized_id}\", \"tc-extra\"]");
+            conn.execute(
+                "INSERT INTO genai_events (event_type, session_id, call_id, agent_name, model, input_tokens, output_tokens, start_timestamp_ns, event_json, tool_call_ids)
+                 VALUES ('llm_call', 'sess-1', 'call-3', 'test-agent', 'gpt-4', 500, 200, 300000000, '{}', ?1)",
+                [tool_json],
+            )
+            .unwrap();
+        }
+
+        let credential = tmp.join("credential");
+        std::fs::write(&credential, "fixture-token").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config_path = tmp.join("config.json");
+        std::fs::write(
+            &config_path,
+            serde_json::json!({
+                "tokenless_api": {
+                    "url": format!("http://{}", listener.local_addr().unwrap()),
+                    "credential_file": credential
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let worker = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let mut headers = Vec::new();
+                while !headers.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).unwrap();
+                    headers.push(byte[0]);
+                }
+                let header_text = String::from_utf8(headers).unwrap().to_ascii_lowercase();
+                let length: usize = header_text
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                let mut body = vec![0; length];
+                stream.read_exact(&mut body).unwrap();
+                let query: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let ids = query["tool_use_ids"].as_array().unwrap();
+                assert!(
+                    ids.iter()
+                        .filter_map(|v| v.as_str())
+                        .all(|id| !id.is_empty() && id.len() <= 1024),
+                    "invalid tool_use_ids must be filtered before fetch_tools: {ids:?}"
+                );
+                let resp_body = serde_json::json!({
+                    "schema_version": 1,
+                    "records": [{
+                        "id": 1,
+                        "timestamp": "1970-01-01T00:00:00.100000000Z",
+                        "tool_use_id": "tc-1",
+                        "mode": "active",
+                        "before_tokens": 2000,
+                        "after_tokens": 500,
+                        "content_included": false
+                    }],
+                    "next_before_id": null
+                })
+                .to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                )
+                .unwrap();
+            }
+        });
+
+        let client = QueryClient::from_config_path(Some(&config_path))
+            .unwrap()
+            .unwrap();
+        let state = make_app_state(db_path);
+        let app = actix_test::init_service(
+            App::new()
+                .app_data(web::Data::new(state))
+                .app_data(web::Data::new(client))
+                .service(get_token_savings)
+                .service(get_session_savings),
+        )
+        .await;
+
+        let list_req = actix_test::TestRequest::get()
+            .uri("/token-savings?start_ns=0&end_ns=9999999999999999")
+            .to_request();
+        let list_resp = actix_test::call_service(&app, list_req).await;
+        assert_eq!(list_resp.status(), 200);
+        let list_body: serde_json::Value = actix_test::read_body_json(list_resp).await;
+        assert_eq!(list_body["summary"]["total_saved_tokens"], 1500);
+
+        let detail_req = actix_test::TestRequest::get()
+            .uri("/token-savings/session/sess-1")
+            .to_request();
+        let detail_resp = actix_test::call_service(&app, detail_req).await;
+        assert_eq!(detail_resp.status(), 200);
+        let detail_body: serde_json::Value = actix_test::read_body_json(detail_resp).await;
+        assert_eq!(detail_body["total_compounded_saved"], 3000);
+
+        drop(app);
+        worker.join().unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
