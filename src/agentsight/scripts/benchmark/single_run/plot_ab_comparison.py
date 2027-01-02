@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import argparse
 import html
+import math
 from collections.abc import Sequence
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -217,9 +219,14 @@ def delta_and_verdict(key: str, base: float | None, opt: float | None) -> tuple[
         if lower_is_better:
             return delta, "改善" if opt < 0 else "轻微退化"
         return delta, "改善" if opt > 0 else "轻微退化"
-    delta = f"{(opt - base) / abs(base) * 100:+.1f}%"
     change = (opt - base) / abs(base)
-    if abs(change) <= 0.02:
+    if not math.isfinite(change):
+        return "—", "N/A"
+    delta = f"{change * 100:+.1f}%"
+    # Subtracting 1.0 from 1.02 in binary crosses the inclusive 2% boundary.
+    # Use the decimal inputs so changes just outside the band stay directional.
+    baseline = Decimal(str(base))
+    if abs(Decimal(str(opt)) - baseline) <= abs(baseline) * Decimal("0.02"):
         return delta, "持平"
     if lower_is_better:
         return delta, "改善" if change < 0 else "轻微退化"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -152,6 +153,30 @@ def test_zero_baseline_verdict_uses_direction(key: str, opt: float, expected: st
     from plot_ab_comparison import delta_and_verdict
 
     assert delta_and_verdict(key, 0.0, opt)[1] == expected
+
+
+@pytest.mark.parametrize(
+    ("metric", "base", "opt", "expected"),
+    [
+        ("p99", 1.0, 1.02, "持平"),
+        ("cpu_avg", 1.0, 0.98, "持平"),
+        ("qps", 100.0, 102.0, "持平"),
+        ("rss_slope", -1.0, -0.98, "持平"),
+        ("p99", 1.0, math.nextafter(1.02, math.inf), "轻微退化"),
+        ("p99", 1.0, math.nextafter(1.02, 0.0), "持平"),
+        ("qps", 1.0, math.nextafter(0.98, 0.0), "轻微退化"),
+        ("qps", 1.0, math.nextafter(0.98, math.inf), "持平"),
+        ("p99", None, 1.0, "N/A"),
+        ("qps", 1.0, None, "N/A"),
+        ("p99", 1.0, math.nan, "N/A"),
+    ],
+)
+def test_ab_verdict_keeps_both_two_percent_boundaries_neutral(
+    metric: str, base: float | None, opt: float | None, expected: str
+) -> None:
+    from plot_ab_comparison import delta_and_verdict
+
+    assert delta_and_verdict(metric, base, opt)[1] == expected
 
 
 def test_ci_artifact_contract() -> None:
