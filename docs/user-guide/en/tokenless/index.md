@@ -142,6 +142,8 @@ curl -fsSL https://raw.githubusercontent.com/agentic-os-org/ANOLISA/main/src/tok
 curl -fsSL https://raw.githubusercontent.com/agentic-os-org/ANOLISA/main/src/tokenless/scripts/install.sh | TOKENLESS_INSTALL_DIR=/usr/local/bin bash
 ```
 
+`HOME`, `TOKENLESS_INSTALL_DIR`, `TOKENLESS_RECEIPT`, and `XDG_DATA_HOME` must be absolute paths without `.` or `..` segments; the installer exits with an error naming the variable otherwise.
+
 A pinned version is a hard pin: the source build downloads only the matching `tokenless/v<VERSION>` tag. If that tag does not exist the installer fails instead of silently building `main`.
 
 The installer records what it created in `~/.local/share/tokenless/install-receipt`. To remove exactly those paths later:
