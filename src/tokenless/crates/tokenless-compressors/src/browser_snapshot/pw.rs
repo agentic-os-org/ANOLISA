@@ -116,6 +116,10 @@ fn parse_tree_body_with_gaps(body: &str, allow_gaps: bool) -> Option<ParsedTreeB
         }
         let rest = trimmed.strip_prefix("- ")?;
         if let Some(url) = rest.strip_prefix("/url: ") {
+            // An empty cell already means no URL row in the compact table.
+            if url.trim().is_empty() {
+                return None;
+            }
             let parent_depth = depth.checked_sub(1)?;
             let parent = records.iter_mut().rev().find(|r| r.depth <= parent_depth)?;
             // Reject orphan /url rows whose enclosing record is not at the
