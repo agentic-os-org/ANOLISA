@@ -21,6 +21,7 @@ from hook_utils import (
     _TOKENLESS_LOCAL_LIB,
     _TOKENLESS_LOCAL_SHARE,
     build_before_model_request,
+    normalize_id,
     resolve_binary,
     run_compress,
     secure_write_text,
@@ -97,13 +98,13 @@ def _marker_lock():
 # -- helpers -----------------------------------------------------------------
 
 
-def _session_warn_key(session_id: str) -> str:
+def _session_warn_key(session_id: object) -> str:
     """Normalize the session ID into the dedup key for the no-tools warning.
 
     Hosts that omit a session ID share one key, so the warning still appears
     at most once for them instead of on every turn.
     """
-    key = (session_id or "").strip()
+    key = normalize_id(session_id).strip()
     return key or "<no-session>"
 
 
@@ -206,14 +207,14 @@ def before_model(adapter: ModuleType, agent_id: str) -> None:
         # "0 schema records" could not be told apart from "hook never ran";
         # warn once per session instead.
         if not tools_declared and _should_warn_no_tools(
-            str(input_data.get("session_id", ""))
+            normalize_id(input_data.get("session_id"))
         ):
             _skip_with_message(adapter, adapter.schema_missing_message(input_data))
         skip()
 
     # 4. Extract caller context
-    session_id = input_data.get("session_id", "")
-    tool_use_id = adapter.tool_call_id(input_data)
+    session_id = normalize_id(input_data.get("session_id"))
+    tool_use_id = normalize_id(adapter.tool_call_id(input_data))
 
     # 5. Compress schemas via the unified entry point (one subprocess).
     request = build_before_model_request(
