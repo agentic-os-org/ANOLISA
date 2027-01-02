@@ -106,6 +106,63 @@ pub(super) fn is_search(words: &[String]) -> bool {
     unwrap_transparent_prefix(words).is_some_and(|cmd| matches!(cmd.executable(), "grep" | "rg"))
 }
 
+/// Identifies Docker builds that explicitly request BuildKit's plain renderer.
+pub(super) fn is_plain_buildkit_build(executable: &str, args: &[String]) -> bool {
+    if executable != "docker" {
+        return false;
+    }
+    let mut flags = match args {
+        [build, rest @ ..] if build == "build" => rest,
+        [buildx, build, rest @ ..] if buildx == "buildx" && build == "build" => rest,
+        _ => return false,
+    };
+    let mut progress = None;
+    let mut contexts = 0;
+    while let Some((arg, rest)) = flags.split_first() {
+        flags = rest;
+        match arg.as_str() {
+            "--" => {
+                contexts += rest.len();
+                break;
+            }
+            "--progress" => {
+                let Some((value, trailing)) = rest.split_first() else {
+                    return false;
+                };
+                progress = Some(value.as_str());
+                flags = trailing;
+            }
+            "--check" | "--call" | "--print" | "--quiet" | "-q" => return false,
+            "--no-cache" | "--pull" | "--load" | "--push" | "--rm" | "--force-rm" => {}
+            "--add-host" | "--allow" | "--annotation" | "--attest" | "--build-arg"
+            | "--build-context" | "--builder" | "--cache-from" | "--cache-to"
+            | "--cgroup-parent" | "--file" | "-f" | "--iidfile" | "--label" | "--metadata-file"
+            | "--network" | "--no-cache-filter" | "--output" | "-o" | "--platform"
+            | "--provenance" | "--sbom" | "--secret" | "--shm-size" | "--ssh" | "--tag" | "-t"
+            | "--target" | "--ulimit" => {
+                let Some((_, trailing)) = rest.split_first() else {
+                    return false;
+                };
+                flags = trailing;
+            }
+            "-" => contexts += 1,
+            _ if arg.starts_with("--") => {
+                let Some((name, value)) = arg.split_once('=') else {
+                    return false;
+                };
+                match name {
+                    "--progress" => progress = Some(value),
+                    "--check" | "--call" | "--print" | "--quiet" => return false,
+                    _ => {}
+                }
+            }
+            _ if arg.starts_with('-') => return false,
+            _ => contexts += 1,
+        }
+    }
+    contexts == 1 && progress == Some("plain")
+}
+
 /// Invokes `predicate` at each command position reached while stripping
 /// transparent wrappers (including wrapper-qualified forms such as
 /// `uv run pytest` and the final unwrapped command), stopping on the first

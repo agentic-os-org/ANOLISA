@@ -1,0 +1,93 @@
+#0 building with "desktop-linux" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 940B 0.0s done
+#1 DONE 0.1s
+
+#2 [internal] load .dockerignore
+#2 transferring context:
+#2 transferring context: 2B done
+#2 DONE 0.1s
+
+#3 [internal] load build context
+#3 transferring context: 1.25kB 0.1s done
+#3 DONE 0.2s
+
+#4 [ 1/24] COPY chunk-01.txt /logs/chunk-01.txt
+#4 DONE 0.1s
+
+#5 [ 2/24] COPY chunk-02.txt /logs/chunk-02.txt
+#5 DONE 0.1s
+
+#6 [ 3/24] COPY chunk-03.txt /logs/chunk-03.txt
+#6 DONE 0.1s
+
+#7 [ 4/24] COPY chunk-04.txt /logs/chunk-04.txt
+#7 DONE 0.2s
+
+#8 [ 5/24] COPY chunk-05.txt /logs/chunk-05.txt
+#8 DONE 0.1s
+
+#9 [ 6/24] COPY chunk-06.txt /logs/chunk-06.txt
+#9 DONE 0.1s
+
+#10 [ 7/24] COPY chunk-07.txt /logs/chunk-07.txt
+#10 DONE 0.1s
+
+#11 [ 8/24] COPY chunk-08.txt /logs/chunk-08.txt
+#11 DONE 0.1s
+
+#12 [ 9/24] COPY chunk-09.txt /logs/chunk-09.txt
+#12 DONE 0.1s
+
+#13 [10/24] COPY chunk-10.txt /logs/chunk-10.txt
+#13 DONE 0.2s
+
+#14 [11/24] COPY chunk-11.txt /logs/chunk-11.txt
+#14 DONE 0.1s
+
+#15 [12/24] COPY chunk-12.txt /logs/chunk-12.txt
+#15 DONE 0.1s
+
+#16 [13/24] COPY chunk-13.txt /logs/chunk-13.txt
+#16 DONE 0.1s
+
+#17 [14/24] COPY chunk-14.txt /logs/chunk-14.txt
+#17 DONE 0.1s
+
+#18 [15/24] COPY chunk-15.txt /logs/chunk-15.txt
+#18 DONE 0.1s
+
+#19 [16/24] COPY chunk-16.txt /logs/chunk-16.txt
+#19 DONE 0.1s
+
+#20 [17/24] COPY chunk-17.txt /logs/chunk-17.txt
+#20 DONE 0.1s
+
+#21 [18/24] COPY chunk-18.txt /logs/chunk-18.txt
+#21 DONE 0.2s
+
+#22 [19/24] COPY chunk-19.txt /logs/chunk-19.txt
+#22 DONE 0.1s
+
+#23 [20/24] COPY chunk-20.txt /logs/chunk-20.txt
+#23 DONE 0.1s
+
+#24 [21/24] COPY chunk-21.txt /logs/chunk-21.txt
+#24 DONE 0.1s
+
+#25 [22/24] COPY chunk-22.txt /logs/chunk-22.txt
+#25 DONE 0.1s
+
+#26 [23/24] COPY chunk-23.txt /logs/chunk-23.txt
+#26 DONE 0.1s
+
+#27 [24/24] COPY chunk-24.txt /logs/chunk-24.txt
+#27 DONE 0.1s
+
+#28 exporting to client directory
+#28 copying files 1.19kB 0.1s
+#28 copying files 1.30kB 0.2s done
+#28 DONE 0.2s
+
+View build details: docker-desktop://dashboard/build/desktop-linux/desktop-linux/sample-build

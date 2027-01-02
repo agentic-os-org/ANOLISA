@@ -653,6 +653,32 @@ Recognized successful CTest output compacts contiguous non-failing test-progress
 
 `***Failed`, `***Timeout`, `***Exception: ...`, `***Not Run`, assertion failures, unpaired `Start` lines, `\t`-indented `The following tests FAILED:` / `did not run:` summaries, CRLF-only output, non-SGR control characters, Markdown-fenced snippets, and blocks without net character and estimated-token savings remain verbatim. If no CTest layout edits apply, command/exit-anchored logs can still use retrievable `Generic` progress reduction when Stash and recovery are available; Tool Errors keep their original output unless the host supplies `exit_code` (opting into Level E1 passthrough or fact-guarded Level E2 compression), and PreTool RTK rewriting is unchanged.
 
+### BuildKit plain progress
+
+For `docker buildx build` and `docker build` with explicit
+`--progress=plain`, Tokenless keeps the command native when the host can
+replace its output and the build/test rollout uses PostTool.
+Tokenless detects BuildKit on a sample without ANSI colors and preserves
+those color sequences in the original records.
+
+In a complete plain-progress transcript, Tokenless can compact numbered
+instruction lines immediately followed by a matching `DONE` or `CACHED` line.
+When stages interleave, a matching `...` line marks a pause. Tokenless
+keeps the pause in sequence and compacts the block only if every paused
+step finishes in that block with the same step ID and instruction text.
+
+A template and tab-separated fields reconstruct each record, including the
+step number, stage, instruction, outcome, and elapsed time. In template
+patterns, `{{` and `}}` represent literal `{` and `}`. Field values are
+inserted verbatim. Export progress, error diagnostics, and unrecognized
+records remain verbatim. When a failure footer supplies a named
+`RUN` or `COPY` stage and a verified Dockerfile line, the first compact block
+gives the stage and location and can include a short excerpt of the failure.
+If a line already starts with the BuildKit block header, even in a fenced
+example, Tokenless skips compaction so expansion preserves the quoted text.
+The layout applies to LF records when it reduces both characters and
+estimated tokens. It uses `build_log_reduction` without Stash.
+
 ### CMake and Ninja build output
 
 Recognized successful Ninja (`[k/N] <action>`) and non-verbose CMake Unix Makefiles (`[PPP%] <action>`) build-progress output compacts contiguous compilation, linking, symlink, target-completion, code-generation, and Qt AutoMOC/UIC/RCC lines through the existing PostTool content route under `build_log_reduction` (`lossless`), without requiring recovery or writing to Stash. A compact block starts with `CMake/Ninja templates (id<TAB>fields; interleave with literals): ` and a JSON header of template literals and row count; interleaving each row's step or percentage field and target stem with its literal template restores every step, dynamic `/total`, space-padded percentage, target path, and extension suffix in order after SGR color cleanup.
