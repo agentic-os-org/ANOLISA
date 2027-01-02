@@ -67,6 +67,13 @@ on-host script sources, and `extract_tool_results.py` collects each arm's
 pre/post-compression tool results. [SOLVE_RATE_JSON.md](SOLVE_RATE_JSON.md)
 documents how the solve-rate analysis handles unreadable JSON documents.
 
+For a reproducibility comparison, `omitted_readings` counts missing or invalid
+prompt-token totals, request counts, and wall times among compared repeats.
+Each coefficient of variation uses at least two nonnegative, finite readings
+and a positive mean. Its `instances` field counts how many instances
+contribute a coefficient to the arm summary. The bit-identical count
+requires a usable and equal prompt-token total in every compared repeat.
+
 ## Running
 
 The runs are Linux- and docker-bound and take hours, so everything happens on a
