@@ -29,7 +29,7 @@
 use super::ResponsesReasoningReplay;
 use super::types::{
     MessageRole, OpenAIChatMessage, OpenAIChoice, OpenAIContent, OpenAIRequest, OpenAIResponse,
-    OpenAiSseChunk,
+    OpenAIUsage, OpenAiSseChunk,
 };
 
 /// Upper bound on tool-call slots reconstructed from one streamed response.
@@ -1532,8 +1532,20 @@ impl OpenAIParser {
         // arrives once, the arguments as string fragments, so they accumulate
         // the same way the indexed tool_calls above do.
         let mut legacy_function_call: Option<(String, String)> = None;
+        let mut usage: Option<OpenAIUsage> = None;
 
         for chunk in chunks {
+            // With `stream_options.include_usage` the counters arrive on a
+            // closing chunk whose `choices` is empty. Read them apart from the
+            // typed chunk so a malformed value cannot drop that chunk's text,
+            // and keep the last well-formed report: it is cumulative, so
+            // summing repeated reports would count tokens twice.
+            if let Some(reported) = chunk
+                .get("usage")
+                .and_then(|v| serde_json::from_value::<OpenAIUsage>(v.clone()).ok())
+            {
+                usage = Some(reported);
+            }
             // Try to parse as OpenAiSseChunk
             if let Ok(sse_chunk) = serde_json::from_value::<OpenAiSseChunk>(chunk.clone()) {
                 if first_chunk.is_none() {
@@ -1770,7 +1782,7 @@ impl OpenAIParser {
                             finish_reason,
                             logprobs: None,
                         }],
-                        usage: None,
+                        usage,
                         system_fingerprint: chunk.system_fingerprint,
                     }
                 })
@@ -1806,6 +1818,10 @@ impl Default for OpenAIParser {
         Self
     }
 }
+
+#[cfg(test)]
+#[path = "openai_stream_usage_tests.rs"]
+mod stream_usage_tests;
 
 #[cfg(test)]
 mod tests {
