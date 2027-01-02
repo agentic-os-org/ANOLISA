@@ -4,6 +4,7 @@ export type AgentMessage = {
   role: string;
   content?: any;
   timestamp?: number;
+  synthetic?: boolean;
   toolCallId?: string;
   toolUseId?: string;
   toolName?: string;

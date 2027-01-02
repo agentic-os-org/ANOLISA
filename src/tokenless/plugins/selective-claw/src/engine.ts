@@ -21,7 +21,35 @@ import { normalizeMessageRole } from "./openclaw-bridge.js";
 const MAX_CACHED_SESSIONS = 10;
 const DEFAULT_TOKEN_BUDGET = 128_000;
 
-type ReconcileMessage = { role: string; content: string; toolIdentity: string | null };
+type ReconcileMessage = {
+  role: string;
+  content: string;
+  toolIdentity: string | null;
+  timestampIsIdentity: boolean;
+  userTimestamp: number | null;
+};
+
+// Require an explicit timezone; fractional precision beyond milliseconds is truncated by Date.parse.
+const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+
+function userReplayTime(message: AgentMessage): {
+  timestampIsIdentity: boolean;
+  userTimestamp: number | null;
+} {
+  // A host-generated synthetic user message may be regenerated with a new timestamp.
+  const timestampIsIdentity = message.role === "user" && message.synthetic !== true;
+  const raw: unknown = message.timestamp;
+  const timestamp = typeof raw === "string" && ISO_TIMESTAMP.test(raw)
+    ? Date.parse(raw)
+    : raw;
+  return {
+    timestampIsIdentity,
+    userTimestamp: timestampIsIdentity &&
+      typeof timestamp === "number" && Number.isSafeInteger(timestamp)
+      ? timestamp
+      : null,
+  };
+}
 
 function toolIdentity(message: AgentMessage): string | null {
   if (!["tool", "toolResult", "tool_result"].includes(message.role)) return null;
@@ -35,10 +63,15 @@ function toolIdentity(message: AgentMessage): string | null {
 }
 
 function messagesMatch(left: ReconcileMessage, right: ReconcileMessage): boolean {
-  return left.role === right.role && left.content === right.content && left.toolIdentity === right.toolIdentity;
+  return left.role === right.role &&
+    left.content === right.content &&
+    left.toolIdentity === right.toolIdentity;
 }
 
-function suffixOverlap(stored: ReconcileMessage[], incoming: ReconcileMessage[]): number {
+function suffixOverlap(
+  stored: ReconcileMessage[],
+  incoming: ReconcileMessage[],
+): number {
   if (stored.length === 0 || incoming.length === 0) return 0;
 
   // Prefix fallback keeps matching linear even for repeated message patterns.
@@ -329,28 +362,61 @@ export class SelectiveContextEngine implements ContextEngine {
 
   private reconcileMessages(sessionId: string, messages: AgentMessage[]): MessageRecord[] {
     const records = this.store.getMessages(sessionId);
-    const stored = records.map((message) => ({
-      role: message.role,
-      content: message.content,
-      toolIdentity: toolIdentity(this.restoreMessage(message)),
-    }));
+    const stored = records.map((message) => {
+      const original = this.restoreMessage(message);
+      return {
+        role: message.role,
+        content: message.content,
+        toolIdentity: toolIdentity(original),
+        ...userReplayTime(original),
+      };
+    });
     const incoming = messages.map((message) => ({
       role: normalizeMessageRole(message.role),
       content: this.extractContent(message),
       toolIdentity: toolIdentity(message),
+      ...userReplayTime(message),
     }));
+    // Keep legacy content reconciliation when either window lacks reliable
+    // user timestamps. The linear overlap scan always compares content, not time.
+    const canCompareTime = (message: ReconcileMessage) =>
+      !message.timestampIsIdentity || message.userTimestamp !== null;
+    const compareWindowTimes = stored.every(canCompareTime) && incoming.every(canCompareTime);
 
+    // Preserve content-matched history even when the gateway re-stamps it and
+    // appends new work. A complete replay or a completed matched turn is not
+    // made new by a timestamp change.
     let matchLen = 0;
-    const minLen = Math.min(stored.length, messages.length);
-    for (let i = 0; i < minLen; i++) {
-      if (messagesMatch(stored[i], incoming[i])) {
-        matchLen++;
-      } else {
-        break;
+    const minLen = Math.min(stored.length, incoming.length);
+    while (matchLen < minLen && messagesMatch(stored[matchLen], incoming[matchLen])) {
+      matchLen++;
+    }
+    let overlap = suffixOverlap(stored.slice(matchLen), incoming.slice(matchLen));
+    // Revisit the user at the start of a partially matched turn, not just
+    // when divergence occurs immediately after the user. A later repeated
+    // turn can share several assistant/tool messages before diverging.
+    // Preserve earlier complete turns and an unfinished archived turn that
+    // is simply extended. Timestamps alone cannot distinguish rewritten,
+    // re-stamped responses from genuinely repeated turns in every case.
+    if (compareWindowTimes && matchLen > 0 &&
+      matchLen < incoming.length && matchLen < stored.length &&
+      incoming[matchLen].role !== "user" && incoming[matchLen].role !== "system" &&
+      records[matchLen].turnSeq === records[matchLen - 1].turnSeq) {
+      let turnStart = matchLen - 1;
+      while (turnStart > 0 &&
+        records[turnStart - 1].turnSeq === records[matchLen].turnSeq) {
+        turnStart--;
+      }
+      if (incoming[turnStart].role === "user" &&
+        incoming[turnStart].timestampIsIdentity &&
+        stored[turnStart].timestampIsIdentity &&
+        stored[turnStart].userTimestamp !== incoming[turnStart].userTimestamp) {
+        // Recompute from the user boundary to avoid attaching the unmatched
+        // tail to another turn. A coherent archived suffix is still reused.
+        matchLen = turnStart;
+        overlap = suffixOverlap(stored.slice(matchLen), incoming.slice(matchLen));
       }
     }
-
-    const overlap = suffixOverlap(stored.slice(matchLen), incoming.slice(matchLen));
     const toImport = messages.slice(matchLen + overlap);
     this.importMessages(sessionId, toImport);
     const imported = this.store.getMessages(sessionId).slice(stored.length);
