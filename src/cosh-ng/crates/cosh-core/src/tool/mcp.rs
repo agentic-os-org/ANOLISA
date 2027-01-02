@@ -1184,6 +1184,12 @@ impl McpClient {
                 .request_once_with_timeout(request_timeout, method, params)
                 .await;
         }
+        if matches!(&result, Err(error) if error == http::SESSION_EXPIRED_DURING_STREAM_ERROR) {
+            // Re-establish a fresh session for subsequent calls, but do not
+            // silently replay an RPC the server already accepted before the
+            // SSE stream expired.
+            let _ = self.initialize().await;
+        }
         result
     }
 
