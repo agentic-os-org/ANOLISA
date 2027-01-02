@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import type { OpenClawPluginApi } from "../openclaw-bridge.js";
 import type { SelectiveClawConfig } from "../types.js";
 import { DEFAULT_CONFIG } from "../types.js";
-import { createConnection } from "../db/connection.js";
+import { closeConnection, createConnection } from "../db/connection.js";
 import { SelectiveContextEngine } from "../engine.js";
 import { createSummarizer } from "../summarize.js";
 
@@ -71,7 +71,14 @@ export default function activate(api: OpenClawPluginApi): void {
   }
 
   const db = createConnection(config.dbPath);
-  const engine = new SelectiveContextEngine(db, config);
+  let engine: SelectiveContextEngine;
+  try {
+    engine = new SelectiveContextEngine(db, config);
+  } catch (error) {
+    closeConnection(db);
+    console.warn(`[selective-claw] schema migration failed for ${config.dbPath}`);
+    throw error;
+  }
 
   const runtimeLlmComplete = getRuntimeLlmComplete(api);
   if (runtimeLlmComplete) {
