@@ -215,6 +215,7 @@ export interface AtifToolCall {
   tool_call_id: string;
   function_name: string;
   arguments: any;
+  extra?: any;
 }
 
 export interface AtifObservationResult {
@@ -222,6 +223,7 @@ export interface AtifObservationResult {
   /** Any JSON per the schema — AgentSight's exporter flattens it to a string. */
   content?: unknown;
   subagent_trajectory_ref?: SubagentTrajectoryRef[];
+  extra?: any;
 }
 
 export interface SubagentTrajectoryRef {

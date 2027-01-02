@@ -78,6 +78,10 @@ function subagentRefsOf(result: { subagent_trajectory_ref?: SubagentTrajectoryRe
   return Array.isArray(result.subagent_trajectory_ref) ? result.subagent_trajectory_ref : [];
 }
 
+function hasInvalidCallId(extra: unknown): boolean {
+  return isRecord(extra) && extra.invalid_call_id === true;
+}
+
 function highlightedSections(doc: AtifDocument, callId: string | null): Set<string> {
   const sections = new Set<string>();
   if (!callId) return sections;
@@ -310,11 +314,17 @@ const StepCard: React.FC<StepCardProps> = ({ step, expandedSections, onToggleSec
                   const hasSubagentRef = subagentRefs.length > 0;
                   return (
                     <div key={i} className="border border-teal-100 rounded-lg overflow-hidden">
-                      {r.source_call_id && (
+                      {r.source_call_id ? (
                         <div className="px-3 py-1 bg-teal-50 border-b border-teal-100">
                           <span className="text-xs text-gray-400 font-mono">{t('atif.callLabel', { id: shortId(r.source_call_id, 16) })}</span>
                         </div>
-                      )}
+                      ) : hasInvalidCallId(r.extra) ? (
+                        <div className="px-3 py-1 bg-teal-50 border-b border-teal-100">
+                          <span className="px-2 py-0.5 bg-amber-100 text-amber-800 rounded text-xs font-medium">
+                            {t('atif.invalidCallId')}
+                          </span>
+                        </div>
+                      ) : null}
                       {hasSubagentRef && (
                         <div className="px-3 py-2 bg-indigo-50 border-b border-indigo-100 flex flex-wrap gap-2">
                           {subagentRefs.map((ref, ri) => (
@@ -410,7 +420,13 @@ const ToolCallItem: React.FC<{ tc: AtifToolCall; savingsMap?: Map<string, Optimi
         <span className="px-2 py-0.5 bg-orange-100 text-orange-700 rounded text-xs font-mono font-medium">
           {tc.function_name}
         </span>
-        <span className="text-xs text-gray-400 font-mono">{shortId(tc.tool_call_id, 16)}</span>
+        {!tc.tool_call_id && hasInvalidCallId(tc.extra) ? (
+          <span className="px-2 py-0.5 bg-amber-100 text-amber-800 rounded text-xs font-medium">
+            {t('atif.invalidCallId')}
+          </span>
+        ) : (
+          <span className="text-xs text-gray-400 font-mono">{shortId(tc.tool_call_id, 16)}</span>
+        )}
         {savings && stratStyle && (
           <span className={`px-2 py-0.5 rounded text-xs font-medium ${stratStyle.bg} ${stratStyle.color}`}>
             {t('atif.optimizedTokens', {
