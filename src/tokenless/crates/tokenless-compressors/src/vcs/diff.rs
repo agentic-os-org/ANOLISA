@@ -1195,7 +1195,7 @@ impl RenderState {
             ansi::DiffProducer::Git,
             &mut residual_sgr,
             &header_lines,
-            file_mode.is_some() && decoded_path.is_some(),
+            decoded_path.as_deref(),
         )?;
         let stage1_end = self.stage1.len();
         self.ansi_stripped |= section_colored;
@@ -1272,7 +1272,7 @@ impl RenderState {
             ansi::DiffProducer::BareUnified,
             &mut ignored_residual_sgr,
             &header_lines,
-            false,
+            None,
         )?;
         let stage1_end = self.stage1.len();
         self.ansi_stripped |= *section_colored;
@@ -1301,7 +1301,7 @@ impl RenderState {
         producer: ansi::DiffProducer,
         residual_sgr: &mut ResidualSgr,
         header_lines: &[Cow<'_, str>],
-        collect_fold_stats: bool,
+        fold_path: Option<&[u8]>,
     ) -> Option<HunkBatchResult> {
         let mut parsed_any = false;
         let mut hunk_index = 0usize;
@@ -1358,8 +1358,7 @@ impl RenderState {
             if hunk_index == 0 {
                 first_hunk_starts_at_new_line_1 = new_start == 1 && new_count > 0;
             }
-            let collect_top_lines =
-                collect_fold_stats && hunk_index == 0 && first_hunk_starts_at_new_line_1;
+            let collect_top_lines = hunk_index == 0 && first_hunk_starts_at_new_line_1;
 
             // Collect Stage 1 framing-cleaned lines for this hunk: index 0 is the
             // header, followed by each validated body line and optional EOF marker.
@@ -1573,7 +1572,7 @@ impl RenderState {
                 residual_sgr.stage2 = true;
             }
 
-            if collect_fold_stats {
+            if let Some(path) = fold_path {
                 total_body_lines += units.len();
                 for unit in &units {
                     match unit.kind {
@@ -1584,6 +1583,7 @@ impl RenderState {
                 }
                 if collect_top_lines {
                     has_generated_header = fold::has_generated_header(
+                        path,
                         units
                             .iter()
                             .filter(|unit| unit.kind != cost::LineKind::Deleted)
