@@ -178,6 +178,7 @@ stdout 每行是一个 JSON 对象，包含 `schema_version: 1` 和 `type`。
 | `assistant_delta` | `text` 是一段可见的模型输出。按接收顺序拼接可得到实时正文，其中可能包含工具调用前的说明。 |
 | `tool_started` | `call_id` 标识本次任务中的这次调用，`name` 是注册后的工具名。MCP 调用还包含 `mcp_server`，其值为配置中的服务器名称。 |
 | `tool_finished` | 包含相同的 `call_id`、`name`、可选的 `mcp_server`，以及 `is_error`。调用中断或超时时，任务可能在发出 `tool_finished` 前直接输出 `result`。 |
+| `provider_retry` | 记录一次重试等待：Provider 以 HTTP 429、502、503 或 504 结束请求且尚无回复内容，任务即将等待 `delay_ms` 毫秒后发起第 `attempt` 次请求；首次请求为 1。每次等待输出一条，最终失败不输出此事件，而是以 `provider_error` 结束任务。此记录描述已宣布的下一次请求，并不保证该请求一定发生：等待期间取消任务或到达 `--timeout`，任务会在该请求开始前以 `result` 结束。 |
 | `result` | `status` 为 `completed` 或 `failed`。成功时 `error_code` 为 `null`，失败时为稳定错误码。此事件没有答案或诊断文本字段。 |
 
 事件字段包括可见的模型正文和工具元数据。原始提示词、工具参数和结果、模型的

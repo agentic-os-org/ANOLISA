@@ -153,6 +153,7 @@ impl CoshCore {
             workspace,
             extension_context,
             extra_params: None,
+            task_deadline: None,
             hook_system,
             metrics: TurnMetrics::default(),
             audit,

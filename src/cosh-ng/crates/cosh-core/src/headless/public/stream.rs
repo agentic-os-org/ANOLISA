@@ -40,6 +40,12 @@ pub(crate) enum Event<'a> {
         status: &'static str,
         error_code: Option<&'static str>,
     },
+    /// The provider answered a transient failure and the turn is waiting
+    /// `delay_ms` before attempt `attempt` (the first attempt is 1).
+    ProviderRetry {
+        attempt: u32,
+        delay_ms: u64,
+    },
 }
 
 fn encode(event: Event<'_>) -> std::io::Result<Vec<u8>> {
@@ -55,6 +61,7 @@ pub(crate) struct Progress {
     deadline: Instant,
     remaining: usize,
     partial_record: bool,
+    failure: Option<&'static str>,
 }
 
 impl Progress {
@@ -63,11 +70,17 @@ impl Progress {
             deadline,
             remaining: MAX_OUTPUT_BYTES,
             partial_record: false,
+            failure: None,
         }
     }
 
     pub(crate) fn writable(&self) -> bool {
         !self.partial_record
+    }
+
+    /// Code of the first record this sink failed to write, if any.
+    pub(crate) fn failure(&self) -> Option<&'static str> {
+        self.failure
     }
 
     pub(crate) async fn text(&mut self, mut text: &str) -> Result<(), &'static str> {
@@ -96,6 +109,12 @@ impl Progress {
     }
 
     async fn write_record(&mut self, bytes: &[u8]) -> Result<(), &'static str> {
+        self.write(bytes)
+            .await
+            .inspect_err(|&code| self.failure = Some(code))
+    }
+
+    async fn write(&mut self, bytes: &[u8]) -> Result<(), &'static str> {
         if bytes.len() > MAX_RECORD_BYTES {
             return Err("output_limit");
         }

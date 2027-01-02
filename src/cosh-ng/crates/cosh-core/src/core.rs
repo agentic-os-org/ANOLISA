@@ -117,6 +117,10 @@ pub struct CoshCore {
     workspace: SessionWorkspace,
     pub extension_context: Option<String>,
     pub extra_params: Option<serde_json::Value>,
+    /// Deadline the headless runner bounds the whole run with, so a provider
+    /// retry wait that cannot fit before it fails at once with the original
+    /// error instead of sleeping into the deadline. `None` without a bound.
+    pub(crate) task_deadline: Option<tokio::time::Instant>,
     pub hook_system: HookSystem,
     pub metrics: TurnMetrics,
     pub(crate) audit: CoreAuditRecorder,
@@ -207,6 +211,22 @@ impl CoshCore {
         self.public
             .as_ref()
             .and_then(PublicHeadlessRuntime::terminal_code)
+    }
+
+    pub(crate) fn set_task_deadline(&mut self, deadline: tokio::time::Instant) {
+        self.task_deadline = Some(deadline);
+    }
+
+    /// Retry context shared by every provider request of the running task:
+    /// the task deadline and the public JSONL wait hook.
+    pub(crate) fn retry_context(&self) -> crate::provider::RetryContext {
+        crate::provider::RetryContext {
+            deadline: self.task_deadline,
+            retry_notifier: self
+                .public
+                .as_ref()
+                .and_then(PublicHeadlessRuntime::retry_notifier),
+        }
     }
 
     /// Text of a final reply the provider cut short, or empty.
@@ -793,6 +813,7 @@ impl CoshCore {
             include_usage: true,
             extra_params: self.extra_params.clone(),
         };
+        let retry_context = self.retry_context();
 
         let mut system_prompt = self.build_system_prompt(&skill_summaries);
         self.workspace
@@ -828,6 +849,7 @@ impl CoshCore {
                     &self.model,
                     &self.config,
                     prefix_tokens,
+                    &retry_context,
                     &mut preflight_output,
                 );
                 let result =
@@ -850,6 +872,7 @@ impl CoshCore {
                     &self.model,
                     &self.config,
                     prefix_tokens,
+                    &retry_context,
                     writer,
                 )
                 .await?;
@@ -935,10 +958,11 @@ impl CoshCore {
                         GenerateEvent::ProviderFailure(failure)
                     })) as GenerateStream)
                 }),
-                None => Box::pin(self.provider.generate(
+                None => Box::pin(self.provider.generate_with_retry(
                     &msgs_with_system,
                     turn_tool_decls,
                     &generate_config,
+                    &retry_context,
                 )),
             };
             let stream_result =

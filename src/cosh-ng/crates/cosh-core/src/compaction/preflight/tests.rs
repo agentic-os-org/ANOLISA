@@ -8,7 +8,7 @@ use super::*;
 use crate::compaction::projection::source_digest;
 use crate::config::CoreConfig;
 use crate::provider::mock::MockProvider;
-use crate::provider::{Message, ToolCallFunction, ToolCallInfo};
+use crate::provider::{Message, RetryContext, ToolCallFunction, ToolCallInfo};
 
 /// Runtime prefix used by every scenario; small enough to leave the window to
 /// the transcript.
@@ -92,6 +92,7 @@ async fn task_result_trim_reprices_before_emergency_check() {
         "mock-model",
         &config,
         PREFIX_TOKENS,
+        &RetryContext::default(),
         &mut writer,
     )
     .await
@@ -219,6 +220,18 @@ async fn preflight_resuming(
     provider: &dyn ContentGenerator,
     state: Option<crate::compaction::CompactionState>,
 ) -> Preflight {
+    preflight_with_retry(messages, config, provider, state, &RetryContext::default()).await
+}
+
+/// Same as [`preflight_resuming`] but runs the ladder with `retry`, so the
+/// context a task carries can be observed at the summarizer.
+async fn preflight_with_retry(
+    messages: &[Message],
+    config: &CoreConfig,
+    provider: &dyn ContentGenerator,
+    state: Option<crate::compaction::CompactionState>,
+    retry: &RetryContext,
+) -> Preflight {
     let mut runtime = CompactionRuntime::default();
     let revision = state.as_ref().map(|state| state.revision).unwrap_or(0);
     runtime.load_state(state, revision);
@@ -230,6 +243,7 @@ async fn preflight_resuming(
         "mock-model",
         config,
         PREFIX_TOKENS,
+        retry,
         &mut writer,
     )
     .await;
@@ -529,6 +543,71 @@ async fn summarizer_failure_is_reported_as_a_provider_error() {
             "compaction_emergency_started",
             "compaction_emergency_failed:provider_error"
         ]
+    );
+}
+
+/// Answers like a summarizer while recording whether the request carried a
+/// deadline and a retry notifier.
+struct ContextProbeProvider {
+    seen: std::sync::Mutex<Vec<(bool, bool)>>,
+}
+
+#[async_trait::async_trait]
+impl ContentGenerator for ContextProbeProvider {
+    async fn generate(
+        &self,
+        _messages: &[Message],
+        _tools: &[crate::provider::ToolDeclaration],
+        _config: &crate::provider::GenerateConfig,
+    ) -> Result<crate::provider::GenerateStream, String> {
+        unreachable!("the ladder must route summary requests through the retry context")
+    }
+
+    async fn generate_with_retry(
+        &self,
+        _messages: &[Message],
+        _tools: &[crate::provider::ToolDeclaration],
+        _config: &crate::provider::GenerateConfig,
+        retry: &RetryContext,
+    ) -> Result<crate::provider::GenerateStream, String> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push((retry.deadline.is_some(), retry.retry_notifier.is_some()));
+        Ok(Box::pin(futures::stream::iter(vec![
+            crate::provider::GenerateEvent::TextDelta(
+                "## Objective and constraints\n- keep diagnosing".to_string(),
+            ),
+            crate::provider::GenerateEvent::MessageEnd,
+        ])))
+    }
+
+    fn cancel(&self) {}
+}
+
+#[tokio::test]
+async fn the_preflight_ladder_passes_the_task_retry_context_to_the_summarizer() {
+    // Regression: compaction summaries used to be requested without the
+    // task deadline and retry notifier, so a transient failure could sleep
+    // past the deadline and the wait never reached the public stream.
+    let mut messages = complete_run("first", 5_000);
+    messages.extend(complete_run("second", 31_000));
+    messages.extend(active_run("third", 300));
+    let provider = ContextProbeProvider {
+        seen: std::sync::Mutex::new(Vec::new()),
+    };
+    let retry = RetryContext {
+        deadline: Some(tokio::time::Instant::now()),
+        retry_notifier: Some(crate::provider::RetryNotifier::new(|_| Box::pin(async {}))),
+    };
+
+    let preflight = preflight_with_retry(&messages, &config(2), &provider, None, &retry).await;
+    assert!(preflight.result.is_ok(), "{:?}", preflight.result);
+    let seen = provider.seen.into_inner().unwrap();
+    assert!(!seen.is_empty());
+    assert!(
+        seen.iter().all(|seen| *seen == (true, true)),
+        "every summary request carries the deadline and the notifier: {seen:?}"
     );
 }
 

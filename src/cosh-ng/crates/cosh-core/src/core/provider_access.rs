@@ -17,7 +17,7 @@ use crate::protocol::{
 };
 use crate::provider::{
     ContentGenerator, DispatchState, GenerateConfig, GenerateEvent, GenerateStream, Message,
-    ProviderFailure, ProviderFailureKind, ToolDeclaration,
+    ProviderFailure, ProviderFailureKind, RetryContext, ToolDeclaration,
 };
 
 const ADMISSION_LIMIT: Duration = Duration::from_secs(600);
@@ -422,6 +422,17 @@ impl ContentGenerator for TrialProvider {
         tools: &[ToolDeclaration],
         config: &GenerateConfig,
     ) -> Result<GenerateStream, String> {
+        self.generate_with_retry(messages, tools, config, &RetryContext::default())
+            .await
+    }
+
+    async fn generate_with_retry(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDeclaration],
+        config: &GenerateConfig,
+        retry: &RetryContext,
+    ) -> Result<GenerateStream, String> {
         self.access.begin()?;
         let started = Instant::now();
         let deadline = started + ADMISSION_LIMIT;
@@ -447,13 +458,13 @@ impl ContentGenerator for TrialProvider {
                             )
                         });
                     }
-                    let mut stream =
-                        self.inner
-                            .generate(messages, tools, config)
-                            .await
-                            .map_err(|_| {
-                                local_failure("trial_provider_error", DispatchState::Unknown)
-                            })?;
+                    let mut stream = self
+                        .inner
+                        .generate_with_retry(messages, tools, config, retry)
+                        .await
+                        .map_err(|_| {
+                            local_failure("trial_provider_error", DispatchState::Unknown)
+                        })?;
                     let first = stream.next().await;
                     Ok((stream, first))
                 };

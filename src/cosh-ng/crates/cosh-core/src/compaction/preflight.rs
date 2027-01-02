@@ -7,6 +7,7 @@ use crate::config::CoreConfig;
 use crate::protocol::OutputMessage;
 use crate::provider::ContentGenerator;
 use crate::provider::Message;
+use crate::provider::RetryContext;
 
 use super::boundary::{has_active_run, PreservationPolicy};
 use super::budget::{estimate_messages_tokens, ContextBudget, ModelCapability};
@@ -195,6 +196,7 @@ pub(crate) async fn run_context_preflight<W: Write>(
     model: &str,
     config: &CoreConfig,
     prefix_tokens: u64,
+    retry: &RetryContext,
     writer: &mut W,
 ) -> Result<(), String> {
     let policy = &config.session.compaction;
@@ -248,6 +250,7 @@ pub(crate) async fn run_context_preflight<W: Write>(
                 config,
                 budget.target_tokens,
                 preservation,
+                retry,
             )
             .await
             {
