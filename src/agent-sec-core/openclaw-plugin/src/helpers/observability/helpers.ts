@@ -4,7 +4,16 @@ export function compactRecord(record: UnknownRecord): UnknownRecord {
   const compacted: UnknownRecord = {};
   for (const [key, value] of Object.entries(record)) {
     if (value !== undefined) {
-      compacted[key] = value;
+      if (key === "__proto__") {
+        Object.defineProperty(compacted, key, {
+          value,
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
+      } else {
+        compacted[key] = value;
+      }
     }
   }
   return compacted;

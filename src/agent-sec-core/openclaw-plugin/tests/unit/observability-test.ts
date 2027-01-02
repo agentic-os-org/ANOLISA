@@ -1218,6 +1218,182 @@ describe("observability", () => {
     assert.equal(payload2.metrics.duration_ms, 25);
   });
 
+  it("redacts Error instances with and without stack in sensitive fields instead of wiping them to empty objects", async () => {
+    const scanInputs: string[] = [];
+    let lastRecordStdin: string | undefined;
+    _setCliMock(async (args, opts) => {
+      if (args[0] === "scan-pii") {
+        const text = opts.stdin ?? "";
+        scanInputs.push(text);
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            redacted_text: text.replace(/tok-secret-999/g, "[REDACTED]"),
+          }),
+          stderr: "",
+        };
+      }
+      lastRecordStdin = opts.stdin;
+      return { exitCode: 0, stdout: "", stderr: "" };
+    });
+
+    const unnamedErr = new Error("leaked tok-secret-999");
+    unnamedErr.name = "";
+    delete unnamedErr.stack;
+
+    const namedErr = new TypeError("nested tok-secret-999");
+
+    const res = await recordOpenClawObservability({
+      hook: "after_tool_call",
+      observedAt: "2026-12-18T00:00:02Z",
+      metadata: { sessionId: "s-err", runId: "r-err", toolCallId: "t-err" },
+      metrics: {
+        error: unnamedErr,
+        result: { cause: namedErr, retries: 3n },
+      },
+    });
+
+    assert.equal(res.exitCode, 0);
+    assert.ok(lastRecordStdin);
+    const payload = JSON.parse(lastRecordStdin);
+    assert.deepEqual(payload.metrics.error, {
+      name: "Error",
+      message: "leaked [REDACTED]",
+    });
+    assert.equal(payload.metrics.result.cause.name, "TypeError");
+    assert.equal(payload.metrics.result.cause.message, "nested [REDACTED]");
+    assert.equal(typeof payload.metrics.result.cause.stack, "string");
+    assert.equal(payload.metrics.result.retries, "3");
+    assert.equal(scanInputs.length, 2);
+  });
+
+  it("serializes nested arrays with BigInt, Error, and circular links inside non-sensitive metrics without throwing", async () => {
+    let lastRecordStdin: string | undefined;
+    _setCliMock(async (args, opts) => {
+      if (args[0] === "scan-pii") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ redacted_text: opts.stdin ?? "" }),
+          stderr: "",
+        };
+      }
+      lastRecordStdin = opts.stdin;
+      return { exitCode: 0, stdout: "", stderr: "" };
+    });
+
+    const nodeA: Record<string, unknown> = { id: 10n };
+    const nodeB: Record<string, unknown> = { id: 20n, back: nodeA };
+    nodeA.next = nodeB;
+    const nestedArray: unknown[] = [1n, nodeA, new RangeError("bounds")];
+    nestedArray.push(nestedArray);
+
+    const res = await recordOpenClawObservability({
+      hook: "before_tool_call",
+      observedAt: "2026-12-18T00:00:03Z",
+      metadata: {
+        sessionId: "s-cycle",
+        runId: "r-cycle",
+        toolCallId: "t-cycle",
+        attempt: 2n,
+      },
+      metrics: {
+        tool_name: "exec",
+        diagnostics: nestedArray,
+      },
+    });
+
+    assert.equal(res.exitCode, 0);
+    assert.ok(lastRecordStdin);
+    const payload = JSON.parse(lastRecordStdin);
+    assert.equal(payload.metadata.attempt, "2");
+    assert.equal(payload.metrics.diagnostics[0], "1");
+    assert.equal(payload.metrics.diagnostics[1].id, "10");
+    assert.equal(payload.metrics.diagnostics[1].next.id, "20");
+    assert.equal(payload.metrics.diagnostics[1].next.back, "[Circular]");
+    assert.equal(payload.metrics.diagnostics[2].name, "RangeError");
+    assert.equal(payload.metrics.diagnostics[2].message, "bounds");
+    assert.equal(payload.metrics.diagnostics[3], "[Circular]");
+  });
+
+  it("preserves non-cyclic diamond references across sibling metric fields and arrays", async () => {
+    let lastRecordStdin: string | undefined;
+    _setCliMock(async (args, opts) => {
+      if (args[0] === "scan-pii") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ redacted_text: opts.stdin ?? "" }),
+          stderr: "",
+        };
+      }
+      lastRecordStdin = opts.stdin;
+      return { exitCode: 0, stdout: "", stderr: "" };
+    });
+
+    const sharedLeaf = { step: 7n, label: "ok" };
+    const sharedList = ["alpha", 8n];
+    const res = await recordOpenClawObservability({
+      hook: "llm_input",
+      observedAt: "2026-12-18T00:00:04Z",
+      metadata: { sessionId: "s-diamond", runId: "r-diamond" },
+      metrics: {
+        first: sharedLeaf,
+        second: sharedLeaf,
+        lists: [sharedList, sharedList],
+      },
+    });
+
+    assert.equal(res.exitCode, 0);
+    assert.ok(lastRecordStdin);
+    const payload = JSON.parse(lastRecordStdin);
+    assert.deepEqual(payload.metrics.first, { step: "7", label: "ok" });
+    assert.deepEqual(payload.metrics.second, { step: "7", label: "ok" });
+    assert.deepEqual(payload.metrics.lists, [
+      ["alpha", "8"],
+      ["alpha", "8"],
+    ]);
+  });
+
+  it("keeps __proto__ keys inert in both observability metrics and metadata serialization", async () => {
+    let lastRecordStdin: string | undefined;
+    _setCliMock(async (args, opts) => {
+      if (args[0] === "scan-pii") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ redacted_text: opts.stdin ?? "" }),
+          stderr: "",
+        };
+      }
+      lastRecordStdin = opts.stdin;
+      return { exitCode: 0, stdout: "", stderr: "" };
+    });
+
+    const rawMetadata = JSON.parse(
+      '{"sessionId":"s-proto","runId":"r-proto","__proto__":{"isAdmin":true}}',
+    );
+    const rawMetrics = JSON.parse(
+      '{"__proto__":{"polluted":true},"nested":{"__proto__":{"deep":1},"ok":true}}',
+    );
+
+    const res = await recordOpenClawObservability({
+      hook: "model_call_started",
+      observedAt: "2026-12-18T00:00:05Z",
+      metadata: rawMetadata,
+      metrics: rawMetrics,
+    });
+
+    assert.equal(res.exitCode, 0);
+    assert.equal(({} as Record<string, unknown>).isAdmin, undefined);
+    assert.equal(({} as Record<string, unknown>).polluted, undefined);
+    assert.equal(({} as Record<string, unknown>).deep, undefined);
+    assert.ok(lastRecordStdin);
+    const payload = JSON.parse(lastRecordStdin);
+    assert.equal(payload.metrics.nested.ok, true);
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(payload.metrics.nested, "__proto__"),
+      true,
+    );
+  });
+
 });
 
 function findCapturedPayload(hook: string): { hook: string; metrics: Record<string, unknown> } {

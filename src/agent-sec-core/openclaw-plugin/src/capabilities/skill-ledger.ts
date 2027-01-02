@@ -1,4 +1,5 @@
-import { resolve, dirname, basename } from "node:path";
+import { realpathSync } from "node:fs";
+import { resolve, dirname, basename, join } from "node:path";
 import { homedir } from "node:os";
 import type { SecurityCapability } from "../types.js";
 import {
@@ -35,7 +36,7 @@ type SkillLedgerConfig = {
 // ---------------------------------------------------------------------------
 
 const READ_TOOL_NAMES = ["read"];
-const PATH_PARAM_NAMES = ["file_path", "path"];
+const PATH_PARAM_NAMES = ["file_path", "path", "filePath"];
 const DEFAULT_TIMEOUT_MS = 5_000;
 const DEFAULT_POLICY: SkillLedgerPolicy = "ask";
 
@@ -59,21 +60,47 @@ function expandHomePath(filePath: string): string {
   if (filePath === "~") {
     return homedir();
   }
-  if (filePath.startsWith("~/")) {
-    return homedir() + filePath.slice(1);
+  if (filePath.startsWith("~/") || filePath.startsWith("~\\")) {
+    const remainder = filePath.slice(2).replace(/^[/\\]+/, "");
+    const segments = remainder ? remainder.split(/[/\\]+/).filter(Boolean) : [];
+    return segments.length > 0 ? join(homedir(), ...segments) : homedir();
   }
   return filePath;
 }
 
+function extractParamsRecord(event: unknown): Record<string, unknown> | undefined {
+  if (!event || typeof event !== "object" || Array.isArray(event)) {
+    return undefined;
+  }
+  const record = event as Record<string, unknown>;
+  for (const candidate of [record.params, record.parameters, record.args]) {
+    if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+      return candidate as Record<string, unknown>;
+    }
+  }
+  return undefined;
+}
+
+function canonicalizeIfExists(filePath: string): string {
+  try {
+    return realpathSync(filePath);
+  } catch {
+    return filePath;
+  }
+}
+
 /** Extract the file path from a before_tool_call event, or undefined if not a read-SKILL.md call. */
-function extractSkillPath(
-  event: { toolName: string; params: Record<string, unknown> },
-): string | undefined {
-  if (!READ_TOOL_NAMES.includes(event.toolName)) return undefined;
+function extractSkillPath(event: unknown): string | undefined {
+  if (!event || typeof event !== "object" || Array.isArray(event)) return undefined;
+  const toolName = (event as Record<string, unknown>).toolName;
+  if (typeof toolName !== "string" || !READ_TOOL_NAMES.includes(toolName)) return undefined;
+
+  const params = extractParamsRecord(event);
+  if (!params) return undefined;
 
   let filePath: string | undefined;
   for (const paramName of PATH_PARAM_NAMES) {
-    const val = event.params[paramName];
+    const val = params[paramName];
     if (typeof val === "string" && val.trim()) {
       filePath = val.trim();
       break;
@@ -81,12 +108,19 @@ function extractSkillPath(
   }
   if (!filePath) return undefined;
 
-  // Resolve to canonical absolute path to neutralize ".." traversal
+  // Resolve to canonical absolute path to neutralize ".." traversal and symlink aliases.
+  // Keep requested path when SKILL.md symlinks to a differently named target file.
   const resolved = resolve(expandHomePath(filePath));
+  const canonical = canonicalizeIfExists(resolved);
 
-  if (!resolved.endsWith("/SKILL.md")) return undefined;
+  if (basename(canonical) === "SKILL.md") {
+    return canonical;
+  }
+  if (basename(resolved) === "SKILL.md") {
+    return resolved;
+  }
 
-  return resolved;
+  return undefined;
 }
 
 /** Resolve skill_dir from the matched SKILL.md path. */
