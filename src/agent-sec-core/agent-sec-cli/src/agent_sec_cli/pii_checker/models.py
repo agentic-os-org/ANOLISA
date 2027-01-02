@@ -41,6 +41,7 @@ class PiiFinding(BaseModel):
     span: tuple[int, int]
     metadata: dict[str, Any] = Field(default_factory=dict)
     raw_evidence: str | None = None
+    full_mask: str | None = Field(default=None, exclude=True)
 
     def to_dict(self, *, include_raw_evidence: bool = False) -> dict[str, Any]:
         """Return the fixed finding schema."""

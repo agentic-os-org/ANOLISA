@@ -2,6 +2,11 @@
 
 import re
 
+from agent_sec_cli.pii_checker.detectors.aliyun import (
+    ALIYUN_PROVIDER,
+    AliyunCredentialKind,
+    iter_aliyun_assignments,
+)
 from agent_sec_cli.pii_checker.detectors.base import PiiCandidate
 from agent_sec_cli.pii_checker.models import PiiCategory, PiiSeverity
 from agent_sec_cli.pii_checker.validators import (
@@ -56,6 +61,7 @@ BUILTIN_PII_TYPES = frozenset(
 _BASE_CONFIDENCE: dict[str, float] = {
     "private_key": 1.0,
     "jwt": 0.94,
+    "aliyun_assignment": 0.94,
     "cn_id": 0.93,
     "bearer_token": 0.92,
     "aliyun_access_key_id": 0.92,
@@ -369,8 +375,11 @@ class RegexPiiDetector:
         self._detect_private_keys(text, candidates)
         self._detect_bearer_tokens(text, candidates)
         self._detect_secret_fields(text, candidates)
-        self._detect_api_keys(text, candidates)
-        self._detect_aliyun_access_key_ids(text, candidates)
+        aliyun_spans, dashscope_spans = self._detect_aliyun_assignments(
+            text, candidates
+        )
+        self._detect_api_keys(text, candidates, dashscope_spans)
+        self._detect_aliyun_access_key_ids(text, candidates, aliyun_spans)
         self._detect_jwts(text, candidates)
         self._detect_credit_cards(text, candidates)
         self._detect_cn_ids(text, candidates)
@@ -387,20 +396,23 @@ class RegexPiiDetector:
         span: tuple[int, int],
         confidence: float,
         metadata: dict[str, object] | None = None,
+        severity: str | None = None,
+        full_mask: str | None = None,
     ) -> None:
         """Append a candidate with type-derived category and severity."""
-        category, severity = _severity_for(pii_type)
+        category, default_severity = _severity_for(pii_type)
         candidates.append(
             PiiCandidate(
                 pii_type=pii_type,
                 category=category,
-                severity=severity,
+                severity=severity or default_severity,
                 confidence=confidence,
                 value=value,
                 span=span,
                 metadata=metadata or {},
                 detector=self.name,
                 engine=self.engine,
+                full_mask=full_mask,
             )
         )
 
@@ -479,30 +491,88 @@ class RegexPiiDetector:
                 metadata={"field": field_name},
             )
 
-    def _detect_api_keys(self, text: str, candidates: list[PiiCandidate]) -> None:
+    def _detect_aliyun_assignments(
+        self, text: str, candidates: list[PiiCandidate]
+    ) -> tuple[list[tuple[int, int]], dict[int, int]]:
+        owned_spans: list[tuple[int, int]] = []
+        dashscope_end_by_start: dict[int, int] = {}
+        for assignment in iter_aliyun_assignments(text):
+            owned_spans.append(assignment.span)
+            if assignment.is_placeholder:
+                continue
+            start, end = assignment.span
+            kind = assignment.kind
+            if kind is AliyunCredentialKind.MODEL_STUDIO_API_KEY:
+                dashscope_end_by_start[start] = end
+            self._add_candidate(
+                candidates,
+                pii_type=kind.finding_type,
+                value=text[start:end],
+                span=assignment.span,
+                confidence=_score_with_context(
+                    text,
+                    start,
+                    end,
+                    _BASE_CONFIDENCE["aliyun_assignment"],
+                ),
+                metadata={
+                    "provider": ALIYUN_PROVIDER,
+                    "credential_kind": kind.value,
+                },
+                severity=kind.severity,
+                full_mask=kind.full_mask,
+            )
+        return owned_spans, dashscope_end_by_start
+
+    def _detect_api_keys(
+        self,
+        text: str,
+        candidates: list[PiiCandidate],
+        dashscope_end_by_start: dict[int, int],
+    ) -> None:
         for match in _API_KEY_RE.finditer(text):
+            span = match.span()
+            covered_end = dashscope_end_by_start.get(span[0])
+            if covered_end is not None and covered_end >= span[1]:
+                continue
             self._add_candidate(
                 candidates,
                 pii_type="api_key",
                 value=match.group(0),
-                span=match.span(),
+                span=span,
                 confidence=_score_with_context(
-                    text, *match.span(), _BASE_CONFIDENCE["api_key"]
+                    text, *span, _BASE_CONFIDENCE["api_key"]
                 ),
                 metadata={"pattern": "token_prefix"},
             )
 
     def _detect_aliyun_access_key_ids(
-        self, text: str, candidates: list[PiiCandidate]
+        self,
+        text: str,
+        candidates: list[PiiCandidate],
+        owned_aliyun_spans: list[tuple[int, int]],
     ) -> None:
+        span_index = 0
         for match in _ALIYUN_ACCESS_KEY_ID_RE.finditer(text):
+            span = match.span()
+            while (
+                span_index < len(owned_aliyun_spans)
+                and owned_aliyun_spans[span_index][1] <= span[0]
+            ):
+                span_index += 1
+            if (
+                span_index < len(owned_aliyun_spans)
+                and owned_aliyun_spans[span_index][0] <= span[0]
+                and span[1] <= owned_aliyun_spans[span_index][1]
+            ):
+                continue
             self._add_candidate(
                 candidates,
                 pii_type="aliyun_access_key_id",
                 value=match.group(0),
-                span=match.span(),
+                span=span,
                 confidence=_score_with_context(
-                    text, *match.span(), _BASE_CONFIDENCE["aliyun_access_key_id"]
+                    text, *span, _BASE_CONFIDENCE["aliyun_access_key_id"]
                 ),
             )
 

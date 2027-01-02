@@ -17,6 +17,7 @@ class PiiCandidate(BaseModel):
     metadata: dict[str, object] = Field(default_factory=dict)
     detector: str = "unknown"
     engine: str = "unknown"
+    full_mask: str | None = None
 
 
 class PiiDetector(Protocol):
