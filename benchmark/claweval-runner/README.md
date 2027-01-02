@@ -2383,6 +2383,8 @@ In both tools, the table and CSV keep extra digits for Task Score, Avg Score,
 Pass@1 and PassHatK when rounding would make a different value look like
 `0`, `0.75` or `1`. For example, a failing average of `0.7499` stays
 `0.7499`. Timing columns keep their usual formatting.
+Nonfinite values in token and timing cells are displayed as `nan`, `inf`, or
+`-inf` instead of stopping the report. This does not change grade validation.
 
 Task and trial pass percentages normally use one decimal place. If rounding
 would hide a pass or failure, both summary tables and `report.json` keep

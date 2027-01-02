@@ -1859,6 +1859,8 @@ uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.tx
 两个工具生成表格和 CSV 时，如果四舍五入会把其他数值显示为 `0`、`0.75` 或 `1`，
 Task Score、Avg Score、Pass@1 和 PassHatK 列会保留更多有效数字。例如，未达标的
 均分 `0.7499` 仍显示为 `0.7499`。耗时列沿用原有格式。
+Token 和耗时列中的非有限值显示为 `nan`、`inf` 或 `-inf`，不会中断报告生成。
+这不会改变成绩校验规则。
 
 任务和试次的通过率通常保留一位小数。如果舍入会掩盖通过或失败记录，
 两个汇总工具的表格和 `report.json` 会保留更多小数位。例如，2,001 次试验中
