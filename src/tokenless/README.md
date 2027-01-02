@@ -54,6 +54,11 @@ streams without Stash while preserving failing tests, diagnostics, summaries, an
 order. See [CTest output](../../docs/user-guide/en/tokenless/index.md#ctest-output) for
 scope boundaries, output reconstruction, and validation limits.
 
+PostTool can share repeated package names in native `go test -json` events without Stash. It
+keeps event order and diagnostic text. See
+[Go test JSONL output](../../docs/user-guide/en/tokenless/index.md#go-test-jsonl-output) for
+supported input and reconstruction.
+
 Ninja (`[k/N]`) and non-verbose CMake Unix Makefiles (`[PPP%]`) build progress reaching
 PostTool can share repeated action verbs, directory paths, and file suffixes without Stash
 while preserving compiler diagnostics, failures, and record order. See
