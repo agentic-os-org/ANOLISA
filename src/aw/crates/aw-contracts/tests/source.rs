@@ -197,6 +197,19 @@ fn capability_cell_projection_covers_all_16_semantic_hooks() {
         Some(HookAuthority::Observe)
     );
     assert_eq!(cells["session.start"].status, CapabilityStatus::Unsupported);
+
+    let mut control = cells["tool.before"].clone();
+    for kind in [SourceKind::Native, SourceKind::Python, SourceKind::Js] {
+        for sources in [vec![kind, SourceKind::Sight], vec![SourceKind::Sight, kind]] {
+            control.sources = sources;
+            control.validate().unwrap();
+        }
+    }
+    control.sources = vec![SourceKind::Sight];
+    assert!(control.validate().is_err());
+    control.sources = vec![SourceKind::Sight, SourceKind::Sight];
+    assert!(control.validate().is_err());
+
     let cells_value = serde_json::to_value(&cells).unwrap();
     assert_eq!(cells_value, vectors["capability_cells"]["cells"]);
     assert_eq!(
