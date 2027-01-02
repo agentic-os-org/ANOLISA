@@ -59,6 +59,58 @@ fn assistant(timestamp: &str, content: Value) -> Value {
     json!({"type":"assistant","timestamp":timestamp,"message":{"role":"assistant","content":content}})
 }
 
+fn unmatched_result(timestamp: &str) -> Value {
+    json!({
+        "type": "user",
+        "timestamp": timestamp,
+        "message": {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "missing", "content": "ok"}]
+        }
+    })
+}
+
+#[test]
+fn unmatched_result_alone_records_end_time_without_creating_a_step() {
+    let timestamp = "2026-11-08T00:00:09Z";
+    let fixture = Fixture::new("claude", &[unmatched_result(timestamp)]);
+    scan_once(&fixture.store, &fixture.config);
+    let row = fixture.store.get(SESSION).unwrap().unwrap();
+    assert_eq!(row.num_steps, 0);
+    assert_eq!(row.start_time, None);
+    assert_eq!(row.end_time.as_deref(), Some(timestamp));
+}
+
+#[test]
+fn later_unmatched_result_refreshes_the_previous_snapshot() {
+    let timestamp = "2026-11-07T23:00:09-01:00";
+    let initial = "2026-11-08T00:00:05Z";
+    let fixture = Fixture::new(
+        "qoder",
+        &[
+            assistant(initial, json!([{"type":"text","text":"answer"}])),
+            unmatched_result(timestamp),
+            unmatched_result("2026-11-08T08:00:02+08:00"),
+            unmatched_result("invalid"),
+        ],
+    );
+    scan_once(&fixture.store, &fixture.config);
+    let mut old = fixture.store.get(SESSION).unwrap().unwrap();
+    old.end_time = Some(initial.into());
+    // The previous scan fingerprint complemented the file's byte count.
+    old.file_size = !i64::try_from(std::fs::metadata(&fixture.path).unwrap().len()).unwrap();
+    fixture.store.upsert_trajectory(&old).unwrap();
+    scan_once(&fixture.store, &fixture.config);
+    let refreshed = fixture.store.get(SESSION).unwrap().unwrap();
+    assert_eq!(refreshed.num_steps, 1);
+    assert_eq!(refreshed.end_time.as_deref(), Some(timestamp));
+    assert_ne!(refreshed.file_size, old.file_size);
+    scan_once(&fixture.store, &fixture.config);
+    let settled = fixture.store.get(SESSION).unwrap().unwrap();
+    assert_eq!(settled.file_size, refreshed.file_size);
+    assert_eq!(settled.end_time, refreshed.end_time);
+}
+
 #[test]
 fn final_answer_after_tool_execution_ends_the_session() {
     let fixture = Fixture::new(

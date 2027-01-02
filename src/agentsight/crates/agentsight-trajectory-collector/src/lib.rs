@@ -111,6 +111,12 @@ pub fn scan_once(store: &TrajectoryStore, config: &CollectorConfig) {
     }
 }
 
+/// V2 sets the sign bit to refresh both raw sizes and v1 complemented
+/// sizes now that unmatched tool results contribute to last activity.
+fn atif_scan_fingerprint_v2(file_size: i64) -> i64 {
+    file_size | i64::MIN
+}
+
 /// Ingest a single session file. Returns `Ok(true)` when the row was
 /// (re)written, `Ok(false)` when the file is unchanged.
 fn process_session(
@@ -138,8 +144,7 @@ fn process_session(
         session.source.as_str(),
         "claude-code" | "qoder" | "qoderwork" | "cursor"
     ) {
-        // Recollect raw-size snapshots that lost grouped assistant activity.
-        !file_size
+        atif_scan_fingerprint_v2(file_size)
     } else {
         file_size
     };
@@ -213,13 +218,7 @@ fn process_session(
     // A partial transcript can contain retained tool evidence without any
     // complete conversation steps. Persist that evidence without inventing
     // user turns; truly empty/unsupported documents still follow the old path.
-    let has_unmatched_results = trajectory
-        .extra
-        .as_ref()
-        .and_then(|extra| extra.get("unmatched_tool_results"))
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|results| !results.is_empty());
-    if trajectory.steps.is_empty() && !has_unmatched_results {
+    if trajectory.steps.is_empty() && unmatched_tool_results(&trajectory).is_empty() {
         if is_gemini
             && complete
             && matches!(content, std::borrow::Cow::Borrowed(_))
@@ -297,7 +296,16 @@ fn process_session(
     Ok(true)
 }
 
-/// Collected last activity includes turn content and tool events within a grouped step.
+fn unmatched_tool_results(trajectory: &agentsight_atif::AtifTrajectory) -> &[serde_json::Value] {
+    trajectory
+        .extra
+        .as_ref()
+        .and_then(|extra| extra.get("unmatched_tool_results"))
+        .and_then(serde_json::Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+/// Include both step activity and retained results without an issuing call.
 fn last_activity(trajectory: &agentsight_atif::AtifTrajectory) -> Option<String> {
     let mut latest = None;
     for step in &trajectory.steps {
@@ -337,6 +345,20 @@ fn last_activity(trajectory: &agentsight_atif::AtifTrajectory) -> Option<String>
             {
                 latest = Some((timestamp, raw));
             }
+        }
+    }
+    for raw in unmatched_tool_results(trajectory)
+        .iter()
+        .filter_map(|result| result.get("timestamp").and_then(serde_json::Value::as_str))
+    {
+        let Ok(timestamp) = chrono::DateTime::parse_from_rfc3339(raw) else {
+            continue;
+        };
+        if latest
+            .as_ref()
+            .is_none_or(|(previous, _)| timestamp > *previous)
+        {
+            latest = Some((timestamp, raw));
         }
     }
     latest.map(|(_, raw)| raw.to_owned()).or_else(|| {
