@@ -122,16 +122,42 @@ def identify_native_target(platform_tags: frozenset[str]) -> NativeTarget:
     return matches[0]
 
 
-def single_member(archive: zipfile.ZipFile, suffix: str) -> str:
-    matches = [name for name in archive.namelist() if name.endswith(suffix)]
-    if len(matches) != 1:
-        fail(f"wheel must contain exactly one {suffix}, found {len(matches)}")
-    return matches[0]
+def single_dist_info_dir(
+    archive: zipfile.ZipFile, distribution: str, wheel_name: str
+) -> str:
+    # Match pip's wheel_dist_info_dir: only top-level entries ending in
+    # .dist-info count, and the directory must start with the distribution
+    # name. Inspecting arbitrary depths both missed nested-only headers and
+    # rejected valid wheels that vendor another package's metadata.
+    top_level = {name.split("/", 1)[0] for name in archive.namelist()}
+    directories = sorted(name for name in top_level if name.endswith(".dist-info"))
+    if len(directories) != 1:
+        fail(
+            f"{wheel_name} must contain exactly one top-level .dist-info directory, "
+            f"found {directories}"
+        )
+    directory = directories[0]
+    if not normalize_name(directory).startswith(normalize_name(distribution)):
+        fail(
+            f"{wheel_name} has a .dist-info directory that does not start with "
+            f"{distribution}: {directory}"
+        )
+    return directory
 
 
-def wheel_headers(archive: zipfile.ZipFile) -> tuple[object, object]:
-    metadata_path = single_member(archive, ".dist-info/METADATA")
-    wheel_path = single_member(archive, ".dist-info/WHEEL")
+def wheel_headers(
+    archive: zipfile.ZipFile, path: Path, distribution: str
+) -> tuple[object, object]:
+    # Headers are read only from the single top-level .dist-info directory,
+    # never from a nested lookalike or from another directory's copy.
+    directory = single_dist_info_dir(archive, distribution, path.name)
+    metadata_path = f"{directory}/METADATA"
+    wheel_path = f"{directory}/WHEEL"
+    missing = [
+        name for name in (metadata_path, wheel_path) if name not in archive.namelist()
+    ]
+    if missing:
+        fail(f"{path.name} is missing wheel headers: {missing}")
     parser = BytesParser(policy=default)
     metadata = parser.parsebytes(archive.read(metadata_path))
     wheel = parser.parsebytes(archive.read(wheel_path))
@@ -215,7 +241,7 @@ def verify_runtime(path: Path, version: str, executable: str) -> NativeTarget:
         corrupt = archive.testzip()
         if corrupt is not None:
             fail(f"{path.name} has a corrupt ZIP member: {corrupt}")
-        metadata, wheel = wheel_headers(archive)
+        metadata, wheel = wheel_headers(archive, path, RUNTIME_NAME)
         if normalize_name(metadata.get("Name", "")) != RUNTIME_NAME:
             fail(f"{path.name} has the wrong METADATA Name")
         if metadata.get("Version") != version:
@@ -277,7 +303,7 @@ def verify_agentscope(path: Path, version: str) -> None:
         corrupt = archive.testzip()
         if corrupt is not None:
             fail(f"{path.name} has a corrupt ZIP member: {corrupt}")
-        metadata, wheel = wheel_headers(archive)
+        metadata, wheel = wheel_headers(archive, path, AGENTSCOPE_NAME)
         if normalize_name(metadata.get("Name", "")) != AGENTSCOPE_NAME:
             fail(f"{path.name} has the wrong METADATA Name")
         if metadata.get("Version") != version:
