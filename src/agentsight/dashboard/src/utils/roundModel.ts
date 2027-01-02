@@ -55,14 +55,20 @@ function stripSystemTags(text: string): string {
   // `strip_system_tags` in `agentsight-trajectory-collector/src/store.rs`.
   let out = '';
   let cursor = 0;
+  // Keep one lookahead per tag. Only openings inside a consumed block
+  // need a new search. A missing tag stays missing for every suffix.
+  const next = SYSTEM_TAG_PAIRS.map(([open]) => text.indexOf(open));
   while (cursor < text.length) {
     let bestPos = -1;
     let bestOpen = '';
     let bestClose = '';
-    for (const [open, close] of SYSTEM_TAG_PAIRS) {
-      const pos = text.indexOf(open, cursor);
-      if (pos !== -1 && (bestPos === -1 || pos < bestPos)) {
-        bestPos = pos;
+    for (let i = 0; i < SYSTEM_TAG_PAIRS.length; i++) {
+      const [open, close] = SYSTEM_TAG_PAIRS[i];
+      if (next[i] !== -1 && next[i] < cursor) {
+        next[i] = text.indexOf(open, cursor);
+      }
+      if (next[i] !== -1 && (bestPos === -1 || next[i] < bestPos)) {
+        bestPos = next[i];
         bestOpen = open;
         bestClose = close;
       }
@@ -80,13 +86,14 @@ function stripSystemTags(text: string): string {
     }
     cursor = closePos + bestClose.length;
   }
-  let result = out;
-  while (result.includes('\n\n\n')) {
-    result = result.replace(/\n\n\n/g, '\n\n');
-  }
-  // Match Rust `char::is_whitespace` and Python `str.strip()` on U+0085 (NEL),
-  // which JS `String.prototype.trim()` does not strip.
-  return result.replace(/^[\s\u0085]+|[\s\u0085]+$/g, '');
+  // Scan inward so a long run of spaces inside a prompt is never
+  // retried as a trailing match. Preserve the collector's NEL handling.
+  const space = /[\s\u0085]/;
+  let start = 0;
+  let end = out.length;
+  while (start < end && space.test(out[start])) start++;
+  while (end > start && space.test(out[end - 1])) end--;
+  return out.slice(start, end).replace(/\n{3,}/g, '\n\n');
 }
 
 function isTypedContentParts(value: unknown): value is Array<Record<string, unknown>> {

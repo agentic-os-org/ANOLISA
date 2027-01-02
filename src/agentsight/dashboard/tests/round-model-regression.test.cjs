@@ -260,6 +260,17 @@ test('groupIntoRounds: ignores mid-round, trailing, and structured injected user
   assert.equal(formatStepMessage([{ type: 'text', text: 'fix the bug' }]), 'fix the bug');
 });
 
+test('stripSystemContext: skip consumed openings and keep visible whitespace', () => {
+  const inside = '<command-name><command-args>ignored</command-name>';
+  const repeated = '<system-reminder>hint</system-reminder>'.repeat(1024);
+  const spaces = ' '.repeat(8192);
+  const input = '\u0085 start' + spaces + 'here\n\n' + inside + repeated
+    + '\n<command-args>also hidden</command-args>end\t\u0085';
+  assert.equal(stripSystemContext(input), 'start' + spaces + 'here\n\nend');
+  assert.equal(stripSystemContext(repeated + 'keep<command-name>unfinished'), 'keep');
+  assert.equal(hasUserAuthoredText('\u0085' + repeated + ' \n\t'), false);
+});
+
 test('SYSTEM_TAG_PAIRS matches the Rust collector contract', () => {
   const storeRs = readFileSync(
     join(process.cwd(), '..', 'crates', 'agentsight-trajectory-collector', 'src', 'store.rs'),
