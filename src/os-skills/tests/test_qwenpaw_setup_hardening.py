@@ -346,6 +346,104 @@ class QwenPawSetupHardeningTestCase(unittest.TestCase):
             self.assertIn("qwenpaw.log", res.stderr)
             self.assertFalse((qwenpaw_dir / "qwenpaw.pid").exists())
 
+    def test_unusable_log_and_pid_paths_preserve_existing_state(self) -> None:
+        for state_name, kind in (
+            ("qwenpaw.log", "symlink"),
+            ("qwenpaw.log", "directory"),
+            ("qwenpaw.pid", "symlink"),
+            ("qwenpaw.pid", "directory"),
+        ):
+            with (
+                self.subTest(state_name=state_name, kind=kind),
+                tempfile.TemporaryDirectory() as td,
+            ):
+                tmp = Path(td)
+                home = tmp / "home"
+                qwenpaw_dir = home / ".qwenpaw"
+                providers = home / ".qwenpaw.secret" / "providers"
+                previous = {
+                    qwenpaw_dir / "config.json": b'{"channels": {"keep": true}}\n',
+                    providers / "builtin" / "dashscope.json": b'{"api_key": "sk-keep"}\n',
+                    providers / "active_model.json": b'{"model": "keep"}\n',
+                    qwenpaw_dir / "SOUL.md": b"KEEP SOUL\n",
+                    home / ".bashrc": b"export PATH=/keep\n",
+                }
+                for path, original in previous.items():
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(original)
+                    path.chmod(0o600)
+
+                external = tmp / "external-state.txt"
+                external.write_bytes(b"DO NOT CLOBBER\n")
+                state_path = qwenpaw_dir / state_name
+                if kind == "symlink":
+                    state_path.symlink_to(external)
+                else:
+                    state_path.mkdir()
+
+                stubs = tmp / "stubs"
+                _create_stubs(stubs)
+                res = self._run_setup(home, stubs, "sk-testkey", "ding123", "secok")
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn(state_name, res.stderr)
+                for path, original in previous.items():
+                    self.assertEqual(
+                        (path.read_bytes(), _mode_of(path)), (original, 0o600)
+                    )
+                self.assertEqual(external.read_bytes(), b"DO NOT CLOBBER\n")
+
+    def test_unwritable_or_special_qwenpaw_log_preserves_existing_state(self) -> None:
+        for kind in ("unwritable", "fifo"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                home = tmp / "home"
+                qwenpaw_dir = home / ".qwenpaw"
+                providers = home / ".qwenpaw.secret" / "providers"
+                previous = {
+                    qwenpaw_dir / "config.json": b'{"channels": {"keep": true}}\n',
+                    providers / "builtin" / "dashscope.json": b'{"api_key": "sk-keep"}\n',
+                    providers / "active_model.json": b'{"model": "keep"}\n',
+                    qwenpaw_dir / "SOUL.md": b"KEEP SOUL\n",
+                }
+                for path, original in previous.items():
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(original)
+                    path.chmod(0o600)
+
+                log_path = qwenpaw_dir / "qwenpaw.log"
+                if kind == "unwritable":
+                    log_path.write_bytes(b"existing log\n")
+                    log_path.chmod(0o444)
+                else:
+                    os.mkfifo(log_path)
+
+                stubs = tmp / "stubs"
+                _create_stubs(stubs)
+                res = self._run_setup(home, stubs, "sk-testkey", "ding123", "secok")
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("qwenpaw.log", res.stderr)
+                for path, original in previous.items():
+                    self.assertEqual(
+                        (path.read_bytes(), _mode_of(path)), (original, 0o600)
+                    )
+                self.assertFalse((qwenpaw_dir / "qwenpaw.pid").exists())
+
+    def test_existing_writable_qwenpaw_log_still_deploys(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            home = tmp / "home"
+            qwenpaw_dir = home / ".qwenpaw"
+            qwenpaw_dir.mkdir(parents=True)
+            log_path = qwenpaw_dir / "qwenpaw.log"
+            log_path.write_bytes(b"old log\n")
+            log_path.chmod(0o644)
+
+            stubs = tmp / "stubs"
+            _create_stubs(stubs)
+            res = self._run_setup(home, stubs, "sk-testkey", "ding123", "secok")
+            self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+            self.assertTrue(log_path.is_file() and not log_path.is_symlink())
+
     def test_rejects_symlinked_qwenpaw_pid_and_writes_regular_pid_atomically(self):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
