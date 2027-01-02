@@ -52,36 +52,63 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import pathlib
 import random
+import re
+import stat
 import subprocess
 import sys
+import tempfile
 from typing import Any
+
+REVISION_RE = re.compile(r"[0-9a-f]{7,64}")
+
+
+def _run_git(root: pathlib.Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-c", f"safe.directory={root}", "-C", str(root), *args],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        encoding="utf-8",
+        errors="replace",
+    )
+
+
+def _replacement_mode(path: pathlib.Path) -> int:
+    try:
+        return stat.S_IMODE(path.stat().st_mode)
+    except FileNotFoundError:
+        mask = os.umask(0)
+        os.umask(mask)
+        return 0o666 & ~mask
 
 
 def headroom_revision(root: pathlib.Path) -> tuple[str | None, bool | None]:
     """Revision and tracked-dirty state of the reference checkout, best effort.
 
-    A wheel install or a missing git binary yields (None, None), recorded as
-    unknown rather than silently claiming the generator was pinned.
+    A wheel install, missing git binary, or malformed/empty rev-parse output
+    yields (None, None), recorded as unknown rather than silently claiming the
+    generator was pinned. If the revision is known but status fails or times
+    out, keep the revision with an unknown dirty state instead of discarding
+    provenance.
     """
-    base = ["git", "-c", f"safe.directory={root}", "-C", str(root)]
     try:
-        rev = subprocess.run(
-            [*base, "rev-parse", "HEAD"], capture_output=True, text=True, timeout=10
-        )
-        if rev.returncode != 0:
-            return None, None
-        status = subprocess.run(
-            [*base, "status", "--porcelain", "--untracked-files=no"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        dirty = bool(status.stdout.strip()) if status.returncode == 0 else None
-        return rev.stdout.strip(), dirty
+        rev = _run_git(root, "rev-parse", "HEAD")
     except (OSError, subprocess.SubprocessError):
         return None, None
+    if rev.returncode != 0:
+        return None, None
+    revision = rev.stdout.strip()
+    if not REVISION_RE.fullmatch(revision):
+        return None, None
+    try:
+        status = _run_git(root, "status", "--porcelain", "--untracked-files=no")
+    except (OSError, subprocess.SubprocessError):
+        return revision, None
+    dirty = bool(status.stdout.strip()) if status.returncode == 0 else None
+    return revision, dirty
 
 
 # --- pipeline suite ---------------------------------------------------------
@@ -184,11 +211,14 @@ def wrap_as_tool_message(content: str) -> list[dict[str, Any]]:
     ]
 
 
-def build_scenario(mod: Any, sc: Any) -> list[dict[str, Any]]:
+ScenarioPoint = tuple[str, str, str, str, list[dict[str, Any]], int | None]
+
+
+def build_scenario(mod: Any, sc: Any) -> list[ScenarioPoint]:
     """Every scenario point of the reference's generate_scenarios(), grouped by its
     own content_type. Sizes and payload construction follow bench_latency.py.
     """
-    out: list[dict[str, Any]] = []
+    out: list[ScenarioPoint] = []
     random.seed(42)
 
     # json -- SmartCrusher path
@@ -330,6 +360,27 @@ def build_tool_schemas() -> list[dict[str, Any]]:
     return tools
 
 
+def write_json(path: pathlib.Path, payload: dict[str, Any]) -> None:
+    """Write UTF-8 JSON with LF endings and replace the target atomically."""
+    data = (json.dumps(payload, ensure_ascii=False, indent=1) + "\n").encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+    )
+    temporary = pathlib.Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        temporary.chmod(_replacement_mode(path))
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--headroom", required=True, type=pathlib.Path,
@@ -362,16 +413,12 @@ def main() -> int:
             "headroom_dirty": dirty,
         }
 
-    def write(path: pathlib.Path, payload: dict[str, Any]) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(payload, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
-
     count = 0
 
     # -- pipeline suite --
     for name, messages in build_pipeline(mod).items():
         meta = PIPELINE_META[name]
-        write(args.out / "pipeline" / f"{name}.json", {
+        write_json(args.out / "pipeline" / f"{name}.json", {
             "suite": "pipeline",
             "scenario": name,
             "content_type": name,
@@ -390,7 +437,7 @@ def main() -> int:
 
     # -- scenario suite --
     for ctype, slug, name, size_label, messages, limit in build_scenario(mod, sc):
-        write(args.out / "scenario" / ctype / f"{slug}.json", {
+        write_json(args.out / "scenario" / ctype / f"{slug}.json", {
             "suite": "scenario",
             "scenario": slug,
             "display_name": name,
@@ -408,7 +455,7 @@ def main() -> int:
 
     # -- added: tool schemas --
     tools = build_tool_schemas()
-    write(args.out / "scenario" / "schema" / "tools_20.json", {
+    write_json(args.out / "scenario" / "schema" / "tools_20.json", {
         "suite": "scenario",
         "scenario": "tools_20",
         "display_name": "Schema: 20 Tool Definitions",

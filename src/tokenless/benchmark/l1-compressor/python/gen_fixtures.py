@@ -38,6 +38,9 @@ Python being run first.
 from __future__ import annotations
 
 import json
+import os
+import stat
+import tempfile
 from pathlib import Path
 
 FIXTURES_DIR = Path(__file__).resolve().parent.parent / "fixtures"
@@ -138,12 +141,37 @@ def build_schema() -> dict:
     }
 
 
+def _replacement_mode(path: Path) -> int:
+    try:
+        return stat.S_IMODE(path.stat().st_mode)
+    except FileNotFoundError:
+        mask = os.umask(0)
+        os.umask(mask)
+        return 0o666 & ~mask
+
+
 def _write(name: str, value: object) -> None:
     path = FIXTURES_DIR / name
     # Stable formatting so a regenerated fixture only diffs on real changes.
     text = json.dumps(value, indent=2, ensure_ascii=False, sort_keys=True)
-    path.write_text(text + "\n", encoding="utf-8")
-    print(f"wrote {path.relative_to(FIXTURES_DIR.parent)} ({len(text)} bytes)")
+    payload = (text + "\n").encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+    )
+    temporary = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+        temporary.chmod(_replacement_mode(path))
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    print(f"wrote {path.relative_to(FIXTURES_DIR.parent)} ({len(payload)} bytes)")
 
 
 def main() -> None:
