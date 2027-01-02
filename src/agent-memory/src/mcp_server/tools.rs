@@ -284,7 +284,7 @@ impl MemoryMcpServer {
     }
 
     #[tool(
-        description = "Tier B: assemble a token-bounded context from the most recently modified memory files. Returns markdown with previews, capped at roughly max_tokens*4 bytes."
+        description = "Tier B: assemble a token-bounded context from the most recently modified memory files. Returns markdown with previews, capped at roughly max_tokens*4 bytes. Under [memory].agent_scope = 'isolated' or 'filter', filters to the calling agent's indexed files and requires [memory.index].enabled = true."
     )]
     async fn memory_get_context(&self, #[tool(param)] max_tokens: Option<u32>) -> ToolResult {
         let n = max_tokens.unwrap_or(2048) as usize;

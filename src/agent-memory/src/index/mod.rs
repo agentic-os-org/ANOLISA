@@ -214,6 +214,16 @@ impl IndexHandle {
         store.superseded_paths()
     }
 
+    /// Relative paths visible under `agent_scope` (`isolated:<id>` or `filter:<id>`).
+    /// Returns `Ok(None)` when unscoped.
+    pub fn scoped_paths(
+        &self,
+        agent_scope: Option<&str>,
+    ) -> Result<Option<std::collections::HashSet<String>>> {
+        let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        store.scoped_paths(agent_scope)
+    }
+
     /// Synchronously wait until at least `expected_min` files are indexed,
     /// up to `deadline_ms` milliseconds. Test helper — production callers
     /// should not need this since search is best-effort eventually-consistent.
