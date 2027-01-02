@@ -85,6 +85,9 @@ fn translate_open_error(rel: &Path, e: nix::errno::Errno) -> MemoryError {
         // Map them to PathOutsideMount so the caller's audit log makes
         // the security intent obvious.
         Errno::ELOOP | Errno::EXDEV => MemoryError::PathOutsideMount(rel.display().to_string()),
+        Errno::EACCES | Errno::EPERM => {
+            MemoryError::Io(std::io::Error::from_raw_os_error(e as i32))
+        }
         other => MemoryError::Other(format!("openat2 {}: {other}", rel.display())),
     }
 }
