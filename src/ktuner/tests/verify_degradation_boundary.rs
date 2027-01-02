@@ -20,7 +20,10 @@ fn exact_ten_percent_latency_ties_are_not_degraded() {
         metric("syscall overhead", 121.022, "ns/call"),
     ];
 
-    assert_eq!(verify_and_report(&before, &after).degraded, Vec::<String>::new());
+    assert_eq!(
+        verify_and_report(&before, &after).degraded,
+        Vec::<String>::new()
+    );
 }
 
 #[test]
@@ -34,11 +37,17 @@ fn just_over_and_just_under_the_latency_limit_keep_the_strict_boundary() {
         metric("context switch", 4.400001, "μs/RTT"),
         metric("syscall overhead", 121.022, "ns/call"),
     ];
-    assert_eq!(verify_and_report(&before, &after).degraded, ["context switch"]);
+    assert_eq!(
+        verify_and_report(&before, &after).degraded,
+        ["context switch"]
+    );
 
     let before = [metric("syscall overhead", 110.02, "ns/call")];
     let after = [metric("syscall overhead", 121.022001, "ns/call")];
-    assert_eq!(verify_and_report(&before, &after).degraded, ["syscall overhead"]);
+    assert_eq!(
+        verify_and_report(&before, &after).degraded,
+        ["syscall overhead"]
+    );
 }
 
 #[test]

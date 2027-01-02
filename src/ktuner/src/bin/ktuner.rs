@@ -4,6 +4,7 @@ use ktuner_engine::{
     self as engine, category, detect, evaluate, rules, services, tuner, Recommendation,
 };
 use serde_json::json;
+use std::collections::HashSet;
 
 #[path = "ktuner/diff.rs"]
 mod diff;
@@ -455,7 +456,8 @@ fn apply_check_selection(
     Option<(&'static str, serde_json::Value)>,
 ) {
     let unmatched = selection.unmatched_report(&in_scope);
-    in_scope.retain(|rec| !selection.drops(&rec.param));
+    let drops = selection.drop_filter();
+    in_scope.retain(|rec| !drops(&rec.param));
     (in_scope, unmatched)
 }
 
@@ -491,9 +493,7 @@ fn param_matches(candidate: &str, requested: &str) -> bool {
     candidate == requested || normalize_param(candidate) == normalize_param(requested)
 }
 
-/// Whether one of `names` addresses `param`: the one predicate behind every
-/// operator selection. `--exclude` drops the parameters its names address,
-/// `--only` drops the ones they do not.
+/// Direct lookup for the empty and single-name cases.
 fn is_excluded(param: &str, names: &[String]) -> bool {
     names.iter().any(|name| param_matches(param, name))
 }
@@ -501,7 +501,7 @@ fn is_excluded(param: &str, names: &[String]) -> bool {
 /// The operator's plan selection: `--exclude` names the recommendations to
 /// leave out, `--only` names the ones to keep, and neither flag selects the
 /// whole plan. Both flags name parameters the same way (the shared
-/// [`is_excluded`] predicate) and feed the same [`skip_reason`] classification
+/// [`Selection::drop_filter`] predicate) and feed the same [`skip_reason`] classification
 /// and [`would_skip_json`] list, so they differ only in the sense of a match.
 #[derive(Clone, Copy)]
 enum Selection<'a> {
@@ -522,14 +522,26 @@ impl<'a> Selection<'a> {
         }
     }
 
-    /// Whether the operator's instruction drops `param`: `--exclude` drops
-    /// what its names address, `--only` drops what they do not.
-    fn drops(self, param: &str) -> bool {
-        let named = is_excluded(param, self.names());
-        match self {
-            Selection::All => false,
-            Selection::Except(_) => named,
-            Selection::Only(_) => !named,
+    /// Prepare one predicate per pass. Equal spellings always have the same
+    /// normalized key, so the batch index needs no separate verbatim set.
+    fn drop_filter(self) -> impl Fn(&str) -> bool + 'a {
+        let names = self.names();
+        let index = (names.len() > 1).then(|| {
+            names
+                .iter()
+                .map(|name| normalize_param(name))
+                .collect::<HashSet<_>>()
+        });
+        move |param| {
+            let named = match &index {
+                Some(keys) => keys.contains(&normalize_param(param)),
+                None => is_excluded(param, names),
+            };
+            match self {
+                Selection::All => false,
+                Selection::Except(_) => named,
+                Selection::Only(_) => !named,
+            }
         }
     }
 
@@ -586,15 +598,24 @@ fn skip_reason<'a>(
     rec: &Recommendation,
     selection: impl Into<Selection<'a>>,
 ) -> Option<&'static str> {
-    let selection = selection.into();
-    if selection.drops(&rec.param) {
-        selection.drop_reason()
-    } else if !rec.writable {
-        Some(UNWRITABLE)
-    } else if category::is_runtime_dangerous(&rec.param) {
-        Some(RUNTIME_DANGEROUS)
-    } else {
-        None
+    skip_classifier(selection.into())(rec)
+}
+
+/// Prepare the operator's names once per pass over the recommendations.
+fn skip_classifier(
+    selection: Selection<'_>,
+) -> impl Fn(&Recommendation) -> Option<&'static str> + '_ {
+    let drops = selection.drop_filter();
+    move |rec| {
+        if drops(&rec.param) {
+            selection.drop_reason()
+        } else if !rec.writable {
+            Some(UNWRITABLE)
+        } else if category::is_runtime_dangerous(&rec.param) {
+            Some(RUNTIME_DANGEROUS)
+        } else {
+            None
+        }
     }
 }
 
@@ -624,14 +645,22 @@ fn would_skip_json<'a>(
     in_scope: &[Recommendation],
     selection: impl Into<Selection<'a>>,
 ) -> Vec<serde_json::Value> {
-    let selection = selection.into();
-    in_scope
-        .iter()
-        .filter_map(|rec| {
-            skip_reason(rec, selection)
-                .map(|reason| json!({ "param": rec.param, "reason": reason }))
-        })
+    skipped_entries(in_scope, selection.into())
+        .map(|(_, entry)| entry)
         .collect()
+}
+
+/// Keep the reason alongside its JSON entry so blocked counts and the
+/// preview can use the same classification pass.
+fn skipped_entries<'a>(
+    in_scope: &'a [Recommendation],
+    selection: Selection<'a>,
+) -> impl Iterator<Item = (&'static str, serde_json::Value)> + 'a {
+    let classify = skip_classifier(selection);
+    in_scope.iter().filter_map(move |rec| {
+        let reason = classify(rec)?;
+        Some((reason, json!({ "param": rec.param, "reason": reason })))
+    })
 }
 
 /// The inert-name report: the selection's names that addressed nothing in
@@ -649,10 +678,24 @@ fn unmatched_exclude_json<'a>(
     selection: impl Into<Selection<'a>>,
 ) -> Option<serde_json::Value> {
     let selection = selection.into();
+    match selection.names() {
+        [] => return None,
+        [name] => {
+            return (!in_scope.iter().any(|rec| param_matches(&rec.param, name)))
+                .then(|| json!([name]));
+        }
+        _ => {}
+    }
+    // Index the other side, retaining the order, duplicates and spelling
+    // of the original arguments when reporting unmatched names.
+    let keys: HashSet<_> = in_scope
+        .iter()
+        .map(|rec| normalize_param(&rec.param))
+        .collect();
     let unmatched: Vec<&str> = selection
         .names()
         .iter()
-        .filter(|name| !in_scope.iter().any(|rec| param_matches(&rec.param, name)))
+        .filter(|name| !keys.contains(&normalize_param(name)))
         .map(String::as_str)
         .collect();
     (!unmatched.is_empty()).then(|| json!(unmatched))
@@ -696,29 +739,26 @@ fn tune_short_circuit<'a>(
     // answers with this body too, and the counts alone cannot be reconciled
     // with what `check` keeps reporting — `would_skip` names the entries, same
     // shape as the preview.
-    let unwritable = in_scope
-        .iter()
-        .filter(|r| skip_reason(r, selection) == Some(UNWRITABLE))
-        .count();
-    let runtime_dangerous = in_scope
-        .iter()
-        .filter(|r| skip_reason(r, selection) == Some(RUNTIME_DANGEROUS))
-        .count();
-    let excluded = in_scope
-        .iter()
-        .filter(|r| skip_reason(r, selection) == Some(EXCLUDED))
-        .count();
-    let not_selected = in_scope
-        .iter()
-        .filter(|r| skip_reason(r, selection) == Some(NOT_SELECTED))
-        .count();
+    let mut would_skip = Vec::new();
+    let (mut unwritable, mut runtime_dangerous, mut excluded, mut not_selected) =
+        (0usize, 0usize, 0usize, 0usize);
+    for (reason, entry) in skipped_entries(in_scope, selection) {
+        match reason {
+            UNWRITABLE => unwritable += 1,
+            RUNTIME_DANGEROUS => runtime_dangerous += 1,
+            EXCLUDED => excluded += 1,
+            NOT_SELECTED => not_selected += 1,
+            _ => unreachable!("unknown skip reason: {reason}"),
+        }
+        would_skip.push(entry);
+    }
     let mut body = json!({
         "status": "blocked",
         "applied": 0,
         "recommendations": in_scope.len(),
         "blocked_unwritable": unwritable,
         "blocked_runtime_dangerous": runtime_dangerous,
-        "would_skip": would_skip_json(in_scope, selection),
+        "would_skip": would_skip,
     });
     // The selection-only keys, and only when they have something to report: a
     // run without the flag keeps the exact shape its consumers already read.
@@ -967,9 +1007,10 @@ fn cmd_tune(
     // entries themselves through the same skip_reason, and the operator's
     // selection (`--exclude` / `--only`) enters that classification here,
     // after the category/conservative filters.
+    let classify = skip_classifier(selection);
     let applicable: Vec<Recommendation> = recs
         .iter()
-        .filter(|r| skip_reason(r, selection).is_none())
+        .filter(|r| classify(r).is_none())
         .cloned()
         .collect();
     if let Some((output, code)) = tune_short_circuit(&recs, applicable.len(), selection) {
@@ -1001,11 +1042,20 @@ fn cmd_tune(
     Ok(if outcome.failed.is_empty() { 0 } else { 1 })
 }
 
+#[cfg(test)]
+thread_local! {
+    // Keep the cost regression deterministic under parallel test execution.
+    static NORMALIZE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Normalize a user-supplied parameter name for lookup: sysfs names
 /// (`block/...`, `transparent_hugepage/...`) are filesystem identities and
 /// must stay verbatim. Sysctl namespaces accept slash/dot and case variants,
 /// but network interface identities retain their case and literal dots.
 fn normalize_param(param: &str) -> String {
+    #[cfg(test)]
+    NORMALIZE_CALLS.with(|calls| calls.set(calls.get() + 1));
+
     if param.starts_with("block/") || param.starts_with("transparent_hugepage/") {
         return param.to_string();
     }
@@ -2308,6 +2358,74 @@ mod tests {
     use std::io::Write;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn batch_selection_agrees_with_single_parameter_lookup() {
+        let recs = vec![
+            rec("vm.swappiness", false),
+            rec("net.ipv4.conf.Br0.100.forwarding", true),
+            rec("block/Disk.0/scheduler", true),
+        ];
+        let names = [
+            "VM/SWAPPINESS",
+            "unknown",
+            "net/ipv4/conf/Br0.100/forwarding",
+            "net/ipv4/conf/br0.100/forwarding",
+            "block/disk.0/scheduler",
+            "unknown",
+        ]
+        .map(String::from);
+        for selection in [Selection::Only(&names), Selection::Except(&names)] {
+            let classify = skip_classifier(selection);
+            let (selected, unmatched) = apply_check_selection(recs.clone(), selection);
+            let expected: Vec<_> = recs
+                .iter()
+                .filter(|r| {
+                    let matched = names.iter().any(|n| param_matches(&r.param, n));
+                    matched == matches!(selection, Selection::Only(_))
+                })
+                .map(|r| &r.param)
+                .collect();
+            assert_eq!(
+                selected.iter().map(|r| &r.param).collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(
+                unmatched.unwrap().1,
+                json!([names[1], names[3], names[4], names[5]])
+            );
+            assert_eq!(
+                classify(&recs[0]),
+                if matches!(selection, Selection::Only(_)) {
+                    Some(UNWRITABLE)
+                } else {
+                    Some(EXCLUDED)
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn batch_filter_normalization_scales_with_inputs_not_pairs() {
+        let recs: Vec<_> = (0..40)
+            .map(|i| rec(&format!("net.ipv4.conf.eth{i}.forwarding"), false))
+            .collect();
+        let names: Vec<_> = (0..1_000)
+            .map(|i| format!("net.ipv4.conf.port{i}.forwarding"))
+            .collect();
+        // Allow several linear passes without tying the test to a specific index.
+        let budget = 8 * (names.len() + recs.len());
+        for selection in [Selection::Only(&names), Selection::Except(&names)] {
+            NORMALIZE_CALLS.with(|calls| {
+                calls.set(0);
+                let _ = apply_check_selection(recs.clone(), selection);
+                let check = calls.replace(0);
+                let _ = tune_short_circuit(&recs, 0, selection);
+                let blocked = calls.get();
+                assert!(check <= budget && blocked <= budget, "{check} / {blocked}");
+            });
+        }
+    }
 
     fn rec(param: &str, writable: bool) -> Recommendation {
         Recommendation {
