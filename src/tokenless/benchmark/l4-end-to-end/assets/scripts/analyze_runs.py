@@ -492,16 +492,50 @@ def proxy(runs, hosts_map):
     return out
 
 
+def _is_strong_activation(path: str) -> tuple[bool, bool]:
+    """Return ``(is_strong, is_unreadable)`` for the evidence file at *path*.
+
+    Matches ``check_instance_evidence`` in ``remote_run.sh``: non-boolean truthy
+    values (such as ``"false"`` or ``1``), non-object JSON roots, invalid UTF-8,
+    malformed or deeply nested JSON, and unreadable files degrade to weak so one
+    corrupt evidence file cannot abort the campaign report.
+    """
+    try:
+        with open(path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except (OSError, ValueError, RecursionError):
+        # Limit recovery to I/O and decoding failures, including deep JSON.
+        return False, True
+    if not isinstance(doc, dict):
+        return False, True
+    return doc.get("strong") is True, False
+
+
 def tokenless_activation(runs, hosts_map):
     """Structural activation evidence for the component under test."""
     out = {}
     for host in hosts_map:
-        fs = glob_under(
+        files = glob_under(
             arm_dir(runs, hosts_map, host, "b"), "run/openclaw-tokenless-evidence/*.json"
         )
+        strong = 0
+        unreadable = 0
+        examples = []
+        for path in sorted(files):
+            is_strong, is_unreadable = _is_strong_activation(path)
+            strong += is_strong
+            unreadable += is_unreadable
+            if is_unreadable and len(examples) < 5:
+                examples.append(os.path.basename(path))
+        if unreadable:
+            sys.stderr.write(
+                f"[analyze_runs] note: host={host} has {unreadable} unreadable or "
+                f"non-object tokenless evidence file(s); counting as weak. "
+                f"examples: {json.dumps(examples)}\n"
+            )
         out[host] = {
-            "instances": len(fs),
-            "strong": sum(bool(json.load(open(f)).get("strong")) for f in fs),
+            "instances": len(files),
+            "strong": strong,
         }
     return out
 
