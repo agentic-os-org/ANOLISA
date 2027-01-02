@@ -1,0 +1,20 @@
+{
+  "session_id": "sess-parity",
+  "tool_use_id": "toolu_parity_grep",
+  "tool_name": "Grep",
+  "tool_input": {
+    "pattern": "MATCH",
+    "path": "workspace",
+    "output_mode": "content",
+    "-C": 2,
+    "-n": true
+  },
+  "tool_response": {
+    "mode": "content",
+    "numFiles": 0,
+    "filenames": [],
+    "content": "workspace/src/very_long_module_name_with_extra_words_for_fidelity/feature_需求.rs-3-before 3  \nworkspace/src/very_long_module_name_with_extra_words_for_fidelity/feature_需求.rs-4-before 4  \nworkspace/src/very_long_module_name_with_extra_words_for_fidelity/feature_需求.rs:5:MATCH 5: 修复 - detail\nworkspace/src/very_long_module_name_with_extra_words_for_fidelity/feature_需求.rs-6-before 6  \nworkspace/src/very_long_module_name_with_extra_words_for_fidelity/feature_需求.rs-7-before 7  \n--\nworkspace/src/very_long_module_name_with_extra_words_for_fidelity/feature_需求.rs-15-before 15  \nworkspace/src/very_long_module_name_with_extra_words_for_fidelity/feature_需求.rs-16-before 16  \nworkspace/src/very_long_module_name_with_extra_words_for_fidelity/feature_需求.rs:17:MATCH 17: 修复 - detail\nworkspace/src/very_long_module_name_with_extra_words_for_fidelity/feature_需求.rs-18-before 18  \nworkspace/src/very_long_module_name_with_extra_words_for_fidelity/feature_需求.rs-19-before 19  \n--\nworkspace/src/very_long_module_name_with_extra_words_for_fidelity/feature_需求.rs-29-before 29  \nworkspace/src/very_long_module_name_with_extra_words_for_fidelity/feature_需求.rs-30-before 30  \nworkspace/src/very_long_module_name_with_extra_words_for_fidelity/feature_需求.rs:31:MATCH 31: 修复 - detail\nworkspace/src/very_long_module_name_with_extra_words_for_fidelity/feature_需求.rs-32-before 32  \nworkspace/src/very_long_module_name_with_extra_words_for_fidelity/feature_需求.rs-33-before 33  \n--\nworkspace/src/very_long_module_name_with_extra_words_for_fidelity/feature_需求.rs-43-before 43  \nworkspace/src/very_long_module_name_with_extra_words_for_fidelity/feature_需求.rs-44-before 44  \nworkspace/src/very_long_module_name_with_extra_words_for_fidelity/feature_需求.rs:45:MATCH 45: 修复 - detail\nworkspace/src/very_long_module_name_with_extra_words_for_fidelity/feature_需求.rs-46-before 46  \nworkspace/src/very_long_module_name_with_extra_words_for_fidelity/feature_需求.rs-47-before 47  \n--\nworkspace/src/very_long_module_name_with_extra_words_for_fidelity/feature_需求.rs-57-before 57  \nworkspace/src/very_long_module_name_with_extra_words_for_fidelity/feature_需求.rs-58-before 58  \nworkspace/src/very_long_module_name_with_extra_words_for_fidelity/feature_需求.rs:59:MATCH 59: 修复 - detail\nworkspace/src/very_long_module_name_with_extra_words_for_fidelity/feature_需求.rs-60-before 60  \nworkspace/src/very_long_module_name_with_extra_words_for_fidelity/feature_需求.rs-61-before 61  ",
+    "numLines": 29,
+    "totalLines": 29
+  }
+}
