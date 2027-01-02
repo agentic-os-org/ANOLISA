@@ -2,9 +2,14 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
 
+use crate::truncator::{truncate_to_byte_limit, OutputTruncator};
+
 use super::{Tool, ToolContext, ToolKind, ToolResult};
 
 const MAX_FILE_BYTES: usize = 10 * 1024 * 1024;
+/// Room kept for the closing notes when a result does not reach the end of the file.
+const NOTE_LINES: usize = 3;
+const NOTE_BYTES: usize = 300;
 
 pub struct ReadFileTool {
     terminal_output_guidance: &'static str,
@@ -39,7 +44,7 @@ impl Tool for ReadFileTool {
     }
 
     fn description(&self) -> &str {
-        "Read the contents of a file. Returns the file content with line numbers."
+        "Read the contents of a file. Returns the file content with line numbers. A result holds at most 1000 lines or 25000 bytes; when lines are left, it ends with the offset to continue from."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -56,7 +61,7 @@ impl Tool for ReadFileTool {
                 },
                 "limit": {
                     "type": "integer",
-                    "description": "Maximum number of lines to read (default: 2000)"
+                    "description": "Maximum number of lines to read (default: as many as fit in one result)"
                 }
             },
             "required": ["path"]
@@ -125,29 +130,77 @@ impl Tool for ReadFileTool {
         })?;
 
         let offset = params.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-        let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(2000) as usize;
+        let limit = params
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(u64::MAX) as usize;
 
-        let requested_end = offset.saturating_add(limit);
-        let mut output = String::new();
-        let mut total = 0;
-        for (index, line) in content.lines().enumerate() {
-            total = index + 1;
-            if index >= offset && index < requested_end {
-                output.push_str(&format!("{}\t{line}\n", index + 1));
-            }
+        let total = content.lines().count();
+        if offset > 0 && offset >= total {
+            return Ok(ToolResult::error(format!(
+                "offset {offset} is past the end of {}, which has {total} lines",
+                path.display()
+            )));
         }
-
-        let end = requested_end.min(total);
-        if end < total {
-            output.push_str(&format!(
-                "\n... ({} more lines, {} total)\n",
-                total - end,
-                total
-            ));
-        }
-
-        Ok(ToolResult::success(output))
+        Ok(ToolResult::success(number_lines(
+            &content, offset, limit, total,
+        )))
     }
+}
+
+/// Numbers the requested lines, stopping where the engine would cut the result.
+///
+/// The engine keeps only the head of a longer result, so a note about the
+/// remaining lines would be lost if this tool returned more than the budget.
+fn number_lines(content: &str, offset: usize, limit: usize, total: usize) -> String {
+    let budget = OutputTruncator::default();
+    let mut output = String::new();
+    let mut next = offset;
+    // Where to cut back to if the notes turn out to be needed.
+    let (mut noted_len, mut noted_next) = (0, offset);
+    for line in content.lines().skip(offset).take(limit) {
+        let number = (next + 1).to_string();
+        let entry_len = number.len() + line.len() + 2;
+        if next - offset == budget.max_lines || output.len() + entry_len > budget.max_bytes {
+            break;
+        }
+        output.push_str(&number);
+        output.push('\t');
+        output.push_str(line);
+        output.push('\n');
+        next += 1;
+        if next - offset <= budget.max_lines - NOTE_LINES
+            && output.len() <= budget.max_bytes - NOTE_BYTES
+        {
+            (noted_len, noted_next) = (output.len(), next);
+        }
+    }
+    if next == total {
+        return output;
+    }
+
+    output.truncate(noted_len);
+    next = noted_next;
+    let mut notes = String::new();
+    if next == offset && limit > 0 {
+        // Even one line does not fit. Show its head so that reading can go on.
+        let line = content.lines().nth(offset).unwrap_or_default();
+        let head = truncate_to_byte_limit(line, budget.max_bytes - NOTE_BYTES);
+        next += 1;
+        output = format!("{next}\t{head}\n");
+        notes = format!(
+            "... (line {next} cut: first {} of {} bytes shown)\n",
+            head.len(),
+            line.len()
+        );
+    }
+    if next < total {
+        notes.push_str(&format!(
+            "... ({} more lines, {total} total; continue with offset={next})\n",
+            total - next
+        ));
+    }
+    format!("{output}\n{notes}")
 }
 
 #[cfg(test)]
@@ -198,6 +251,97 @@ mod tests {
         assert!(result.output.contains("2\tb"));
         assert!(result.output.contains("3\tc"));
         assert!(!result.output.contains("1\ta"));
+    }
+
+    /// Reads a file and checks that the engine would pass the result on uncut.
+    async fn read(content: &str, params: Value) -> ToolResult {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("input.txt"), content).unwrap();
+        let mut params = params;
+        params["path"] = "input.txt".into();
+        let result = ReadFileTool::new()
+            .invoke(params, &test_ctx(directory.path()))
+            .await
+            .unwrap();
+        assert!(!OutputTruncator::default().truncate(&result.output).1);
+        result
+    }
+
+    fn lines(count: usize, width: usize) -> String {
+        (1..=count)
+            .map(|index| format!("{index:0width$}\n"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn following_the_offsets_reads_every_line() {
+        // Short lines reach the line limit first, long ones the byte limit.
+        for (count, width) in [(1000, 1), (1001, 1), (2500, 1), (400, 100), (3, 24_000)] {
+            let content = lines(count, width);
+            let (mut offset, mut seen) = (0, String::new());
+            loop {
+                let output = read(&content, serde_json::json!({ "offset": offset }))
+                    .await
+                    .output;
+                let (body, note) = output.split_once("\n\n").unwrap_or((&output, ""));
+                for line in body.lines() {
+                    seen.push_str(line.split_once('\t').unwrap().1);
+                    seen.push('\n');
+                }
+                if note.is_empty() {
+                    break;
+                }
+                let next = seen.lines().count();
+                assert!(next > offset);
+                assert_eq!(
+                    note,
+                    format!(
+                        "... ({} more lines, {count} total; continue with offset={next})\n",
+                        count - next
+                    )
+                );
+                offset = next;
+            }
+            assert!(seen == content, "{count} lines of {width} bytes");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_that_fits_has_no_note() {
+        let output = read(&lines(1000, 1), serde_json::json!({})).await.output;
+        assert!(output.ends_with("\n1000\t1000\n"));
+    }
+
+    #[tokio::test]
+    async fn an_oversized_line_is_cut_and_reading_goes_on() {
+        let content = format!("{}\nlast\n", "\u{4e2d}".repeat(20_000));
+
+        let output = read(&content, serde_json::json!({})).await.output;
+        assert!(output.starts_with("1\t\u{4e2d}"));
+        assert!(
+            output.ends_with(
+                "\n\n... (line 1 cut: first 24699 of 60000 bytes shown)\n\
+                 ... (1 more lines, 2 total; continue with offset=1)\n"
+            ),
+            "{}",
+            &output[output.len() - 200..]
+        );
+
+        let output = read(&content, serde_json::json!({"offset": 1}))
+            .await
+            .output;
+        assert_eq!(output, "2\tlast\n");
+    }
+
+    #[tokio::test]
+    async fn an_offset_past_the_end_is_an_error() {
+        let result = read("a\nb\n", serde_json::json!({"offset": 2})).await;
+        assert!(result.is_error);
+        assert!(result.output.ends_with("input.txt, which has 2 lines"));
+
+        let result = read("", serde_json::json!({})).await;
+        assert!(!result.is_error);
+        assert_eq!(result.output, "");
     }
 
     #[tokio::test]
