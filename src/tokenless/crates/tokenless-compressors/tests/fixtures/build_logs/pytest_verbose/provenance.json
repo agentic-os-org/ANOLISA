@@ -1,0 +1,38 @@
+[
+  {
+    "file": "passing-verbose.txt",
+    "sha256": "2c2550dbce399da1f1599a9213c9d3981137a18ddbf8319c0142da6ee2449e3b",
+    "capture": {
+      "platform": "win32",
+      "python": "3.12.5",
+      "pytest": "pytest 8.4.2",
+      "arguments": [
+        "-vv",
+        "--color=no",
+        "-p",
+        "no:cacheprovider",
+        "tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_order.py"
+      ],
+      "exit_code": 0,
+      "normalization": "UTF-8, local workspace and interpreter paths removed, LF"
+    }
+  },
+  {
+    "file": "mixed-verbose.txt",
+    "sha256": "6b948b9f8bd9c80f409dd52cadf0902ed943978c67790803ded98d203fe26c35",
+    "capture": {
+      "platform": "win32",
+      "python": "3.12.5",
+      "pytest": "pytest 8.4.2",
+      "arguments": [
+        "-vv",
+        "--color=no",
+        "-p",
+        "no:cacheprovider",
+        "tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py"
+      ],
+      "exit_code": 1,
+      "normalization": "UTF-8, local workspace and interpreter paths removed, LF"
+    }
+  }
+]

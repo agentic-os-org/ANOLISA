@@ -526,6 +526,24 @@ Retrieve 恢复省略的 SGR 清理后记录。恢复为 `none` 时（包括 Ope
 这不是覆盖所有 pnpm 版本或脚本输出的承诺，也不证明整任务账单节省。
 既有 Protocol v2 [CLI 契约](cli-reference.md#compress) 保持不变。
 
+### pytest 详细输出
+
+当 Stash 不可用时，PostTool 会通过 `build_log_reduction` 压缩完整 pytest 详细日志中连续通过的
+用例，恢复等级为 `lossless`。块头写明还原方法，并用 JSON 对象记录模块路径 `path` 和行数
+`rows`。只展开指定数量的数组。对于每条 `[suffix, pad, progress]`，依次拼接
+`path::suffix PASSED`、`pad` 个空格、带方括号的进度原文和该块的换行符。失败、跳过、
+预期失败、意外通过、诊断与汇总原样保留。
+
+进度字段保留方括号内的原文，包括前导空格。例如，`[  8%]` 存为 `"  8%"`，
+`pytest -vv -o console_output_style=count` 输出的 `[ 1/12]` 存为 `" 1/12"`。
+计数模式下，当前序号必须为正数且不超过总数，并用空格向右对齐到总数的宽度。
+
+支持带命令回显或宿主退出状态的日志、筛选后的收集计数，以及 pytest 的 `--no-header` 输出。
+诊断标题即使使用不同换行符也会结束进度区间。每块使用同一种换行符，最多 256 行或 64 KiB，
+每份结果最多压缩 256 处。代码围栏中的示例原样保留。仅在字符数和估算 Token 数都减少时压缩，
+如果输入中有以 `Pytest PASSED records (` 开头的行，就不再添加 pytest 压缩块，
+以免还原时误展开用例打印的内容或宿主追加的旧记录。
+
 ### Maven 构建输出
 
 包含 Maven BuildLog 支持的源码构建通过现有 PostTool 内容路由压缩已识别的原生

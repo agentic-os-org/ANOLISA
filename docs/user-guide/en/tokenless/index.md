@@ -557,6 +557,29 @@ status, origin and adapter size gates still apply. This is not universal pnpm-ve
 or script-output coverage, nor evidence of whole-task billing savings. The existing
 Protocol v2 [CLI contract](cli-reference.md#compress) remains unchanged.
 
+### pytest verbose output
+
+When Stash is unavailable, PostTool applies `build_log_reduction` with `lossless`
+recoverability to consecutive passes in a complete pytest verbose log. The header
+describes how to expand each JSON array and carries a JSON object with `path` and
+`rows`. Expand exactly that many arrays. For each `[suffix, pad, progress]`, join
+`path::suffix PASSED`, `pad` spaces, the bracketed progress text, and the block's
+line ending. Failure, skip, xfail, xpass, diagnostics and summaries stay verbatim.
+
+The progress field preserves the exact text inside the brackets, including
+leading spaces. For example, `[  8%]` stores `"  8%"` and `[ 1/12]` from
+`pytest -vv -o console_output_style=count` stores `" 1/12"`. In count mode,
+the index must be positive, at most the total and padded to its width.
+
+The input may include a leading command echo, a trailing host status, filtered
+collection counts, or pytest's `--no-header` output. Diagnostic headings end the
+progress scope even when their line endings differ. Each block uses one line
+ending and holds at most 256 rows or 64 KiB, with up to 256 edits per result.
+Fenced examples pass through. A block must reduce both characters and estimated
+tokens. If any input line starts with `Pytest PASSED records (`, no new pytest
+blocks are added. This keeps earlier blocks in captured output or host trailers
+literal when the result is expanded.
+
 ### Maven build output
 
 Source builds with Maven BuildLog support compact recognized native Maven output

@@ -1,0 +1,105 @@
+============================= test session starts =============================
+platform win32 -- Python 3.12.5, pytest-8.4.2, pluggy-1.7.0 -- <python>
+rootdir: <fixture>
+configfile: pytest.ini
+collecting ... collected 52 items
+
+Pytest PASSED records ([suffix,pad,progress] -> path::suffix + ' PASSED' + pad spaces + '[' + progress + ']'): {"path":"tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py","rows":48}
+["test_a_keeps_package_order[sample 01 / ordering]",1,"  1%"]
+["test_a_keeps_package_order[sample 02 / ordering]",1,"  3%"]
+["test_a_keeps_package_order[sample 03 / ordering]",1,"  5%"]
+["test_a_keeps_package_order[sample 04 / ordering]",1,"  7%"]
+["test_a_keeps_package_order[sample 05 / ordering]",1,"  9%"]
+["test_a_keeps_package_order[sample 06 / ordering]",1," 11%"]
+["test_a_keeps_package_order[sample 07 / ordering]",1," 13%"]
+["test_a_keeps_package_order[sample 08 / ordering]",1," 15%"]
+["test_a_keeps_package_order[sample 09 / ordering]",1," 17%"]
+["test_a_keeps_package_order[sample 10 / ordering]",1," 19%"]
+["test_a_keeps_package_order[sample 11 / ordering]",1," 21%"]
+["test_a_keeps_package_order[sample 12 / ordering]",1," 23%"]
+["test_a_keeps_package_order[sample 13 / ordering]",1," 25%"]
+["test_a_keeps_package_order[sample 14 / ordering]",1," 26%"]
+["test_a_keeps_package_order[sample 15 / ordering]",1," 28%"]
+["test_a_keeps_package_order[sample 16 / ordering]",1," 30%"]
+["test_a_keeps_package_order[sample 17 / ordering]",1," 32%"]
+["test_a_keeps_package_order[sample 18 / ordering]",1," 34%"]
+["test_a_keeps_package_order[sample 19 / ordering]",1," 36%"]
+["test_a_keeps_package_order[sample 20 / ordering]",1," 38%"]
+["test_a_keeps_package_order[sample 21 / ordering]",1," 40%"]
+["test_a_keeps_package_order[sample 22 / ordering]",1," 42%"]
+["test_a_keeps_package_order[sample 23 / ordering]",1," 44%"]
+["test_a_keeps_package_order[sample 24 / ordering]",1," 46%"]
+["test_z_keeps_package_metadata[sample 01 / metadata]",1," 48%"]
+["test_z_keeps_package_metadata[sample 02 / metadata]",1," 50%"]
+["test_z_keeps_package_metadata[sample 03 / metadata]",1," 51%"]
+["test_z_keeps_package_metadata[sample 04 / metadata]",1," 53%"]
+["test_z_keeps_package_metadata[sample 05 / metadata]",1," 55%"]
+["test_z_keeps_package_metadata[sample 06 / metadata]",1," 57%"]
+["test_z_keeps_package_metadata[sample 07 / metadata]",1," 59%"]
+["test_z_keeps_package_metadata[sample 08 / metadata]",1," 61%"]
+["test_z_keeps_package_metadata[sample 09 / metadata]",1," 63%"]
+["test_z_keeps_package_metadata[sample 10 / metadata]",1," 65%"]
+["test_z_keeps_package_metadata[sample 11 / metadata]",1," 67%"]
+["test_z_keeps_package_metadata[sample 12 / metadata]",1," 69%"]
+["test_z_keeps_package_metadata[sample 13 / metadata]",1," 71%"]
+["test_z_keeps_package_metadata[sample 14 / metadata]",1," 73%"]
+["test_z_keeps_package_metadata[sample 15 / metadata]",1," 75%"]
+["test_z_keeps_package_metadata[sample 16 / metadata]",1," 76%"]
+["test_z_keeps_package_metadata[sample 17 / metadata]",1," 78%"]
+["test_z_keeps_package_metadata[sample 18 / metadata]",1," 80%"]
+["test_z_keeps_package_metadata[sample 19 / metadata]",1," 82%"]
+["test_z_keeps_package_metadata[sample 20 / metadata]",1," 84%"]
+["test_z_keeps_package_metadata[sample 21 / metadata]",1," 86%"]
+["test_z_keeps_package_metadata[sample 22 / metadata]",1," 88%"]
+["test_z_keeps_package_metadata[sample 23 / metadata]",1," 90%"]
+["test_z_keeps_package_metadata[sample 24 / metadata]",1," 92%"]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_package_lookup_diagnostic FAILED [ 94%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_optional_package_backend SKIPPED [ 96%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_known_package_failure XFAIL [ 98%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_unexpected_package_pass XPASS [100%]
+
+================================== FAILURES ===================================
+_______________________ test_package_lookup_diagnostic ________________________
+
+    def test_package_lookup_diagnostic():
+        actual = {"exit_code": 2, "detail": "fixture-package-not-present"}
+        expected = {"exit_code": 0, "detail": "fixture-package-found"}
+>       assert actual == expected
+E       AssertionError: assert {'exit_code': 2, 'detail': 'fixture-package-not-present'} == {'exit_code': 0, 'detail': 'fixture-package-found'}
+E         
+E         Differing items:
+E         {'detail': 'fixture-package-not-present'} != {'detail': 'fixture-package-found'}
+E         {'exit_code': 2} != {'exit_code': 0}
+E         
+E         Full diff:
+E           {
+E         -     'detail': 'fixture-package-found',
+E         ?                                ^ ^ ^
+E         +     'detail': 'fixture-package-not-present',
+E         ?                                ^ ^^^^^^^ ^
+E         -     'exit_code': 0,
+E         ?                  ^
+E         +     'exit_code': 2,
+E         ?                  ^
+E           }
+
+tests\integration adapters\distribution\package_inventory\test_package_inventory_preserves_metadata.py:20: AssertionError
+=========================== short test summary info ===========================
+FAILED tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_package_lookup_diagnostic - AssertionError: assert {'exit_code': 2, 'detail': 'fixture-package-not-present'} == {'exit_code': 0, 'detail': 'fixture-package-found'}
+  
+  Differing items:
+  {'detail': 'fixture-package-not-present'} != {'detail': 'fixture-package-found'}
+  {'exit_code': 2} != {'exit_code': 0}
+  
+  Full diff:
+    {
+  -     'detail': 'fixture-package-found',
+  ?                                ^ ^ ^
+  +     'detail': 'fixture-package-not-present',
+  ?                                ^ ^^^^^^^ ^
+  -     'exit_code': 0,
+  ?                  ^
+  +     'exit_code': 2,
+  ?                  ^
+    }
+======== 1 failed, 48 passed, 1 skipped, 1 xfailed, 1 xpassed in 0.20s ========
