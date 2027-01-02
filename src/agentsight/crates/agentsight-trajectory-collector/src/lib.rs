@@ -740,7 +740,11 @@ mod tests {
             task.join("api_conversation_history.json"),
             serde_json::json!([
                 {"role":"user","content":[{"type":"text","text":"inspect auth"}]},
-                {"role":"assistant","content":[{"type":"text","text":"done"}]}
+                {"role":"assistant","content":[{"type":"text","text":"done"}],
+                 "modelInfo":{"modelId":"plan-model","mode":"plan"}},
+                {"role":"user","content":[{"type":"text","text":"implement"}]},
+                {"role":"assistant","content":[{"type":"text","text":"implemented"}],
+                 "modelInfo":{"modelId":"act-model","mode":"act"}}
             ])
             .to_string(),
         )
@@ -773,7 +777,12 @@ mod tests {
         assert_eq!(rec.total_completion_tokens, Some(5));
         let doc: serde_json::Value = serde_json::from_str(&rec.atif_json).unwrap();
         assert_eq!(doc["session_id"], "task-123");
-        assert_eq!(doc["steps"].as_array().unwrap().len(), 2);
+        assert_eq!(doc["steps"].as_array().unwrap().len(), 4);
+        assert_eq!(doc["steps"][1]["model_name"], "plan-model");
+        assert_eq!(doc["steps"][3]["model_name"], "act-model");
+        assert_eq!(doc["agent"]["model_name"], "plan-model");
+        let summaries = store.list_summaries(None, Some("cline"), None, 10).unwrap();
+        assert_eq!(summaries[0].model_name.as_deref(), Some("plan-model"));
         let response = &doc["steps"][1];
         assert_eq!(response["source"], "agent");
         assert_eq!(response["message"], "done");

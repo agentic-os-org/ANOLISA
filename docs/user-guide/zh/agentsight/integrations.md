@@ -68,6 +68,8 @@ JSON 时间线包含公共执行对象、可用的原生关联和各审计链的
   通过任务 `id` 或 `ulid` 匹配；元数据缺失或无效时回退为 `(default)`。同目录的 `ui_messages.json`
   会合并消息时间戳、Token 用量和成本，不会作为独立会话重复采集。本地会话查看器读取同一组任务文件。
   覆盖 `features.trajectory_collection.scan_dirs` 时，需包含 `saoudrizwan.claude-dev` 目录或其 `tasks` 子目录。
+  采集器从助手回复的 `modelInfo.modelId` 读取模型。轨迹列表显示首次记录的模型，详情中每个助手步骤
+  显示该步骤内首个有效的模型 ID，方便查看步骤之间的模型切换。没有模型 ID 的步骤不标注模型。
 - **Gemini CLI** 轨迹直接从 `~/.gemini/tmp/<project>/chats/session-*.jsonl` 会话文件采集，无需配置。
   项目名取自各项目目录下的 `.project_root` 标记文件。采集器在转换前会重放 CLI 的修正记录
   （`$rewindTo`、`$patch`、`$set`），因此采集到的轨迹与 CLI 恢复会话时看到的对话一致；嵌套在父
