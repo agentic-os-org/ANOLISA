@@ -87,6 +87,45 @@ class BatchExportTests(unittest.TestCase):
         )
         self.assertEqual(assistant["metrics"], {"extra": {"cache_creation_input_tokens": 500}})
 
+    def test_image_turn_survives_injected_context_in_export(self) -> None:
+        reminder = "<system-reminder>chart changed</system-reminder>"
+        context = {"type": "text", "text": reminder}
+        image = {"type": "input_image", "file_id": "chart"}
+        caption = {"type": "input_text", "text": "Compare the charts"}
+        long_note = "<current_notes_content>" + "x" * 5000 + "</current_notes_content>"
+        rows = [
+            [context],
+            [image],
+            [context, image],
+            [context, image, caption, image],
+            [image, {"type": "text", "text": long_note}],
+        ]
+        self.source.write_text(
+            "".join(
+                json.dumps({"type": "user", "message": {"content": content}}) + "\n"
+                for content in rows
+            ),
+            encoding="utf-8",
+        )
+
+        result = self.export()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        artifact = Path(json.loads(result.stdout)["_atif_file"])
+        steps = json.loads(artifact.read_text(encoding="utf-8"))["steps"]
+        injected, plain, picture, mixed, truncated = steps
+        self.assertEqual(injected["message"], reminder)
+        self.assertNotIn("extra", injected)
+        self.assertEqual(plain["message"], "[Image attachment]")
+        self.assertEqual(picture["message"], f"[Image attachment]\n{reminder}")
+        self.assertEqual(
+            picture["extra"], {"image_count": 1, "image_types": ["input_image"]}
+        )
+        self.assertEqual(mixed["message"], f"{reminder}\nCompare the charts")
+        self.assertEqual(
+            mixed["extra"], {"image_count": 2, "image_types": ["input_image"] * 2}
+        )
+        self.assertEqual(truncated["message"], f"[Image attachment]\n{long_note}"[:5000])
+
     def test_export_never_spawns_an_analyzer(self) -> None:
         arguments = [
             "batch-analyze.py",
