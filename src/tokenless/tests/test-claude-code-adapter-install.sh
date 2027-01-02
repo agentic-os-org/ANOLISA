@@ -59,9 +59,7 @@ esac
 STUBEOF
 chmod +x "$CLAUDE_STUB"
 
-# The CLI is the only witness in the settings checks: settings.json holds
-# another plugin's entry, so the uninstall's fail-closed verification accepts a
-# removal it cannot confirm with jq (which this workspace does not have).
+# Verification should ignore unrelated entries with either JSON reader.
 cat > "$SETTINGS" <<'JSONEOF'
 {
   "enabledPlugins": {"foreign@local": true},
@@ -207,6 +205,164 @@ if env_for bash "$UNINSTALL_SH" >/dev/null 2>&1; then
     pass "repeated uninstall is idempotent"
 else
     fail "repeated uninstall failed"
+fi
+
+# The adapter prepends /usr/local/bin. Mask discovery even on hosts that
+# have jq there, without changing or replacing the installed tools.
+run_reader() {
+    env_for env CLAUDE_BIN="$2" bash -c '
+        command() {
+            if [[ "$1" == -v && (
+                    ( "$reader" == no-cmp && "$2" == cmp ) ||
+                    ( "$reader" == jq-only && ( "$2" == cmp || "$2" == python3 ) ) ||
+                    ( "$reader" == python3 && "$2" == jq ) ||
+                    ( "$reader" == none && ( "$2" == jq || "$2" == python3 ) )
+            ) ]]; then
+                return 1
+            fi
+            builtin command "$@"
+        }
+        reader="$2"
+        source "$1"
+    ' test-uninstall "$UNINSTALL_SH" "$1" 2>&1
+}
+
+missing="$SANDBOX/bin/missing-claude"
+printf '%s\n' '{"description":"tokenless@anolisa-tokenless","enabledPlugins":{"other":true}}' > "$SETTINGS"
+unrelated_before="$(cksum "$SETTINGS")"
+if ! run_reader none "$missing" >/dev/null && [ -d "$CACHE" ]; then
+    pass "missing both readers preserves the cache"
+else
+    fail "cleanup proceeded without a JSON reader"
+fi
+if ! command -v python3 >/dev/null 2>&1; then
+    fail "Python 3 is required to exercise the no-jq reader"
+elif run_reader python3 "$missing" >/dev/null && [ ! -d "$CACHE" ] &&
+        [ "$(cksum "$SETTINGS")" = "$unrelated_before" ]; then
+    pass "retry ignores unrelated text and preserves the settings bytes"
+else
+    fail "unrelated text blocked cleanup or settings changed"
+fi
+
+# Neither a refusing CLI nor manual cleanup should accept a broken store.
+check_invalid() {
+    printf '%s' "$1" > "$SETTINGS"
+    check_invalid_file "$2"
+}
+check_invalid_file() {
+    local reason="$1" before output
+    mkdir -p "$CACHE"
+    printf 'keep\n' > "$CACHE/marker"
+    before="$(cksum "$SETTINGS")"
+    if output="$(run_reader "$reader" "$cli")" || [[ ! -f "$CACHE/marker" ]] ||
+            [[ "$(cksum "$SETTINGS")" != "$before" ]]; then
+        fail "$reader $cli accepted or changed invalid input (expected $reason)"
+    else
+        expect_line "$reader $cli diagnoses $reason" "$reason" "$output"
+    fi
+}
+for reader in python3 jq; do
+    command -v "$reader" >/dev/null 2>&1 || continue
+    for cli in "$CLAUDE_STUB" /bin/false "$missing"; do
+        check_invalid "" "could not be parsed"
+        check_invalid "   " "could not be parsed"
+        check_invalid '{"enabledPlugins":' "could not be parsed"
+        check_invalid $'{"note":"\xff\xfe"}' "could not be parsed"
+        check_invalid $'{"note":"\xe2\x82"}' "could not be parsed"
+        check_invalid $'{"note":"\xed\xa0\x80"}' "could not be parsed"
+        # Write NUL directly because Bash variables cannot hold it.
+        printf '{"note":"he\000llo"}' > "$SETTINGS"
+        check_invalid_file "could not be parsed"
+        printf '{"enabledPlugins":{"a\000b":true},"extraKnownMarketplaces":{"anolisa-tokenless":{}}}' > "$SETTINGS"
+        check_invalid_file "could not be parsed"
+        check_invalid $'{"note":"he\x1fllo"}' "could not be parsed"
+        check_invalid '{"note":"\ud800"}' "could not be parsed"
+        check_invalid '{"items":[["\udc00\ud800"]]}' "could not be parsed"
+        check_invalid '{"\udbff":true}' "could not be parsed"
+        check_invalid '{"note":"\ud800","note":"ok"}' "could not be parsed"
+        printf '%s' '{"note":"\u0000\u001f\t\ud83d\ude00\udc00\\ud800"}' > "$SETTINGS"
+        if run_reader "$reader" "$cli" >/dev/null; then
+            pass "$reader accepts escaped controls, a pair, a low surrogate and literal escape text"
+        else
+            fail "$reader rejected supported JSON escapes"
+        fi
+        # A real replacement character is valid, including after a UTF-8 BOM.
+        printf '\xef\xbb\xbf{"note":"中文 \xef\xbf\xbd"}' > "$SETTINGS"
+        utf8_before="$(cksum "$SETTINGS")"
+        if run_reader "$reader" "$cli" >/dev/null && [ "$(cksum "$SETTINGS")" = "$utf8_before" ]; then
+            pass "$reader preserves valid multibyte text, BOM and U+FFFD"
+        else
+            fail "$reader rejected or rewrote valid UTF-8"
+        fi
+        check_invalid '{"theme":NaN}' "could not be parsed"
+        check_invalid '{"theme":01}' "could not be parsed"
+        check_invalid '{"nested":[Infinity]}' "could not be parsed"
+        check_invalid '{"nested":[-Infinity]}' "could not be parsed"
+        check_invalid '{"nested":[1.]}' "could not be parsed"
+        check_invalid '{"nested":[.5]}' "could not be parsed"
+        check_invalid '{"nested":[+1]}' "could not be parsed"
+        check_invalid '{"enabledPlugins":[]}' "expected an object"
+        check_invalid '{"extraKnownMarketplaces":"wrong"}' "expected an object"
+        check_invalid '{"enabledPlugins":{"tokenless@anolisa-tokenless":true},"enabledPlugins":{}}' "duplicate key"
+        check_invalid '{"extraKnownMarketplaces":{"a":{"x":1},"a":{}}}' "duplicate key"
+        # Keep the final key short and omit the newline to exercise jq 1.6/1.7 stream handling.
+        printf '%s' '{"numbers":[0,-0,1.25,-2e+3,4.5E-6],"msg":"NaN \"01\" \\Infinity"}' > "$SETTINGS"
+        numbers_before="$(cksum "$SETTINGS")"
+        if run_reader "$reader" "$cli" >/dev/null && [ "$(cksum "$SETTINGS")" = "$numbers_before" ]; then
+            pass "$reader accepts JSON numbers and ignores number-like text in strings"
+        else
+            fail "$reader rejected or rewrote valid numbers or quoted text"
+        fi
+        printf '%s' '{"theme":"dark"}' > "$SETTINGS"
+        if run_reader "$reader" "$cli" >/dev/null && [ "$(cat "$SETTINGS")" = '{"theme":"dark"}' ]; then
+            pass "$reader accepts an unrelated final string without a trailing newline"
+        else
+            fail "$reader rejected or rewrote a clean settings object"
+        fi
+        printf '%s\n' '{"enabledPlugins":{},"hooks":{"PreToolUse":[{"a":1,"a":2}]}}' > "$SETTINGS"
+        hooks_before="$(cksum "$SETTINGS")"
+        if run_reader "$reader" "$cli" >/dev/null &&
+                [[ "$(cksum "$SETTINGS")" == "$hooks_before" ]]; then
+            pass "$reader ignores unrelated duplicate hook keys"
+        else
+            fail "$reader blocked or rewrote unrelated hooks"
+        fi
+    done
+done
+if command -v jq >/dev/null 2>&1; then
+    reader=jq-only
+    cli="$missing"
+    check_invalid '{}' "Install cmp"
+    reader=no-cmp
+    cli="$missing"
+    check_invalid $'{"note":"\xed\xa0\x80"}' "could not be parsed"
+    printf '%s\n' '{}' > "$SETTINGS"
+    if run_reader no-cmp "$missing" >/dev/null && [[ ! -d "$CACHE" ]]; then
+        pass "Python verifies clean settings when cmp is missing"
+    else
+        fail "missing cmp prevented the Python fallback"
+    fi
+    reader=jq
+    check_invalid '{"theme":NaN}' "invalid JSON literal at character 10"
+    mkdir -p "$CACHE"
+    printf '%s\n' '{"enabledPlugins":{"tokenless@anolisa\u002dtokenless":true,"other":true},"extraKnownMarketplaces":{"anolisa-tokenless":{"source":{"path":"local"}}}}' > "$SETTINGS"
+    before="$(cksum "$SETTINGS")"
+    if output="$(env_for env CLAUDE_BIN="$missing" bash -c '
+        mktemp() { return 1; }
+        source "$1"
+    ' test-mktemp "$UNINSTALL_SH" 2>&1)" || [[ ! -d "$CACHE" ]] ||
+            [[ "$(cksum "$SETTINGS")" != "$before" ]]; then
+        fail "temporary file failure did not preserve settings and cache"
+    else
+        expect_line "temporary file failure explains the retry" \
+            "[tokenless] ERROR: Cannot create a temporary file" "$output"
+    fi
+    if run_reader jq "$missing" >/dev/null && [[ ! -d "$CACHE" ]] &&
+            jq -e '.enabledPlugins == {"other":true} and .extraKnownMarketplaces == {}' "$SETTINGS" >/dev/null; then
+        pass "manual rewrite removes decoded registrations and preserves other plugins"
+    else
+        fail "manual rewrite did not leave a verified clean registration"
+    fi
 fi
 
 echo ""

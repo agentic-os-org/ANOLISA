@@ -490,8 +490,10 @@ for f in "$HERMES_ADAPTER_UNINSTALL" "$CLAUDE_ADAPTER_UNINSTALL" "$CODEX_ADAPTER
 done
 has "$HERMES_ADAPTER_UNINSTALL" "still lists tokenless under plugins.enabled" \
   "the Hermes adapter verifies the config entry is gone"
-has "$CLAUDE_ADAPTER_UNINSTALL" "jq unavailable, matched literally" \
+has "$CLAUDE_ADAPTER_UNINSTALL" 'verify_settings_without_jq "$1"'  \
   "the Claude Code adapter verifies without jq instead of skipping the check"
+has "$CLAUDE_ADAPTER_UNINSTALL" 'if ! state="$(settings_state "$SETTINGS")"' \
+  "Claude Code checks the selected reader before accepting deregistration"
 has "$CODEX_ADAPTER_UNINSTALL" "Keeping marketplace directory" \
   "the Codex adapter does not delete the marketplace a surviving registration needs"
 has "$DOC_EN_TROUBLE" "stops short rather than half-finishing" \

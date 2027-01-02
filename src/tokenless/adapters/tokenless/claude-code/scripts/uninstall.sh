@@ -36,6 +36,145 @@ if [ "${ANOLISA_DRY_RUN:-0}" = "1" ]; then
     exit 0
 fi
 
+# Both readers return clean, plugin or marketplace. Only duplicate keys
+# at the registration boundaries can hide a record. Other sections (hooks,
+# permissions, etc.) are unrelated and must not block deregistration.
+verify_settings_without_jq() {
+    if ! command -v python3 >/dev/null 2>&1; then
+        if command -v jq >/dev/null 2>&1; then
+            echo "[${COMPONENT}] ERROR: Cannot verify $1. Install cmp (diffutils) to use jq, or install Python 3 and retry." >&2
+        else
+            echo "[${COMPONENT}] ERROR: Cannot verify $1. Install jq with cmp or Python 3 and retry." >&2
+        fi
+        return 1
+    fi
+    python3 -I -S - "$1" "$PLUGIN_ID" "$MARKETPLACE_NAME" "$COMPONENT" <<'PY'
+import json
+import sys
+
+path, plugin, marketplace, component = sys.argv[1:]
+
+
+def check_escapes(value):
+    # json combines valid pairs. Match jq by rejecting remaining high
+    # surrogates, including those in values a duplicate key would hide.
+    if isinstance(value, str):
+        if any(0xD800 <= ord(ch) <= 0xDBFF for ch in value):
+            raise ValueError("unpaired high surrogate escape")
+    elif isinstance(value, list):
+        for item in value:
+            check_escapes(item)
+    # Nested objects have already gone through the object_pairs_hook.
+
+
+class SettingsObject(dict):
+    def __init__(self, pairs):
+        super().__init__()
+        self.duplicates = set()
+        for key, value in pairs:
+            check_escapes(key)
+            check_escapes(value)
+            if key in self:
+                self.duplicates.add(key)
+            self[key] = value
+
+
+def reject_constant(value):
+    raise ValueError("invalid JSON number: " + value)
+
+
+def registration_state(settings):
+    if not isinstance(settings, SettingsObject):
+        raise ValueError("expected one settings object")
+    state = "clean"
+    for field, key, result in (
+        ("enabledPlugins", plugin, "plugin"),
+        ("extraKnownMarketplaces", marketplace, "marketplace"),
+    ):
+        if field in settings.duplicates:
+            raise ValueError("duplicate key: " + field)
+        entries = settings.get(field)
+        if entries is None:
+            continue
+        if not isinstance(entries, SettingsObject):
+            raise ValueError("expected an object for " + field)
+        if entries.duplicates:
+            raise ValueError("duplicate key in " + field)
+        if key in entries and state == "clean":
+            state = result
+    return state
+
+
+try:
+    with open(path, encoding="utf-8-sig") as stream:
+        settings = json.load(
+            stream, object_pairs_hook=SettingsObject, parse_constant=reject_constant
+        )
+        print(registration_state(settings))
+except (OSError, ValueError, RecursionError) as exc:
+    sys.exit("[{}] ERROR: {} could not be parsed or read: {}".format(component, path, exc))
+PY
+}
+
+settings_state() {
+    if ! command -v jq >/dev/null 2>&1 || ! command -v cmp >/dev/null 2>&1; then
+        verify_settings_without_jq "$1"
+        return
+    fi
+    # jq silently replaces malformed bytes with U+FFFD. Even a byte count
+    # can match (e.g. ED A0 80), so compare the raw round trip before edits.
+    if ! jq -Rsj . "$1" | cmp -s - "$1"; then
+        echo "[${COMPONENT}] ERROR: $1 could not be parsed or read as UTF-8." >&2
+        return 1
+    fi
+    if ! jq -Rse '
+        ltrimstr("\uFEFF")
+        # jq normalizes non-JSON numbers. Report the position without
+        # copying potentially sensitive settings into the diagnostic.
+        | all(match("\"(?:[^\"\\\\]|\\\\.)*\"|[^\\[\\]{}:,\" \t\r\n]+"; "g");
+              # jq 1.6 can accept raw control bytes inside strings.
+              (.string | (startswith("\"") and all(explode[]; . >= 32))
+               or . == "true" or . == "false" or . == "null"
+               or test("^-?(0|[1-9][0-9]*)(\\.[0-9]+)?([eE][+-]?[0-9]+)?$"))
+              or error("invalid JSON literal at character \(.offset + 1)"))
+    ' "$1" >/dev/null; then
+        echo "[${COMPONENT}] ERROR: $1 could not be parsed. Expected a valid JSON literal." >&2
+        return 1
+    fi
+    # Normal jq object parsing discards duplicate keys. A stream emits one
+    # value event per leaf and an end event for each nonempty container.
+    # Strip the last path component of end events to count the container.
+    # Consume events with inputs. jq 1.6 and 1.7.1 can split off the last
+    # end event with --stream --slurp when the file has no final newline.
+    if ! jq --stream -ne '
+        [ inputs | if length == 1 then .[0][:-1] else .[0] end
+          | select(length <= 2 and (.[0] == "enabledPlugins" or .[0] == "extraKnownMarketplaces"))
+        ] as $paths
+        | if ($paths | unique | length) != ($paths | length) then
+              error("duplicate key in enabledPlugins or extraKnownMarketplaces")
+          else true end
+    ' "$1" >/dev/null || ! jq -ser --arg id "$PLUGIN_ID" --arg market "$MARKETPLACE_NAME" '
+        if length != 1 or (.[0] | type) != "object" then error("expected one settings object")
+          else .[0] end
+        | if any(.enabledPlugins, .extraKnownMarketplaces; . != null and type != "object") then
+              error("expected an object for enabledPlugins and extraKnownMarketplaces")
+          elif (.enabledPlugins // {} | has($id)) then "plugin"
+          elif (.extraKnownMarketplaces // {} | has($market)) then "marketplace"
+          else "clean" end
+    ' "$1"; then
+        echo "[${COMPONENT}] ERROR: $1 could not be parsed or verified. Check the jq diagnostic above." >&2
+        return 1
+    fi
+}
+
+report_registration() {
+    case "$1" in
+        plugin) echo "[${COMPONENT}] ERROR: $PLUGIN_ID is still in .enabledPlugins of $SETTINGS." >&2 ;;
+        marketplace) echo "[${COMPONENT}] ERROR: $MARKETPLACE_NAME is still in .extraKnownMarketplaces of $SETTINGS." >&2 ;;
+        *) echo "[${COMPONENT}] ERROR: Cannot verify registrations in $SETTINGS." >&2 ;;
+    esac
+}
+
 # Whether the CLI can answer at all. Without settings.json there is no second
 # witness, so a CLI that cannot even report its version leaves nothing to confirm
 # the removal with — and "cannot confirm" must not be reported as "removed".
@@ -60,41 +199,15 @@ if command -v "$CLAUDE_BIN" &>/dev/null; then
         CLI_FAILED=1
     fi
     if [ -f "$SETTINGS" ]; then
-        if command -v jq &>/dev/null; then
-            # jq failing means settings.json is not parseable, which is not the same
-            # as "the entries are absent" — an empty answer from a broken read used
-            # to be reported as a clean uninstall.
-            if ! ep="$(jq -r --arg id "$PLUGIN_ID" '.enabledPlugins | type == "object" and has($id)' "$SETTINGS" 2>/dev/null)"; then
-                echo "[${COMPONENT}] ERROR: $SETTINGS could not be parsed, so it cannot be confirmed whether ${PLUGIN_ID} is still enabled." >&2
-                CLI_FAILED=1
-            elif [ "$ep" = "true" ]; then
-                echo "[${COMPONENT}] ERROR: ${PLUGIN_ID} is still in .enabledPlugins of $SETTINGS." >&2
-                CLI_FAILED=1
-            fi
-            if ! mk="$(jq -r --arg m "$MARKETPLACE_NAME" '.extraKnownMarketplaces | type == "object" and has($m)' "$SETTINGS" 2>/dev/null)"; then
-                echo "[${COMPONENT}] ERROR: $SETTINGS could not be parsed, so it cannot be confirmed whether ${MARKETPLACE_NAME} is still known." >&2
-                CLI_FAILED=1
-            elif [ "$mk" = "true" ]; then
-                echo "[${COMPONENT}] ERROR: ${MARKETPLACE_NAME} is still in .extraKnownMarketplaces of $SETTINGS." >&2
-                CLI_FAILED=1
-            fi
-        else
-            # No jq, so no structured read of settings.json — but "cannot verify"
-            # is not "verified". Fall back to a literal search for the two names
-            # this script itself wrote; both are specific enough (a plugin id and
-            # a marketplace name) that a hit means the entry is really there.
-            if grep -Fq -- "$PLUGIN_ID" "$SETTINGS" 2>/dev/null; then
-                echo "[${COMPONENT}] ERROR: ${PLUGIN_ID} still appears in $SETTINGS (jq unavailable, matched literally)." >&2
-                CLI_FAILED=1
-            fi
-            if grep -Fq -- "$MARKETPLACE_NAME" "$SETTINGS" 2>/dev/null; then
-                echo "[${COMPONENT}] ERROR: ${MARKETPLACE_NAME} still appears in $SETTINGS (jq unavailable, matched literally)." >&2
-                CLI_FAILED=1
-            fi
+        if ! state="$(settings_state "$SETTINGS")"; then
+            CLI_FAILED=1
+        elif [ "$state" != clean ]; then
+            report_registration "$state"
+            CLI_FAILED=1
         fi
     fi
     if [ "$CLI_FAILED" = "1" ]; then
-        echo "[${COMPONENT}] ${AGENT} plugin removal is incomplete; remove the entries above and run this script again." >&2
+        echo "[${COMPONENT}] ${AGENT} plugin removal is incomplete. Resolve the problem above and retry." >&2
         exit 1
     fi
     echo "[${COMPONENT}] ${AGENT} plugin removed via claude CLI."
@@ -103,67 +216,36 @@ fi
 
 echo "[${COMPONENT}] claude CLI not found — falling back to manual cleanup."
 
-# Three states here, and only one of them is success. Without the CLI this script
-# is the only thing that can touch settings.json, so "could not edit it" and
-# "could not verify it" must not be reported as "removed": the caller deletes the
-# adapter resources and the receipt the moment this returns 0, which would leave a
-# live .enabledPlugins entry pointing at a directory that no longer exists and no
-# receipt to retry from. The gap this closes is a missing jq — the whole cleanup
-# block was guarded on it, so with no CLI and no jq the script changed nothing and
-# still printed "manual cleanup complete".
+# Do not rewrite an unrelated settings file. For a live record, validate
+# the jq output before replacing the original or touching the plugin cache.
 MANUAL_FAILED=0
-if [ -f "$SETTINGS" ] && ! command -v jq &>/dev/null; then
-    # No structured rewrite is possible. A literal search for the two names this
-    # script itself wrote still answers the negative case soundly — if neither
-    # string is in the file, no entry can reference the plugin — but a hit is a
-    # registration this run can neither remove nor verify.
-    if grep -Fq -- "$PLUGIN_ID" "$SETTINGS" 2>/dev/null \
-       || grep -Fq -- "$MARKETPLACE_NAME" "$SETTINGS" 2>/dev/null; then
-        echo "[${COMPONENT}] ERROR: $SETTINGS still references ${PLUGIN_ID} or ${MARKETPLACE_NAME}" >&2
-        echo "[${COMPONENT}] ERROR: and jq is unavailable, so it cannot be removed or verified." >&2
+if [ -f "$SETTINGS" ]; then
+    if ! state="$(settings_state "$SETTINGS")"; then
         MANUAL_FAILED=1
-    fi
-fi
-if command -v jq &>/dev/null && [ -f "$SETTINGS" ]; then
-    # del(.[$key]) silently no-ops on non-object values. Verify shape up-front
-    # so a schema change in a future Claude Code release surfaces as a clear
-    # warning instead of a silent "cleaned" message that left residue behind.
-    EP_TYPE=$(jq -r '.enabledPlugins | type' "$SETTINGS" 2>/dev/null || echo "missing")
-    MK_TYPE=$(jq -r '.extraKnownMarketplaces | type' "$SETTINGS" 2>/dev/null || echo "missing")
-    if [ "$EP_TYPE" != "object" ] && [ "$EP_TYPE" != "null" ] && [ "$EP_TYPE" != "missing" ]; then
-        # Skipping the cleanup is not a clean uninstall: the entry is still there
-        # under a shape this script does not understand.
-        echo "[${COMPONENT}] ERROR: .enabledPlugins is ${EP_TYPE}, expected object — cleanup skipped," >&2
-        echo "[${COMPONENT}] ERROR: so it cannot be confirmed that ${PLUGIN_ID} is gone." >&2
-        echo "[${COMPONENT}] ERROR: remove '${PLUGIN_ID}' from $SETTINGS manually." >&2
-        MANUAL_FAILED=1
-    elif [ "$MK_TYPE" != "object" ] && [ "$MK_TYPE" != "null" ] && [ "$MK_TYPE" != "missing" ]; then
-        echo "[${COMPONENT}] ERROR: .extraKnownMarketplaces is ${MK_TYPE}, expected object — cleanup skipped," >&2
-        echo "[${COMPONENT}] ERROR: so it cannot be confirmed that ${MARKETPLACE_NAME} is gone." >&2
-        echo "[${COMPONENT}] ERROR: remove '${MARKETPLACE_NAME}' from $SETTINGS manually." >&2
-        MANUAL_FAILED=1
-    else
-        tmp="$(mktemp "${SETTINGS}.XXXXXX")"
-        # The rewrite status was unchecked, so a read-only or full filesystem
-        # reported "cleaned" while settings.json still enabled the plugin.
-        if jq --arg id "$PLUGIN_ID" --arg mkt "$MARKETPLACE_NAME" '
-            if .enabledPlugins then .enabledPlugins |= del(.[$id]) else . end
-            | if .extraKnownMarketplaces then .extraKnownMarketplaces |= del(.[$mkt]) else . end
-        ' "$SETTINGS" > "$tmp" 2>/dev/null && mv "$tmp" "$SETTINGS"; then
-            # Verify the rewrite, do not trust it: a future schema that moves the
-            # keys would otherwise be reported as a clean removal.
-            if [ "$(jq -r --arg id "$PLUGIN_ID" '.enabledPlugins | type == "object" and has($id)' "$SETTINGS" 2>/dev/null)" = "true" ] \
-               || [ "$(jq -r --arg m "$MARKETPLACE_NAME" '.extraKnownMarketplaces | type == "object" and has($m)' "$SETTINGS" 2>/dev/null)" = "true" ]; then
-                echo "[${COMPONENT}] ERROR: ${PLUGIN_ID} or ${MARKETPLACE_NAME} is still in $SETTINGS after the rewrite." >&2
-                MANUAL_FAILED=1
-            else
-                echo "[${COMPONENT}] cleaned $SETTINGS"
-            fi
-        else
-            rm -f "$tmp" 2>/dev/null || true
-            echo "[${COMPONENT}] ERROR: $SETTINGS could not be rewritten, so the registration" >&2
-            echo "[${COMPONENT}] ERROR: cannot be confirmed removed." >&2
+    elif [ "$state" != clean ]; then
+        if ! command -v jq >/dev/null 2>&1; then
+            report_registration "$state"
+            echo "[${COMPONENT}] ERROR: jq is unavailable, so manual cleanup cannot rewrite $SETTINGS." >&2
             MANUAL_FAILED=1
+        elif [ "$state" != plugin ] && [ "$state" != marketplace ]; then
+            report_registration "$state"
+            MANUAL_FAILED=1
+        elif ! tmp="$(mktemp "${SETTINGS}.XXXXXX")"; then
+            echo "[${COMPONENT}] ERROR: Cannot create a temporary file beside $SETTINGS." >&2
+            MANUAL_FAILED=1
+        else
+            if jq -e --arg id "$PLUGIN_ID" --arg mkt "$MARKETPLACE_NAME" '
+                if .enabledPlugins then .enabledPlugins |= del(.[$id]) else . end
+                | if .extraKnownMarketplaces then .extraKnownMarketplaces |= del(.[$mkt]) else . end
+            ' "$SETTINGS" > "$tmp" &&
+                verified="$(settings_state "$tmp")" && [ "$verified" = clean ] &&
+                mv "$tmp" "$SETTINGS"; then
+                echo "[${COMPONENT}] cleaned $SETTINGS"
+            else
+                rm -f "$tmp" 2>/dev/null || true
+                echo "[${COMPONENT}] ERROR: $SETTINGS could not be rewritten and verified." >&2
+                MANUAL_FAILED=1
+            fi
         fi
     fi
 fi
@@ -174,8 +256,7 @@ fi
 if [ "$MANUAL_FAILED" = "1" ]; then
     echo "[${COMPONENT}] ${AGENT} plugin removal is incomplete; settings and the plugin cache" >&2
     echo "[${COMPONENT}] were both left in place so this can be retried." >&2
-    echo "[${COMPONENT}] Remove '${PLUGIN_ID}' and '${MARKETPLACE_NAME}' from $SETTINGS" >&2
-    echo "[${COMPONENT}] (or install jq, or the claude CLI) and run this script again." >&2
+    echo "[${COMPONENT}] Resolve the settings error or restore the Claude CLI before retrying." >&2
     exit 1
 fi
 rm -rf "$HOME/.claude/plugins/cache/${MARKETPLACE_NAME}" 2>/dev/null || true
