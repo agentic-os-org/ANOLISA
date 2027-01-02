@@ -13,7 +13,9 @@ SCRIPT = Path(__file__).resolve().parents[1] / "assets/scripts/analyze_runs.py"
 
 
 def _load_analyze():
-    return runpy.run_path(str(SCRIPT))
+    with pytest.MonkeyPatch.context() as paths:
+        paths.syspath_prepend(str(SCRIPT.parent))
+        return runpy.run_path(str(SCRIPT))
 
 
 @pytest.mark.parametrize("with_audit", [False, True])

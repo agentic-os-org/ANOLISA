@@ -122,12 +122,53 @@ use the slot (for example, `host1`) to identify a shard. If both `host1-east`
 and `host1-west` contributed data, point `--runs` and, for the solve-rate
 report, `--evals` at the intended collection before generating the report.
 
+For each host, repeat, and arm they read, the run and reproducibility
+analyzers count equivalent result copies once. They accept legacy files
+directly under `run/results/` and nested summaries whose paths match
+their instance IDs. For example, `team/case` is stored in
+`run/results/team/case.json`. Nested JSON that cannot be decoded or
+whose ID does not match its path is ignored, as in SWE resume.
+Flat `*.json` files include hidden copies such as `.backup.json`.
+Keep backups outside `run/results/` to avoid counting them or
+stopping a report on malformed or conflicting data.
+
+A missing `run/results/` directory counts as empty. If an analyzer
+encounters a directory scan or file I/O error, it leaves the previous
+report untouched. Check the reported path and restore access before
+rerunning. The preliminary instance count remains best effort.
+
+If a flat result contains invalid JSON or lacks a nonempty string
+`instance_id`, `analyze_runs.py` stops. As described in
+[JSON document safety](JSON_DOCUMENT_SAFETY.md),
+`analyze_reproducibility.py` warns, skips that document, and still
+checks all valid copies for conflicts.
+
+Both analyzers accept UTF-8 with or without a leading byte order mark,
+as in SWE resume. Whitespace and object key order may differ. Decoded
+values must agree in type as well as value.
+For example, a return code of `0` conflicts with `false` or `0.0` because
+the run analyzer uses the string form of the code to select pairs.
+
+Even if the guard refused an arm and its token report (`report.json`)
+is missing, `analyze_runs.py` still uses the arm's results to report
+self-reported outcomes and median duration. It checks the result copies
+for conflicts before publishing either metric.
+`analyze_reproducibility.py` skips ineligible cells before reading
+their results.
+
+If copies disagree in a cell it reads, either analyzer reports both
+paths and the first differing top-level field in sorted order. It
+leaves any existing report untouched. Keep both files for inspection
+and move the extra copy out of `run/results/` before rerunning.
+
 Keep each task on one host across arms and repeats. If two shards supply
 the same task to one paired pool or two comparable series for the same
 arm, the analyzer names both directories and stops before replacing the
 report. Check the shard lists and collect the intended runs again. An
 unpaired result or a single observed repeat does not count as a second
-comparison.
+comparison. The overlap check now includes namespaced results. If
+two hosts supply `team/case` to the same comparison, a run that
+previously published can stop with an `overlapping task` error.
 
 `remote_setup.sh` is safe to re-run: output checks resume completed steps, but
 Tokenless is rebuilt incrementally and a changed Headroom revision or constraints

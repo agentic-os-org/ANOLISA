@@ -36,7 +36,9 @@ def load_analysis(name: str = "analyze_runs") -> ModuleType:
         f"l4_{name}_review", SCRIPTS / f"{name}.py"
     )
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    with pytest.MonkeyPatch.context() as paths:
+        paths.syspath_prepend(str(SCRIPTS))
+        spec.loader.exec_module(module)
     return module
 
 
@@ -263,6 +265,56 @@ def test_failed_report_is_not_an_instance_only_exclusion(
             text.replace(notice, f"GUARD FAILED\n[sweep] {notice}"), encoding="utf-8"
         )
         assert repro.read_cell(str(tmp_path), "host1", 2, "b") is None
+
+
+@pytest.mark.parametrize("with_report", [False, True])
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+def test_refused_arm_result_copies_are_checked_only_by_run_report(
+    tmp_path: Path, with_report: bool, encoding: str
+) -> None:
+    runs = tmp_path / "runs"
+    repeat = write_flagged_repeat(runs, "token-report refused arm b", bad_agrees=True)
+    arm = repeat / "arm-b"
+    if not with_report:
+        (arm / "report.json").unlink()
+    results = arm / "run" / "results"
+    copy = json.loads((results / "good.json").read_text(encoding="utf-8"))
+    copy["success"] = False
+    (results / "archive.json").write_text(json.dumps(copy), encoding=encoding)
+
+    # The run report publishes self-reported outcomes even for refused arms.
+    output = tmp_path / "report.json"
+    previous = b'{"previous": true}'
+    output.write_bytes(previous)
+    args = ["--runs", str(runs), "--out", str(output)]
+    run = subprocess.run(
+        [sys.executable, str(SCRIPTS / "analyze_runs.py"), *args],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert run.returncode == 1, run.stderr
+    assert "conflicting L4 results for instance 'good'" in run.stderr
+    assert "field 'success'" in run.stderr
+    assert output.read_bytes() == previous
+
+    # Reproducibility excludes the refused arm before reading its copies.
+    repro = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPTS / "analyze_reproducibility.py"),
+            *args,
+            "--repeats",
+            "1",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert repro.returncode == 0, repro.stderr
+    coverage = json.loads(output.read_bytes())["repeats_present_by_arm_host"]
+    assert coverage["a"]["host1"] == [1]
+    assert coverage["b"]["host1"] == []
 
 
 def test_analyze_runs_tolerates_missing_report_only_for_refused_arms(

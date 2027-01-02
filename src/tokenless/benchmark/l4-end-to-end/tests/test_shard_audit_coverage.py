@@ -96,7 +96,9 @@ def test_shard_metrics_require_prompts_and_gold_for_every_requested_id(
     )
     assert spec and spec.loader
     analysis = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(analysis)
+    with pytest.MonkeyPatch.context() as paths:
+        paths.syspath_prepend(str(SCRIPT.parent))
+        spec.loader.exec_module(analysis)
     report = analysis.prompt_guidance(
         str(tmp_path), {"host1": "host1", "host2": "host2"}
     )["fix_disclosure"]
