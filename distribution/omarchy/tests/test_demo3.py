@@ -53,6 +53,64 @@ def test_setup_choices(
     assert runtime.setup.read_state(paths["config"])["qoder"] == state["qoder"]
 
 
+@pytest.mark.parametrize(
+    "language,answer,expected",
+    [
+        ("en-US", "n", "Model configuration not confirmed"),
+        ("en-US", "", "Model configuration not confirmed"),
+        ("zh-CN", "", "模型配置待确认"),
+        ("en-US", "y", "Model configured; connection not verified"),
+    ],
+)
+def test_cosh_summary_uses_the_answer(
+    paths: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    language: str,
+    answer: str,
+    expected: str,
+) -> None:
+    runtime = load("runtime")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(paths["config"].parent))
+    runtime.i18n.set_language(language)
+    monkeypatch.setattr(runtime, "run_cosh", lambda *args: 0)
+    inputs(monkeypatch, ["1", "", answer, ""])
+    runtime.wizard(paths, "cosh")
+    assert runtime.setup.read_state(paths["config"])["cosh"] == {
+        "choice": "configure",
+        "reported_configured": answer == "y",
+    }
+    assert f"cosh  {expected}" in capsys.readouterr().out.splitlines()
+
+
+@pytest.mark.parametrize(
+    "result,expected",
+    [("passed", "Last connection check passed"), ("failed", "Connection check failed")],
+)
+def test_cosh_summary_keeps_a_recorded_check(
+    paths: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    result: str,
+    expected: str,
+) -> None:
+    runtime = load("runtime")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(paths["config"].parent))
+    state = runtime.setup.read_state(paths["config"])
+    state["cosh"] = {
+        "choice": "configure",
+        "reported_configured": False,
+        "verification": {"result": result, "checked_at": "2026-01-01T00:00:00Z"},
+    }
+    state["qoder"] = {"choice": "configure", "auth_mode": "native"}
+    runtime.setup.save_state(paths["config"], state)
+    inputs(monkeypatch, [""])
+    runtime.wizard(paths, None)
+    lines = capsys.readouterr().out.splitlines()
+    assert f"cosh  {expected}" in lines
+    assert "qoder  Configured; connection not verified" in lines
+
+
 def test_defer_lock_and_retry(paths: dict[str, Path]) -> None:
     runtime = load("runtime")
     with runtime.setup.lock(paths["run"]):

@@ -32,7 +32,8 @@ bash ./install
 
 - **cosh：**输入 `1`，阅读说明，再按 Enter 打开 cosh 进行配置。
   输入 `/auth`，按 cosh 的提示配置模型服务。模型选择界面由 cosh 提供，插件不会替换。
-  完成后输入 `exit` 返回向导。
+  输入 `exit` 返回向导。已配置模型时请输入 `y`。输入 `n` 或直接按回车，
+  向导和面板会显示“模型配置待确认”。连接检查结果可以单独记录。
 - **Qoder：**继续配置。没有可用 CLI 时，选择推荐固定版本 1.1.84、Latest，或稍后设置。
   **Configure in Qoder CLI** 打开 Qoder 自己的浏览器/PAT 流程；
   **Enter your Qoder PAT here** 在插件内隐藏输入，并保存到私有配置。

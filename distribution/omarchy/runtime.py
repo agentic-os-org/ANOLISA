@@ -565,6 +565,19 @@ def status(paths: dict[str, Path], *, diagnostic: bool = False) -> dict[str, Any
     return report
 
 
+def cosh_model_state(cosh: dict, result: str) -> str:
+    """Opening cosh is not a confirmation that a model was configured."""
+    if result == "passed":
+        return tr("Last connection check passed")
+    if result == "failed":
+        return tr("Connection check failed")
+    if cosh.get("reported_configured") is True:
+        return tr("Model configured; connection not verified")
+    if cosh["choice"] == "configure":
+        return tr("Model configuration not confirmed")
+    return tr("Model not configured")
+
+
 def component_states(paths: dict[str, Path], report: dict[str, Any]) -> dict[str, tuple[str, str]]:
     binary = paths["prefix"] / "bin"
     issues = report["issues"]
@@ -598,17 +611,11 @@ def component_states(paths: dict[str, Path], report: dict[str, Any]) -> dict[str
 
     cosh = report["cosh"]
     cosh_installed = cosh["installation"] == "compatible"
-    cosh_state = tr("Model not configured")
-    if not cosh_installed:
-        cosh_state = tr("Please reinstall")
-    elif cosh["verification"]["result"] == "passed":
-        cosh_state = tr("Last connection check passed")
-    elif cosh["verification"]["result"] == "failed":
-        cosh_state = tr("Connection check failed")
-    elif cosh["reported_configured"]:
-        cosh_state = tr("Model configured; connection not verified")
-    elif cosh["choice"] == "configure":
-        cosh_state = tr("Model configuration not confirmed")
+    cosh_state = (
+        cosh_model_state(cosh, cosh["verification"]["result"])
+        if cosh_installed
+        else tr("Please reinstall")
+    )
 
     tokens_installed = executable("tokenless")
     provider_installed = executable("aw-provider-tokenless")
@@ -994,7 +1001,11 @@ Try again later from {2}.""",
         }
         final = setup.read_state(paths["config"])
         for name in ("cosh", "qoder"):
-            print(f"{name}  {labels[final[name]['choice']]}")
+            item = final[name]
+            label = labels[item["choice"]]
+            if name == "cosh" and item["choice"] == "configure":
+                label = cosh_model_state(item, verification(item)["result"])
+            print(f"{name}  {label}")
         check = (
             "2"
             if open_qoder

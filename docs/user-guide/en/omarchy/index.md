@@ -34,7 +34,9 @@ be deferred. Return through **Settings → Set up cosh / Set up Qoder**.
 - **cosh:** enter `1`, read the instructions, then press Enter to open cosh for
   configuration. Enter `/auth` and follow cosh's model-service prompts. These
   prompts belong to cosh; the plugin does not replace its model selection.
-  Enter `exit` to return to the wizard.
+  Enter `exit` to return to the wizard. Answer `y` if you configured a model.
+  Answering `n` or pressing Enter leaves the model configuration unconfirmed.
+  You can record a connection check separately.
 - **Qoder:** continue setup, then choose recommended version 1.1.84, Latest, or
   setup later if no compatible CLI is available. **Configure in Qoder CLI** opens
   Qoder's browser/PAT flow. **Enter your Qoder PAT here** saves hidden input in the
