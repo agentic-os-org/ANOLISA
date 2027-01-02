@@ -11,6 +11,7 @@ from hook_utils import (
     build_post_tool_request,
     build_pre_tool_request,
     consume_output_optimization,
+    load_hook_stdin,
     mark_rtk_optimized,
     resolve_binary,
     run_compress,
@@ -25,9 +26,8 @@ _PRE_TOOL_TIMEOUT = 8
 def pre_tool(
     adapter: ModuleType, agent_id: str, *, recovery_only: bool = False
 ) -> None:
-    try:
-        input_data = json.load(sys.stdin)
-    except (json.JSONDecodeError, EOFError, ValueError):
+    ok, input_data = load_hook_stdin()
+    if not ok:
         skip()
 
     if not isinstance(input_data, dict):
@@ -111,9 +111,8 @@ def pre_tool(
 
 
 def post_tool(adapter: ModuleType, agent_id: str) -> None:
-    try:
-        data = json.load(sys.stdin)
-    except (json.JSONDecodeError, EOFError, ValueError):
+    ok, data = load_hook_stdin()
+    if not ok:
         warn("failed to read PostToolUse payload. Passing through unchanged.")
         skip()
     if not isinstance(data, dict):

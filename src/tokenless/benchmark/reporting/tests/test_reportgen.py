@@ -15,12 +15,27 @@ import pytest
 
 from reportgen import ReportError, Row
 from reportgen.__main__ import generate, main, parser
+from reportgen.l4 import read_predictions
 from reportgen.loaders import l1, l2, l3
-from reportgen.model import combine, digest
+from reportgen.model import combine, digest, read_json
 from reportgen.privacy import check_output
 from reportgen.render import comparisons, report
 from reportgen.semantic import attach
 from reportgen.statistics import summary
+
+
+def test_read_json_reports_over_deep_document(tmp_path):
+    path = tmp_path / "model.json"
+    path.write_text("[" * 20000 + "]" * 20000, encoding="utf-8")
+    with pytest.raises(ReportError, match="输入文件不可读取"):
+        read_json(path)
+
+
+def test_read_predictions_reports_over_deep_document(tmp_path):
+    path = tmp_path / "predictions.jsonl"
+    path.write_text("[" * 20000 + "]" * 20000, encoding="utf-8")
+    with pytest.raises(ReportError, match="L4 predictions 无法读取或解析"):
+        read_predictions(path)
 
 
 def test_source_aggregate_contracts_do_not_invent_row_measurements(tmp_path):

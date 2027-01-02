@@ -108,7 +108,7 @@ def main() -> None:
         if not raw.strip():
             _skip()
         input_data = json.loads(raw)
-    except (json.JSONDecodeError, EOFError, ValueError):
+    except (json.JSONDecodeError, EOFError, ValueError, RecursionError):
         _skip()
 
     # A payload that parses but is not an object carries no tool_name or
@@ -123,7 +123,7 @@ def main() -> None:
     if isinstance(tool_input, str):
         try:
             tool_input = json.loads(tool_input)
-        except (json.JSONDecodeError, ValueError):
+        except (json.JSONDecodeError, ValueError, RecursionError):
             _skip()
     if not isinstance(tool_input, dict):
         # A JSON-encoded tool_input can decode to a list, number, or plain

@@ -440,6 +440,19 @@ def resolve_binary(name: str, *fallback_paths: str) -> str | None:
     return result
 
 
+def load_hook_stdin() -> tuple[bool, object | None]:
+    """Return (True, payload) or (False, None) when stdin JSON is unusable.
+
+    RecursionError is what json.load raises for a document nested past the
+    interpreter limit; it subclasses RuntimeError, not ValueError, so it has
+    to be named with the decode errors it shares the fail-open path with.
+    """
+    try:
+        return True, json.load(sys.stdin)
+    except (json.JSONDecodeError, EOFError, ValueError, RecursionError):
+        return False, None
+
+
 def skip() -> None:
     print(json.dumps({}))
     sys.exit(0)
@@ -457,7 +470,7 @@ def warn(msg: str) -> None:
 def try_parse_json(data: str) -> object | None:
     try:
         return json.loads(data)
-    except (json.JSONDecodeError, ValueError):
+    except (json.JSONDecodeError, ValueError, RecursionError):
         return None
 
 
