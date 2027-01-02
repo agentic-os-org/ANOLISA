@@ -346,6 +346,7 @@ class TokenlessMiddleware(MiddlewareBase):
         optimization = OutputOptimization.NONE
         forwarded = source
         command = None
+        recovery_allowed = True
         if command_field is not None:
             try:
                 arguments = json.loads(source.input)
@@ -398,6 +399,13 @@ class TokenlessMiddleware(MiddlewareBase):
                 }
             )
             command = transformed.arguments.get(command_field)
+        else:
+            # Same gate as the shell path: a host may repair malformed input,
+            # so only an object argument keeps recoverable compression.
+            try:
+                recovery_allowed = isinstance(json.loads(source.input), dict)
+            except (json.JSONDecodeError, TypeError):
+                recovery_allowed = False
         async for item in next_handler(**{**input_kwargs, "tool_call": forwarded}):
             if isinstance(item, ToolResponse):
                 yield await self._after_response(
@@ -407,6 +415,7 @@ class TokenlessMiddleware(MiddlewareBase):
                     optimization,
                     attribution,
                     command if isinstance(command, str) else None,
+                    recovery_allowed=recovery_allowed,
                 )
             else:
                 yield item
