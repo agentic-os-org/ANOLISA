@@ -1478,6 +1478,10 @@ usable time, the first valid timestamp on a matching session header is used
 instead. Both endpoints are inclusive. Sessions without either clock remain
 eligible, and explicit session IDs still bypass the window.
 
+Per-step and session cost fields use recorded scalar costs or OpenClaw's
+structured `usage.cost.total`. Missing totals stay unknown; component costs
+are not recomputed because a recorded total may reflect provider billing.
+
 Analyze existing traces:
 
 ```bash
