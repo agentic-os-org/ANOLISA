@@ -22,20 +22,20 @@ python-wheel:
 		echo "Tokenless binary is missing or not executable: $(PYTHON_TOKENLESS_BINARY)" >&2; \
 		exit 1; \
 	}
-	install -d -m 0755 $(PYTHON_WHEEL_DIR)
-	rm -f $(PYTHON_WHEEL_DIR)/anolisa_tokenless-*.whl
+	install -d -m 0755 "$(PYTHON_WHEEL_DIR)"
+	rm -f "$(PYTHON_WHEEL_DIR)"/anolisa_tokenless-*.whl
 	@set -e; \
-		install -d -m 0755 $(PYTHON_BINARY_PACKAGE_DIR); \
-		install -p -m 0755 $(PYTHON_TOKENLESS_BINARY) $(PYTHON_BINARY_PACKAGE_DIR)/tokenless; \
-		trap 'rm -f $(PYTHON_BINARY_PACKAGE_DIR)/tokenless' EXIT; \
-		cd $(PYTHON_RUNTIME_DIR); \
+		install -d -m 0755 "$(PYTHON_BINARY_PACKAGE_DIR)"; \
+		install -p -m 0755 "$(PYTHON_TOKENLESS_BINARY)" "$(PYTHON_BINARY_PACKAGE_DIR)/tokenless"; \
+		trap 'rm -f "$(PYTHON_BINARY_PACKAGE_DIR)/tokenless"' EXIT; \
+		cd "$(PYTHON_RUNTIME_DIR)"; \
 		$(MATURIN) build --profile python-release --interpreter python3 \
 			--compatibility pypi --auditwheel check \
-			--out $(PYTHON_WHEEL_DIR)
+			--out "$(PYTHON_WHEEL_DIR)"
 
 agentscope-wheel: stamp-python-packages
 	@echo "==> Building Tokenless AgentScope integration wheel..."
-	install -d -m 0755 $(PYTHON_WHEEL_DIR)
-	rm -f $(PYTHON_WHEEL_DIR)/anolisa_tokenless_agentscope-*.whl
-	$(PYPROJECT_BUILD) --wheel --outdir $(PYTHON_WHEEL_DIR) \
-		$(AGENTSCOPE_PACKAGE_DIR)
+	install -d -m 0755 "$(PYTHON_WHEEL_DIR)"
+	rm -f "$(PYTHON_WHEEL_DIR)"/anolisa_tokenless_agentscope-*.whl
+	$(PYPROJECT_BUILD) --wheel --outdir "$(PYTHON_WHEEL_DIR)" \
+		"$(AGENTSCOPE_PACKAGE_DIR)"
