@@ -15,7 +15,7 @@ function collapsibles(page, root, title) {
   ).length > 0);
 }
 
-function viewer(locale = 'en-US') {
+function viewer(locale = 'en-US', searchParams = new URLSearchParams()) {
   const states = [], refs = [], readers = [], requests = [], downloads = [];
   let stateIndex = 0, refIndex = 0, child = false;
   const react = {
@@ -50,7 +50,7 @@ function viewer(locale = 'en-US') {
       require(name) {
         if (name === 'react') return react;
         if (name === 'react/jsx-runtime') return { jsx: (type, props) => ({ type, props }), jsxs: (type, props) => ({ type, props }) };
-        if (name === 'react-router-dom') return { useSearchParams: () => [new URLSearchParams(), () => {}] };
+        if (name === 'react-router-dom') return { useSearchParams: () => [searchParams, () => {}] };
         if (name === '../i18n') return { useI18n: () => ({ t }), useLocaleTag: () => locale };
         if (name === '../utils/trajectoryTree') return tree;
         if (name === '../utils/roundModel') return roundModel;
@@ -173,6 +173,26 @@ test('omitted default tool arguments render through the real step and tool compo
   page.import(document({ steps: [value] }));
   assert.equal(page.session(), 'fixture');
   assert.doesNotThrow(() => page.renderStep(value));
+});
+
+test('a deep link expands a tool call and its result in the selected subagent round', async () => {
+  const page = viewer('en-US', new URLSearchParams({
+    type: 'conversation', id: 'fixture', node: 'worker', highlight_call_id: 'linked-call',
+  }));
+  page.load('conversation');
+  page.requests[0].resolve(document({
+    subagent_trajectories: [document({ trajectory_id: 'worker', steps: [
+      step({ step_id: 1, source: 'user', message: 'first task' }),
+      step({ step_id: 2, source: 'user', message: 'follow-up task' }),
+      step({ step_id: 3, tool_calls: [{ tool_call_id: 'linked-call', function_name: 'linked-tool' }] }),
+      step({ step_id: 4, observation: { results: [{ source_call_id: 'linked-call', content: 'linked result' }] } }),
+    ] })],
+  }));
+  await new Promise(setImmediate);
+
+  const rendered = page.renderAll();
+  assert.equal(page.find(rendered, (node) => node.props?.children === 'linked-tool').length, 1);
+  assert.equal(page.find(rendered, (node) => node.props?.children === 'linked result').length, 1);
 });
 
 test('an imported user observation remains searchable and expands through the real section control', () => {

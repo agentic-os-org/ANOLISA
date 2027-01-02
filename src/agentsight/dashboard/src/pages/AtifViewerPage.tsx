@@ -20,7 +20,7 @@ import { useI18n, useLocaleTag } from '../i18n';
 import type { MessageKey } from '../i18n';
 import type { Round } from '../utils/roundModel';
 import { groupIntoRounds, initialRound, roundStats } from '../utils/roundModel';
-import { formatStepMessage } from '../utils/roundModel';
+import { formatStepMessage, type Translate } from '../utils/roundModel';
 import { compoundedSavingsRate } from '../utils/savings';
 import { OPTIMIZATION_STRATEGIES } from '../utils/optimizationStrategies';
 import { downloadBlob } from '../utils/download';
@@ -91,6 +91,13 @@ function highlightedSections(doc: AtifDocument, callId: string | null): Set<stri
     }
   }
   return sections;
+}
+
+// Step IDs belong to the selected trajectory, both on load and on history navigation.
+function linkedRound(doc: AtifDocument, callId: string | null, t: Translate) {
+  const sections = highlightedSections(doc, callId);
+  const round = initialRound(groupIntoRounds(stepsOf(doc), t), sections);
+  return { sections, round };
 }
 
 // ─── Round grouping ───────────────────────────────────────────────────────────
@@ -732,10 +739,6 @@ export const AtifViewerPage: React.FC = () => {
   const [searchParams, setSearchParams] = useSearchParams();
   const searchParamsRef = useRef(searchParams);
 
-  useEffect(() => {
-    searchParamsRef.current = searchParams;
-  }, [searchParams]);
-
   // Input state
   const [queryType, setQueryType] = useState<'session' | 'conversation'>(
     (searchParams.get('type') as 'session' | 'conversation') || 'session'
@@ -744,7 +747,11 @@ export const AtifViewerPage: React.FC = () => {
   // Query that produced the document on screen, as opposed to the live form
   // fields: editing the input without pressing Load must not retarget the
   // causal panel (or store its history under an id that was never loaded).
-  const [loadedQuery, setLoadedQuery] = useState<{ type: 'session' | 'conversation'; id: string } | null>(null);
+  const [loadedQuery, setLoadedQuery] = useState<{
+    type: 'session' | 'conversation';
+    id: string;
+    inheritedRootCallId?: string | null;
+  } | null>(null);
 
   // Data state
   const [doc, setDoc] = useState<AtifDocument | null>(null);
@@ -788,6 +795,8 @@ export const AtifViewerPage: React.FC = () => {
     setExpandedSections(new Set());
     setSelectedRound(initialRound(groupIntoRounds(stepsOf(node.doc), t), new Set()));
     const next = new URLSearchParams(searchParamsRef.current);
+    // Manual selection starts at the default round. Call IDs can repeat across nodes.
+    next.delete('highlight_call_id');
     if (node.path.length > 0) next.set('node', encodeNodePath(node.path));
     else next.delete('node');
     setSearchParams(next);
@@ -927,14 +936,18 @@ export const AtifViewerPage: React.FC = () => {
       }).finally(() => {
         if (snapshotRequestRef.current === snapshots) snapshotRequestRef.current = null;
       });
-      const sections = highlightedSections(data, nextParams.highlight_call_id ?? null);
-      setExpandedSections(sections);
-      // Round selection follows the node the URL restored, not always the root.
       const restoredTree = buildTrajectoryTree(data);
       const restoredDoc = restoredTree
         ? (findNodeByPath(restoredTree, initialPath).doc ?? data)
         : data;
-      setSelectedRound(initialRound(groupIntoRounds(stepsOf(restoredDoc), t), sections));
+      // History can change the highlight while this same target is loading.
+      const latest = searchParamsRef.current;
+      const callId = latest.get('type') === qt && latest.get('id') === i.trim()
+        ? latest.get('highlight_call_id')
+        : nextParams.highlight_call_id ?? null;
+      const { sections, round } = linkedRound(restoredDoc, callId, t);
+      setExpandedSections(sections);
+      setSelectedRound(round);
       // Fetch savings data for the session
       if (data.session_id) {
         fetchSessionSavings(data.session_id)
@@ -956,16 +969,24 @@ export const AtifViewerPage: React.FC = () => {
     }
   }, [queryType, queryId, setSearchParams, t]);
 
-  // Back/forward navigation changes the URL without going through selectNode,
-  // so mirror the `node` param back into state when they diverge.
+  // Back/forward can change just the highlighted call. Leave manual expansion
+  // alone when neither the selected node nor the URL highlight has changed.
   useEffect(() => {
-    if (!tree) return;
+    const previousCall = searchParamsRef.current.get('highlight_call_id');
+    searchParamsRef.current = searchParams;
+    if (!doc) return;
+    const callId = searchParams.get('highlight_call_id');
     const urlPath = decodeNodePath(searchParams.get('node'));
-    if (encodeNodePath(urlPath) === encodeNodePath(nodePath)) return;
-    setNodePath(urlPath);
-    setExpandedSections(new Set());
-    setSelectedRound(initialRound(groupIntoRounds(stepsOf(findNodeByPath(tree, urlPath).doc), t), new Set()));
-  }, [searchParams, tree, nodePath, t]);
+    const nodeChanged = tree && encodeNodePath(urlPath) !== encodeNodePath(nodePath);
+    if (!nodeChanged && previousCall === callId) return;
+    if (nodeChanged) setNodePath(urlPath);
+    const target = tree ? findNodeByPath(tree, urlPath).doc ?? doc : doc;
+    // Import keeps the server URL. Back to the local root must not replay its old call.
+    const inherited = urlPath.length === 0 && callId === loadedQuery?.inheritedRootCallId;
+    const { sections, round } = linkedRound(target, inherited ? null : callId, t);
+    setExpandedSections(sections);
+    setSelectedRound(round);
+  }, [searchParams, tree, nodePath, doc, loadedQuery, t]);
 
   // URL changes can reuse this mounted route. A button-driven load has already
   // claimed its target before updating the URL, so do not request it twice.
@@ -1035,7 +1056,11 @@ export const AtifViewerPage: React.FC = () => {
         setSearchParams(nextParams, { replace: true });
         setError(null);
         setQueryId(parsed.session_id ?? '');
-        setLoadedQuery({ type: 'session', id: parsed.session_id ?? '' });
+        setLoadedQuery({
+          type: 'session',
+          id: parsed.session_id ?? '',
+          inheritedRootCallId: nextParams.get('highlight_call_id'),
+        });
         setExpandedSections(new Set());
         setSelectedRound(initialRound(groupIntoRounds(stepsOf(parsed as AtifDocument), t), new Set()));
       } catch {
