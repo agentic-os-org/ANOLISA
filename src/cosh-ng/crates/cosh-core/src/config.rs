@@ -1447,8 +1447,8 @@ fn persist_config_inner(
         if let Some(ref st) = provider.security_token {
             preserved.push_str(&format!("security_token = \"{}\"\n", escape_toml_value(st)));
         }
-        if let Some(true) = provider.explicit_cache {
-            preserved.push_str("explicit_cache = true\n");
+        if let Some(explicit_cache) = provider.explicit_cache {
+            preserved.push_str(&format!("explicit_cache = {explicit_cache}\n"));
         }
         if let Some(ref extra_params) = provider.extra_params {
             // Keep generated inline values on one line rather than letting
@@ -2920,6 +2920,57 @@ extra_params = { enable_thinking = false, top_p = 0.5 }
         assert!(!persisted.contains("extra_params"), "{persisted}");
         let reloaded = CoreConfig::load_from_paths(None, Some(&path), None, false);
         assert!(reloaded.ai.providers["dashscope"].extra_params.is_none());
+    }
+
+    #[test]
+    fn persist_config_preserves_explicit_cache_false() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = CoreConfig::default();
+        config.user_ai.active_provider = Some("default".to_string());
+        config.user_ai.providers.insert(
+            "default".to_string(),
+            ProviderConfig {
+                explicit_cache: Some(false),
+                ..Default::default()
+            },
+        );
+        config.user_ai.providers.insert(
+            "enabled".to_string(),
+            ProviderConfig {
+                provider_type: Some("dashscope".to_string()),
+                explicit_cache: Some(true),
+                ..Default::default()
+            },
+        );
+        config.user_ai.providers.insert(
+            "unset".to_string(),
+            ProviderConfig {
+                provider_type: Some("dashscope".to_string()),
+                ..Default::default()
+            },
+        );
+
+        persist_config_to_dir(&config, tmp.path()).unwrap();
+
+        let path = tmp.path().join("config.toml");
+        let persisted = std::fs::read_to_string(&path).unwrap();
+        assert!(persisted.contains("explicit_cache = false"), "{persisted}");
+        assert!(persisted.contains("explicit_cache = true"), "{persisted}");
+
+        let reloaded = CoreConfig::load_from_paths(None, Some(&path), None, false);
+        assert_eq!(reloaded.ai.providers["default"].explicit_cache, Some(false));
+        assert_eq!(reloaded.ai.providers["enabled"].explicit_cache, Some(true));
+        assert_eq!(reloaded.ai.providers["unset"].explicit_cache, None);
+        assert_eq!(
+            crate::auth::trial_policy::decide(
+                &reloaded,
+                &crate::auth::trial_policy::ProviderIntent::default(),
+                true,
+                true,
+                true,
+            ),
+            crate::auth::trial_policy::TrialDecision::Existing
+        );
     }
 
     #[test]
