@@ -217,12 +217,12 @@ fn memory_header_index(existing: &str) -> Option<usize> {
 }
 
 fn normalize_fact(fact: &str) -> String {
+    // Only a mark that stands alone is a list marker. In `-1`, `--force` and
+    // `*.log` it belongs to the fact.
     fact.split_whitespace()
+        .skip_while(|word| matches!(*word, "-" | "*"))
         .collect::<Vec<_>>()
         .join(" ")
-        .trim_start_matches(['-', '*'])
-        .trim()
-        .to_string()
 }
 
 #[cfg(test)]

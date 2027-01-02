@@ -47,6 +47,22 @@ async fn saves_project_memory_once() {
     assert_eq!(content, "## Saved Memories\n- prefer cargo nextest\n");
 }
 
+#[test]
+fn only_list_markers_are_removed_from_a_fact() {
+    for (fact, expected) in [
+        ("- prefer nextest", "prefer nextest"),
+        ("* prefer nextest", "prefer nextest"),
+        ("-1 means unlimited", "-1 means unlimited"),
+        ("--force is forbidden", "--force is forbidden"),
+        ("*.log files are kept", "*.log files are kept"),
+        ("- **/target is the cache", "**/target is the cache"),
+        ("**Never** edit main", "**Never** edit main"),
+        (" - ", ""),
+    ] {
+        assert_eq!(normalize_fact(fact), expected);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn preserves_concurrent_memories() {
     let dir = tempfile::tempdir().unwrap();
