@@ -48,7 +48,7 @@ def interrupted(signum: int, _: object) -> None:
 def write_json(path: Path, value: Any) -> None:
     """Publish state atomically so the parent can read a worker PID safely."""
     temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(value, indent=2) + "\n")
+    temporary.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
     temporary.replace(path)
 
 
@@ -81,7 +81,7 @@ def stop_worker(
         process.wait(timeout=30)
     except subprocess.TimeoutExpired:
         if state.exists():
-            pids = json.loads(state.read_text())
+            pids = json.loads(state.read_text(encoding="utf-8"))
             groups = pids.get("groups", [])
             if groups:
                 subprocess.run(
@@ -150,7 +150,7 @@ def check_cancel(directory: Path) -> None:
     """Let the privileged worker perform its own cleanup on a parent request."""
     path = directory / "cancel.json"
     if path.exists():
-        raise Interrupted(json.loads(path.read_text())["signal"])
+        raise Interrupted(json.loads(path.read_text(encoding="utf-8"))["signal"])
 
 
 def wait_for_clients(directory: Path, runner: subprocess.Popen[bytes]) -> dict[str, Any]:
@@ -166,7 +166,7 @@ def wait_for_clients(directory: Path, runner: subprocess.Popen[bytes]) -> dict[s
                 f"TLS client initialization timed out; see {directory / 'agents.log'}"
             )
         time.sleep(0.05)
-    return json.loads(path.read_text())
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def wait_for_capture(
@@ -228,7 +228,7 @@ def wait_for_capture(
 
 def worker(job_path: Path) -> int:
     """Own tracing, the load runner, and orphaned descendants for one measurement."""
-    job = json.loads(job_path.read_text())
+    job = json.loads(job_path.read_text(encoding="utf-8"))
     directory = job_path.parent
     children: list[subprocess.Popen[bytes]] = []
     state: dict[str, Any] = {"worker": os.getpid(), "groups": []}
@@ -244,7 +244,7 @@ def worker(job_path: Path) -> int:
     write_json(config_path, configuration)
     total = next(
         line
-        for line in Path("/proc/meminfo").read_text().splitlines()
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines()
         if line.startswith("MemTotal:")
     )
     result["host_memory_mib"] = int(total.split()[1]) / 1024
@@ -310,7 +310,7 @@ def worker(job_path: Path) -> int:
                         f"clients exited during collector startup; see {directory / 'runner.log'}"
                     )
                 initialized = "AgentSight initialized:" in (directory / "trace.log").read_text(
-                    errors="replace"
+                    encoding="utf-8", errors="replace"
                 )
                 if initialized and (ffi or (directory / "db/genai_events.db").exists()):
                     ready_since = ready_since or time.monotonic()
@@ -323,7 +323,7 @@ def worker(job_path: Path) -> int:
                         f"AgentSight initialization timed out; see {directory / 'trace.log'}"
                     )
                 time.sleep(0.1)
-            if json.loads(config_path.read_text()) != configuration:
+            if json.loads(config_path.read_text(encoding="utf-8")) != configuration:
                 raise RuntimeError(
                     "AgentSight replaced the test configuration; select compatible versions/config"
                 )
@@ -477,7 +477,7 @@ def main() -> int:
     privileged = os.geteuid() != 0 and not args.no_sudo
     if privileged and not shutil.which("sudo"):
         raise RuntimeError("sudo is required; --no-sudo requires eBPF capabilities")
-    config = json.loads(args.config.expanduser().read_text())
+    config = json.loads(args.config.expanduser().read_text(encoding="utf-8"))
     if (
         not args.ffi
         and config.get("features", {}).get("sqlite_storage", {}).get("enabled", True) is False
@@ -637,14 +637,14 @@ def main() -> int:
                     )
     except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError, Interrupted) as error:
         exit_code = 128 + error.signum if isinstance(error, Interrupted) else 1
-        (output / "run-error.txt").write_text(str(error) + "\n")
+        (output / "run-error.txt").write_text(str(error) + "\n", encoding="utf-8")
     finally:
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         try:
             inputs.close()
         except RuntimeError as error:
-            (output / "run-error.txt").write_text(str(error) + "\n")
+            (output / "run-error.txt").write_text(str(error) + "\n", encoding="utf-8")
             exit_code = exit_code or 1
         if not report(output, sources):
             exit_code = exit_code or 1

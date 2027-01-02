@@ -73,7 +73,7 @@ def get_baseline():
     except Exception:
         pass
     try:
-        with open(LOGTAIL) as f:
+        with open(LOGTAIL, encoding="utf-8", errors="replace") as f:
             b["logtail_lines"] = sum(1 for _ in f)
     except Exception:
         pass
@@ -104,7 +104,7 @@ def check_results(baseline, wait=10):
         pass
 
     try:
-        with open(LOGTAIL) as f:
+        with open(LOGTAIL, encoding="utf-8", errors="replace") as f:
             lines = f.readlines()
         new_lines = lines[baseline["logtail_lines"]:]
         for line in new_lines:
