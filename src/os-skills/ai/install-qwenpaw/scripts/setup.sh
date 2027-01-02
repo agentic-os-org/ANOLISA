@@ -1079,11 +1079,30 @@ if [ -n "$OLD_QWENPAW_PID" ]; then
   kill "$OLD_QWENPAW_PID" 2>/dev/null || true
   sleep 2
 fi
-nohup qwenpaw app --host 0.0.0.0 --port 8088 > "$QWENPAW_DIR/qwenpaw.log" 2>&1 &
-QWENPAW_PID=$!
-tmp_pid="$(mktemp "$QWENPAW_DIR/.qwenpaw.pid.XXXXXX")"
-if ! (chmod 600 "$tmp_pid" && printf '%s\n' "$QWENPAW_PID" > "$tmp_pid" && python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$tmp_pid" "$PID_FILE"); then
-  rm -f "$tmp_pid"
+# The process substitution runs in its own Bash process. Record its PID
+# before exec so a failed publication cannot leave an untracked service.
+launch_qwenpaw() {
+  local pid="$BASHPID" tmp_pid
+  tmp_pid="$(mktemp "$QWENPAW_DIR/.qwenpaw.pid.XXXXXX")" || return 1
+  if ! (chmod 600 "$tmp_pid" && printf '%s\n' "$pid" > "$tmp_pid" &&
+    python3 - "$tmp_pid" "$PID_FILE" <<'PY'
+import os
+import sys
+
+try:
+    os.replace(sys.argv[1], sys.argv[2])
+except OSError as exc:
+    raise SystemExit(str(exc)) from exc
+PY
+  ) >&2; then
+    rm -f -- "$tmp_pid"
+    return 1
+  fi
+  printf '%s\n' "$pid"
+  exec nohup qwenpaw app --host 0.0.0.0 --port 8088 </dev/null > "$QWENPAW_DIR/qwenpaw.log" 2>&1
+}
+if ! IFS= read -r QWENPAW_PID < <(launch_qwenpaw); then
+  echo "错误: 无法写入 PID 文件，未启动 QwenPaw: $PID_FILE" >&2
   exit 1
 fi
 echo "  QwenPaw 已启动 (PID: $QWENPAW_PID)"

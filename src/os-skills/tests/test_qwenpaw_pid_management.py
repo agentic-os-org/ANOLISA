@@ -76,6 +76,43 @@ class QwenPawPidManagementTestCase(unittest.TestCase):
         if raw != prev and raw.isdigit() and int(raw) > 1 and int(raw) != os.getpid():
             self._pids.append(int(raw))
         return res
+
+    def test_pid_publication_failure_never_launches_an_untracked_app(self):
+        workspace = self.pid_file.parent
+        workspace.mkdir()
+        log = workspace / "qwenpaw.log"
+        _write_exec(
+            self.stubs / "qwenpaw",
+            """#!/bin/bash
+if [[ $1 == --version ]]; then echo fixture; exit 0; fi
+echo "$$" > "$HOME/$PID_FAULT.launched"
+""",
+        )
+        _write_exec(
+            self.stubs / "mktemp",
+            """#!/bin/bash
+if [[ "$*" == *".qwenpaw.pid."* ]]; then
+    if [[ $PID_FAULT == create ]]; then exit 1; fi
+    # A directory appears after preflight, making the actual rename fail.
+    mkdir "$HOME/.qwenpaw/qwenpaw.pid" || exit 2
+fi
+command -p mktemp "$@"
+""",
+        )
+
+        for fault in ("create", "rename"):
+            with self.subTest(fault=fault):
+                self.env["PID_FAULT"] = fault
+                log.write_text("previous run\n", encoding="utf-8")
+                result = self._run_setup()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.pid_file.is_dir(), fault == "rename")
+                self.assertFalse((self.home / f"{fault}.launched").exists())
+                self.assertEqual(log.read_bytes(), b"previous run\n")
+                self.assertEqual(list(workspace.glob(".qwenpaw.pid.*")), [])
+                self.assertIn("qwenpaw.pid", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+
     def test_rerun_stops_only_tracked_pid_and_spares_unrelated_processes(self):
         first = self._run_setup()
         self.assertEqual(first.returncode, 0, msg=first.stdout + first.stderr)
