@@ -128,6 +128,51 @@ def mount_namespace_command() -> list[str] | None:
 
 
 class ComponentContracts(unittest.TestCase):
+    def test_registry_adapters_match_component_manifests(self) -> None:
+        if not (REPOSITORY / "src").is_dir():
+            self.skipTest("component sources are outside this standalone source archive")
+        # Compare the shared adapter definitions before distribution adds RPM ownership.
+        sources = {
+            "agent-memory": "agent-memory/packaging/anolisa/raw/component.toml.in",
+            "agentsight": "agentsight/packaging/anolisa/raw/component.toml",
+            "cosh-ng": "cosh-ng/packaging/anolisa/raw/component.toml",
+            "os-skills": "os-skills/component.toml",
+            "sec-core": "agent-sec-core/packaging/anolisa/component.toml",
+            "skillfs": "skillfs/packaging/anolisa/raw/component.toml",
+            "tokenless": "tokenless/packaging/anolisa/component.toml.in",
+            "ws-ckpt": "ws-ckpt/packaging/anolisa/raw/component.toml",
+        }
+        for component in (*COMPONENTS, "os-skills"):
+            with self.subTest(component=component):
+                path = REPOSITORY / "src" / sources[component]
+                text = path.read_text(encoding="utf-8")
+                source = tomllib.loads(text)
+                adapters = contract(component).get("adapters", [])
+                if component == "agentsight":
+                    # DSH is supplied only by the optional agentsight-plugins RPM.
+                    adapters = [a for a in adapters if a["framework"] != "dsh"]
+                if component in {"agent-memory", "tokenless", "ws-ckpt"}:
+                    for adapter in adapters:
+                        self.assertEqual(set(adapter["backends"]), {"rpm"})
+                    adapters = [
+                        {key: value for key, value in adapter.items() if key != "backends"}
+                        for adapter in adapters
+                    ]
+                if component == "sec-core":
+                    # The registry expands the RPM data directory in resource roots.
+                    for adapter in source["adapters"]:
+                        rpm = adapter["backends"]["rpm"]
+                        rpm["resource_root"] = rpm["resource_root"].replace(
+                            "{datadir}", "/usr/share/anolisa"
+                        )
+                self.assertEqual(adapters, source.get("adapters", []))
+
+    def test_os_skills_layout_has_no_adapter_bundle(self) -> None:
+        files = contract("os-skills")["component"]["layout"]["files"]
+        for entry in files:
+            for key in ("source", "target"):
+                self.assertNotIn("/adapters/os-skills/", entry[key])
+
     def test_registry_components_match_delivery_and_ownership_exclusion(self) -> None:
         sources = {
             "anolisa.spec.in": r"for component in ([^;]+); do",
