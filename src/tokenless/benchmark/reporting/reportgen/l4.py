@@ -85,50 +85,66 @@ def read_predictions(path):
     return submitted, score_hash, window_hash
 
 
-def verified_score(root, repeat, arm, selected, submitted, predictions_hash):
+def _id_list(report, field, selected, *, required=False):
+    value = report.get(field)
+    if value is None and not required:
+        return set()
+    if (
+        not isinstance(value, list)
+        or not all(isinstance(iid, str) and iid for iid in value)
+        or len(set(value)) != len(value)
+        or selected is None
+        or not set(value) <= selected
+    ):
+        raise ReportError(f"L4 评分报告 {field} 格式错误或与选定任务集不一致")
+    return set(value)
+
+
+def _verified_evaluation(root, repeat, arm, selected, submitted, predictions_hash):
     evaluation = root / "eval" / f"repeat-{repeat}-arm-{arm.name.split('-', 1)[1]}"
     marker = evaluation / ".eval-complete"
     if not marker.is_file() or predictions_hash is None:
-        return None
+        return None, False
     completed = marker.read_text(encoding="utf-8").split()
     if (
         len(completed) != 2
         or not re.fullmatch(r"[A-Za-z0-9_-]+", completed[1])
         or completed[0] != predictions_hash
     ):
-        return None
+        return None, False
     matches = list((evaluation / "evaluate").glob(f"*.{completed[1]}.json"))
     if len(matches) != 1:
         raise ReportError("L4 完成标记没有唯一对应的评分报告")
     report = read_json(matches[0])
-    resolved = report.get("resolved_ids")
-    if (
-        not isinstance(resolved, list)
-        or not all(isinstance(iid, str) and iid for iid in resolved)
-        or len(set(resolved)) != len(resolved)
-        or selected is None
-        or not set(resolved) <= selected
-    ):
-        raise ReportError("L4 评分任务与选定任务集不一致")
-    if not set(resolved) <= submitted:
+    resolved = _id_list(report, "resolved_ids", selected, required=True)
+    error = _id_list(report, "error_ids", selected)
+    empty_patch = _id_list(report, "empty_patch_ids", selected)
+    if resolved & error:
+        raise ReportError("L4 评分报告 resolved_ids 与 error_ids 冲突（任务与选定任务集不一致）")
+    if not resolved <= submitted:
         if selected is not None and not submitted <= selected:
             raise ReportError("L4 predictions 包含选定任务集之外的任务")
         raise ReportError("L4 评分将未提交预测的任务标记为已解决")
-    error_ids = report.get("error_ids") or []
-    if (
-        not isinstance(error_ids, list)
-        or not all(isinstance(iid, str) and iid for iid in error_ids)
-        or len(set(error_ids)) != len(error_ids)
-    ):
-        raise ReportError("L4 评分报告 error_ids 格式错误")
-    if not set(error_ids) <= selected:
-        raise ReportError("L4 评分报告 error_ids 与选定任务集不一致")
-    if set(error_ids) & set(resolved):
-        raise ReportError("L4 评分报告 resolved_ids 与 error_ids 冲突")
-    if set(error_ids) & submitted:
-        return None
-    return sorted(resolved)
+    unscored = set(error)
+    if "unresolved_ids" in report:
+        # Full SWE-bench reports enumerate unresolved_ids; minimal fixtures such
+        # as {"resolved_ids": []} omit it to represent a 0-resolved graded run.
+        unresolved = _id_list(report, "unresolved_ids", selected)
+        unscored |= (submitted & selected) - (resolved | unresolved | empty_patch)
+    if unscored:
+        return None, True
+    return sorted(resolved), False
 
+
+def verified_score(
+    root, repeat, arm, selected, submitted, predictions_hash, *, return_incomplete=False
+):
+    resolved_ids, evaluation_incomplete = _verified_evaluation(
+        root, repeat, arm, selected, submitted, predictions_hash
+    )
+    if return_incomplete:
+        return resolved_ids, evaluation_incomplete
+    return resolved_ids
 
 def usage(arm, selected=None):
     path = arm / "report.json"
@@ -247,12 +263,14 @@ def load(path, input_index=1):
                 selected, finished = selected_ids(arm)
                 preds = arm / "run" / "preds.json"
                 submitted_ids, predictions_hash, window_preds_hash = read_predictions(preds)
-                resolved_ids = verified_score(
-                    root, repeat, arm, selected, submitted_ids, predictions_hash
+                resolved_ids, evaluation_incomplete = verified_score(
+                    root, repeat, arm, selected, submitted_ids, predictions_hash,
+                    return_incomplete=True,
                 )
+                evaluation_verified = resolved_ids is not None
                 resolved = len(resolved_ids) if resolved_ids is not None else None
                 submitted = len(submitted_ids) if predictions_hash is not None or finished else None
-                no_predictions = finished and submitted == 0
+                no_predictions = finished and submitted == 0 and not evaluation_incomplete
                 if resolved is None and no_predictions and selected is not None:
                     resolved = 0
                     resolved_ids = []
@@ -309,6 +327,8 @@ def load(path, input_index=1):
                 )
                 row.source_run = digest(run_id) if identified else window_hash
                 row.input_hash = window_hash
+                row.evaluation_verified = evaluation_verified
+                row.evaluation_withheld = evaluation_incomplete
                 if resolved_ids is not None:
                     row.resolved_set_hash = digest(json.dumps(resolved_ids))
                 row.task = {
