@@ -251,6 +251,59 @@ def print_grouped(tasks: list[dict]):
     print(f"{'='*60}\n")
 
 
+def _utf8_name_error(name: str) -> str | None:
+    """Return the reason a directory name cannot be encoded as UTF-8."""
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError as error:
+        return error.reason
+    return None
+
+
+def _machine_name_error(task: dict) -> str | None:
+    """Return an actionable error for one machine-output directory name."""
+    name = task["directory_name"]
+    reason = _utf8_name_error(name)
+    if reason is None:
+        return None
+    return (
+        f"cannot represent task directory {name!r} as UTF-8 ({reason}); "
+        "rename the directory or exclude it with --prefix, --difficulty, or --tag"
+    )
+
+
+def _validate_machine_output_names(tasks: list[dict], parser: argparse.ArgumentParser) -> None:
+    """Reject unrepresentable directory names before writing machine output."""
+    for task in tasks:
+        message = _machine_name_error(task)
+        if message is not None:
+            parser.error(message)
+
+
+def _names_selector_error(name: str, index: int) -> str | None:
+    """Return the batch --tasks-file diagnostic for one selected name."""
+    # Keep this standalone script in sync with validate_task_dir_name.
+    # POSIX permits controls, backslashes and drive-like names that batch
+    # rejects. UTF-8-SIG also consumes a BOM at the start of the file.
+    if (
+        name != name.strip()
+        or has_control_chars(name)
+        or "\\" in name
+        or PureWindowsPath(name).drive
+        or (index == 0 and name.startswith("\ufeff"))
+    ):
+        return f"cannot represent directory {name!r} in --tasks-file"
+    return None
+
+
+def _validate_names_selectors(tasks: list[dict], parser: argparse.ArgumentParser) -> None:
+    """Validate every selected name against batch --tasks-file rules."""
+    for index, task in enumerate(tasks):
+        message = _names_selector_error(task["directory_name"], index)
+        if message is not None:
+            parser.error(message)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="List and group claw-eval tasks by prefix and difficulty",
@@ -279,24 +332,14 @@ def main() -> None:
         errors = "backslashreplace" if args.format == "grouped" else "strict"
         sys.stdout.reconfigure(encoding="utf-8", errors=errors)
     if args.format == "json":
+        _validate_machine_output_names(tasks, parser)
         print(json.dumps(tasks, ensure_ascii=False, indent=2))
         return
     if args.format == "names":
         # Batch reads one stripped name per line. Validate the entire selection
         # before emitting anything that could select a different set of tasks.
-        for index, task in enumerate(tasks):
-            name = task["directory_name"]
-            # Keep this standalone script in sync with validate_task_dir_name.
-            # POSIX permits controls, backslashes and drive-like names that batch
-            # rejects. UTF-8-SIG also consumes a BOM at the start of the file.
-            if (
-                name != name.strip()
-                or has_control_chars(name)
-                or "\\" in name
-                or PureWindowsPath(name).drive
-                or (index == 0 and name.startswith("\ufeff"))
-            ):
-                parser.error(f"cannot represent directory {name!r} in --tasks-file")
+        _validate_machine_output_names(tasks, parser)
+        _validate_names_selectors(tasks, parser)
         for task in tasks:
             print(task["directory_name"])
         return
