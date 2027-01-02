@@ -825,6 +825,78 @@ fn ordered_lists_number_their_items_as_a_browser_does() {
 }
 
 #[test]
+fn page_keeps_superscripts_and_subscripts_distinct_from_plain_digits() {
+    let html = page(&format!(
+        "<p>{PARAGRAPH}</p><h2>2<sup class=\"exp\">16</sup> vs 216</h2>\
+         <p><strong>10<sup>−3</sup></strong> and <a href=\"/ref\">x<sub>10</sub></a></p>\
+         <table><tr><th>Formula</th></tr><tr><td>H<sub>2</sub>O</td></tr></table>"
+    ));
+    let view = HtmlExtractor.render(&html).unwrap();
+    assert_eq!(
+        body_of(&view),
+        format!(
+            "{PARAGRAPH}\n\n## 2<sup>16</sup> vs 216\n\n\
+             **10<sup>−3</sup>** and [x<sub>10</sub>](/ref)\n\n\
+             | Formula |\n| --- |\n| H<sub>2</sub>O |"
+        )
+    );
+}
+
+#[test]
+fn page_superscripts_render_children_and_skip_empty_markup() {
+    let html = page(&format!(
+        "<p>{PARAGRAPH}</p><p>x<sup><code>n</code><sub>i</sub></sup>\
+         <sub><script>ignored</script></sub> and 1<sup> </sup>2</p>"
+    ));
+    let view = HtmlExtractor.render(&html).unwrap();
+    assert_eq!(
+        body_of(&view),
+        format!("{PARAGRAPH}\n\nx<sup>`n`<sub>i</sub></sup> and 1 2")
+    );
+    assert_eq!(view.removed[Removed::Script as usize], 2);
+}
+
+#[test]
+fn page_superscripts_keep_signs_and_explicit_breaks() {
+    let html = page(&format!(
+        "<p>{PARAGRAPH}</p><p>Na<sup>+</sup> and Cl<sup>-</sup></p>\
+         <p>A<sup><br></sup>B <sub> </sub>C</p>"
+    ));
+    let view = HtmlExtractor.render(&html).unwrap();
+    assert_eq!(
+        body_of(&view),
+        format!("{PARAGRAPH}\n\nNa<sup>+</sup> and Cl<sup>-</sup>\n\nA\nB C")
+    );
+}
+
+#[test]
+fn page_script_edge_breaks_keep_following_markdown_inline() {
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+
+    for script in ["<sup><br>x</sup>", "<sub> <br>x<br> </sub>"] {
+        let html = page(&format!(
+            "<p>{script}tail <strong>bold</strong> and more text here</p>\
+             <p>2<sup>16</sup> vs 216 and x<sub>10</sub> vs x10.</p><p>{PARAGRAPH}</p>"
+        ));
+        let view = HtmlExtractor.render(&html).unwrap();
+        let body = body_of(&view);
+        let mut in_strong = false;
+        let mut strong = String::new();
+        for event in Parser::new(body) {
+            match event {
+                Event::Start(Tag::HtmlBlock) => panic!("unexpected HTML block in {body}"),
+                Event::Start(Tag::Strong) => in_strong = true,
+                Event::End(TagEnd::Strong) => in_strong = false,
+                Event::Text(text) if in_strong => strong.push_str(&text),
+                _ => {}
+            }
+        }
+        assert_eq!(strong, "bold", "{body}");
+        assert!(body.contains("2<sup>16</sup> vs 216 and x<sub>10</sub> vs x10."));
+    }
+}
+
+#[test]
 fn links_images_emphasis_and_admonitions_render() {
     let html = page(&format!(
         "<p>{PARAGRAPH}</p><p>See <a href=\"https://x.y/z\">docs</a>, <a href=\"javascript:void(0)\">\
