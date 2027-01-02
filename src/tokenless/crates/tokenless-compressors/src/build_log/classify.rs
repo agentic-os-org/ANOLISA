@@ -351,9 +351,21 @@ fn starts_any(value: &str, prefixes: &[&str]) -> bool {
 }
 
 fn is_successful_http_fetch(line: &str) -> bool {
-    line.split_ascii_whitespace().any(|part| {
-        part.len() == 3 && part.starts_with('2') && part.bytes().all(|byte| byte.is_ascii_digit())
-    })
+    let mut parts = line.split_ascii_whitespace();
+    if parts.next() != Some("npm") || parts.next() != Some("http") || parts.next() != Some("fetch")
+    {
+        return false;
+    }
+    let Some(method) = parts.next() else {
+        return false;
+    };
+    if method.is_empty() || !method.bytes().all(|byte| byte.is_ascii_uppercase()) {
+        return false;
+    }
+    let Some(status) = parts.next() else {
+        return false;
+    };
+    status.len() == 3 && status.starts_with('2') && status.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 fn is_spinner(line: &str) -> bool {

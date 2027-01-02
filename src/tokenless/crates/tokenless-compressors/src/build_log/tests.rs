@@ -1818,3 +1818,25 @@ fn fenced_scored_and_generic_logs_pass_through_and_ignore_fenced_blocks() {
     );
     assert_eq!(generic_restored, mixed_generic);
 }
+
+#[test]
+fn npm_failed_http_fetches_with_2xx_tokens_are_not_omitted() {
+    let mut lines = vec!["$ npm install".to_string()];
+    for i in 0..10 {
+        lines.push(format!(
+            "npm http fetch GET 404 https://registry.npmjs.org/missing-{i} 200 ms"
+        ));
+    }
+    lines.push("npm ERR! code E404".to_string());
+    let log = lines.join("\n");
+    let store = InMemoryStore::new();
+    let out = BuildLogCompressor.compress_with_recovery(&log, Some(&store), &RecoveryMethod::Shell);
+    assert_eq!(out.metrics.omitted_blocks, 0);
+    for i in 0..10 {
+        assert!(
+            out.output.contains(&format!("missing-{i}")),
+            "failing fetch missing-{i} was dropped:\n{}",
+            out.output
+        );
+    }
+}
