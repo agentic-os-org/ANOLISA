@@ -314,6 +314,19 @@ class ResultScanError(OSError):
     """The resume scan could not establish which instances already ran."""
 
 
+def _manifest_paths(root: Path) -> Iterator[Path]:
+    # A glob can hide an unreadable directory. After an interrupted batch,
+    # a manifest may be the only record of the previous agent or dataset.
+    try:
+        entries = os.scandir(root)
+    except FileNotFoundError:
+        return  # A first run has no manifests yet.
+    with entries:
+        for entry in entries:
+            if entry.is_dir():
+                yield Path(entry.path) / "input_manifest.json"
+
+
 def _result_files(root: Path, check_result_path: Callable[[Path], None] | None = None) -> Iterator[Path]:
     """Do not let a failed directory listing turn a saved case into a new one."""
     pending = [root]
@@ -505,11 +518,13 @@ class RunOutputStore:
         selected = {case.instance_id: case for case in candidates}
         expected = selected_manifest_paths(self.output_dir, selected)
         manifests: dict[str, dict[str, Any]] = {}
-        for path in self.output_dir.glob("input-manifests/*/input_manifest.json"):
+        for path in _manifest_paths(self.output_dir / "input-manifests"):
             try:
                 manifest = json.loads(path.read_text(encoding="utf-8-sig"))
                 if not isinstance(manifest, dict):
                     raise ValueError("expected a JSON object")
+            except FileNotFoundError:
+                continue  # An unfinished instance may not have a manifest yet.
             except (ValueError, RecursionError) as exc:
                 # For older results this can be the only record of the dataset row.
                 raise RunResumeError(
