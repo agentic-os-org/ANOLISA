@@ -2,10 +2,12 @@
 """Select the Skill directories and adapter entries used by default delivery."""
 
 import argparse
+import errno
+import os
 from pathlib import Path
 import re
 import shutil
-from typing import List
+from typing import List, Tuple
 
 
 CATALOG = Path("packaging/released-skills.txt")
@@ -119,13 +121,59 @@ def release_manifest(text: str, released: List[Path]) -> str:
     return "".join(output)
 
 
+def _resolve_path(path: Path) -> Path:
+    """Resolve a path, reporting symlink loops as a clear filesystem error."""
+    try:
+        return Path(path).resolve()
+    except RuntimeError as error:
+        raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(path)) from error
+
+
+def _is_within(path: Path, parent: Path) -> bool:
+    """Return whether ``path`` resolves to ``parent`` or one of its children."""
+    try:
+        _resolve_path(path).relative_to(_resolve_path(parent))
+    except ValueError:
+        return False
+    return True
+
+
+def _stage_targets(
+    source: Path, destination: Path, released: List[Path], layout: str
+) -> List[Tuple[Path, Path]]:
+    """Calculate every source and destination pair before touching the tree."""
+    return [
+        (source / path, destination / (path if layout == "source" else path.name))
+        for path in released
+    ]
+
+
+def _validate_stage_destination(
+    source: Path, destination: Path, released: List[Path], layout: str
+) -> None:
+    """Reject staging paths that would make output part of a released Skill."""
+    released_roots = [source / path for path in released]
+    candidates = [destination] + [
+        target for _, target in _stage_targets(source, destination, released, layout)
+    ]
+    for candidate in candidates:
+        for released_root in released_roots:
+            if _is_within(candidate, released_root):
+                label = "destination" if candidate == destination else "target"
+                raise ValueError(
+                    f"OS Skills staging {label} is inside or equal to a released Skill "
+                    "and must be outside released Skill directories: "
+                    f"{candidate}"
+                )
+
+
 def stage(source: Path, destination: Path, released: List[Path], layout: str) -> None:
+    _validate_stage_destination(source, destination, released, layout)
     destination.mkdir(parents=True, exist_ok=True)
     if destination.is_symlink() or any(destination.iterdir()):
         raise ValueError(f"OS Skills staging destination must be empty: {destination}")
-    for path in released:
-        target = destination / (path if layout == "source" else path.name)
-        shutil.copytree(source / path, target)
+    for source_root, target in _stage_targets(source, destination, released, layout):
+        shutil.copytree(source_root, target)
 
 
 def check_payload(source: Path, released: List[Path]) -> None:
