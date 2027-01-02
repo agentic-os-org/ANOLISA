@@ -100,6 +100,29 @@ class BatchToolReplyTests(unittest.TestCase):
         users = [step["message"] for step in document["steps"] if step["source"] == "user"]
         self.assertEqual(users, ["Actual human request."])
 
+    def test_mixed_tool_result_blocks_preserve_raw_strings(self) -> None:
+        document = self.convert(
+            [
+                assistant("a"),
+                user(
+                    [
+                        result(
+                            "a",
+                            [
+                                "raw output",
+                                {"type": "text", "text": "structured output"},
+                                {"type": "image", "source": {}},
+                            ],
+                        )
+                    ]
+                ),
+            ]
+        )
+        self.assertEqual(
+            document["steps"][0]["observation"]["results"][0]["content"],
+            "raw output structured output ",
+        )
+
     def test_unmatched_result_in_a_mixed_reply_stays_an_observation(self) -> None:
         document = self.convert(
             [user([result("missing", "tool output"), text("Actual human request.")])]

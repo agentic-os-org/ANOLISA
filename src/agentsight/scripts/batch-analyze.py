@@ -107,10 +107,16 @@ def extract_tool_results(content) -> list:
         if isinstance(block, dict) and block.get("type") == "tool_result":
             result_content = block.get("content", "")
             if isinstance(result_content, list):
+                # Keep the legacy space-joined representation for structured
+                # tool-result blocks, while accepting raw string blocks from
+                # providers that mix both shapes in one content array.
                 result_content = " ".join(
                     b.get("text", "")
+                    if isinstance(b, dict)
+                    else b
                     for b in result_content
-                    if isinstance(b, dict) and isinstance(b.get("text", ""), str)
+                    if (isinstance(b, dict) and isinstance(b.get("text", ""), str))
+                    or isinstance(b, str)
                 )
             result = {
                 "source_call_id": block.get("tool_use_id"),
