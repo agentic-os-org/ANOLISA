@@ -101,6 +101,34 @@ def test_make_chart_handles_unequal_timelines() -> None:
     assert "<svg" in svg
 
 
+@pytest.mark.parametrize(("count", "budget", "missing"), [(10, 4, 4), (2800, 700, 1403)])
+@pytest.mark.parametrize("missing_time", [False, True])
+def test_downsampling_preserves_gaps_in_each_series(
+    count: int, budget: int, missing: int, missing_time: bool
+) -> None:
+    from plot_metrics import PlotSeries, build_chart
+
+    times: list[float | None] = [float(i) for i in range(count)]
+    baseline = times.copy()
+    optimized = times.copy()
+    if missing_time:
+        times[missing] = None
+    else:
+        baseline[missing] = None
+    plots = [
+        PlotSeries("Baseline", "MiB", "blue", "--series-1", baseline),
+        PlotSeries("Optimized", "MiB", "green", "--series-2", optimized),
+    ]
+
+    svg, chart = build_chart("rss", "RSS", times, plots, None, False, budget)
+
+    assert len(chart["t"]) <= budget
+    paths = re.findall(r'<path class="series-line"[^>]* d="([^"]+)"', svg)
+    # A missing measurement splits only its own line. A missing timestamp splits both.
+    assert [path.count("M") for path in paths] == [2, 2 if missing_time else 1]
+    assert all("L" in path for path in paths)
+
+
 def test_chart_honors_the_point_budget_for_all_series() -> None:
     from plot_metrics import PlotSeries, build_chart
 
