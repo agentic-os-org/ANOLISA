@@ -123,9 +123,12 @@ impl<'a> ExactValue<'a> {
 /// Rejection of a document by [`parse`].
 ///
 /// The caller asks `serde_json` for the authoritative syntax diagnostic.
-/// Valid input the scanner cannot represent exactly is passed through.
+/// The repeated-member case lets the JSON domain retain the full source data.
 #[derive(Debug)]
-pub(crate) struct ScanRejected;
+pub(crate) enum ScanRejected {
+    Invalid,
+    RepeatedMember,
+}
 
 /// Parses one JSON document, retaining every number token verbatim.
 ///
@@ -159,7 +162,7 @@ impl<'a> Scanner<'a> {
         if self.position == self.bytes.len() {
             Ok(value)
         } else {
-            Err(ScanRejected)
+            Err(ScanRejected::Invalid)
         }
     }
 
@@ -182,7 +185,7 @@ impl<'a> Scanner<'a> {
             Some(b'f') => self.keyword(b"false", ExactValue::Bool(false)),
             Some(b'n') => self.keyword(b"null", ExactValue::Null),
             Some(b'-' | b'0'..=b'9') => self.number(),
-            _ => Err(ScanRejected),
+            _ => Err(ScanRejected::Invalid),
         }
     }
 
@@ -191,18 +194,21 @@ impl<'a> Scanner<'a> {
         word: &[u8],
         value: ExactValue<'a>,
     ) -> Result<ExactValue<'a>, ScanRejected> {
-        let end = self.position.checked_add(word.len()).ok_or(ScanRejected)?;
+        let end = self
+            .position
+            .checked_add(word.len())
+            .ok_or(ScanRejected::Invalid)?;
         if self.bytes.get(self.position..end) == Some(word) {
             self.position = end;
             Ok(value)
         } else {
-            Err(ScanRejected)
+            Err(ScanRejected::Invalid)
         }
     }
 
     fn object(&mut self, depth: usize) -> Result<ExactValue<'a>, ScanRejected> {
         if depth == MAX_CONTAINER_DEPTH {
-            return Err(ScanRejected);
+            return Err(ScanRejected::Invalid);
         }
         self.position += 1;
         let mut members = ExactMap::new();
@@ -216,13 +222,13 @@ impl<'a> Scanner<'a> {
             let key = self.string()?;
             self.skip_whitespace();
             if self.peek() != Some(b':') {
-                return Err(ScanRejected);
+                return Err(ScanRejected::Invalid);
             }
             self.position += 1;
             self.skip_whitespace();
             let value = self.value(depth + 1)?;
             if members.insert(key, value).is_some() {
-                return Err(ScanRejected);
+                return Err(ScanRejected::RepeatedMember);
             }
             self.skip_whitespace();
             match self.peek() {
@@ -231,14 +237,14 @@ impl<'a> Scanner<'a> {
                     self.position += 1;
                     return Ok(ExactValue::Object(members));
                 }
-                _ => return Err(ScanRejected),
+                _ => return Err(ScanRejected::Invalid),
             }
         }
     }
 
     fn array(&mut self, depth: usize) -> Result<ExactValue<'a>, ScanRejected> {
         if depth == MAX_CONTAINER_DEPTH {
-            return Err(ScanRejected);
+            return Err(ScanRejected::Invalid);
         }
         self.position += 1;
         let mut items = Vec::new();
@@ -257,14 +263,14 @@ impl<'a> Scanner<'a> {
                     self.position += 1;
                     return Ok(ExactValue::Array(items));
                 }
-                _ => return Err(ScanRejected),
+                _ => return Err(ScanRejected::Invalid),
             }
         }
     }
 
     fn string(&mut self) -> Result<String, ScanRejected> {
         if self.peek() != Some(b'"') {
-            return Err(ScanRejected);
+            return Err(ScanRejected::Invalid);
         }
         let start = self.position;
         self.position += 1;
@@ -275,7 +281,7 @@ impl<'a> Scanner<'a> {
                     needs_decoding = true;
                     self.position += 1;
                     if self.peek().is_none() {
-                        return Err(ScanRejected);
+                        return Err(ScanRejected::Invalid);
                     }
                     self.position += 1;
                 }
@@ -289,7 +295,7 @@ impl<'a> Scanner<'a> {
                     needs_decoding |= byte < 0x20;
                     self.position += 1;
                 }
-                None => return Err(ScanRejected),
+                None => return Err(ScanRejected::Invalid),
             }
         }
         // `serde_json` owns string semantics: escapes, surrogate pairs, and the
@@ -299,9 +305,12 @@ impl<'a> Scanner<'a> {
         // directly is what keeps string-heavy documents at one pass; UTF-8
         // continuation bytes are all above ASCII, so the byte scan above only
         // ever stops on a character boundary.
-        let raw = self.text.get(start..self.position).ok_or(ScanRejected)?;
+        let raw = self
+            .text
+            .get(start..self.position)
+            .ok_or(ScanRejected::Invalid)?;
         if needs_decoding {
-            return serde_json::from_str::<String>(raw).map_err(|_| ScanRejected);
+            return serde_json::from_str::<String>(raw).map_err(|_| ScanRejected::Invalid);
         }
         Ok(raw[1..raw.len() - 1].to_owned())
     }
@@ -319,12 +328,12 @@ impl<'a> Scanner<'a> {
                     self.position += 1;
                 }
             }
-            _ => return Err(ScanRejected),
+            _ => return Err(ScanRejected::Invalid),
         }
         if self.peek() == Some(b'.') {
             self.position += 1;
             if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(ScanRejected);
+                return Err(ScanRejected::Invalid);
             }
             while matches!(self.peek(), Some(b'0'..=b'9')) {
                 self.position += 1;
@@ -336,16 +345,19 @@ impl<'a> Scanner<'a> {
                 self.position += 1;
             }
             if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(ScanRejected);
+                return Err(ScanRejected::Invalid);
             }
             while matches!(self.peek(), Some(b'0'..=b'9')) {
                 self.position += 1;
             }
         }
-        let literal = self.text.get(start..self.position).ok_or(ScanRejected)?;
+        let literal = self
+            .text
+            .get(start..self.position)
+            .ok_or(ScanRejected::Invalid)?;
         retainable(literal)
             .then_some(ExactValue::Number(literal))
-            .ok_or(ScanRejected)
+            .ok_or(ScanRejected::Invalid)
     }
 }
 

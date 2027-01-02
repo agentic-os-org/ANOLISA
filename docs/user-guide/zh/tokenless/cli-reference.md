@@ -327,7 +327,7 @@ tokenless compress-schema -f tools.json --batch \
 tokenless compress-response -f response.json
 ```
 
-JSON 格式压紧保留全部字段，包括 `debug`/`trace`/`logs`，并在每层保留 `null`、空字符串/数组/对象。数组空项保留原来的位置。任意对象内出现同名成员时，整份 JSON 响应逐字节原样透传。Record Reduction 和显式字符串、数组、深度限制仍可在既有恢复策略下省略内容。常用参数：
+JSON 格式压紧保留全部字段，包括 `debug`/`trace`/`logs`，并在每层保留 `null`、空字符串/数组/对象。数组空项保留原来的位置。任意对象内出现同名成员时，如果字符数和估算 Token 数都减少，`compress-response` 和 PostTool 可以移除字符串外的格式空白。每次出现的成员、原顺序和拼写以及值字面量均保留。PostTool 还会保留开头的 UTF-8 BOM。独立命令需要不含 BOM 的 JSON。没有收益时逐字节原样透传。Record Reduction 和显式字符串、数组、深度限制仍可在既有恢复策略下省略内容。常用参数：
 
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
