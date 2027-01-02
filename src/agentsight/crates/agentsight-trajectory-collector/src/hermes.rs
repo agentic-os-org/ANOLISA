@@ -225,6 +225,24 @@ fn sql_column(columns: &HashSet<String>, name: &str, fallback: &str) -> String {
     }
 }
 
+// Hermes also sets parent_session_id on user-created branches. Read only
+// the lineage markers and never carry model configuration into the export.
+pub(super) fn is_user_branch(source: &str, parent: Option<&str>, config: Option<&str>) -> bool {
+    let Some(parent) = parent.map(str::trim).filter(|id| !id.is_empty()) else {
+        return false;
+    };
+    if source == "tool" {
+        return false;
+    }
+    let Some(config) = config.and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+    else {
+        return false;
+    };
+    config["_branched_from"].as_str().map(str::trim) == Some(parent)
+        && config["_delegate_from"].is_null()
+        && config["_subagent_id"].is_null()
+}
+
 fn load_sessions(connection: &Connection, columns: &HashSet<String>) -> Result<Vec<HermesSession>> {
     let field = |name, fallback| sql_column(columns, name, fallback);
     let sql = format!(
@@ -233,7 +251,7 @@ fn load_sessions(connection: &Connection, columns: &HashSet<String>) -> Result<V
          CAST({} AS INTEGER) AS input_tokens, CAST({} AS INTEGER) AS output_tokens, \
          CAST({} AS INTEGER) AS cache_read_tokens, CAST({} AS INTEGER) AS cache_write_tokens, \
          CAST({} AS INTEGER) AS reasoning_tokens, CAST({} AS REAL) AS estimated_cost_usd, \
-         CAST({} AS REAL) AS actual_cost_usd, CAST({} AS INTEGER) AS api_call_count \
+         CAST({} AS REAL) AS actual_cost_usd, CAST({} AS INTEGER) AS api_call_count, {} AS model_config \
          FROM sessions ORDER BY started_at, id",
         field("source", "'hermes'"),
         field("model", "NULL"),
@@ -249,14 +267,23 @@ fn load_sessions(connection: &Connection, columns: &HashSet<String>) -> Result<V
         field("estimated_cost_usd", "NULL"),
         field("actual_cost_usd", "NULL"),
         field("api_call_count", "NULL"),
+        field("model_config", "NULL"),
     );
     let mut statement = connection.prepare(&sql)?;
     let rows = statement.query_map([], |row| {
+        let source: String = row.get(1)?;
+        let parent_session_id: Option<String> = row.get(3)?;
+        let user_branch = is_user_branch(
+            &source,
+            parent_session_id.as_deref(),
+            row.get_ref(15)?.as_str().ok(),
+        );
         Ok(HermesSession {
             id: row.get(0)?,
-            source: row.get(1)?,
+            source,
+            user_branch,
             model: row.get(2)?,
-            parent_session_id: row.get(3)?,
+            parent_session_id,
             cwd: row.get(4)?,
             started_at: row.get(5)?,
             ended_at: row.get(6)?,

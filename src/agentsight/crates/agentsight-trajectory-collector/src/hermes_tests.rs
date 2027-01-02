@@ -1319,3 +1319,85 @@ fn null_message_timestamps_do_not_fail_or_falsely_expire_active_sessions() {
     drop(writer);
     std::fs::remove_dir_all(base).unwrap();
 }
+
+#[test]
+fn hermes_branch_is_a_user_session_even_when_the_parent_is_collected() {
+    let base = tmp_dir("branch-lineage");
+    let writer = create_hermes_db(&base);
+    writer
+        .execute_batch("ALTER TABLE sessions ADD COLUMN model_config TEXT")
+        .unwrap();
+    writer
+        .execute(
+            "INSERT INTO sessions (id, source, parent_session_id, started_at)
+         VALUES ('fork', 'cli', ?1, 1781517605.0)",
+            params![SESSION_ID],
+        )
+        .unwrap();
+    writer
+        .execute_batch(
+            "INSERT INTO messages (session_id, role, content, timestamp)
+         VALUES ('fork', 'user', 'Explore a different solution.', 1781517605.0)",
+        )
+        .unwrap();
+    let store = TrajectoryStore::new_with_path(&base.join("trajectories.db")).unwrap();
+    let scan = || {
+        hermes::collect_database(&store, &base.join("state.db"), 0)
+            .unwrap()
+            .ingested
+    };
+    let parent = stored_id(&base, SESSION_ID);
+    let fork = stored_id(&base, "fork");
+    let read = || store.get(&fork).unwrap().unwrap();
+    assert_eq!(scan(), 2);
+    assert!(read().is_subagent);
+
+    // Only the lineage marker changes. The old cached delegation must disappear.
+    let mark = |config: &str| {
+        writer
+            .execute(
+                "UPDATE sessions SET model_config = ?1 WHERE id = 'fork'",
+                [config],
+            )
+            .unwrap()
+    };
+    mark(
+        &serde_json::json!({"_branched_from": SESSION_ID, "other": "private-setting"}).to_string(),
+    );
+    assert_eq!(scan(), 1);
+    let row = read();
+    assert!(!row.is_subagent);
+    let doc: serde_json::Value = serde_json::from_str(&row.atif_json).unwrap();
+    assert_eq!(doc["extra"]["hermes_parent_session_id"], SESSION_ID);
+    assert!(doc["extra"].get("parent_session_id").is_none());
+    assert!(!row.atif_json.contains("private-setting"));
+    assert!(store.get_subagent_atif_jsons(&parent).unwrap().is_empty());
+    assert!(store
+        .get_captured_session_subagents(&parent)
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .list_recent_atif_jsons(0, 50)
+        .unwrap()
+        .iter()
+        .any(|(id, _)| id == &fork));
+    mark(&serde_json::json!({"_branched_from": SESSION_ID}).to_string());
+    assert_eq!(scan(), 0);
+    mark("{");
+    assert_eq!(scan(), 1);
+    assert!(read().is_subagent);
+    assert_eq!(store.get_subagent_atif_jsons(&parent).unwrap().len(), 1);
+}
+
+#[test]
+fn hermes_branch_marker_requires_matching_parent_without_delegation() {
+    for (source, config) in [
+        ("tool", r#"{"_branched_from":"p"}"#),
+        ("cli", r#"{"_branched_from":"other"}"#),
+        ("cli", r#"{"_branched_from":"p","_delegate_from":"p"}"#),
+        ("cli", r#"{"_branched_from":"p","_subagent_id":"sub"}"#),
+        ("cli", r#"{"_branched_from":4}"#),
+    ] {
+        assert!(!hermes::is_user_branch(source, Some("p"), Some(config)));
+    }
+}
