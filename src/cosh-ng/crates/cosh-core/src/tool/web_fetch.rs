@@ -1,13 +1,14 @@
 //! Bounded HTTP(S) content retrieval.
 
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use encoding_rs::Encoding;
 use futures::StreamExt;
 use hyper_util::client::proxy::matcher::Matcher as ProxyMatcher;
+use regex::Regex;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect::Policy;
 use serde_json::Value;
@@ -15,6 +16,7 @@ use serde_json::Value;
 use super::{Tool, ToolContext, ToolKind, ToolResult};
 
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
+const META_SCAN_BYTES: usize = 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_REDIRECTS: usize = 5;
 /// Identifies cosh-ng to servers; some APIs (for example the GitHub REST API)
@@ -329,17 +331,80 @@ impl Tool for WebFetchTool {
     }
 }
 
-/// Decodes with the charset declared in Content-Type, else as UTF-8. A byte
-/// order mark wins over the header.
+/// Decodes with the charset declared in Content-Type, else in the HTML itself,
+/// else as UTF-8. A byte order mark wins over all of them.
 fn decode_body(body: &[u8], content_type: &str) -> String {
-    let encoding = content_type
+    let is_html = content_type
+        .split(';')
+        .next()
+        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("text/html"));
+    let encoding = charset_parameter(content_type)
+        .and_then(|label| Encoding::for_label(label.as_bytes()))
+        .or_else(|| is_html.then(|| html_meta_encoding(body)).flatten())
+        .unwrap_or(encoding_rs::UTF_8);
+    encoding.decode(body).0.into_owned()
+}
+
+/// Returns the charset parameter of a Content-Type value.
+fn charset_parameter(content_type: &str) -> Option<&str> {
+    content_type
         .split(';')
         .skip(1)
         .filter_map(|parameter| parameter.split_once('='))
         .find(|(name, _)| name.trim().eq_ignore_ascii_case("charset"))
-        .and_then(|(_, value)| Encoding::for_label(value.trim().trim_matches('"').as_bytes()))
-        .unwrap_or(encoding_rs::UTF_8);
-    encoding.decode(body).0.into_owned()
+        .map(|(_, value)| value.trim().trim_matches('"'))
+}
+
+/// Finds the encoding an HTML page declares in a `<meta>` tag, looking only at
+/// the first 1024 bytes as browsers do.
+fn html_meta_encoding(body: &[u8]) -> Option<&'static Encoding> {
+    // Comments and other tags are matched too, so that a `<meta` inside them is
+    // skipped. One that does not end within the scanned bytes takes the rest.
+    static META: LazyLock<Regex> = LazyLock::new(|| {
+        let attributes = r#"(?:=\s*(?:"[^"]*"|'[^']*'|["'].*)|[^>])*"#;
+        Regex::new(&format!(
+            r"(?is)<!--(?:-?>|.*?(?:-->|\z))|<meta[\s/]({attributes})(?:(>)|\z)|</?[a-z]{attributes}(?:>|\z)"
+        ))
+        .expect("valid meta pattern")
+    });
+    static ATTRIBUTE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"([^\s"'>/=]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))"#)
+            .expect("valid attribute pattern")
+    });
+    // Unlike in the HTTP header, `charset` can stand anywhere in `content`. A
+    // quote that is not closed declares nothing.
+    static CONTENT_CHARSET: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)charset\s*=\s*(?:"([^"]*)"|'([^']*)'|["']|([^\s;]+))"#)
+            .expect("valid charset pattern")
+    });
+
+    // The declaration is ASCII, so bytes of other encodings can be replaced.
+    let head = String::from_utf8_lossy(&body[..body.len().min(META_SCAN_BYTES)]);
+    let encoding = META
+        .captures_iter(&head)
+        .filter_map(|tag| tag.get(2).and(tag.get(1)))
+        .find_map(|tag| {
+            let attribute = |name: &str| {
+                ATTRIBUTE
+                    .captures_iter(tag.as_str())
+                    .find(|found| found[1].eq_ignore_ascii_case(name))
+                    .and_then(|found| found.get(2).or(found.get(3)).or(found.get(4)))
+                    .map(|value| value.as_str().trim())
+            };
+            let label = attribute("charset").or_else(|| {
+                attribute("http-equiv")
+                    .filter(|value| value.eq_ignore_ascii_case("content-type"))
+                    .and_then(|_| CONTENT_CHARSET.captures(attribute("content")?))
+                    .and_then(|found| found.get(1).or(found.get(2)).or(found.get(3)))
+                    .map(|value| value.as_str().trim())
+            })?;
+            Encoding::for_label_no_replacement(label.as_bytes())
+        })?;
+    // The tag was readable as ASCII, so the page cannot be UTF-16.
+    if encoding == encoding_rs::UTF_16LE || encoding == encoding_rs::UTF_16BE {
+        return Some(encoding_rs::UTF_8);
+    }
+    Some(encoding)
 }
 
 fn is_textual_content_type(content_type: &str) -> bool {
@@ -468,6 +533,70 @@ mod tests {
             decode_body(body.as_bytes(), "text/plain; charset=GBK"),
             text
         );
+    }
+
+    #[test]
+    fn html_charset_is_read_from_the_meta_tag() {
+        let text = "\u{4e2d}\u{6587}";
+        let gbk = encoding_rs::GBK.encode(text).0;
+        for (declaration, content_type) in [
+            ("<meta charset=gbk>", "text/html"),
+            ("<META CHARSET = 'GB2312' />", "Text/HTML; charset=x-unknown"),
+            (
+                "<meta http-equiv=\"Content-Type\" content=\"text/html; charset=gb18030\" />",
+                "text/html",
+            ),
+            (
+                "<meta http-equiv=content-type content=\"charset=gbk\">",
+                "text/html",
+            ),
+            (
+                "<meta content='text/html charset = \"gbk\"' http-equiv=content-type>",
+                "text/html",
+            ),
+            ("<!--><meta charset=gbk>", "text/html"),
+            ("<p don't><meta charset=gbk>", "text/html"),
+            (
+                "<!-- <meta charset=utf-8> --><meta name=\"a>b\" content=\"charset=utf-8\"><meta charset=gbk>",
+                "text/html",
+            ),
+        ] {
+            let body = [declaration.as_bytes(), &gbk].concat();
+            assert_eq!(
+                decode_body(&body, content_type),
+                format!("{declaration}{text}")
+            );
+        }
+    }
+
+    #[test]
+    fn html_meta_charset_is_ignored_when_it_does_not_apply() {
+        let text = "\u{4e2d}\u{6587}";
+        for (content_type, prefix) in [
+            // The header wins, and only HTML has meta tags.
+            ("text/html; charset=utf-8", "<meta charset=gbk>".to_string()),
+            ("text/plain", "<meta charset=gbk>".to_string()),
+            // A page whose tag reads as ASCII is not UTF-16.
+            ("text/html", "<meta charset=utf-16>".to_string()),
+            ("text/html", "<meta charset=iso-2022-kr>".to_string()),
+            ("text/html", "<!-- <meta charset=gbk> -->".to_string()),
+            // Comments and attributes that never end hide the tag as well.
+            ("text/html", "<!-- <meta charset=gbk>".to_string()),
+            ("text/html", "<a title=\"<meta charset=gbk>".to_string()),
+            ("text/html", "<a title=\"<meta charset=gbk>\">".to_string()),
+            ("text/html", "<meta name=\"a charset=gbk>".to_string()),
+            (
+                "text/html",
+                "<meta http-equiv=content-type content=\"charset='gbk\">".to_string(),
+            ),
+            (
+                "text/html",
+                format!("{}<meta charset=gbk>", " ".repeat(1024)),
+            ),
+        ] {
+            let body = format!("{prefix}{text}");
+            assert_eq!(decode_body(body.as_bytes(), content_type), body);
+        }
     }
 
     #[tokio::test]
