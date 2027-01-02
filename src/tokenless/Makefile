@@ -307,6 +307,7 @@ test-claude-code-detect:
 # deliberately no jq, which is what selects the fallback, then asserts the
 # decoded path is byte-for-byte the one selected. The jq-backed branch is the
 # control, so a regression there cannot hide behind the fallback's fix.
+# Deep JSON payloads stay on each hook's fail-open path.
 test-integration: test-hook-parity test-claude-code-detect test-stale-helper-cleanup test-hook-scripts \
                   test-qwenwork-hooks test-headroom-pipeline-worker \
                   test-detect-scripts
@@ -318,6 +319,7 @@ test-integration: test-hook-parity test-claude-code-detect test-stale-helper-cle
 		'python3 tests/test_hermes_lifecycle.py' \
 		'python3 tests/test_compress_schema_hook.py' \
 		'python3 tests/test_hook_payload_shapes.py' \
+		'python3 tests/test_hook_deep_json.py' \
 		'python3 tests/test_hook_result_status.py' \
 		'python3 tests/test_hermes_plugin_import.py' \
 		'python3 tests/test_hook_utils_categories.py' \

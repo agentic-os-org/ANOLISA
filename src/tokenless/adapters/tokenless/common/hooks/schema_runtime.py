@@ -161,6 +161,13 @@ def _skip_with_message(adapter: ModuleType, msg: str) -> None:
 # -- main --------------------------------------------------------------------
 
 
+def _read_json_stream(stream):
+    try:
+        return True, json.load(stream)
+    except (json.JSONDecodeError, EOFError, ValueError, RecursionError):
+        return False, None
+
+
 def before_model(adapter: ModuleType, agent_id: str) -> None:
     if adapter.schema_input is None:
         # Hosts without a BeforeModel replacement contract keep this legacy
@@ -180,9 +187,8 @@ def before_model(adapter: ModuleType, agent_id: str) -> None:
         skip()
 
     # 2. Read stdin JSON
-    try:
-        input_data = json.load(sys.stdin)
-    except (json.JSONDecodeError, EOFError, ValueError):
+    ok, input_data = _read_json_stream(sys.stdin)
+    if not ok:
         warn("failed to read BeforeModel payload. Passing through unchanged.")
         skip()
     if not isinstance(input_data, dict):

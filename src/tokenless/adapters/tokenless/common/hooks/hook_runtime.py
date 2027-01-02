@@ -22,15 +22,18 @@ from result_utils import post_tool_payload_fields
 _PRE_TOOL_TIMEOUT = 8
 
 
+def _read_json_stream(stream):
+    try:
+        return True, json.load(stream)
+    except (json.JSONDecodeError, EOFError, ValueError, RecursionError):
+        return False, None
+
+
 def pre_tool(
     adapter: ModuleType, agent_id: str, *, recovery_only: bool = False
 ) -> None:
-    try:
-        input_data = json.load(sys.stdin)
-    except (json.JSONDecodeError, EOFError, ValueError):
-        skip()
-
-    if not isinstance(input_data, dict):
+    ok, input_data = _read_json_stream(sys.stdin)
+    if not ok or not isinstance(input_data, dict):
         # A payload that is not a JSON object carries no command to
         # rewrite; take the same silent path as undecodable input instead
         # of raising, as the sibling schema hook already does.
@@ -111,9 +114,8 @@ def pre_tool(
 
 
 def post_tool(adapter: ModuleType, agent_id: str) -> None:
-    try:
-        data = json.load(sys.stdin)
-    except (json.JSONDecodeError, EOFError, ValueError):
+    ok, data = _read_json_stream(sys.stdin)
+    if not ok:
         warn("failed to read PostToolUse payload. Passing through unchanged.")
         skip()
     if not isinstance(data, dict):
