@@ -275,6 +275,47 @@ class RawPackagingTests(unittest.TestCase):
                 contract = package.extractfile("./.anolisa/component.toml").read()
             self.assertEqual(tomllib.loads(contract.decode("utf-8"))["component"]["description"], description)
 
+    def test_rejects_malformed_component_table_without_touching_output(self) -> None:
+        cases = (
+            (
+                '[[component]]\nname = "os-skills"\nversion = "1.0.0"\n',
+                "component must be a single table",
+            ),
+            (
+                '[component]\nname = 1\nversion = "1.0.0"\n',
+                "name and version must be strings",
+            ),
+            (
+                '[component]\nname = "os-skills"\nversion = ["1.0.0"]\n',
+                "name and version must be strings",
+            ),
+        )
+        for contract, expected in cases:
+            with self.subTest(contract=contract), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                source = root / "source"
+                source.mkdir()
+                (source / "component.toml").write_text(contract, encoding="utf-8")
+                skill = source / "devops/kernel-dev"
+                skill.mkdir(parents=True)
+                (skill / "SKILL.md").write_text("fixture\n", encoding="utf-8")
+                (source / "packaging").mkdir()
+                (source / "packaging/released-skills.txt").write_text(
+                    "devops/kernel-dev\n", encoding="utf-8"
+                )
+                subprocess.run(["git", "init", "-q", str(source)], check=True)
+                subprocess.run(
+                    ["git", "-C", str(source), "add", "component.toml", "packaging", "devops"],
+                    check=True,
+                )
+                output = root / "artifacts"
+                result = self.build(source, output, version="1.0.0")
+                self.assertEqual(result.returncode, 1)
+                self.assertTrue(result.stderr.startswith("ERROR: "), result.stderr)
+                self.assertIn(expected, result.stderr)
+                self.assertEqual(result.stderr.count("\n"), 1)
+                self.assertFalse(output.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

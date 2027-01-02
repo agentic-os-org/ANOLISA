@@ -46,7 +46,14 @@ def package(source: Path, output: Path, version: str, arch: str, epoch: int) -> 
         (source / "component.toml").read_text(encoding="utf-8"), released
     )
     manifest = tomllib.loads(source_contract)
-    if manifest["component"]["name"] != "os-skills" or manifest["component"]["version"] != version:
+    component = manifest.get("component")
+    if not isinstance(component, dict):
+        raise ValueError("component.toml component must be a single table")
+    name = component.get("name")
+    component_version = component.get("version")
+    if not isinstance(name, str) or not isinstance(component_version, str):
+        raise ValueError("component.toml component name and version must be strings")
+    if name != "os-skills" or component_version != version:
         raise ValueError("component.toml identity does not match the requested release")
     old_adapter = 'trust = "first-party"\ndest = "{datadir}/skills"'
     new_adapter = (
