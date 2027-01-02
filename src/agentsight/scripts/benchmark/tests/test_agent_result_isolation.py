@@ -111,6 +111,21 @@ def test_damaged_worker_isolated_and_healthy_worker_preserved(tmp_path: Path, da
         assert '"request_id": "run-1"' in stream.read()
 
 
+@pytest.mark.parametrize("torn", [False, True])
+def test_worker_log_boundary_preserves_next_request(tmp_path: Path, torn: bool) -> None:
+    args = fixture(tmp_path)
+    first = args.output_dir / "agent-0.jsonl"
+    first.write_bytes(b'{"metric":' if torn else first.read_bytes().rstrip(b"\r\n"))
+    result = agents.summarize(args, {"start": 10, "end": 12})
+    assert result["failed_agents"] == ([0] if torn else [])
+    with gzip.open(tmp_path / "agents.jsonl.gz", "rt", encoding="utf-8") as stream:
+        rows = stream.readlines()
+    assert len(rows) == 2
+    assert json.loads(rows[1])["request_id"] == "run-1"
+    if not torn:
+        assert json.loads(rows[0])["request_id"] == "run-0"
+
+
 def test_duplicate_worker_identity_cannot_prove_independent_clients(tmp_path: Path) -> None:
     args = fixture(tmp_path)
     path = args.output_dir / "agent-1.json"
