@@ -352,27 +352,37 @@ fn charset_parameter(content_type: &str) -> Option<&str> {
         .skip(1)
         .filter_map(|parameter| parameter.split_once('='))
         .find(|(name, _)| name.trim().eq_ignore_ascii_case("charset"))
-        .map(|(_, value)| value.trim().trim_matches(['"', '\'']))
+        .map(|(_, value)| value.trim().trim_matches('"'))
 }
 
 /// Finds the encoding an HTML page declares in a `<meta>` tag, looking only at
 /// the first 1024 bytes as browsers do.
 fn html_meta_encoding(body: &[u8]) -> Option<&'static Encoding> {
-    // Comments are matched first so that tags inside them are skipped.
+    // Comments and other tags are matched too, so that a `<meta` inside them is
+    // skipped. One that does not end within the scanned bytes takes the rest.
     static META: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?is)<!--.*?-->|<meta[\s/]((?:"[^"]*"|'[^']*'|[^>"'])*)>"#)
-            .expect("valid meta pattern")
+        let attributes = r#"(?:=\s*(?:"[^"]*"|'[^']*'|["'].*)|[^>])*"#;
+        Regex::new(&format!(
+            r"(?is)<!--(?:-?>|.*?(?:-->|\z))|<meta[\s/]({attributes})(?:(>)|\z)|</?[a-z]{attributes}(?:>|\z)"
+        ))
+        .expect("valid meta pattern")
     });
     static ATTRIBUTE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"([^\s"'>/=]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))"#)
             .expect("valid attribute pattern")
+    });
+    // Unlike in the HTTP header, `charset` can stand anywhere in `content`. A
+    // quote that is not closed declares nothing.
+    static CONTENT_CHARSET: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)charset\s*=\s*(?:"([^"]*)"|'([^']*)'|["']|([^\s;]+))"#)
+            .expect("valid charset pattern")
     });
 
     // The declaration is ASCII, so bytes of other encodings can be replaced.
     let head = String::from_utf8_lossy(&body[..body.len().min(META_SCAN_BYTES)]);
     let encoding = META
         .captures_iter(&head)
-        .filter_map(|tag| tag.get(1))
+        .filter_map(|tag| tag.get(2).and(tag.get(1)))
         .find_map(|tag| {
             let attribute = |name: &str| {
                 ATTRIBUTE
@@ -384,7 +394,9 @@ fn html_meta_encoding(body: &[u8]) -> Option<&'static Encoding> {
             let label = attribute("charset").or_else(|| {
                 attribute("http-equiv")
                     .filter(|value| value.eq_ignore_ascii_case("content-type"))
-                    .and_then(|_| charset_parameter(attribute("content")?))
+                    .and_then(|_| CONTENT_CHARSET.captures(attribute("content")?))
+                    .and_then(|found| found.get(1).or(found.get(2)).or(found.get(3)))
+                    .map(|value| value.as_str().trim())
             })?;
             Encoding::for_label_no_replacement(label.as_bytes())
         })?;
@@ -535,6 +547,16 @@ mod tests {
                 "text/html",
             ),
             (
+                "<meta http-equiv=content-type content=\"charset=gbk\">",
+                "text/html",
+            ),
+            (
+                "<meta content='text/html charset = \"gbk\"' http-equiv=content-type>",
+                "text/html",
+            ),
+            ("<!--><meta charset=gbk>", "text/html"),
+            ("<p don't><meta charset=gbk>", "text/html"),
+            (
                 "<!-- <meta charset=utf-8> --><meta name=\"a>b\" content=\"charset=utf-8\"><meta charset=gbk>",
                 "text/html",
             ),
@@ -558,6 +580,15 @@ mod tests {
             ("text/html", "<meta charset=utf-16>".to_string()),
             ("text/html", "<meta charset=iso-2022-kr>".to_string()),
             ("text/html", "<!-- <meta charset=gbk> -->".to_string()),
+            // Comments and attributes that never end hide the tag as well.
+            ("text/html", "<!-- <meta charset=gbk>".to_string()),
+            ("text/html", "<a title=\"<meta charset=gbk>".to_string()),
+            ("text/html", "<a title=\"<meta charset=gbk>\">".to_string()),
+            ("text/html", "<meta name=\"a charset=gbk>".to_string()),
+            (
+                "text/html",
+                "<meta http-equiv=content-type content=\"charset='gbk\">".to_string(),
+            ),
             (
                 "text/html",
                 format!("{}<meta charset=gbk>", " ".repeat(1024)),
