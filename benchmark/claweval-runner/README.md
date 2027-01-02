@@ -2005,6 +2005,10 @@ failure, and shutdown (even if stop or removal fails). Shutdown also attempts
 removal after a failed stop. Cleanup warnings expose unreleased resources and
 client-close errors without crashing teardown or masking the primary failure.
 
+Interactive debug sessions release their acquired sandbox, MCP registration and
+mock services on exit, setup failure or interruption. Cleanup attempts continue
+if one operation fails; warnings identify resources that may need manual cleanup.
+
 ### Select tasks for trial reports
 
 Use repeatable `--task-id` to generate detailed reports for only the requested
