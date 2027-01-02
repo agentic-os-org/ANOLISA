@@ -83,6 +83,8 @@ Hermes 允许调用方自定义会话 ID。为隔离多个数据库，采集器�
 生成的稳定 `hermes:<SHA256>` 标识，数据库记录与 ATIF 的 `session_id` 保持一致。
 轨迹 API 使用该采集标识；原始 ID 保存在 `extra.hermes_session_id`，供 Hermes API 和外部关联使用。
 父会话引用使用同一命名空间，原父 ID 保存在 `extra.hermes_parent_session_id`。
+当 Hermes 用户分支的 `_branched_from` 与父会话 ID 一致时，该分支保留原父 ID，独立显示并可参与偏好分析。
+工具和委派会话仍归入父会话。没有分支标记的旧数据库沿用原有行为。
 这些采集标识不会自动与使用原始 ID 的 eBPF 会话合并。导出的标识和 extra 元数据不嵌入数据库本地路径。
 
 采集器重启时应保持源库挂载路径稳定：指向相同规范化路径的别名共用一个身份；移动源库或将其副本

@@ -19,6 +19,7 @@ pub(crate) struct HermesSession {
     pub(crate) id: String,
     pub(crate) source: String,
     pub(crate) model: Option<String>,
+    pub(crate) user_branch: bool,
     pub(crate) parent_session_id: Option<String>,
     pub(crate) cwd: Option<String>,
     pub(crate) started_at: f64,
@@ -100,10 +101,12 @@ pub(crate) fn convert_session(
             "hermes_parent_session_id".into(),
             Value::String(parent.to_string()),
         );
-        trajectory_extra.insert(
-            "parent_session_id".into(),
-            Value::String(scoped_session_id(database_namespace, parent)),
-        );
+        if is_subagent(session) {
+            trajectory_extra.insert(
+                "parent_session_id".into(),
+                Value::String(scoped_session_id(database_namespace, parent)),
+            );
+        }
     }
 
     AtifTrajectory {
@@ -399,7 +402,7 @@ fn parent_session_id(session: &HermesSession) -> Option<&str> {
 }
 
 pub(crate) fn is_subagent(session: &HermesSession) -> bool {
-    parent_session_id(session).is_some()
+    !session.user_branch && parent_session_id(session).is_some()
 }
 
 pub(crate) fn source_fingerprint(
@@ -411,7 +414,9 @@ pub(crate) fn source_fingerprint(
     // Domain tag child sessions so legacy unchanged rows stored with
     // `is_subagent = 0` invalidate their scan state while main sessions keep
     // identical fingerprints.
-    if is_subagent(session) {
+    if session.user_branch {
+        "hermes-branch-v1".hash(&mut hasher);
+    } else if is_subagent(session) {
         "hermes-subagent-v1".hash(&mut hasher);
     }
     schema_version.hash(&mut hasher);

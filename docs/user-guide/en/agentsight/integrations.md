@@ -100,9 +100,13 @@ Hermes allows caller-defined session IDs. To keep multiple databases independent
 uses a stable `hermes:<SHA256>` ID derived from the canonical database path and original session ID.
 The database row and ATIF `session_id` agree. Use this collected ID for trajectory APIs; the original
 ID is retained in `extra.hermes_session_id` for Hermes API and external correlation. Parent references
-use the same namespace, with the original parent in `extra.hermes_parent_session_id`. These IDs are
-not automatically joined to eBPF sessions that use the original ID. The database path itself is not
-embedded in the exported ID or extra metadata.
+use the same namespace, with the original parent in `extra.hermes_parent_session_id`.
+A Hermes user branch whose `_branched_from` matches its parent keeps the original parent ID but
+appears as a separate session eligible for preference analysis. Tool and delegated sessions
+remain under their parent. Older databases without branch markers keep the previous behavior.
+
+AgentSight does not automatically join collected IDs to eBPF sessions that use the original ID.
+The database path itself is not embedded in the exported ID or extra metadata.
 
 Keep each source database mounted at a stable path across collector restarts. Path aliases pointing
 to the same canonical location share one identity; moving a database to a different canonical path
