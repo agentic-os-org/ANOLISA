@@ -328,7 +328,8 @@ def l3(path):
             if isinstance(item.get("output"), dict):
                 output_hashes[key] = conversation_hash(item["output"])
     result = []
-    primary_mode = (doc.get("summary") or {}).get("tokenless_mode")
+    summary = doc.get("summary") or {}
+    primary_mode = summary.get("tokenless_mode")
     companion_mode = lifecycle.get("tokenless_mode") if isinstance(lifecycle, dict) else None
     if primary_mode and companion_mode and primary_mode != companion_mode:
         raise ReportError("L3 主报告与生命周期恢复模式不一致")
@@ -370,6 +371,12 @@ def l3(path):
             ),
         ]
         for side, variant, rate_key, time_key, fact_key in candidates:
+            if side == "headroom" and summary.get("comparison_status") == "not_executed":
+                if any(raw.get(key) is not None for key in (rate_key, time_key, fact_key) if key):
+                    raise ReportError(
+                        f"L3 行 {index} 的 Headroom 测量与 comparison_status=not_executed 冲突"
+                    )
+                continue
             rate = number(raw.get(rate_key))
             if rate is not None and rate > 1:
                 raise ReportError(f"L3 行 {index} 的 {rate_key} 大于 100%，会生成负 Token 数")

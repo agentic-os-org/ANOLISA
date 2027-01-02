@@ -62,6 +62,12 @@ emits them. No unpublished branch or external converter is required for
 aggregate input. Missing row-level information stays unmeasured. L3 rates above
 100% are refused; negative savings represent legitimate output expansion.
 
+For L3 runs with `summary.comparison_status` set to `not_executed` by
+`l3_compare --tokenless-only`, the comparison report omits both Headroom
+variants. A non-null Headroom savings rate, latency or retention count in
+such a scenario conflicts with that status and stops report generation.
+The target latency `headroom_target_ms` remains valid.
+
 Statistical summaries count identical input bytes once per product, mode and
 processing condition even when multiple sample aliases refer to them. Aliases
 remain visible for provenance; different outputs are excluded from stable

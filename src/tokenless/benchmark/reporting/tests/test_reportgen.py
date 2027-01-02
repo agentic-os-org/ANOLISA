@@ -349,6 +349,57 @@ def test_l3_conflicting_scenarios_in_one_document_are_refused(tmp_path):
         combine(l3(path))
 
 
+def test_l3_skipped_comparison_does_not_count_headroom_runs(tmp_path: Path) -> None:
+    source = data(tmp_path)["l3"]
+    doc = json.loads(source.read_text(encoding="utf-8"))
+    doc["summary"] = {"comparison_status": "not_executed", "tokenless_mode": "no-recovery"}
+    doc["scenarios"][0].update(
+        headroom_native=True,
+        headroom_target_ms=5,
+        headroom_router_rate=None,
+        headroom_pure_rate=None,
+        headroom_ms=None,
+        headroom_retention=None,
+        headroom_strategies=[],
+    )
+    save(source, doc)
+    args = parser().parse_args(["--l3", str(source), "--out", str(tmp_path / "out")])
+    comparison = generate(args)["comparison-report_zh.md"]
+    assert "| Tokenless | 不启用原文恢复 |" in comparison
+    assert "| Headroom |" not in comparison and "- Headroom／" not in comparison
+    assert "原报告共享参考流程时延" not in comparison
+
+
+@pytest.mark.parametrize("status", ["requested", None])
+def test_l3_skipped_comparison_is_scoped_to_its_source(tmp_path: Path, status: str | None) -> None:
+    source = data(tmp_path)["l3"]
+    doc = json.loads(source.read_text(encoding="utf-8"))
+    doc["summary"] = {"comparison_status": "not_executed"}
+    save(source, doc)
+    doc["summary"] = {"comparison_status": status} if status else {}
+    doc["scenarios"][0].update(
+        headroom_router_rate=0, headroom_pure_rate=0.2, headroom_ms=0, headroom_pure_ms=1
+    )
+    other = save(source.with_name("other.json"), doc)
+    rows = combine(l3(source) + l3(other) + l3(source))
+    assert sorted(row.observations for row in rows if row.side == "tokenless") == [1, 2]
+    assert sorted((row.mode, row.after) for row in rows if row.side == "headroom") == [
+        ("pure_stage", 8),
+        ("router", 10),
+    ]
+
+
+@pytest.mark.parametrize("field", ["headroom_router_rate", "headroom_pure_ms", "headroom_retention"])
+def test_l3_skipped_comparison_rejects_conflicting_data(tmp_path: Path, field: str) -> None:
+    source = data(tmp_path)["l3"]
+    doc = json.loads(source.read_text(encoding="utf-8"))
+    doc["summary"] = {"comparison_status": "not_executed"}
+    doc["scenarios"][0][field] = [0, 1] if field == "headroom_retention" else 0
+    save(source, doc)
+    with pytest.raises(ReportError, match="L3 行 0 .*not_executed"):
+        l3(source)
+
+
 def test_l3_different_source_runs_are_never_merged(tmp_path):
     first = data(tmp_path)["l3"]
     doc = json.loads(first.read_text())
