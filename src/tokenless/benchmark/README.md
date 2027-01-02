@@ -34,6 +34,10 @@ For QwenWork macOS Hook overhead, use the standalone
 [PreTool rewrite latency benchmark](rewrite-latency/README.md). It compares
 staged plugins with identical inputs and verifies actual rewrites separately
 from passthroughs before reporting timings.
+
+The [Terraform validate replay](terraform-validate/README.md) checks diagnostic
+retention and tool-text token counts across the native CLI, RTK, and PostTool.
+
 Each layer keeps its results in its own `reports/` directory so the layers'
 numbers never mix. Every one of those directories is gitignored: benchmark
 reports are run/machine-specific artifacts and are never committed — regenerate
