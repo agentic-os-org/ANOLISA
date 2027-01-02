@@ -21,10 +21,10 @@ fn active_records(records: &[StatsRecord]) -> (Vec<&StatsRecord>, usize) {
 /// one unmarked truncation, total truncation events). Legacy NULL rows
 /// count zero.
 fn truncation_totals(active: &[&StatsRecord]) -> (usize, i64) {
-    let events: i64 = active
+    let events = active
         .iter()
         .filter_map(|r| r.unrecoverable_truncations)
-        .sum();
+        .fold(0i64, i64::saturating_add);
     let compressions = active
         .iter()
         .filter(|r| r.unrecoverable_truncations.is_some_and(|n| n > 0))
@@ -32,8 +32,91 @@ fn truncation_totals(active: &[&StatsRecord]) -> (usize, i64) {
     (compressions, events)
 }
 
-/// Format a number with thousands separators for readability.
-fn format_num(n: usize) -> String {
+// Keep u128 totals across records so large before/after counters do not saturate
+// independently and erase a representable difference.
+#[derive(Default)]
+struct ExactSummary {
+    summary: StatsSummary,
+    before_chars: u128,
+    after_chars: u128,
+    before_tokens: u128,
+    after_tokens: u128,
+}
+
+impl ExactSummary {
+    fn from_record_refs<'a, I: IntoIterator<Item = &'a StatsRecord>>(records: I) -> Self {
+        let mut exact = Self::default();
+        for record in records {
+            exact.add_record(record);
+        }
+        exact
+    }
+
+    fn add_record(&mut self, record: &StatsRecord) {
+        self.summary.add_record(record);
+        self.before_chars += u128::from(record.before_chars as u64);
+        self.after_chars += u128::from(record.after_chars as u64);
+        self.before_tokens += u128::from(record.before_tokens as u64);
+        self.after_tokens += u128::from(record.after_tokens as u64);
+    }
+
+    fn chars_saved_u128(&self) -> u128 {
+        self.before_chars.saturating_sub(self.after_chars)
+    }
+
+    fn tokens_saved_u128(&self) -> u128 {
+        self.before_tokens.saturating_sub(self.after_tokens)
+    }
+
+    fn chars_saved(&self) -> usize {
+        usize::try_from(self.chars_saved_u128()).unwrap_or(usize::MAX)
+    }
+
+    fn tokens_saved(&self) -> usize {
+        usize::try_from(self.tokens_saved_u128()).unwrap_or(usize::MAX)
+    }
+
+    fn chars_percent(&self) -> f64 {
+        if self.before_chars > 0 {
+            (self.chars_saved_u128() as f64 / self.before_chars as f64) * 100.0
+        } else {
+            0.0
+        }
+    }
+
+    fn tokens_percent(&self) -> f64 {
+        if self.before_tokens > 0 {
+            (self.tokens_saved_u128() as f64 / self.before_tokens as f64) * 100.0
+        } else {
+            0.0
+        }
+    }
+
+    fn actual_savings_percent(&self, session_total_tokens: usize) -> f64 {
+        if session_total_tokens > 0 {
+            (self.tokens_saved_u128() as f64 / session_total_tokens as f64) * 100.0
+        } else {
+            0.0
+        }
+    }
+}
+
+// Subtract before clamping so large counters can cancel. serde_json cannot represent
+// negative integers below i64::MIN, and text must report the same net value.
+fn net_savings_tokens(gross: u128, retrieved: u128) -> i64 {
+    if gross >= retrieved {
+        i64::try_from(gross - retrieved).unwrap_or(i64::MAX)
+    } else {
+        let deficit = retrieved - gross;
+        i64::try_from(deficit)
+            .ok()
+            .and_then(i64::checked_neg)
+            .unwrap_or(i64::MIN)
+    }
+}
+
+/// Format an unsigned count with thousands separators for readability.
+fn format_num(n: u64) -> String {
     let s = n.to_string();
     let mut result = String::with_capacity(s.len() + (s.len() - 1) / 3);
     for (i, ch) in s.chars().enumerate() {
@@ -43,6 +126,16 @@ fn format_num(n: usize) -> String {
         result.push(ch);
     }
     result
+}
+
+/// Format a signed count with thousands separators.
+fn format_signed(n: i64) -> String {
+    let magnitude = format_num(n.unsigned_abs());
+    if n < 0 {
+        format!("-{magnitude}")
+    } else {
+        magnitude
+    }
 }
 
 /// Format a summary report with overall stats and breakdown by operation type.
@@ -61,7 +154,7 @@ pub fn format_summary(
     retrieve: Option<&RetrieveTotals>,
 ) -> String {
     let (active, excluded) = active_records(records);
-    let total = StatsSummary::from_record_refs(active.iter().copied());
+    let total = ExactSummary::from_record_refs(active.iter().copied());
 
     let mut output = String::new();
 
@@ -72,15 +165,21 @@ pub fn format_summary(
         output.push('\n');
     }
 
-    output.push_str(&format!("Total Records: {}", total.total_records));
+    output.push_str(&format!("Total Records: {}", total.summary.total_records));
     if excluded > 0 {
         output.push_str(&format!(" ({excluded} dry-run records excluded)"));
     }
     output.push_str("\n\n");
 
     output.push_str("Character Savings:\n");
-    output.push_str(&format!("  Before: {} chars\n", total.total_before_chars));
-    output.push_str(&format!("  After:  {} chars\n", total.total_after_chars));
+    output.push_str(&format!(
+        "  Before: {} chars\n",
+        total.summary.total_before_chars
+    ));
+    output.push_str(&format!(
+        "  After:  {} chars\n",
+        total.summary.total_after_chars
+    ));
     output.push_str(&format!(
         "  Saved:  {} chars ({:.1}%)\n\n",
         total.chars_saved(),
@@ -88,8 +187,14 @@ pub fn format_summary(
     ));
 
     output.push_str("Token Savings:\n");
-    output.push_str(&format!("  Before: {} tokens\n", total.total_before_tokens));
-    output.push_str(&format!("  After:  {} tokens\n", total.total_after_tokens));
+    output.push_str(&format!(
+        "  Before: {} tokens\n",
+        total.summary.total_before_tokens
+    ));
+    output.push_str(&format!(
+        "  After:  {} tokens\n",
+        total.summary.total_after_tokens
+    ));
     output.push_str(&format!(
         "  Saved:  {} tokens ({:.1}%)\n\n",
         total.tokens_saved(),
@@ -97,15 +202,11 @@ pub fn format_summary(
     ));
 
     // Breakdown by operation type
-    let mut by_op: HashMap<&str, StatsSummary> = HashMap::new();
+    let mut by_op: HashMap<&str, ExactSummary> = HashMap::new();
     for r in &active {
         let op = r.operation.as_str();
         let entry = by_op.entry(op).or_default();
-        entry.total_records += 1;
-        entry.total_before_chars += r.before_chars;
-        entry.total_after_chars += r.after_chars;
-        entry.total_before_tokens += r.before_tokens;
-        entry.total_after_tokens += r.after_tokens;
+        entry.add_record(r);
     }
 
     output.push_str("Breakdown by Operation:\n");
@@ -113,20 +214,20 @@ pub fn format_summary(
     output.push('\n');
 
     let mut ops: Vec<_> = by_op.iter().collect();
-    ops.sort_by_key(|b| std::cmp::Reverse(b.1.total_records));
+    ops.sort_by_key(|b| std::cmp::Reverse(b.1.summary.total_records));
 
     for (op, s) in ops {
-        output.push_str(&format!("  {}: {} records\n", op, s.total_records));
+        output.push_str(&format!("  {}: {} records\n", op, s.summary.total_records));
         output.push_str(&format!(
             "    Chars: {} -> {} (-{:.1}%)\n",
-            s.total_before_chars,
-            s.total_after_chars,
+            s.summary.total_before_chars,
+            s.summary.total_after_chars,
             s.chars_percent()
         ));
         output.push_str(&format!(
             "    Tokens: {} -> {} (-{:.1}%)\n",
-            s.total_before_tokens,
-            s.total_after_tokens,
+            s.summary.total_before_tokens,
+            s.summary.total_after_tokens,
             s.tokens_percent()
         ));
     }
@@ -138,15 +239,18 @@ pub fn format_summary(
     output.push_str("Attribution:\n");
     output.push_str(&format!(
         "  Gross Savings:  {} tokens\n",
-        format_num(total.tokens_saved())
+        format_num(total.tokens_saved() as u64)
     ));
     if let Some(retrieve) = retrieve {
-        let net = total.tokens_saved() as i64 - retrieve.retrieved_tokens as i64;
+        let net = net_savings_tokens(total.tokens_saved_u128(), retrieve.retrieved_tokens);
         output.push_str(&format!(
             "  Retrieved:      {} tokens\n",
-            format_num(retrieve.retrieved_tokens as usize)
+            format_num(retrieve.retrieved_tokens_clamped())
         ));
-        output.push_str(&format!("  Net Savings:    {net} tokens\n"));
+        output.push_str(&format!(
+            "  Net Savings:    {} tokens\n",
+            format_signed(net)
+        ));
         output.push_str(&format!(
             "  Retrieves:      {} hits / {} misses / {} errors\n",
             retrieve.hits, retrieve.misses, retrieve.errors
@@ -159,7 +263,7 @@ pub fn format_summary(
     // Actual savings rate vs total session consumption
     if let Some(session_total) = session_total_tokens {
         let tool_share = if session_total > 0 {
-            (total.total_before_tokens as f64 / session_total as f64) * 100.0
+            (total.before_tokens as f64 / session_total as f64) * 100.0
         } else {
             0.0
         };
@@ -168,16 +272,16 @@ pub fn format_summary(
         output.push_str("Overall Savings vs Total Consumption:\n");
         output.push_str(&format!(
             "  Session Total:      {} tokens\n",
-            format_num(session_total)
+            format_num(session_total as u64)
         ));
         output.push_str(&format!(
             "  Tool Response:      {} tokens ({:.1}% of session)\n",
-            format_num(total.total_before_tokens),
+            format_num(total.summary.total_before_tokens as u64),
             tool_share,
         ));
         output.push_str(&format!(
             "  Tokenless Saved:    {} tokens\n",
-            format_num(total.tokens_saved())
+            format_num(total.tokens_saved() as u64)
         ));
         output.push('\n');
         output.push_str(&format!(
@@ -229,16 +333,12 @@ fn summary_json_value(
     retrieve: Option<&RetrieveTotals>,
 ) -> serde_json::Value {
     let (active, excluded) = active_records(records);
-    let total = StatsSummary::from_record_refs(active.iter().copied());
+    let total = ExactSummary::from_record_refs(active.iter().copied());
 
-    let mut by_op: BTreeMap<&str, StatsSummary> = BTreeMap::new();
+    let mut by_op: BTreeMap<&str, ExactSummary> = BTreeMap::new();
     for r in &active {
         let entry = by_op.entry(r.operation.as_str()).or_default();
-        entry.total_records += 1;
-        entry.total_before_chars += r.before_chars;
-        entry.total_after_chars += r.after_chars;
-        entry.total_before_tokens += r.before_tokens;
-        entry.total_after_tokens += r.after_tokens;
+        entry.add_record(r);
     }
 
     let by_op_json: serde_json::Map<String, serde_json::Value> = by_op
@@ -247,12 +347,12 @@ fn summary_json_value(
             (
                 op.to_string(),
                 serde_json::json!({
-                    "records": s.total_records,
-                    "before_chars": s.total_before_chars,
-                    "after_chars": s.total_after_chars,
+                    "records": s.summary.total_records,
+                    "before_chars": s.summary.total_before_chars,
+                    "after_chars": s.summary.total_after_chars,
                     "chars_saved": s.chars_saved(),
-                    "before_tokens": s.total_before_tokens,
-                    "after_tokens": s.total_after_tokens,
+                    "before_tokens": s.summary.total_before_tokens,
+                    "after_tokens": s.summary.total_after_tokens,
                     "tokens_saved": s.tokens_saved(),
                     "chars_saved_percent": s.chars_percent(),
                     "tokens_saved_percent": s.tokens_percent(),
@@ -261,7 +361,7 @@ fn summary_json_value(
         })
         .collect();
 
-    let mut total_json = serde_json::to_value(&total).unwrap_or_default();
+    let mut total_json = serde_json::to_value(&total.summary).unwrap_or_default();
     if let Some(obj) = total_json.as_object_mut() {
         obj.insert(
             "chars_saved".to_string(),
@@ -307,11 +407,14 @@ fn summary_json_value(
     {
         obj.insert(
             "retrieved_tokens".to_string(),
-            serde_json::json!(retrieve.retrieved_tokens),
+            serde_json::json!(retrieve.retrieved_tokens_clamped()),
         );
         obj.insert(
             "net_savings_tokens".to_string(),
-            serde_json::json!(total.tokens_saved() as i64 - retrieve.retrieved_tokens as i64),
+            serde_json::json!(net_savings_tokens(
+                total.tokens_saved_u128(),
+                retrieve.retrieved_tokens
+            )),
         );
         obj.insert(
             "retrieve_hits".to_string(),
@@ -458,15 +561,16 @@ pub fn format_show(record: &StatsRecord) -> String {
 /// Sum tokens by operation type. `use_before` selects `before_tokens` (the
 /// raw/baseline context) when true, else `after_tokens` (the compressed
 /// context actually seen under tokenless).
-fn tokens_by_op(records: &[StatsRecord], use_before: bool) -> BTreeMap<&'static str, usize> {
-    let mut map: BTreeMap<&'static str, usize> = BTreeMap::new();
+fn tokens_by_op(records: &[StatsRecord], use_before: bool) -> BTreeMap<&'static str, u128> {
+    let mut map: BTreeMap<&'static str, u128> = BTreeMap::new();
     for r in records {
         let t = if use_before {
             r.before_tokens
         } else {
             r.after_tokens
         };
-        *map.entry(r.operation.as_str()).or_default() += t;
+        let total = map.entry(r.operation.as_str()).or_default();
+        *total += u128::from(t as u64);
     }
     map
 }
@@ -481,16 +585,19 @@ pub fn format_compare(baseline: &[StatsRecord], tokenless: &[StatsRecord]) -> St
     let base_by_op = tokens_by_op(baseline, true);
     let tls_by_op = tokens_by_op(tokenless, false);
 
-    let base_total: usize = base_by_op.values().sum();
-    let tls_total: usize = tls_by_op.values().sum();
+    let base_total_u128: u128 = base_by_op.values().copied().sum();
+    let tls_total_u128: u128 = tls_by_op.values().copied().sum();
 
     let mut ops: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     ops.extend(base_by_op.keys().copied());
     ops.extend(tls_by_op.keys().copied());
 
-    let saved_total = base_total.saturating_sub(tls_total);
-    let saved_pct = if base_total > 0 {
-        (saved_total as f64 / base_total as f64) * 100.0
+    let base_total = usize::try_from(base_total_u128).unwrap_or(usize::MAX);
+    let tls_total = usize::try_from(tls_total_u128).unwrap_or(usize::MAX);
+    let saved_total_u128 = base_total_u128.saturating_sub(tls_total_u128);
+    let saved_total = usize::try_from(saved_total_u128).unwrap_or(usize::MAX);
+    let saved_pct = if base_total_u128 > 0 {
+        (saved_total_u128 as f64 / base_total_u128 as f64) * 100.0
     } else {
         0.0
     };
@@ -507,11 +614,14 @@ pub fn format_compare(baseline: &[StatsRecord], tokenless: &[StatsRecord]) -> St
     output.push('\n');
 
     for op in ops {
-        let b = *base_by_op.get(op).unwrap_or(&0);
-        let t = *tls_by_op.get(op).unwrap_or(&0);
-        let saved = b.saturating_sub(t);
-        let pct = if b > 0 {
-            (saved as f64 / b as f64) * 100.0
+        let b_u128 = *base_by_op.get(op).unwrap_or(&0);
+        let t_u128 = *tls_by_op.get(op).unwrap_or(&0);
+        let b = usize::try_from(b_u128).unwrap_or(usize::MAX);
+        let t = usize::try_from(t_u128).unwrap_or(usize::MAX);
+        let saved_u128 = b_u128.saturating_sub(t_u128);
+        let saved = usize::try_from(saved_u128).unwrap_or(usize::MAX);
+        let pct = if b_u128 > 0 {
+            (saved_u128 as f64 / b_u128 as f64) * 100.0
         } else {
             0.0
         };
@@ -533,18 +643,27 @@ pub fn format_compare_json(baseline: &[StatsRecord], tokenless: &[StatsRecord]) 
     let base_by_op = tokens_by_op(baseline, true);
     let tls_by_op = tokens_by_op(tokenless, false);
 
-    let base_total: usize = base_by_op.values().sum();
-    let tls_total: usize = tls_by_op.values().sum();
-    let saved_total = base_total.saturating_sub(tls_total);
-    let saved_pct = if base_total > 0 {
-        (saved_total as f64 / base_total as f64) * 100.0
+    let base_total_u128: u128 = base_by_op.values().copied().sum();
+    let tls_total_u128: u128 = tls_by_op.values().copied().sum();
+    let saved_total_u128 = base_total_u128.saturating_sub(tls_total_u128);
+
+    let base_total = usize::try_from(base_total_u128).unwrap_or(usize::MAX);
+    let tls_total = usize::try_from(tls_total_u128).unwrap_or(usize::MAX);
+    let saved_total = usize::try_from(saved_total_u128).unwrap_or(usize::MAX);
+    let saved_pct = if base_total_u128 > 0 {
+        (saved_total_u128 as f64 / base_total_u128 as f64) * 100.0
     } else {
         0.0
     };
 
-    let by_op_json = |map: &BTreeMap<&str, usize>| -> serde_json::Map<String, serde_json::Value> {
+    let by_op_json = |map: &BTreeMap<&str, u128>| -> serde_json::Map<String, serde_json::Value> {
         map.iter()
-            .map(|(op, &v)| (op.to_string(), serde_json::json!(v)))
+            .map(|(op, &v)| {
+                (
+                    op.to_string(),
+                    serde_json::json!(usize::try_from(v).unwrap_or(usize::MAX)),
+                )
+            })
             .collect()
     };
 
