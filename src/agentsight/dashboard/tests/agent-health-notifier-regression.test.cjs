@@ -96,11 +96,12 @@ function createHooksDriver() {
 // Captures interval callbacks and toast-dismiss timeouts instead of letting
 // real timers fire; the tests decide when a poll "tick" happens.
 function captureTimers() {
-  const captured = { intervals: [], clears: 0, timeouts: 0 };
+  const captured = { intervals: [], clears: 0, timeouts: [] };
   const originals = {
     setInterval: global.setInterval,
     clearInterval: global.clearInterval,
     setTimeout: global.setTimeout,
+    clearTimeout: global.clearTimeout,
   };
   global.setInterval = (fn, ms) => {
     captured.intervals.push({ fn, ms });
@@ -110,13 +111,18 @@ function captureTimers() {
     captured.clears += 1;
   };
   global.setTimeout = (fn, ms) => {
-    captured.timeouts += 1;
-    return { captured: true };
+    const timer = { fn, ms };
+    captured.timeouts.push(timer);
+    return timer;
+  };
+  global.clearTimeout = (timer) => {
+    captured.timeouts = captured.timeouts.filter(active => active !== timer);
   };
   captured.restore = () => {
     global.setInterval = originals.setInterval;
     global.clearInterval = originals.clearInterval;
     global.setTimeout = originals.setTimeout;
+    global.clearTimeout = originals.clearTimeout;
   };
   return captured;
 }
@@ -248,12 +254,17 @@ test('an older healthy response must not clear a newer hung notice marker', asyn
   ctx.timers.restore();
 });
 
-test('effect cleanup must invalidate a pending health response', async () => {
+test('effect cleanup cancels all pending polls and their deadlines', async (t) => {
   const ctx = mountNotifier();
+  t.after(ctx.timers.restore);
+  ctx.tick();
+  assert.deepEqual(ctx.timers.timeouts.map(timer => timer.ms), [60_000, 60_000]);
 
   // Unmount (or StrictMode remount) while the mount poll is in flight.
   ctx.cleanup();
   assert.equal(ctx.timers.clears, 1, 'cleanup must clear the poll interval');
+  assert.equal(ctx.timers.timeouts.length, 0);
+  for (const call of ctx.healthCalls) assert.equal(call.args[0].signal.aborted, true);
 
   ctx.healthCalls[0].resolve({ agents: [agent(7, 'offline', true)] });
   await settle();
@@ -261,7 +272,18 @@ test('effect cleanup must invalidate a pending health response', async () => {
 
   assert.deepEqual(ctx.toasts(), [], 'a response landing after cleanup must not toast');
   assert.equal(ctx.notified().has(7), false, 'a response landing after cleanup must not mark notified');
-  ctx.timers.restore();
+});
+
+test('a newer failed poll leaves an older success eligible to notify', async (t) => {
+  const ctx = mountNotifier();
+  t.after(ctx.timers.restore);
+  ctx.tick().reject(new Error('unavailable'));
+  await settle();
+  assert.equal(ctx.timers.timeouts.length, 1);
+  ctx.healthCalls[0].resolve({ agents: [agent(42, 'hung')] });
+  await settle();
+  assert.equal(ctx.toasts().length, 1);
+  ctx.cleanup();
 });
 
 test('recovery clears the marker so a later recurrence notifies again', async () => {
@@ -352,4 +374,38 @@ test('a failed poll is silent and keeps active anomaly markers', async () => {
 
   assert.equal(ctx.toasts().length, 1, 'the failed poll must not have cleared the marker');
   ctx.timers.restore();
+});
+
+test('slow snapshots notify once per episode while later polls are pending', async (t) => {
+  const ctx = mountNotifier();
+  t.after(ctx.timers.restore);
+  let previous = ctx.healthCalls[0];
+  for (const [status, count] of [
+    ['hung', 1], ['hung', 1], ['hung', 1], ['hung', 1], ['running', 1], ['hung', 2],
+  ]) {
+    const next = ctx.tick();
+    previous.resolve({ agents: [agent(42, status)] });
+    await settle();
+    assert.equal(ctx.toasts().length, count);
+    previous = next;
+  }
+  assert.equal(ctx.notified().has(-42), true);
+  ctx.cleanup();
+});
+
+test('a stalled poll expires without blocking later notifications', async (t) => {
+  const ctx = mountNotifier();
+  t.after(ctx.timers.restore);
+  const stalled = ctx.healthCalls[0];
+  const deadline = ctx.timers.timeouts.find(timer => timer.ms > ctx.timers.intervals[0].ms);
+  assert.ok(deadline);
+  deadline.fn();
+  assert.equal(stalled.args[0].signal.aborted, true);
+  stalled.resolve({ agents: [agent(42, 'hung')] });
+  await settle();
+  assert.equal(ctx.toasts().length, 0);
+  ctx.tick().resolve({ agents: [agent(42, 'hung')] });
+  await settle();
+  assert.equal(ctx.toasts().length, 1);
+  ctx.cleanup();
 });
