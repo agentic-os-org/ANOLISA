@@ -40,7 +40,7 @@ pub(crate) fn requires_approval(skill: &SkillConfig) -> bool {
 
 pub(crate) fn trust(skill: &SkillConfig) -> Result<(), String> {
     with_trust_lock(|| {
-        let mut state = load_state();
+        let mut state = load_state_checked()?;
         let pin = pin_for(skill);
         if !state.trusted.contains(&pin) {
             state.trusted.push(pin);
@@ -258,6 +258,27 @@ mod tests {
             "a",
         );
         assert!(requires_approval(&skill));
+    }
+
+    #[test]
+    fn trust_does_not_overwrite_corrupt_store() {
+        let _lock = TEST_STATE_LOCK.lock().unwrap();
+        let states = tempfile::tempdir().unwrap();
+        let _env = EnvGuard::set(states.path());
+        let state_path = states.path().join(TRUSTED_SKILLS_STATE);
+        let original = b"not json";
+        std::fs::write(&state_path, original).unwrap();
+        let skill = skill(
+            "demo",
+            states.path().join("SKILL.md"),
+            SkillLevel::Project,
+            "a",
+        );
+
+        let error = trust(&skill).unwrap_err();
+
+        assert!(!error.is_empty());
+        assert_eq!(std::fs::read(&state_path).unwrap(), original);
     }
 
     #[test]
