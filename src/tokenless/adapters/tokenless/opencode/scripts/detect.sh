@@ -5,6 +5,15 @@ set -euo pipefail
 AGENT="${ANOLISA_TARGET:-opencode}"
 COMPONENT="${ANOLISA_COMPONENT:-tokenless}"
 ADAPTER_DIR="${ANOLISA_ADAPTER_DIR:-$(cd "$(dirname "$0")/../.." && pwd)}"
+# A relative root is interpreted by the caller, so resolve it before it is used
+# as a symlink target or compared with one. -P resolves physically, matching
+# how the kernel would resolve the same path if it were already absolute —
+# including a directory symlink followed by "..". If it cannot be resolved,
+# keep the original value so the later source check reports it.
+if [ "${ADAPTER_DIR#/}" = "$ADAPTER_DIR" ]; then
+    RESOLVED_ADAPTER_DIR="$(CDPATH='' cd -P -- "$ADAPTER_DIR" 2>/dev/null && pwd -P)" || RESOLVED_ADAPTER_DIR=""
+    [ -z "$RESOLVED_ADAPTER_DIR" ] || ADAPTER_DIR="$RESOLVED_ADAPTER_DIR"
+fi
 PLUGIN_SOURCE="$ADAPTER_DIR/opencode/plugin.js"
 
 OPENCODE_BIN="${OPENCODE_BIN:-}"
@@ -38,6 +47,8 @@ if [ -z "$CONFIG_HOME" ]; then
     exit 1
 fi
 PLUGIN_LINK="$CONFIG_HOME/plugins/tokenless.js"
+# Ready means OpenCode can load the plugin, so only a link that resolves counts.
+# A dangling link that install or uninstall still owns is reported as not installed.
 if [ -L "$PLUGIN_LINK" ] && [ "$PLUGIN_LINK" -ef "$PLUGIN_SOURCE" ]; then
     echo "[${COMPONENT}] ${AGENT}: ready (${VERSION})"
     exit 0
