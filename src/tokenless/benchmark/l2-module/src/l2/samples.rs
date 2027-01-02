@@ -25,6 +25,7 @@
 use crate::l2::{Category, GroundTruth, L2Error, SampleRecord};
 use regex::Regex;
 use serde::Deserialize;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Maximum dynamically-extracted ground-truth items per sample. Keeps the
@@ -114,7 +115,7 @@ pub struct ProbeQuestion {
 ///
 /// # Errors
 ///
-/// Fails on unreadable/malformed asset files or samples missing content.
+/// Fails on unreadable or malformed assets, missing content, or duplicate IDs.
 pub fn load_json_samples(l2_dir: &Path) -> Result<Vec<SampleRecord>, L2Error> {
     load_static(l2_dir, "samples/json_api.json", Category::Json)
 }
@@ -123,9 +124,36 @@ pub fn load_json_samples(l2_dir: &Path) -> Result<Vec<SampleRecord>, L2Error> {
 ///
 /// # Errors
 ///
-/// Fails on unreadable/malformed asset files or samples missing content.
+/// Fails on unreadable or malformed assets, missing content, or duplicate IDs.
 pub fn load_code_samples(l2_dir: &Path) -> Result<Vec<SampleRecord>, L2Error> {
     load_static(l2_dir, "samples/source_code.json", Category::Code)
+}
+
+// The gap pairs rows by (sample ID, repetition) within a category. A
+// duplicate would let one payload replace another, invalidating the run.
+fn validate_sample_ids<'a>(
+    path: &Path,
+    identities: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<(), L2Error> {
+    let mut seen = HashSet::new();
+    let mut duplicates = BTreeSet::new();
+    for key in identities {
+        if !seen.insert(key) {
+            duplicates.insert(key);
+        }
+    }
+    if duplicates.is_empty() {
+        return Ok(());
+    }
+    let details = duplicates
+        .into_iter()
+        .map(|(category, id)| format!("duplicate sample ID {id:?} in category {category:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(L2Error::InvalidSample(format!(
+        "{}: {details}",
+        path.display()
+    )))
 }
 
 fn load_static(l2_dir: &Path, rel: &str, expect: Category) -> Result<Vec<SampleRecord>, L2Error> {
@@ -140,6 +168,12 @@ fn load_static(l2_dir: &Path, rel: &str, expect: Category) -> Result<Vec<SampleR
             expect.name()
         )));
     }
+    validate_sample_ids(
+        &path,
+        file.samples
+            .iter()
+            .map(|sample| (expect.name(), sample.id.as_str())),
+    )?;
     let base = path.parent().map(PathBuf::from).unwrap_or_default();
     file.samples
         .into_iter()
@@ -191,12 +225,19 @@ fn resolve_content(raw: &RawSample, base: &Path) -> Result<String, L2Error> {
 ///
 /// # Errors
 ///
-/// Fails on unreadable/malformed spec files.
+/// Fails on unreadable or malformed specs, or duplicate IDs within a category.
 pub fn load_command_specs(l2_dir: &Path) -> Result<Vec<CommandSpec>, L2Error> {
     let path = l2_dir.join("samples/command_specs.json");
     let text = std::fs::read_to_string(&path)
         .map_err(|e| L2Error::InvalidSample(format!("cannot read {}: {e}", path.display())))?;
-    Ok(serde_json::from_str(&text)?)
+    let specs: Vec<CommandSpec> = serde_json::from_str(&text)?;
+    validate_sample_ids(
+        &path,
+        specs
+            .iter()
+            .map(|spec| (spec.category.as_str(), spec.id.as_str())),
+    )?;
+    Ok(specs)
 }
 
 /// Loads the probe question set for one category from `probes/<name>.json`.
