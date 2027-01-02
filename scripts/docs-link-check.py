@@ -12,12 +12,14 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from urllib.parse import unquote
 
-# Inline links and images: [text](target) / ![alt](target) — both follow the
-# same relative path resolution rules, so a single pattern covers them.
-LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+LINK_START_RE = re.compile(r"\[[^\[\]]*\]\(")
+LINK_END_RE = re.compile(r'(?:\s+"[^"]*")?\)')
+ANGLE_TARGET_RE = re.compile(r"<(?:[^<>\\\r\n]|\\[^\r\n])*>")
+ESCAPE_RE = re.compile(r"\\([\\()])")
 SKIP_PREFIXES = ("http://", "https://", "mailto:", "#", "<")
 
 
@@ -56,16 +58,49 @@ def files_to_check(root: Path) -> list[Path]:
     return [root / os.fsdecode(name) for name in out.stdout.split(b"\0") if name]
 
 
+def link_targets(text: str) -> Iterator[str]:
+    """Yield inline link and image targets, keeping balanced parentheses."""
+    # Index each possible target's end once. Whitespace can start a title
+    # only for the innermost open parenthesis.
+    ends: dict[int, int] = {}
+    starts: list[int] = []
+    chars = enumerate(text)
+    for pos, char in chars:
+        if char == "\\" and ESCAPE_RE.match(text, pos):
+            next(chars)  # Consume the literal parenthesis or backslash.
+        elif char == "(":
+            starts.append(pos + 1)
+        elif char == ")" and starts:
+            ends[starts.pop()] = pos
+        elif char.isspace() and starts:
+            ends[starts[-1]] = pos
+            starts.clear()
+
+    # Skip a complete target and title together. For an incomplete link
+    # resume after the opener so a later valid link can still be checked.
+    pos = 0
+    while match := LINK_START_RE.search(text, pos):
+        pos = match.end()
+        # Parentheses inside an angle-bracket destination are literal.
+        if text.startswith("<", pos):
+            angle = ANGLE_TARGET_RE.match(text, pos)
+            end = angle.end() if angle else None
+        else:
+            end = ends.get(pos)
+        if end is not None and end > pos and (suffix := LINK_END_RE.match(text, end)):
+            yield text[pos:end]
+            pos = suffix.end()
+
+
 def check_file(md: Path, root: Path) -> list[str]:
     errors = []
     text = md.read_text(encoding="utf-8", errors="replace")
     # Strip fenced code blocks so shell snippets are not parsed as links.
     text = re.sub(r"```.*?```", "", text, flags=re.DOTALL)
-    for match in LINK_RE.finditer(text):
-        target = match.group(1)
+    for target in link_targets(text):
         if target.startswith(SKIP_PREFIXES):
             continue
-        path_part = unquote(target.split("#", 1)[0])
+        path_part = unquote(ESCAPE_RE.sub(r"\1", target.split("#", 1)[0]))
         if not path_part:
             continue
         resolved = (md.parent / path_part).resolve()
