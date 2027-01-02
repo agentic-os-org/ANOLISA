@@ -110,9 +110,9 @@ def verified_score(root, repeat, arm, selected, submitted, predictions_hash):
         or not set(resolved) <= selected
     ):
         raise ReportError("L4 评分任务与选定任务集不一致")
+    if not submitted <= selected:
+        raise ReportError("L4 predictions 包含选定任务集之外的任务")
     if not set(resolved) <= submitted:
-        if selected is not None and not submitted <= selected:
-            raise ReportError("L4 predictions 包含选定任务集之外的任务")
         raise ReportError("L4 评分将未提交预测的任务标记为已解决")
     error_ids = report.get("error_ids") or []
     if (

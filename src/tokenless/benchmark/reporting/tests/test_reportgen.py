@@ -2483,6 +2483,27 @@ def test_l4_list_prediction_error_ids_and_null_error_ids(tmp_path):
     assert rows[0].task["status"] == "scored"
 
 
+@pytest.mark.parametrize(
+    ("predictions", "resolved"),
+    [
+        ({"fixture": {}, "other": {}}, ["fixture"]),
+        ({"fixture": {"instance_id": "other"}}, []),
+        ([{"instance_id": "fixture"}, {"instance_id": "other"}], ["fixture"]),
+    ],
+)
+def test_l4_rejects_unselected_predictions_even_when_all_resolutions_match(
+    tmp_path, predictions, resolved
+):
+    from reportgen.l4 import load
+
+    root = l4_snapshot(tmp_path)
+    save(root / "out/repeat-1/arm-b/run/preds.json", predictions)
+    score_l4_snapshot(root, resolved)
+
+    with pytest.raises(ReportError, match="选定任务集之外"):
+        load(root)
+
+
 def test_l4_nested_prediction_identity_outside_selection_is_diagnosed(tmp_path):
     from reportgen.l4 import load
 
