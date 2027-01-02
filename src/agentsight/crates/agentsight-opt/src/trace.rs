@@ -94,10 +94,13 @@ fn strip_system_tags(text: &str) -> String {
 
     while cursor < text.len() {
         let rest = &text[cursor..];
-        let next = SYSTEM_TAGS
-            .iter()
-            .filter_map(|&(open, close)| rest.find(open).map(|rel| (rel, open, close)))
-            .min_by_key(|&(rel, _, _)| rel);
+        // Stop at the first known opener instead of searching the whole suffix for each tag.
+        let next = rest.match_indices('<').find_map(|(rel, _)| {
+            SYSTEM_TAGS
+                .iter()
+                .find(|(open, _)| rest[rel..].starts_with(*open))
+                .map(|&(open, close)| (rel, open, close))
+        });
 
         let Some((rel, open, close)) = next else {
             out.push_str(rest);
@@ -721,6 +724,16 @@ mod tests {
             "x".repeat(SYSTEM_MARKER_SCAN_LIMIT + 50)
         );
         assert_eq!(strip_system_context(&dump_after_tag), "");
+    }
+
+    #[test]
+    fn strip_keeps_literal_angles_between_repeated_system_blocks() {
+        let piece =
+            "前<<command-name>do</command-name><x><system-reminder>note</system-reminder>后";
+        assert_eq!(
+            strip_system_tags(&piece.repeat(128)),
+            "前<<x>后".repeat(128)
+        );
     }
 
     #[test]

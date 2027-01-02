@@ -854,11 +854,12 @@ fn strip_system_context(text: &str) -> String {
                 } else {
                     break;
                 }
-            } else if let Some((idx, open, close)) = SYSTEM_TAG_PAIRS
-                .iter()
-                .filter_map(|&(open, close)| rest.find(open).map(|idx| (idx, open, close)))
-                .min_by_key(|&(idx, _, _)| idx)
-            {
+            } else if let Some((idx, open, close)) = rest.match_indices('<').find_map(|(idx, _)| {
+                SYSTEM_TAG_PAIRS
+                    .iter()
+                    .find(|(open, _)| rest[idx..].starts_with(*open))
+                    .map(|&(open, close)| (idx, open, close))
+            }) {
                 kept.push_str(&rest[..idx]);
                 saw_block = true;
                 active_close = Some(close);
@@ -1002,6 +1003,19 @@ mod tests {
                 "{transcript} must not count as human text"
             );
         }
+    }
+
+    #[test]
+    fn preview_keeps_user_text_between_repeated_blocks_and_after_a_multiline_block() {
+        let piece = "前<<command-name>do</command-name><x><command-args>arg</command-args>后";
+        let text = format!(
+            "{}<system-reminder>start\nend</system-reminder>tail",
+            piece.repeat(128)
+        );
+        assert_eq!(
+            strip_system_context(&text),
+            format!("{}\ntail", "前<<x>后".repeat(128))
+        );
     }
 
     #[test]
