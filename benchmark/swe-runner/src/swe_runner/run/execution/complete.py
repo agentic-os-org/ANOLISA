@@ -25,6 +25,47 @@ from swe_runner.run.execution.finalization import finalize_instance_result
 from swe_runner.run.io.output_store import RunOutputStore
 
 
+def _build_default_output_store(output_dir: Path | str) -> RunOutputStore:
+    """Validate output_dir before finalization and build its default store."""
+    resolved_output_dir = resolve_directory_path(output_dir, label="output_dir")
+    return RunOutputStore(resolved_output_dir)
+
+
+def _select_output_store(
+    output_dir: Path | str,
+    output_store: RunOutputStore | None,
+) -> RunOutputStore:
+    """Use an injected store as-is and validate output_dir only for fallback."""
+    if output_store is not None:
+        return output_store
+    return _build_default_output_store(output_dir)
+
+
+def _finalize_instance_result_checked(
+    *,
+    agent_name: str,
+    prepared: PreparedAgentRun,
+    agent_result: AgentResult,
+) -> InstanceResult:
+    """Finalize a prepared run and require a result for persistence."""
+    result = finalize_instance_result(
+        agent_name=agent_name,
+        prepared=prepared,
+        agent_result=agent_result,
+    )
+    if result is None:
+        raise RuntimeError("finalize_instance_result returned no result")
+    return result
+
+
+def _persist_instance_result(store: RunOutputStore, result: InstanceResult) -> None:
+    """Persist a finalized result through the selected store."""
+    save_instance_result = getattr(store, "save_instance_result", None)
+    if not callable(save_instance_result):
+        raise TypeError("output_store must provide a callable save_instance_result")
+    save_instance_result(result)
+
+
 def complete_instance_run(
     *,
     agent_name: str,
@@ -33,9 +74,17 @@ def complete_instance_run(
     output_dir: Path | str,
     output_store: RunOutputStore | None = None,
 ) -> InstanceResult:
-    """Extract the final patch, save outputs, and clean up prepared resources."""
-    resolved_output_dir = resolve_directory_path(output_dir, label="output_dir")
-    store = output_store if output_store is not None else RunOutputStore(resolved_output_dir)
-    result = finalize_instance_result(agent_name=agent_name, prepared=prepared, agent_result=agent_result)
-    store.save_instance_result(result)
+    """Extract the final patch, save outputs, and clean up prepared resources.
+
+    An injected ``output_store`` is used as-is, so an unused ``output_dir`` is
+    never resolved or validated. Without one, ``output_dir`` is validated
+    before finalization begins.
+    """
+    store = _select_output_store(output_dir, output_store)
+    result = _finalize_instance_result_checked(
+        agent_name=agent_name,
+        prepared=prepared,
+        agent_result=agent_result,
+    )
+    _persist_instance_result(store, result)
     return result
