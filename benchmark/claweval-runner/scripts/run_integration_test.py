@@ -137,8 +137,11 @@ def _discover_tasks(task_type: str | None) -> list[str]:
     all_tasks = sorted(
         d.name
         for d in tasks_base.iterdir()
-        if d.is_dir()
+        if not d.is_symlink()
+        and not (hasattr(d, "is_junction") and d.is_junction())
+        and d.is_dir()
         and (task_type is None or d.name.startswith(task_type))
+        and not (d / "task.yaml").is_symlink()
         and (d / "task.yaml").is_file()
     )
 
