@@ -1227,6 +1227,68 @@ fn powershell_anchor_calls_the_launcher_only_at_command_starts() {
 }
 
 #[test]
+fn pre_tool_pwsh_uses_powershell_rtk_anchoring() {
+    let directory = tempdir().unwrap();
+    let launcher = Path::new("/opt/tokenless/tokenless");
+    let attribution = Attribution::new("test");
+    for tool_name in ["pwsh", "PWSH"] {
+        let request = PreToolRequest {
+            tool_name: tool_name.into(),
+            arguments: json!({"command": "git status"}),
+            command_field: "command".into(),
+            capabilities: PreToolCapabilities {
+                replace_arguments: true,
+                block_and_suggest: false,
+                post_tool_replacement: PostToolReplacementCapability::FullRetrievable,
+            },
+        };
+        let response = pre_tool_with_rewriter(
+            &request,
+            &attribution,
+            Some(launcher),
+            Some(directory.path()),
+            |_| rtk::RewriteOutcome::Allow("rtk git status".into()),
+        )
+        .unwrap();
+        assert_eq!(response.action, PreToolAction::ReplaceArguments);
+        let command = response.arguments["command"].as_str().unwrap();
+        assert!(
+            command.starts_with("& { [CmdletBinding()] param(); "),
+            "expected PowerShell anchoring for {tool_name}, got: {command}"
+        );
+        assert!(
+            command.contains("& '/opt/tokenless/tokenless' rtk git status"),
+            "{command}"
+        );
+
+        let unanchorable = PreToolRequest {
+            tool_name: tool_name.into(),
+            arguments: json!({"command": "timeout 30 git status"}),
+            command_field: "command".into(),
+            capabilities: PreToolCapabilities {
+                replace_arguments: true,
+                block_and_suggest: false,
+                post_tool_replacement: PostToolReplacementCapability::FullRetrievable,
+            },
+        };
+        let passthrough = pre_tool_with_rewriter(
+            &unanchorable,
+            &attribution,
+            Some(launcher),
+            Some(directory.path()),
+            |_| rtk::RewriteOutcome::Allow("timeout 30 rtk git status".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            passthrough.action,
+            PreToolAction::Passthrough,
+            "expected unanchorable {tool_name} rewrite to pass through, got: {:?}",
+            passthrough.arguments
+        );
+    }
+}
+
+#[test]
 fn before_model_without_retrieve_capability_keeps_schema_unchanged() {
     let request = BeforeModelRequest {
         tools: vec![json!({

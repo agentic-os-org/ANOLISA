@@ -443,7 +443,7 @@ fn pre_tool_with_options_and_rewriter(
     if rewritten.is_empty() || rewritten == command {
         return Ok(pre_tool_passthrough(request));
     }
-    let anchored = if request.tool_name.eq_ignore_ascii_case("PowerShell") {
+    let anchored = if shell_syntax_for_tool(&request.tool_name) == ShellSyntax::PowerShell {
         let Some(anchored) =
             anchor_powershell_rtk(command, rewritten, rtk_launcher, attribution, data_dir)
         else {
