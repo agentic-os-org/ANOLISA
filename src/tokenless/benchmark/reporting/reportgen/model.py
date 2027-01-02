@@ -10,6 +10,8 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .terms import COMPONENT_OPERATIONS, DISPOSITIONS, OPERATIONS, RECOVERY
+
 
 class ReportError(ValueError):
     """输入或输出不能满足报告可信度要求。"""
@@ -132,6 +134,61 @@ class Row:
         )
 
 
+def operation_keys(row):
+    """按报告展示顺序返回已识别的处理方式，忽略组件的诊断文本。"""
+    markers = row.mechanism
+    if row.layer == "l1" and row.side == "tokenless" and isinstance(markers, str):
+        component, _, details = markers.partition(" [")
+        tags, separator, _ = details.partition("]:")
+        aliases = COMPONENT_OPERATIONS.get(component)
+        if aliases and separator:
+            markers = {aliases.get(tag, tag) for tag in tags.split("+")}
+    if row.layer in ("l1", "l2") and not isinstance(markers, set):
+        # Do not match a known operation inside an unrecognized identifier.
+        if not isinstance(markers, str):
+            return ()
+        markers = {part.strip() for part in markers.split(" + ")}
+    return tuple(key for key in OPERATIONS if key in markers)
+
+
+def _canonical_keys(choices):
+    """同一展示名使用词表中的首个键，例如 compressed 与 applied。"""
+    first = {}
+    return {key: first.setdefault(title, key) for key, title in choices.items()}
+
+
+_PROCESSING_LABELS = (
+    ("recovery", _canonical_keys(RECOVERY), "可恢复状态"),
+    ("disposition", _canonical_keys(DISPOSITIONS), "处理结果"),
+)
+
+
+def _known_labels(value, keys):
+    """只保留已知键及复合值中存在未知部分的事实，不复制原始标记。"""
+    if not isinstance(value, str):
+        return (), False
+    parts = {part.strip() for part in value.split(" + ")} - {""}
+    known = tuple(sorted({keys[part] for part in parts if part in keys}))
+    return known, bool(known and parts - keys.keys())
+
+
+def _merge_processing(existing, row):
+    def merge(attribute, first, later, title, partial=False):
+        if first and later and first != later:
+            raise ReportError(f"{row.layer.upper()} 同一测量的{title}不一致")
+        if first or later:
+            labels = first or later
+            if partial:
+                labels += ("unknown",)
+            setattr(existing, attribute, " + ".join(labels))
+
+    for attribute, keys, title in _PROCESSING_LABELS:
+        first, first_partial = _known_labels(getattr(existing, attribute), keys)
+        later, later_partial = _known_labels(getattr(row, attribute), keys)
+        merge(attribute, first, later, title, first_partial or later_partial)
+    merge("mechanism", operation_keys(existing), operation_keys(row), "处理方式")
+
+
 def combine(rows):
     """同输入重复计时不增加样本数；不同输出仍显示并记录不一致。"""
     grouped = {}
@@ -148,6 +205,8 @@ def combine(rows):
                     f"{row.layer.upper()} 同一测量的重要信息检查计数不一致："
                     f"{existing.facts[0]}/{existing.facts[1]} 与 {row.facts[0]}/{row.facts[1]}"
                 )
+            if row.layer in ("l1", "l2") and row.evidence_kind == "row":
+                _merge_processing(existing, row)
             existing.latency_ms.extend(row.latency_ms)
             existing.observations += row.observations
             existing.notes = list(dict.fromkeys([*existing.notes, *row.notes]))

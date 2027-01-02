@@ -48,6 +48,24 @@ the source files untouched and writes both reports as UTF-8 without a BOM.
 | L3 | `report.json` with scenarios and optional sibling `lifecycle.json` | Source-document fingerprints keep different runs separate. Native scenarios and capability overlays have separate savings and paired comparisons. Rows with neither origin flag form a separate group labelled 场景来源未记录 (origin unrecorded). When present, `headroom_native` and `capability_overlay` must be booleans. If both are present they must be opposite, or report generation stops with a row error. Lifecycle supplies actual input/output identity and mode. Only confirmed non-empty string entry arrays count as applicable; gap rows retain token counts but no efficacy, fact or model scores. Without lifecycle, model scores cannot be bound. Shared reference timing is labelled. Conflicting retention counts for duplicate scenarios within one document stop generation. |
 | L4 | Root containing `out/repeat-N/arm-X`, optional `eval/`; or collected host directories with that layout | Selection, prediction digest and matching scoring evidence determine solved counts. Each resolved ID must occur in the selected tasks and in the predictions matching that digest. Object-form predictions use a non-empty nested `instance_id` when present, otherwise the dictionary key; list-form entries require a unique, nonblank `instance_id`; colliding or blank identities are refused. Missing recorded run identity is explicit: evidence fingerprints identify an input window, not a stable production run; cumulative metadata and duplicate observations remain visible. Invalid recorded IDs are refused. Missing scoring stays unscored; a partial evaluation whose submitted task is listed in `error_ids` also stays unscored, and completed zero-prediction tasks stay in the denominator. |
 
+Repeated L1 or L2 observations of one measurement count as one sample and
+retain all timings. The reports compare recognized recovery labels,
+dispositions and operations separately. Label order and repetition do not
+matter. `compressed` and `applied` mean that the candidate was used. A `dry_run`
+measures the candidate and returns the original. Mixing it with `applied`
+for the same measurement stops the command with status 2 before either
+report is written, as does any conflict between recognized sets in one field.
+
+Known labels take precedence over a missing or wholly unrecognized value.
+A recovery or disposition that mixes known and unknown labels keeps a generic
+unknown marker after merging. Even for a single observation, L1 and L2 use
+exact operation names separated by ` + `. A name embedded in longer text
+such as `rtk json_cleanup` does not count. L1 component tags inside brackets
+still use the component's tag mapping.
+
+Check L1 `retention_form`, `disposition` and `mechanism` or L2 `recoverability`,
+`disposition` and `applied_operations` before retrying.
+
 For L2 rows with `input_ref` or `output_ref`, omit the corresponding inline
 field or set it to `null` to use only the referenced text. Any other inline
 value must be a string identical to the stored text. An empty string matches
