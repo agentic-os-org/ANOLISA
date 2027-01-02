@@ -1235,7 +1235,7 @@ swe-runner analyze-traces \
 
 与 `--run-metadata` 同时指定 `--openclaw-profiles-dir` 时，trace 采集会直接扫描该目录，
 覆盖 `run_metadata.json` 中记录的 `openclaw_profile_dirs` 路径，同时保留记录的
-`session_ids` 与实例绑定关系。
+`session_ids` 与实例绑定关系。未显式指定目录时，优先使用记录中的各个 profile 路径。
 
 如果重跑后只记录了新的会话 ID，其他实例仍保留配置目录路径，
 `analyze-traces` 会按实例标记在本次运行的配置目录中查找对应会话。
