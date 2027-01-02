@@ -12,6 +12,7 @@ Releases from 0.7.2 onward follow
 ### Fixed
 
 - L4 solve-rate analysis treats unreadable, deeply nested or oversized-integer JSON documents in selection, metadata, predictions and evaluation reports like invalid JSON: it warns on stderr and falls back or skips, and keeps the clean `invalid predictions document` diagnostic, instead of crashing with tracebacks ([#18626](https://github.com/agentic-os-org/ANOLISA/pull/18626)).
+- Command-domain rollout classification now recognizes npm and pnpm test and run-script aliases (`t`, `tst`, `rum`, `urn`) and shares conservative inner-runner resolution across `npx`, `pnpx`, `npm exec`/`x`, and `pnpm exec`/`dlx` (supporting known value-less flags including `--offline`/`--prefer-offline` and `--package`/`-p` or `--workspace`/`-w` selectors while stopping on `--call`/`-c` and unrecognized options to avoid false matches in classification or `exclude_commands`) ([#18296](https://github.com/agentic-os-org/ANOLISA/pull/18296)).
 
 ## [0.9.12] - 2026-12-28
 

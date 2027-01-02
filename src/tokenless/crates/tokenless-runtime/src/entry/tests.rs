@@ -2889,6 +2889,110 @@ fn lint_rollout_covers_npm_and_pnpm_linter_invocations() {
 }
 
 #[test]
+fn build_test_rollout_covers_npm_and_pnpm_aliases_and_exec_flags() {
+    let build_native = RtkRolloutConfig {
+        build_test: DomainRolloutMode::PosttoolNative,
+        lint: DomainRolloutMode::PretoolRtk,
+        ..RtkRolloutConfig::default()
+    };
+    for (command, expect_native) in [
+        ("npm test", true),
+        ("npm t", true),
+        ("npm tst", true),
+        ("pnpm t", true),
+        ("pnpm tst", true),
+        ("npm rum build", true),
+        ("npm urn build", true),
+        ("npm rum --silent test:unit", true),
+        ("npm urn build:prod", true),
+        ("pnpm rum test", true),
+        ("npm x --yes jest", true),
+        ("npm exec -y jest --runInBand", true),
+        ("npm exec -- jest", true),
+        ("npm exec --package jest -- jest", true),
+        ("npm exec --package node jest", true),
+        ("npm exec -w packages/a jest", true),
+        ("npm exec --workspace=packages/a jest", true),
+        ("pnpm exec -w packages/a jest", true),
+        ("npx --prefer-offline jest", true),
+        ("npm x --prefer-offline jest", true),
+        ("pnpx --prefer-offline jest", true),
+        ("pnpm dlx --prefer-offline jest", true),
+        ("npx --offline jest", true),
+        ("npm exec --offline jest", true),
+        ("npm exec --package jest -- node script.js", false),
+        ("npm exec -p jest -- node script.js", false),
+        ("npm exec --package=jest -- node script.js", false),
+        ("npm exec --package jest node -v", false),
+        ("npx --package jest node script.js", false),
+        ("npx -c jest", false),
+        ("npm exec -c jest", false),
+        ("npm exec --call=jest", false),
+        ("npx --script-shell bash jest", false),
+        ("npm exec --script-shell bash jest", false),
+        ("npx --unknown-flag jest", false),
+        ("npm exec --unknown-flag jest", false),
+        ("npx -p jest eslint src/", false),
+        ("npm exec -p jest -- eslint src/", false),
+        ("npm rum lint", false),
+        ("npm urn lint:fix", false),
+        ("npm x --yes eslint src/", false),
+        ("npm x --yes node -v", false),
+        ("npm install", false),
+    ] {
+        let req = bash_request(command);
+        let pre = pre_tool_with_options_and_rewriter(
+            &req,
+            &Attribution::new("test"),
+            Some(Path::new("/opt/tokenless/tokenless")),
+            Some(Path::new("/tmp/tokenless-test")),
+            &build_native,
+            &[],
+            |cmd| rtk::RewriteOutcome::Allow(format!("rtk {cmd}")),
+        )
+        .unwrap();
+        assert_eq!(
+            pre.action == PreToolAction::Passthrough,
+            expect_native,
+            "build_test rollout: {command}"
+        );
+    }
+
+    // Ensure `-p jest` before a linter keeps routing to Lint on both spellings.
+    let lint_native = RtkRolloutConfig {
+        build_test: DomainRolloutMode::PretoolRtk,
+        lint: DomainRolloutMode::PosttoolNative,
+        ..RtkRolloutConfig::default()
+    };
+    for (command, expect_native) in [
+        ("npx -p jest eslint src/", true),
+        ("npm exec -p jest -- eslint src/", true),
+        ("npm exec -w packages/a eslint src/", true),
+        ("npm exec -p eslint -- node script.js", false),
+        ("npm exec -c eslint", false),
+        ("npx --script-shell bash eslint src/", false),
+        ("npm exec --script-shell bash eslint src/", false),
+    ] {
+        let req = bash_request(command);
+        let pre = pre_tool_with_options_and_rewriter(
+            &req,
+            &Attribution::new("test"),
+            Some(Path::new("/opt/tokenless/tokenless")),
+            Some(Path::new("/tmp/tokenless-test")),
+            &lint_native,
+            &[],
+            |cmd| rtk::RewriteOutcome::Allow(format!("rtk {cmd}")),
+        )
+        .unwrap();
+        assert_eq!(
+            pre.action == PreToolAction::Passthrough,
+            expect_native,
+            "lint rollout parity: {command}"
+        );
+    }
+}
+
+#[test]
 fn exclude_commands_handles_utf8_names_powershell_casing_command_double_dash_and_quoted_fd() {
     let payload = serde_json::to_string_pretty(
         &(0..30)
@@ -3077,6 +3181,12 @@ fn exclude_commands_and_rollout_cover_npx_inner_runners_and_windows_cmd_bat_ps1(
         ("Bash", "npx eslint src --format json", true),
         ("Bash", "npx -y eslint src --format json", true),
         ("Bash", "npx --yes -- eslint src --format json", true),
+        ("Bash", "npx --offline eslint src --format json", true),
+        (
+            "Bash",
+            "npx --prefer-offline eslint src --format json",
+            true,
+        ),
         (
             "Bash",
             "npx --package=eslint eslint src --format json",
@@ -3097,6 +3207,13 @@ fn exclude_commands_and_rollout_cover_npx_inner_runners_and_windows_cmd_bat_ps1(
         ("Bash", "npx --package eslint node script.js", false),
         ("Bash", "npx --package=eslint node script.js", false),
         ("Bash", "npx -p eslint", false),
+        (
+            "Bash",
+            "npx --script-shell bash eslint src --format json",
+            false,
+        ),
+        ("Bash", "npx --unknown-flag eslint src --format json", false),
+        ("Bash", "npx -c eslint", false),
     ] {
         let pre_req = PreToolRequest {
             tool_name: tool_name.to_string(),
@@ -3197,6 +3314,55 @@ fn exclude_commands_and_rollout_cover_npx_inner_runners_and_windows_cmd_bat_ps1(
             post_resp.response.disposition == Disposition::Passthrough,
             expect_excluded,
             "PostTool npx --package exclusion: {command}"
+        );
+    }
+
+    // Unknown options (such as `--script-shell bash`) conservatively stop
+    // runner resolution so their option values never false-match
+    // `exclude_commands` on either PreTool or PostTool.
+    let mut bash_opts = options();
+    bash_opts.exclude_commands = vec!["bash".to_string()];
+    for command in [
+        "npx --script-shell bash eslint src --format json",
+        "pnpx --script-shell bash eslint src --format json",
+        "npx --script-shell bash jest",
+    ] {
+        let pre_req = bash_request(command);
+        let pre_resp = pre_tool_with_options_and_rewriter(
+            &pre_req,
+            &Attribution::new("test"),
+            Some(Path::new("/opt/tokenless/tokenless")),
+            Some(Path::new("/tmp/tokenless-test")),
+            &RtkRolloutConfig::default(),
+            &bash_opts.exclude_commands,
+            |cmd| rtk::RewriteOutcome::Allow(format!("rtk {cmd}")),
+        )
+        .unwrap();
+        assert_eq!(
+            pre_resp.action,
+            PreToolAction::ReplaceArguments,
+            "PreTool unknown option must not false-match exclude_commands: {command}"
+        );
+
+        let post_resp = post_tool_with_store(
+            &PostToolRequest {
+                result_kind: ResultKind::Tool,
+                command: Some(command.into()),
+                capabilities: PostToolCapabilities {
+                    replace_output: true,
+                    recovery: tokenless_protocol::RecoveryMethod::Shell,
+                    replace_with_text: true,
+                },
+                ..post_tool_request(&payload)
+            },
+            &bash_opts,
+            Some(&store),
+        )
+        .unwrap();
+        assert_eq!(
+            post_resp.response.disposition,
+            Disposition::Applied,
+            "PostTool unknown option must not false-match exclude_commands: {command}"
         );
     }
 
