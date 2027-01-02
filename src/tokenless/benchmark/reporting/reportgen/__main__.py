@@ -52,11 +52,17 @@ def parser():
 def generate(args):
     rows = []
     inputs = []
+    seen_l1 = set()
     for layer in ("l1", "l2", "l3", "l4"):
         for input_index, path in enumerate(getattr(args, layer), 1):
             if not path.exists():
                 raise ReportError(f"{layer.upper()} 输入不存在")
-            inputs.append(path.resolve())
+            resolved = path.resolve()
+            if layer == "l1":
+                if resolved in seen_l1:
+                    continue
+                seen_l1.add(resolved)
+            inputs.append(resolved)
             if layer == "l3" and path.with_name("lifecycle.json").is_file():
                 inputs.append(path.with_name("lifecycle.json").resolve())
             try:
