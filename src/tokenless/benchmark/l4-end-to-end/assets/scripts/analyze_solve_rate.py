@@ -31,6 +31,90 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 L4 = os.path.normpath(os.path.join(HERE, "..", ".."))
 
 
+_DUPLICATE = object()
+
+
+def _report_object(pairs):
+    # The default decoder keeps only the last value. Mark repeats so only
+    # fields consumed by this analyzer can invalidate the report.
+    fields = {}
+    for name, value in pairs:
+        fields[name] = _DUPLICATE if name in fields else value
+    return fields
+
+
+def _report_field(doc, field, path):
+    value = doc.get(field)
+    if value is _DUPLICATE:
+        raise ValueError(f"invalid {field} in {path} (duplicate field)")
+    return value
+
+
+def _verdict_ids(doc, field, path, selected):
+    values = _report_field(doc, field, path)
+    if not isinstance(values, list) or not all(
+        isinstance(iid, str) and iid for iid in values
+    ):
+        raise ValueError(
+            f"invalid {field} in {path} (expected an array of nonempty task IDs)"
+        )
+    ids = set(values)
+    if len(ids) != len(values):
+        raise ValueError(f"invalid {field} in {path} (duplicate task IDs)")
+    if selected is not None and not ids <= selected:
+        raise ValueError(
+            f"invalid {field} in {path} "
+            f"(IDs outside the selected task set: {sorted(ids - selected)})"
+        )
+    return ids
+
+
+def _instance_count(doc, field, path, graded):
+    if field not in doc:
+        return None
+    count = _report_field(doc, field, path)
+    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+        raise ValueError(f"invalid {field} in {path} (expected a nonnegative integer)")
+    if count < graded:
+        raise ValueError(
+            f"invalid {field} in {path} (fewer than {graded} graded tasks)"
+        )
+    return count
+
+
+def _validated_outcomes(doc, path, selected, *, coverage_only=False):
+    """Validate supplied verdicts and counts before reuse or publication."""
+    outcomes = {}
+    for field in ("resolved_ids", "unresolved_ids", "empty_patch_ids", "error_ids"):
+        # Grading also accepts abbreviated reports with only the verdicts
+        # present. The score publisher still needs an explicit resolution list.
+        if field not in doc and (coverage_only or field != "resolved_ids"):
+            outcomes[field] = set()
+        elif coverage_only and field != "resolved_ids" and doc[field] is None:
+            outcomes[field] = set()
+        else:
+            outcomes[field] = _verdict_ids(doc, field, path, selected)
+
+    resolved = outcomes["resolved_ids"]
+    # Deriving failures from the selection would hide conflicting verdicts.
+    for field in ("error_ids", "empty_patch_ids", "unresolved_ids"):
+        if overlap := resolved & outcomes[field]:
+            raise ValueError(
+                f"conflicting resolved_ids and {field} in {path}: {min(overlap)!r}"
+            )
+    # Check each host before pooling. Only explicit verdicts count here:
+    # the derived failure list also includes tasks that never ran.
+    graded = len(resolved) + len(outcomes["unresolved_ids"])
+    submitted = _instance_count(doc, "submitted_instances", path, graded)
+    # A submission from another host or repeat cannot back this resolution.
+    if resolved and submitted is None and not coverage_only:
+        raise ValueError(f"missing submitted_instances in {path}")
+    completed = _instance_count(doc, "completed_instances", path, graded)
+    if completed is not None and submitted is not None and completed > submitted:
+        raise ValueError(f"completed_instances exceeds submitted_instances in {path}")
+    return outcomes, submitted, completed
+
+
 def valid_end_time(value: object) -> bool:
     # Keep in sync with reportgen/l4.py. Check the hour and offset
     # before fromisoformat normalizes 24:00 (Python 3.14+) or offset minutes.
@@ -148,22 +232,16 @@ def evaluation_complete(run_dir, cell_root, run_id):
         ]
         if len(reports) != 1:
             return False
-        with open(os.path.join(directory, reports[0]), encoding="utf-8") as report:
-            doc = json.load(report)
+        path = os.path.join(directory, reports[0])
+        with open(path, encoding="utf-8") as report:
+            doc = json.load(report, object_pairs_hook=_report_object)
         selected, _ = selected_tasks(run_dir)
         submitted = submitted_task_ids(run_dir)
+        if selected is None or submitted is None or not isinstance(doc, dict):
+            return False
+        outcomes, _, _ = _validated_outcomes(doc, path, selected, coverage_only=True)
     except (OSError, ValueError, RecursionError):
         return False
-    if selected is None or submitted is None or not isinstance(doc, dict):
-        return False
-    outcomes = {}
-    for field in ("resolved_ids", "unresolved_ids", "empty_patch_ids", "error_ids"):
-        ids = doc.get(field) or []
-        if not isinstance(ids, list) or not all(
-            isinstance(i, str) and i in selected for i in ids
-        ):
-            return False
-        outcomes[field] = set(ids)
     verdicted = (
         outcomes["resolved_ids"]
         | outcomes["unresolved_ids"]
@@ -246,12 +324,21 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
     repeat-1-arm-a.backup so they cannot complete a pending evaluation.
     The nested ``logs/`` copies are skipped: they are per-instance, not per-arm.
 
+    The CLI requires a denominator before checking verdicts. Other callers
+    can inspect submitted counts from legacy reports without scoring them.
+
     Per-cell ``evaluation_status`` values:
     - ``"scored"``: SHA-bound report covers all submitted selected tasks.
     - ``"incomplete"``: SHA-bound report exists, but submitted tasks lack verdicts.
     - ``"unscored"``: no current evaluation report yet (or attempt unfinished).
     - ``"no_predictions"``: finished attempt with zero submitted predictions.
     """
+    return _collect_reports(evals, runs, allow_legacy, require_selection=False)
+
+
+def _collect_reports(
+    evals: str, runs: str | None, allow_legacy: bool, *, require_selection: bool
+):
     out = []
     seen_runs = set()
     for path in sorted(
@@ -307,8 +394,14 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
             host_dir = os.path.dirname(host_dir)
         try:
             with open(path, encoding="utf-8") as report:
-                doc = json.load(report)
+                doc = json.load(report, object_pairs_hook=_report_object)
         except (OSError, ValueError, RecursionError) as error:
+            # A verified report is current. Skipping it could replace an
+            # existing score while the report is still being copied.
+            if verified:
+                raise SystemExit(
+                    f"cannot read evaluation report {path}: {error}"
+                ) from None
             print(
                 f"Warning: skipping unreadable evaluation report {path}: "
                 f"{type(error).__name__}: {error}",
@@ -316,35 +409,29 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
             )
             continue
         if not isinstance(doc, dict):
+            if verified:
+                raise SystemExit(f"invalid evaluation report object: {path}")
             print(
                 f"Warning: skipping non-object evaluation report: {path}",
                 file=sys.stderr,
             )
             continue
         selected, _ = selected_tasks(run_dir)
-        if selected is None and not allow_legacy:
-            raise SystemExit(f"selected task denominator is missing: {run_dir}")
-        resolved = set(doc.get("resolved_ids") or [])
-        error = set(doc.get("error_ids") or [])
-        empty_patch = set(doc.get("empty_patch_ids") or [])
-        reported_unresolved = set(doc.get("unresolved_ids") or [])
-        if selected is not None:
-            for field, ids in (
-                ("resolved", resolved),
-                ("error", error),
-                ("empty_patch", empty_patch),
-                ("unresolved", reported_unresolved),
-            ):
-                if not ids <= selected:
-                    raise SystemExit(
-                        f"evaluation {field} IDs are outside the selected task set: "
-                        f"{sorted(ids - selected)} in {path}"
-                    )
-        if resolved & error:
-            raise SystemExit(
-                "evaluation report marks the same ID as both resolved and error: "
-                f"{sorted(resolved & error)} in {path}"
-            )
+        if selected is None:
+            if not allow_legacy:
+                raise SystemExit(f"selected task denominator is missing: {run_dir}")
+            if require_selection:
+                raise SystemExit(
+                    f"legacy evaluation has no selected-task denominator: {path}"
+                )
+        try:
+            outcomes, submitted, completed = _validated_outcomes(doc, path, selected)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
+        resolved = outcomes["resolved_ids"]
+        reported_unresolved = outcomes["unresolved_ids"]
+        empty_patch = outcomes["empty_patch_ids"]
+        error = outcomes["error_ids"]
         unscored = unscored_submissions(
             selected,
             submitted_task_ids(run_dir) if selected is not None else None,
@@ -374,8 +461,8 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
                 else "legacy_unverified",
                 "repeat": int(m.group(1)),
                 "arm": m.group(2),
-                "submitted": doc.get("submitted_instances"),
-                "completed": doc.get("completed_instances"),
+                "submitted": submitted,
+                "completed": completed,
                 "resolved": sorted(resolved),
                 "unresolved": sorted(unresolved),
                 "empty_patch": sorted(empty_patch),
@@ -440,7 +527,9 @@ def main():
     ap.add_argument("-o", "--out", default=f"{L4}/reports/solve_rate.json")
     args = ap.parse_args()
 
-    reports = load_reports(args.evals, args.runs, args.allow_legacy)
+    reports = _collect_reports(
+        args.evals, args.runs, args.allow_legacy, require_selection=True
+    )
     if not reports:
         raise SystemExit(f"no evaluation reports found under {args.evals}")
 
@@ -462,10 +551,6 @@ def main():
         k = (r["repeat"], r["arm"])
         acc = by_repeat_arm[k]
         acc["submitted"] += r["submitted"] or 0
-        if r["selected"] is None:
-            raise SystemExit(
-                "legacy evaluation has no selected-task denominator; only its submitted counts may be inspected"
-            )
         acc["selected"] += r["selected"]
         acc["resolved"] += len(r["resolved"])
         acc["unresolved"] += r["unresolved"]
