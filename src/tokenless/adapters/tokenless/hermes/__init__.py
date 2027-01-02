@@ -389,6 +389,14 @@ def _with_error_context(result: str, context: str) -> str | None:
     return f"{body}{separator}{field}"
 
 
+def _parse_protocol_result(result: str) -> dict[str, Any] | None:
+    try:
+        parsed = json.loads(result)
+    except (json.JSONDecodeError, RecursionError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
 def _protocol_status(status: Any, result: str, *, is_shell: bool = True) -> str | None:
     """Map Hermes status, deriving it for hosts that omit the field."""
     if isinstance(status, str) and status:
@@ -402,11 +410,8 @@ def _protocol_status(status: Any, result: str, *, is_shell: bool = True) -> str 
         }.get(status.lower())
     if status not in (None, ""):
         return None
-    try:
-        parsed = json.loads(result)
-    except json.JSONDecodeError:
-        return "success"
-    if not isinstance(parsed, dict):
+    parsed = _parse_protocol_result(result)
+    if parsed is None:
         return "success"
     if parsed.get("error"):
         return "error"
@@ -574,11 +579,8 @@ def on_transform_tool_result(
     if isinstance(args, dict) and content_origin == "command_output":
         command = args.get("command")
     if protocol_status in ("success", "error") and tool_name in _SHELL_TOOLS:
-        try:
-            parsed_result = json.loads(result)
-        except json.JSONDecodeError:
-            parsed_result = None
-        if isinstance(parsed_result, dict):
+        parsed_result = _parse_protocol_result(result)
+        if parsed_result is not None:
             exit_code = _extract_hermes_exit_code(parsed_result)
             raw_output = parsed_result.get("output")
             raw_error = parsed_result.get("error")
