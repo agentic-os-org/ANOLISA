@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from fixture_launcher import PYTHON_LAUNCHER
 from test_batch_analyze import batch_analyze
 
 
@@ -95,7 +96,7 @@ class BatchParallelTests(unittest.TestCase):
         self.reset()
         self.analyzer = self.root / "analyzer.py"
         self.analyzer.write_text(
-            f"#!{sys.executable}\n"
+            f"{PYTHON_LAUNCHER}"
             "import fcntl,json,sys,time\nfrom pathlib import Path\n"
             f"control=Path({str(self.control)!r}); modes=Path({str(self.modes)!r})\n"
             "doc=json.loads(Path(sys.argv[1]).read_text(encoding='utf-8')); sid=doc['session_id']\n"

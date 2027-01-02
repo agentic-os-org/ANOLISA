@@ -12,6 +12,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from fixture_launcher import PYTHON_LAUNCHER
+
 BENCHMARK_DIR = Path(__file__).parents[1]
 SCRIPTS = BENCHMARK_DIR.parent
 NON_ASCII = "\u4e2d\u6587"
@@ -51,7 +53,7 @@ def fake_utility(root: Path, name: str, stdout: bytes, stderr: bytes, status: in
     bin_dir.mkdir(exist_ok=True)
     utility = bin_dir / name
     utility.write_text(
-        f"#!{sys.executable}\n"
+        f"{PYTHON_LAUNCHER}"
         "import sys\n"
         f"sys.stdout.buffer.write({stdout!r})\n"
         f"sys.stderr.buffer.write({stderr!r})\n"
