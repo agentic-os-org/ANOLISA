@@ -791,6 +791,13 @@ uses the agent's workspace from `openclaw.json` when configured. Otherwise
 it shows the first known `cwd` in filename order. Each session keeps its
 own `cwd` when present.
 
+For a grouped entry such as `skills/office/mail/SKILL.md`, the script
+counts a native read or a `cat` command toward `mail` when both directories
+are visible, neither is a symlink and only `mail` has a regular `SKILL.md`
+file. A symlink to a manifest does not count. If `office` is itself a
+skill, its subdirectories do not count as separate skills. Moving skills
+can affect reports for older sessions.
+
 For JSON export with the script in this source tree, set `--output` to a
 separate report file. The script replaces an existing report but rejects
 `openclaw.json`, session logs and links to those inputs, including a hard
