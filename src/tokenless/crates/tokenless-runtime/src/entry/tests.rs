@@ -979,6 +979,36 @@ fn pre_tool_anchor_preserves_quoted_arguments_and_handles_subshells() {
         format!("docker exec rtk {prefix} git status")
     );
     assert_eq!(
+        anchor_rtk_prefix(
+            "docker exec rtk",
+            "docker exec rtk rtk",
+            path,
+            &attribution,
+            data_dir,
+        ),
+        format!("docker exec rtk {prefix}")
+    );
+    assert_eq!(
+        anchor_rtk_prefix(
+            "rtk-lint src",
+            "rtk rtk-lint src",
+            path,
+            &attribution,
+            data_dir,
+        ),
+        format!("{prefix} rtk-lint src")
+    );
+    assert_eq!(
+        anchor_rtk_prefix(
+            "sudo rtk-lint src",
+            "sudo rtk rtk-lint src",
+            path,
+            &attribution,
+            data_dir,
+        ),
+        format!("sudo {prefix} rtk-lint src")
+    );
+    assert_eq!(
         anchor_rtk_prefix("rg error", "rtk rg error", path, &attribution, data_dir),
         format!("{prefix} rg error")
     );
@@ -1200,6 +1230,11 @@ fn powershell_anchor_calls_the_launcher_only_at_command_starts() {
             "Write-Output 'it''s rtk'; git status",
             "Write-Output 'it''s rtk'; rtk git status",
             format!("Write-Output 'it''s rtk'; {invocation} git status"),
+        ),
+        (
+            "rtk-lint src",
+            "rtk rtk-lint src",
+            format!("{invocation} rtk-lint src"),
         ),
     ] {
         let script = anchor_powershell_rtk(original, rewritten, launcher, &attribution, data_dir)
