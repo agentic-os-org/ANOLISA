@@ -40,6 +40,10 @@ bash ./install
 - **语言：**默认英文，**Settings → Language** 可选择英文或简体中文。
   新开的 cosh 会话接收 `COSH_SHELL_LANG`；Qoder 使用自己的界面设置。
 
+如果首页或设置页提示已有设置操作，请返回原终端继续。
+此时设置、选择 Qoder 版本和启动 Qoder 的按钮会变灰，
+仍可打开 cosh 终端或运行诊断。设置完成后，面板下次刷新时会恢复这些按钮。
+
 打开工作终端，单独输入 `/agent` 并按 Enter，再在 Agent 提示符下输入问题。
 Esc 返回 shell，`exit` 关闭终端。
 直接输入自然语言依赖 cosh 的 shell hook。

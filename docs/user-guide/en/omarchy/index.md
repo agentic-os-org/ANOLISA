@@ -43,6 +43,11 @@ be deferred. Return through **Settings → Set up cosh / Set up Qoder**.
 - **Language:** English is the default. **Settings → Language** offers English and
   Simplified Chinese. New cosh sessions receive `COSH_SHELL_LANG`. Qoder keeps its own UI.
 
+If Home or Settings says setup is already running, return to the original
+terminal. The panel dims setup, Qoder version selection and Qoder launch
+until the next refresh after setup finishes. You can still open the cosh
+terminal and run diagnostics.
+
 Open the working terminal. Enter `/agent` on its own, press Enter, then type a
 question at the Agent prompt. Esc returns to the shell; `exit` closes it.
 Direct natural-language routing depends on cosh's active shell hooks. The plugin
