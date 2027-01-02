@@ -219,8 +219,8 @@ def _resource_series(
 
 def load_samples(
     run_path: Path, *, started_at: float | None = None, ended_at: float | None = None
-) -> dict[str, list[tuple[float, float]]]:
-    """Build per-second effective-QPS and P99-latency samples from k6 JSONL."""
+) -> dict[str, list[tuple[float, float | None]]]:
+    """Build per-second k6 series. Empty seconds have zero QPS and no P99."""
     path = run_path.parent / "measurement" / "k6.jsonl"
     if not path.exists():
         path = path.with_suffix(path.suffix + ".gz")
@@ -245,21 +245,29 @@ def load_samples(
             requests[second] += value
         elif item.get("metric") == "benchmark_latency" and value >= 0:
             latencies[second].append(value)
-    throughput = []
-    previous_second: int | None = None
-    for second in sorted(requests):
-        if previous_second is not None and second > previous_second + 1:
-            # One zero breaks continuity without allocating a potentially huge gap.
-            throughput.append((float(previous_second + 1), 0.0))
-        throughput.append((max(float(second), started_at or float(second)), requests[second]))
-        previous_second = second
+
+    def series(
+        buckets: dict[int, float], gap_value: float | None
+    ) -> list[tuple[float, float | None]]:
+        samples: list[tuple[float, float | None]] = []
+        previous: int | None = None
+        for second in sorted(buckets):
+            if previous is not None and second > previous + 1:
+                # One marker breaks continuity even for arbitrarily long gaps.
+                samples.append((float(previous + 1), gap_value))
+            start = float(second)
+            if started_at is not None:
+                start = max(start, started_at)
+            samples.append((start, buckets[second]))
+            previous = second
+        return samples
+
+    p99 = {
+        second: float(percentile(values, 0.99)) for second, values in latencies.items()
+    }
     return {
-        "effective_qps": throughput,
-        "latency_p99_ms": [
-            (max(float(key), started_at or float(key)), float(percentile(latencies[key], 0.99)))
-            for key in sorted(latencies)
-            if latencies[key]
-        ],
+        "effective_qps": series(requests, 0.0),
+        "latency_p99_ms": series(p99, None),
     }
 
 
