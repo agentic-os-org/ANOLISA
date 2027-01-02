@@ -186,11 +186,7 @@ pub(super) fn clean_hunk_header_line<'a>(line: &'a str, at_count: usize) -> (Cow
     if let Some(after_space) = suffix.strip_prefix(' ') {
         out.push(' ');
         // Git emits an extra reset right before the optional function-context text.
-        if let Some(len) = sgr_prefix_len(after_space) {
-            suffix = &after_space[len..];
-        } else {
-            suffix = after_space;
-        }
+        suffix = strip_one_leading_reset(after_space).0;
     }
     let (suffix, _) = strip_one_trailing_reset(suffix);
     out.push_str(suffix);

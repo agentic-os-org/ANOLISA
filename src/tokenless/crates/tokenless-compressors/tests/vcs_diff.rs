@@ -2496,3 +2496,37 @@ fn colored_diff_residual_sgr_and_host_trimmed_eof_interact_cleanly_with_folding(
     assert!(res_trunc.stash_writes.is_empty());
     assert_eq!(store.len(), store_before);
 }
+
+#[test]
+fn hunk_header_cleanup_strips_only_reset_before_function_context() {
+    let base = colored_git_diff_unambiguous(40);
+    let diff_with_non_reset = base.replace(
+        "\x1b[36m@@ -1,12 +1,12 @@\x1b[m \x1b[mfn demo()\x1b[m\n",
+        "\x1b[36m@@ -1,12 +1,12 @@\x1b[m \x1b[31mfn literal()\x1b[m\n",
+    );
+    assert_ne!(diff_with_non_reset, base);
+    let res =
+        DiffCompressor.compress_with_recovery(&diff_with_non_reset, None, &RecoveryMethod::None);
+    assert!(
+        res.operations.is_empty(),
+        "non-reset SGR in function context must trip the residual-SGR gate, got ops {:?}:\n{}",
+        res.operations,
+        res.output
+    );
+    assert_eq!(res.output, diff_with_non_reset);
+    assert_eq!(res.recoverability, Recoverability::Lossless);
+
+    // Standard Git extra reset (`\x1b[m`, `\x1b[0m`, `\x1b[00m`) before function context still strips cleanly.
+    for reset in ["\x1b[m", "\x1b[0m", "\x1b[00m"] {
+        let diff_with_reset = base.replace(
+            "\x1b[36m@@ -1,12 +1,12 @@\x1b[m \x1b[mfn demo()\x1b[m\n",
+            &format!("\x1b[36m@@ -1,12 +1,12 @@\x1b[m {reset}fn demo()\x1b[m\n"),
+        );
+        let cleaned =
+            DiffCompressor.compress_with_recovery(&diff_with_reset, None, &RecoveryMethod::None);
+        assert_eq!(cleaned.operations, [DiffOperation::TerminalCleanup]);
+        assert_eq!(cleaned.recoverability, Recoverability::Lossless);
+        assert!(!cleaned.output.contains('\x1b'));
+        assert!(cleaned.output.contains("@@ -1,12 +1,12 @@ fn demo()\n"));
+    }
+}
