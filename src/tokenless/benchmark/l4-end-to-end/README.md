@@ -189,6 +189,9 @@ a cost A and B do not carry, so per-request latency is not compared across that
 boundary. Each row is one changed tool result — `{instance, arm, call_id,
 tool_name, original, compressed}` — the input of the LLM semantic evaluation.
 Tokenless capture includes both `compress-response` and `compress-toon`.
+The capture's top-level `arm` field records which arm produced it; the L4 report
+loader rejects a capture whose `arm` does not match its `arm-X` directory, while
+legacy captures without that field still load.
 The `--stats-db` extractor excludes predictions (`dry-run` or legacy `dryrun`)
 before counting and sampling changes. A missing or null mode counts as active.
 When recovery payloads cannot be exported, `retrieval` is null and

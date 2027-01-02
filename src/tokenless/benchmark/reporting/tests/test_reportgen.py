@@ -1693,6 +1693,42 @@ def test_l4_reports_distinguish_unpaired_tool_results(tmp_path, capture, display
         assert f"| 模型测题未运行 | {display} |" in text
 
 
+@pytest.mark.parametrize("declared", ["a", "c", None, 1])
+def test_l4_rejects_capture_for_another_arm(tmp_path, declared):
+    root = data(tmp_path)["l4"]
+    save(
+        root / "out/repeat-1/arm-b/tool-results.json",
+        {"arm": declared, "changed_results": 1, "unpaired_tool_results": 1},
+    )
+    output = tmp_path / "out"
+    output.mkdir()
+    reports = ("tokenless-report_zh.md", "comparison-report_zh.md")
+    for name in reports:
+        (output / name).write_text("previous report", encoding="utf-8")
+
+    assert main(["--l4", str(root), "--out", str(output)]) == 2
+
+    for name in reports:
+        assert (output / name).read_text(encoding="utf-8") == "previous report"
+
+
+@pytest.mark.parametrize(
+    "capture",
+    [
+        {"changed_results": 1},
+        {"arm": "b", "changed_results": 1, "unpaired_tool_results": 1},
+    ],
+)
+def test_l4_accepts_matching_arm_and_legacy_capture(tmp_path, capture):
+    root = data(tmp_path)["l4"]
+    save(root / "out/repeat-1/arm-b/tool-results.json", capture)
+    args = parser().parse_args(["--l4", str(root), "--out", str(tmp_path / "out")])
+    assert set(generate(args)) == {
+        "tokenless-report_zh.md",
+        "comparison-report_zh.md",
+    }
+
+
 @pytest.mark.parametrize("as_list", [False, True])
 @pytest.mark.parametrize("resolved", [["timeout"], ["fixture", "timeout"]])
 def test_l4_rejects_resolution_without_a_prediction(tmp_path, as_list, resolved):

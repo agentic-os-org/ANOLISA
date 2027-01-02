@@ -272,6 +272,8 @@ def load(path, input_index=1):
                         duration = None
                 capture_path = arm / "tool-results.json"
                 capture = read_json(capture_path) if capture_path.is_file() else {}
+                if isinstance(capture, dict) and "arm" in capture and capture["arm"] != letter:
+                    raise ReportError("L4 tool-results.json 的 arm 声明与所在目录不一致")
                 run_id = meta.get("run_id")
                 if run_id is None:
                     run_id = meta.get("id")
