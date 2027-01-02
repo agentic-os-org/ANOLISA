@@ -12,6 +12,10 @@ import time
 from pathlib import Path
 
 
+class CommandTimeout(RuntimeError):
+    """One command exceeded its allotted time."""
+
+
 class Cancelled(RuntimeError):
     """The caller interrupted a package operation before publication."""
 
@@ -83,7 +87,7 @@ def run(command: list[str], cwd: Path, cancel: Cancellation, seconds: int = 1200
             while process.poll() is None:
                 cancel.check()
                 if time.monotonic() >= deadline:
-                    raise RuntimeError(f"command exceeded {seconds}s: {command[0]}")
+                    raise CommandTimeout(f"command exceeded {seconds}s: {command[0]}")
                 if (
                     os.fstat(stdout.fileno()).st_size > limit
                     or os.fstat(stderr.fileno()).st_size > limit

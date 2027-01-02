@@ -41,6 +41,38 @@ class BuildTests(Fixture):
                     )
                 )
 
+    def test_build_timeout_only_applies_to_cargo(self) -> None:
+        for value, expected in [(None, 1200), ("7200", 7200)]:
+            with self.subTest(value=value), patch.dict(os.environ):
+                os.environ.pop("AW_BUILD_TIMEOUT", None)
+                if value is not None:
+                    os.environ["AW_BUILD_TIMEOUT"] = value
+                with patch.object(build, "run") as run:
+                    build.compile_target(self.repo, ("aw-cli",), self.cancel)
+                    self.assertEqual(run.call_args.args[3], expected)
+
+        with patch.dict(os.environ, AW_BUILD_TIMEOUT="7200"):
+            with self.assertRaisesRegex(RuntimeError, "command exceeded 0s") as error:
+                common.run([sys.executable, "-c", "import time; time.sleep(5)"],
+                           self.repo, self.cancel, 0)
+            self.assertNotIn("AW_BUILD_TIMEOUT", str(error.exception))
+
+    def test_invalid_timeout_stops_before_cargo(self) -> None:
+        for value in ("", "0", "-2", "2.5", "2s", " 1", "1_000"):
+            with self.subTest(value=value), patch.dict(os.environ, AW_BUILD_TIMEOUT=value):
+                with patch.object(build, "run") as run:
+                    with self.assertRaisesRegex(ValueError, "AW_BUILD_TIMEOUT"):
+                        build.compile_target(self.repo, ("aw-cli",), self.cancel)
+                    run.assert_not_called()
+
+    def test_cargo_timeout_points_to_its_setting(self) -> None:
+        cargo = self.repo / "slow-cargo"
+        cargo.write_text("#!/bin/sh\nexec sleep 15\n", encoding="utf-8")
+        cargo.chmod(0o755)
+        with patch.dict(os.environ, AW_BUILD_TIMEOUT="1", CARGO=str(cargo)):
+            with self.assertRaisesRegex(RuntimeError, "command exceeded 1s.*AW_BUILD_TIMEOUT"):
+                build.compile_target(self.repo, ("aw-cli",), self.cancel)
+
     def test_clean_checkout_is_rechecked_before_assembly(self) -> None:
         commands = []
 

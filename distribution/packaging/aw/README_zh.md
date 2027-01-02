@@ -33,6 +33,10 @@ aw/
 
    `VERSION` 只用于标记产物版本，不会切换源码提交。
 
+   如果编译较慢，可在 Make 命令行中加入 `AW_BUILD_TIMEOUT=7200`。
+   `aw-packages` 和 `aw-integration-backends` 中的每次 Cargo 编译都单独计时，
+   默认时限为 1200 秒。请使用十进制正整数。Git 检查和后端准备步骤沿用各自的时限。
+
 2. 校验生成的归档摘要。
 
    ```bash

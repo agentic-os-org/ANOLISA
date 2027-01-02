@@ -33,6 +33,11 @@ Prerequisites: clean Linux Git checkout on one unchanged commit, Rust 1.97.1, Py
 
    `VERSION` labels the generated archives; it does not check out a different Git revision.
 
+   For a slow build, set `AW_BUILD_TIMEOUT=7200` on the Make command line.
+   Each Cargo build in `aw-packages` or `aw-integration-backends` gets its own
+   timeout in seconds (default 1200). Use a positive decimal integer. Git
+   checks and backend preparation steps retain their separate limits.
+
 2. Verify the generated archive checksums.
 
    ```bash
