@@ -1055,14 +1055,16 @@ def _read_process_info(pid):
         proc = subprocess.run(["ps", "-ww", "-o", "uid=,args=", "-p", str(pid)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True, check=False)
         lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()] if proc.returncode == 0 else []
         parts = lines[0].split(None, 1) if lines else []
-        return (int(parts[0]), parts[1], None) if len(parts) == 2 and parts[0].isdigit() else None
+        if len(parts) == 2 and parts[0].isdigit():
+            return (int(parts[0]), parts[1], None)
     except OSError:
-        try:
-            proc_dir = Path("/proc") / str(pid)
-            argv = [arg.decode("utf-8", "surrogateescape") for arg in (proc_dir / "cmdline").read_bytes().split(b"\x00") if arg]
-            return (proc_dir.stat().st_uid, " ".join(argv), argv) if argv else None
-        except OSError:
-            return None
+        pass
+    try:
+        proc_dir = Path("/proc") / str(pid)
+        argv = [arg.decode("utf-8", "surrogateescape") for arg in (proc_dir / "cmdline").read_bytes().split(b"\x00") if arg]
+        return (proc_dir.stat().st_uid, " ".join(argv), argv) if argv else None
+    except OSError:
+        return None
 pid_path, excluded = Path(sys.argv[1]), {os.getpid(), os.getppid(), int(sys.argv[2]), int(sys.argv[3])}
 try:
     raw_pid = pid_path.read_bytes()[:64].strip() if stat.S_ISREG(os.lstat(pid_path).st_mode) else b""
