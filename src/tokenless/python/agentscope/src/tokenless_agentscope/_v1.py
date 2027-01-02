@@ -50,6 +50,7 @@ class _TokenlessToolkit(Toolkit):
         self._session_id: str | None = None
         self.visible_markers: frozenset[str] = frozenset()
         self.output_optimizations: dict[str, OutputOptimization] = {}
+        self.lossless_only_calls: set[str] = set()
         self._retrieve_function: Any | None = None
 
     def bind(self, agent: Any, session_id: str) -> None:
@@ -154,6 +155,7 @@ class TokenlessAgentScope:
     ) -> None:
         self.config = config or TokenlessConfig()
         self.sdk = TokenlessSdk(self.config)
+        self._pre_tool_failures = 0
         self._post_tool_failures = 0
         self._tool_contracts = build_tool_contracts(tool_contracts)
         self._retrieve_declaration = retrieve_tool_declaration(self.config.retrieve_tool_name)
@@ -217,28 +219,49 @@ class TokenlessAgentScope:
             # post-tool handling; what the host does with a non-mapping input is
             # the host's contract, not ours.
             return {**kwargs, "tool_call": tool_call}
+        call_id = tool_call["id"]
+        agent.toolkit.lossless_only_calls.discard(call_id)
         arguments = dict(raw_input)
         optimization = OutputOptimization.NONE
         if contract.command_field is not None and self.config.rtk_enabled:
-            transformed = await self.sdk.pre_tool(
-                PreToolRequest(
-                    tool_name=tool_call["name"],
-                    arguments=arguments,
-                    command_field=contract.command_field,
-                    capabilities=PreToolCapabilities(
-                        replace_arguments=True,
-                        block_and_suggest=False,
-                    ),
-                    attribution=self._attribution(tool_call["id"]),
+            try:
+                transformed = await self.sdk.pre_tool(
+                    PreToolRequest(
+                        tool_name=tool_call["name"],
+                        arguments=arguments,
+                        command_field=contract.command_field,
+                        capabilities=PreToolCapabilities(
+                            replace_arguments=True,
+                            block_and_suggest=False,
+                        ),
+                        attribution=self._attribution(call_id),
+                    )
                 )
-            )
-            if transformed.action is PreToolAction.BLOCK_AND_SUGGEST:
-                raise RuntimeError("Core returned block_and_suggest without host capability")
-            arguments = transformed.arguments
-            optimization = transformed.output_optimization
-        tool_call["input"] = arguments
-        agent.toolkit.output_optimizations[tool_call["id"]] = optimization
+            except (ValueError, RecursionError, TokenlessError):
+                self._log_pre_tool_failure(tool_call["name"], call_id)
+                agent.toolkit.lossless_only_calls.add(call_id)
+            else:
+                if transformed.action is PreToolAction.BLOCK_AND_SUGGEST:
+                    raise RuntimeError("Core returned block_and_suggest without host capability")
+                arguments = transformed.arguments
+                optimization = transformed.output_optimization
+                tool_call["input"] = arguments
+        else:
+            tool_call["input"] = arguments
+        agent.toolkit.output_optimizations[call_id] = optimization
         return {**kwargs, "tool_call": tool_call}
+
+    def _log_pre_tool_failure(self, tool_name: str, call_id: Any) -> None:
+        self._pre_tool_failures += 1
+        log = logger.warning if self._pre_tool_failures == 1 else logger.debug
+        log(
+            "tokenless: pre_tool failed for %s (%s); forwarding call untransformed "
+            "with lossless-only output (failures=%d)",
+            tool_name,
+            call_id,
+            self._pre_tool_failures,
+            exc_info=True,
+        )
 
     async def _after_tool(
         self,
@@ -249,12 +272,15 @@ class TokenlessAgentScope:
         if not response.is_last:
             return response
         contract = self.contract_for(tool_call["name"])
-        attribution = self._attribution(tool_call["id"])
+        call_id = tool_call["id"]
+        attribution = self._attribution(call_id)
         status = self._status(response)
-        optimization = toolkit.output_optimizations.pop(tool_call["id"], OutputOptimization.NONE)
+        optimization = toolkit.output_optimizations.pop(call_id, OutputOptimization.NONE)
+        lossless_only = call_id in toolkit.lossless_only_calls
+        toolkit.lossless_only_calls.discard(call_id)
         command = None
         raw_input = tool_call.get("input")
-        recovery_allowed = isinstance(raw_input, Mapping)
+        recovery_allowed = isinstance(raw_input, Mapping) and not lossless_only
         if contract.command_field is not None and recovery_allowed:
             command = raw_input.get(contract.command_field)
         recovery = (

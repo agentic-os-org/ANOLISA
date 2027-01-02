@@ -170,7 +170,9 @@ Block、Metadata 和最终结果状态均保持不变；后续 Block 失败时�
 `Toolkit`，不保留逐调用状态，并对后续到达的 `ToolResponse` 仅执行无损 PostTool 处理
 （`OutputOptimization.NONE`、`command=None`、`capabilities.recovery.kind="none"`）。
 即使宿主修复了参数，大结果也可能完整传给模型，不再用 Stash 标记替代。
-非映射入参的校验、修复或抛错语义均由宿主框架自身契约决定。
+非映射入参的校验、修复或抛错语义均由宿主框架自身契约决定。当 `pre_tool` 拒绝合法入参
+（例如超深嵌套负载超出 Core JSON 解析递归上限）或改写后的参数无法重新序列化时，同样采用
+上述 fail-open 与仅无损 PostTool 契约。
 
 ## 验证集成
 

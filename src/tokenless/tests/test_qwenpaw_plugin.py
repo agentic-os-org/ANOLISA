@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import importlib
 import importlib.util
@@ -673,6 +674,82 @@ class PluginTest(unittest.IsolatedAsyncioTestCase):
             forwarded["tool_call"].input, "{'command': 'echo hi'}"
         )
         self.assertEqual(seen["post"].attribution.tool_use_id, "call-2")
+
+    async def test_deeply_nested_pre_tool_rejection_fails_open(self) -> None:
+        """Valid deeply nested arguments rejected by pre_tool must fail open."""
+        nested: object = "leaf"
+        for _ in range(200):
+            nested = {"k": nested}
+        payload = json.dumps({"command": "echo hi", "extra": nested})
+
+        cases = (
+            ("ValueError", ValueError("invalid PreTool request: recursion limit exceeded"), "pre_tool failed"),
+            ("RecursionError", RecursionError("maximum recursion depth exceeded"), "pre_tool failed"),
+            ("TokenlessError", core.TokenlessError("core rejected pre_tool payload"), "pre_tool failed"),
+            ("non_serializable", None, "pre_tool arguments could not be serialized"),
+        )
+        for index, (label, error, expected_msg) in enumerate(cases, start=1):
+            with self.subTest(case=label):
+                if error is not None:
+                    async def pre_tool(_request, _err=error):
+                        raise _err
+                else:
+                    async def pre_tool(_request):
+                        return core.PreToolResponse(
+                            arguments={"command": object()},
+                            action=core.PreToolAction.REPLACE_ARGUMENTS,
+                            output_optimization=core.OutputOptimization.RTK,
+                        )
+
+                seen = []
+
+                async def post_tool(request):
+                    seen.append(request)
+                    return _post_response("short")
+
+                self.sdk.pre_tool = pre_tool
+                self.sdk.post_tool = post_tool
+                call = _Call(id=f"call-nested-{index}", name="execute_shell_command", input=payload)
+                forwarded = []
+
+                async def next_handler(**kwargs):
+                    forwarded.append(kwargs["tool_call"])
+                    yield "stream-chunk"
+                    yield _ToolResponse(content=[_TextBlock(text="big output")])
+
+                expected_level = "WARNING" if index == 1 else "DEBUG"
+                with self.assertLogs(plugin.logger, level=expected_level) as logs:
+                    items = await _collect(
+                        self.middleware.on_acting(self.agent, {"tool_call": call}, next_handler)
+                    )
+                if index > 1:
+                    self.assertTrue(all(rec.levelname == "DEBUG" for rec in logs.records))
+                self.assertEqual(self.middleware.pre_tool_failures, index)
+                self.assertIn(f"failures={index}", logs.output[0])
+                self.assertEqual(len(forwarded), 1)
+                self.assertIs(forwarded[0], call)
+                self.assertEqual(forwarded[0].input, payload)
+                self.assertEqual(items[0], "stream-chunk")
+                self.assertEqual(items[1].content, [_TextBlock(text="short")])
+                self.assertEqual(len(seen), 1)
+                self.assertEqual(seen[0].output_optimization, core.OutputOptimization.NONE)
+                self.assertEqual(seen[0].capabilities.recovery, core.RecoveryMethod())
+                self.assertIsNone(seen[0].command)
+                self.assertIn(expected_msg, logs.output[0])
+
+    async def test_pre_tool_cancellation_propagates(self) -> None:
+        async def pre_tool(_request):
+            raise asyncio.CancelledError()
+
+        self.sdk.pre_tool = pre_tool
+        call = _Call(id="call-cancel", name="execute_shell_command", input='{"command": "ls"}')
+
+        async def next_handler(**_kwargs):
+            yield _ToolResponse(content=[_TextBlock(text="ok")])
+
+        with self.assertRaises(asyncio.CancelledError):
+            await _collect(self.middleware.on_acting(self.agent, {"tool_call": call}, next_handler))
+        self.assertEqual(self.middleware.pre_tool_failures, 0)
 
     async def test_block_and_suggest_is_rejected(self) -> None:
         async def pre_tool(_request):

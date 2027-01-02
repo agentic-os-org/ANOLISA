@@ -613,6 +613,85 @@ class AgentScopeV1Test(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(observed[0].capabilities.recovery.kind, "none")
                     self.assertNotIn(call_id, self.toolkit.output_optimizations)
 
+    async def test_pre_tool_rejection_fails_open_with_lossless_output(self) -> None:
+        self.integration.config = replace(self.integration.config, rtk_enabled=True)
+
+        async def shell(command: str):
+            del command
+            return _Response([])
+
+        self.toolkit.register_tool_function(shell)
+        nested: object = "leaf"
+        for _ in range(200):
+            nested = {"k": nested}
+        raw_input = {"command": "echo hi", "extra": nested}
+        hook = self.agent.hooks[("pre_acting", "tokenless")]
+        registered = self.toolkit.tools["shell"]
+
+        errors = (
+            ValueError("invalid PreTool request: recursion limit exceeded"),
+            RecursionError("maximum recursion depth exceeded"),
+            core.TokenlessError("core rejected pre_tool payload"),
+        )
+        for index, error in enumerate(errors, start=1):
+            with self.subTest(error=type(error).__name__):
+                async def pre_tool(_request, _err=error):
+                    raise _err
+
+                observed = []
+
+                async def post_tool(request):
+                    observed.append(request)
+                    return _post_response("short")
+
+                self.integration.sdk.pre_tool = pre_tool
+                self.integration.sdk.post_tool = post_tool
+                call_id = f"call-nested-{index}"
+                original = {"name": "shell", "id": call_id, "input": copy.deepcopy(raw_input)}
+                snapshot = copy.deepcopy(original)
+
+                expected_level = "WARNING" if index == 1 else "DEBUG"
+                with self.assertLogs("tokenless_agentscope._v1", level=expected_level) as logs:
+                    forwarded = (await hook(self.agent, {"tool_call": original}))["tool_call"]
+                if index > 1:
+                    self.assertTrue(all(rec.levelname == "DEBUG" for rec in logs.records))
+                self.assertIn(f"failures={index}", logs.output[0])
+                self.assertEqual(self.integration._pre_tool_failures, index)
+                self.assertIsNot(forwarded, original)
+                self.assertEqual(original, snapshot)
+                self.assertEqual(forwarded["input"], raw_input)
+                self.assertIn(call_id, self.toolkit.lossless_only_calls)
+
+                chunk = _Response([{"type": "text", "text": "stream"}], is_last=False)
+                self.assertIs(await registered.postprocess_func(forwarded, chunk), chunk)
+                self.assertIn(call_id, self.toolkit.lossless_only_calls)
+
+                final = _Response([{"type": "text", "text": "long " * 100}])
+                transformed = await registered.postprocess_func(forwarded, final)
+                self.assertEqual(transformed.content[0]["text"], "short")
+                self.assertEqual(len(observed), 1)
+                self.assertEqual(observed[0].output_optimization, core.OutputOptimization.NONE)
+                self.assertEqual(observed[0].capabilities.recovery, core.RecoveryMethod())
+                self.assertIsNone(observed[0].command)
+                self.assertNotIn(call_id, self.toolkit.lossless_only_calls)
+                self.assertNotIn(call_id, self.toolkit.output_optimizations)
+
+    async def test_pre_tool_cancellation_propagates(self) -> None:
+        self.integration.config = replace(self.integration.config, rtk_enabled=True)
+
+        async def pre_tool(_request):
+            raise asyncio.CancelledError()
+
+        self.integration.sdk.pre_tool = pre_tool
+        hook = self.agent.hooks[("pre_acting", "tokenless")]
+        with self.assertRaises(asyncio.CancelledError):
+            await hook(
+                self.agent,
+                {"tool_call": {"name": "shell", "id": "call-cancel", "input": {"command": "ls"}}},
+            )
+        self.assertEqual(self.integration._pre_tool_failures, 0)
+        self.assertNotIn("call-cancel", self.toolkit.lossless_only_calls)
+
     async def test_retrieve_bypasses_pre_acting_contracts(self) -> None:
         original = {
             "name": "tokenless_retrieve",
