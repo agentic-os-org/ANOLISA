@@ -30,6 +30,20 @@ fn test_format_summary() {
 }
 
 #[test]
+fn test_format_summary_orders_tied_operations_deterministically() {
+    let mut response = test_record();
+    response.operation = OperationType::CompressResponse;
+    let mut schema = test_record();
+    schema.operation = OperationType::CompressSchema;
+
+    let output = format_summary(&[response, schema], None, None, None);
+    let response_pos = output.find("  compress-response: 1 records").unwrap();
+    let schema_pos = output.find("  compress-schema: 1 records").unwrap();
+
+    assert!(response_pos < schema_pos);
+}
+
+#[test]
 fn summaries_exclude_dry_run_rows_and_report_attribution() {
     let active = test_record();
     let mut dry = test_record();
