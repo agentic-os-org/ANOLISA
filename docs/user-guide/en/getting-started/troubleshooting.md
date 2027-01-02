@@ -31,7 +31,12 @@ Generates a diagnostic report for filing bug reports:
 anolisa bug
 ```
 
-This collects system info, component versions, configuration, and recent logs into a single report file.
+The command prints a Markdown report to the terminal; it does not create a
+report file by default. To save only the Markdown for review before sharing:
+
+```bash
+anolisa --quiet bug > anolisa-bug-report.md
+```
 
 ### anolisa logs
 
