@@ -21,6 +21,11 @@ import { normalizeMessageRole } from "./openclaw-bridge.js";
 const MAX_CACHED_SESSIONS = 10;
 const DEFAULT_TOKEN_BUDGET = 128_000;
 
+type ReconciledSnapshot = {
+  window: MessageRecord[];
+  archive: MessageRecord[];
+};
+
 type ReconcileMessage = { role: string; content: string; toolIdentity: string | null };
 
 function toolIdentity(message: AgentMessage): string | null {
@@ -172,24 +177,6 @@ export class SelectiveContextEngine implements ContextEngine {
     this.activeSessionId = params.sessionId;
     this.touchSession(params.sessionId);
 
-    let records: MessageRecord[];
-    if (params.messages && params.messages.length > 0) {
-      records = this.reconcileMessages(params.sessionId, params.messages);
-    } else {
-      records = this.store.getMessages(params.sessionId);
-    }
-
-    let messages: AgentMessage[];
-    if (params.messages && params.messages.length > 0) {
-      messages = params.messages;
-    } else {
-      const stored = records;
-      if (stored.length === 0) {
-        return { messages: [], estimatedTokens: 0 };
-      }
-      messages = stored.map((message) => this.restoreMessage(message));
-    }
-
     const tokenBudget =
       typeof params.tokenBudget === "number" &&
       Number.isFinite(params.tokenBudget) &&
@@ -197,18 +184,12 @@ export class SelectiveContextEngine implements ContextEngine {
         ? params.tokenBudget
         : DEFAULT_TOKEN_BUDGET;
 
-    const turns = this.deriveTurns(messages);
-    const recallAliases = new Map<number, RecallAlias>();
+    let prepared: ReturnType<SelectiveContextEngine["prepareAssembly"]>;
     let result: ReturnType<Assembler["assemble"]>;
     try {
-      const finish = this.assembler.prepare({
-        messages,
-        tokenBudget,
-        freshTailTurns: this.config.freshTailTurns,
-      });
-      const bindings = this.bindSummaryTurns(
-        turns, records, this.store.getMessages(params.sessionId), recallAliases,
-      );
+      prepared = this.prepareAssembly(params.sessionId, params.messages, tokenBudget);
+      if (!prepared) return { messages: [], estimatedTokens: 0 };
+      const { turns, bindings, finish } = prepared;
       const summaries = await this.generateMissingSummaries(params.sessionId, turns, bindings);
       result = finish(summaries);
     } catch (error) {
@@ -225,7 +206,7 @@ export class SelectiveContextEngine implements ContextEngine {
       );
     }
 
-    this.saveRecallWindow(params.sessionId, turns, recallAliases);
+    this.saveRecallWindow(params.sessionId, prepared.turns, prepared.recallAliases);
 
     return {
       messages: result.messages,
@@ -241,11 +222,9 @@ export class SelectiveContextEngine implements ContextEngine {
     this.activeSessionId = params.sessionId;
     this.touchSession(params.sessionId);
 
-    if (params.messages && params.messages.length > 0) {
-      this.reconcileMessages(params.sessionId, params.messages);
-    }
-
-    const stored = this.store.getMessages(params.sessionId);
+    const stored = params.messages && params.messages.length > 0
+      ? this.reconcileMessages(params.sessionId, params.messages).archive
+      : this.store.getMessages(params.sessionId);
     if (stored.length === 0) return;
 
     const messages = stored.map((message) => this.restoreMessage(message));
@@ -327,9 +306,39 @@ export class SelectiveContextEngine implements ContextEngine {
     return { found: result.length, turns: result };
   }
 
-  private reconcileMessages(sessionId: string, messages: AgentMessage[]): MessageRecord[] {
-    const records = this.store.getMessages(sessionId);
-    const stored = records.map((message) => ({
+  // Keep full archive records in the synchronous preparation phase.
+  private prepareAssembly(sessionId: string, liveMessages: AgentMessage[], tokenBudget: number) {
+    let snapshot: ReconciledSnapshot;
+    let messages: AgentMessage[];
+    if (liveMessages && liveMessages.length > 0) {
+      snapshot = this.reconcileMessages(sessionId, liveMessages);
+      messages = liveMessages;
+    } else {
+      const archive = this.store.getMessages(sessionId);
+      if (archive.length === 0) return null;
+      snapshot = { window: archive, archive };
+      messages = archive.map((message) => this.restoreMessage(message));
+    }
+
+    const turns = this.deriveTurns(messages);
+    const recallAliases = new Map<number, RecallAlias>();
+
+    const finish = this.assembler.prepare({
+      messages,
+      tokenBudget,
+      freshTailTurns: this.config.freshTailTurns,
+    });
+    const bindings = this.bindSummaryTurns(turns, snapshot.window, snapshot.archive, recallAliases);
+    return { turns, bindings, finish, recallAliases };
+  }
+
+  private reconcileMessages(
+    sessionId: string,
+    messages: AgentMessage[],
+  ): ReconciledSnapshot {
+    const version = this.store.getDataVersion();
+    const archiveSnapshot = this.store.getMessages(sessionId);
+    const stored = archiveSnapshot.map((message) => ({
       role: message.role,
       content: message.content,
       toolIdentity: toolIdentity(this.restoreMessage(message)),
@@ -352,17 +361,26 @@ export class SelectiveContextEngine implements ContextEngine {
 
     const overlap = suffixOverlap(stored.slice(matchLen), incoming.slice(matchLen));
     const toImport = messages.slice(matchLen + overlap);
-    this.importMessages(sessionId, toImport);
-    const imported = this.store.getMessages(sessionId).slice(stored.length);
-    return [
-      ...records.slice(0, matchLen),
-      ...records.slice(records.length - overlap),
-      ...imported,
-    ];
+    const imported = this.importMessages(sessionId, toImport);
+    // Local writes leave data_version unchanged. Reload when a peer may have
+    // made the pre-import archive incomplete.
+    let archive = imported.length > 0 ? archiveSnapshot.concat(imported) : archiveSnapshot;
+    if (this.store.getDataVersion() !== version) {
+      archive = this.store.getMessages(sessionId);
+    }
+    return {
+      window: [
+        ...archiveSnapshot.slice(0, matchLen),
+        ...archiveSnapshot.slice(archiveSnapshot.length - overlap),
+        ...imported,
+      ],
+      archive,
+    };
   }
 
-  private importMessages(sessionId: string, messages: AgentMessage[]): void {
-    if (messages.length === 0) return;
+  private importMessages(sessionId: string, messages: AgentMessage[]): MessageRecord[] {
+    if (messages.length === 0) return [];
+    const imported: MessageRecord[] = [];
 
     // A partial bootstrap looks complete to retries; keep the batch indivisible.
     this.db.exec("SAVEPOINT selective_claw_import");
@@ -380,7 +398,7 @@ export class SelectiveContextEngine implements ContextEngine {
           turnSeq = 1;
         }
 
-        this.store.createMessage({
+        imported.push(this.store.createMessage({
           sessionId,
           seq,
           turnSeq,
@@ -388,7 +406,7 @@ export class SelectiveContextEngine implements ContextEngine {
           content,
           tokenCount: estimateTokens(content),
           rawMessage: JSON.stringify(msg),
-        });
+        }));
         seq++;
       }
       this.db.exec("RELEASE selective_claw_import");
@@ -403,6 +421,7 @@ export class SelectiveContextEngine implements ContextEngine {
       }
       throw error;
     }
+    return imported;
   }
 
   private bindSummaryTurns(
