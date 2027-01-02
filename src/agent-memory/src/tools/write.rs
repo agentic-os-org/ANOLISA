@@ -17,24 +17,6 @@ fn audit_error(svc: &MemoryService, path: &str, err: MemoryError) -> MemoryError
 /// Write a file. Creates parent directories. If the file exists and
 /// `overwrite == false`, returns `AlreadyExists`.
 pub fn write(svc: &MemoryService, path: &str, content: &str, overwrite: bool) -> Result<u64> {
-    // Cap the per-call payload. Without this, a misbehaving agent can
-    // ship a multi-GB string and fill the disk (cgroup caps RSS, not
-    // file size). Audit the rejection so operators see runaway models.
-    let cap = svc.config.memory.max_write_bytes;
-    if content.len() as u64 > cap {
-        let err = MemoryError::InvalidArgument(format!(
-            "mem_write content {} bytes exceeds limit {} bytes",
-            content.len(),
-            cap
-        ));
-        svc.audit_log(
-            AuditEntry::new(TOOL)
-                .path(path.to_string())
-                .error(err.to_string()),
-        );
-        return Err(err);
-    }
-
     let resolved = match resolve_for_create(&svc.mount, path) {
         Ok(p) => p,
         Err(e) => {
@@ -49,6 +31,19 @@ pub fn write(svc: &MemoryService, path: &str, content: &str, overwrite: bool) ->
 
     let rel = relative_to_mount(&svc.mount, &resolved);
     let rel_path = Path::new(&rel);
+
+    // Cap the per-call payload. Without this, a misbehaving agent can
+    // ship a multi-GB string and fill the disk (cgroup caps RSS, not
+    // file size). Audit the rejection so operators see runaway models.
+    let cap = svc.config.memory.max_write_bytes;
+    if content.len() as u64 > cap {
+        let err = MemoryError::InvalidArgument(format!(
+            "file '{rel}' exceeds write limit: {} > {cap} bytes",
+            content.len()
+        ));
+        svc.audit_log(AuditEntry::new(TOOL).path(rel).error(err.to_string()));
+        return Err(err);
+    }
 
     // Surface "is a directory" early so users get a clean error instead
     // of EISDIR from open(2).

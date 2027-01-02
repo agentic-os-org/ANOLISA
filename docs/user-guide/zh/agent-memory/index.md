@@ -294,6 +294,10 @@ sandbox 会话还有一层独立策略：默认 sandbox 不开放记忆工具，
 | `sessionId` | env `MEMORY_SESSION_ID` → 新生成 `ses_<random>` | 命名空间挂载会话，必须固定 |
 | `sessionDir` | env `MEMORY_SESSION_DIR` → `/run/anolisa/sessions` | session scratch + log 根目录 |
 
+写入侧的大小上限错误会给出文件名和上限：`mem_write`、`mem_append` 以及
+`mem_edit` 的替换与结果上限都返回 `file '<路径>' exceeds write limit: N > M bytes`。
+`mem_edit` 与 `mem_read` 共用的文件读取上限沿用 `exceeds read limit` 措辞。
+
 插件给子进程传最小 env allowlist（`PATH`、`HOME`、`USER`、`USER_ID`、`LANG`/`LC_ALL`/`LC_CTYPE`、`TZ`、`TMPDIR`、`XDG_RUNTIME_DIR` 及所有 `MEMORY_`/`RUST_` 前缀变量），其它 env 不泄漏。`USER_ID` 精确匹配，`USER_IDX` 等前缀变量不放行。
 
 ---

@@ -48,9 +48,8 @@ pub fn edit(svc: &MemoryService, path: &str, old_str: &str, new_str: &str) -> Re
     let write_cap = svc.config.memory.max_write_bytes;
     if new_str.len() as u64 > write_cap {
         let err = MemoryError::InvalidArgument(format!(
-            "mem_edit replacement {} bytes exceeds write limit {} bytes",
-            new_str.len(),
-            write_cap
+            "file '{rel}' exceeds write limit: {} > {write_cap} bytes",
+            new_str.len()
         ));
         svc.audit_log(AuditEntry::new(TOOL).path(rel).error(err.to_string()));
         return Err(err);
@@ -66,9 +65,8 @@ pub fn edit(svc: &MemoryService, path: &str, old_str: &str, new_str: &str) -> Re
     match safe_fs::metadata(svc.mount.root_fd.as_fd(), rel_path) {
         Ok(meta) if meta.len() > cap => {
             let err = MemoryError::InvalidArgument(format!(
-                "file '{rel}' exceeds edit limit: {} > {} bytes",
-                meta.len(),
-                cap
+                "file '{rel}' exceeds read limit: {} > {cap} bytes",
+                meta.len()
             ));
             svc.audit_log(AuditEntry::new(TOOL).path(rel).error(err.to_string()));
             return Err(err);
@@ -106,9 +104,8 @@ pub fn edit(svc: &MemoryService, path: &str, old_str: &str, new_str: &str) -> Re
     let updated = body.replacen(old_str, new_str, 1);
     if updated.len() as u64 > write_cap {
         let err = MemoryError::InvalidArgument(format!(
-            "mem_edit result {} bytes exceeds write limit {} bytes",
-            updated.len(),
-            write_cap
+            "file '{rel}' exceeds write limit: {} > {write_cap} bytes",
+            updated.len()
         ));
         svc.audit_log(AuditEntry::new(TOOL).path(rel).error(err.to_string()));
         return Err(err);

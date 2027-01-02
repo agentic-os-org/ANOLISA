@@ -328,6 +328,11 @@ Plugin config (via OpenClaw UI or `openclaw.json` `plugins.entries["memory-anoli
 | `sessionId` | env `MEMORY_SESSION_ID` → new `ses_<random>` | namespace session; must be fixed |
 | `sessionDir` | env `MEMORY_SESSION_DIR` → `/run/anolisa/sessions` | session scratch + log root |
 
+Write-side size limits fail with an error naming the file and the limit:
+`file '<path>' exceeds write limit: N > M bytes` for `mem_write`,
+`mem_append`, and the `mem_edit` replacement and result caps. The file cap that
+`mem_edit` shares with `mem_read` uses the same `exceeds read limit` wording.
+
 The plugin passes a minimal env allowlist to the subprocess (`PATH`, `HOME`, `USER`, `USER_ID`, `LANG`/`LC_ALL`/`LC_CTYPE`, `TZ`, `TMPDIR`, `XDG_RUNTIME_DIR`, and all `MEMORY_`/`RUST_`-prefixed vars); other env does not leak. `USER_ID` matches exactly — `USER_IDX` is not allowed.
 
 ---
