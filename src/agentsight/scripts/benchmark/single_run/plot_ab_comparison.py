@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from benchmark_stats import numeric
 from check_resource_limits import LIMITS
 from plot_metrics import (
     PlotSeries,
@@ -61,7 +62,7 @@ def load_run(directory: Path) -> dict[str, Any]:
 
 
 def number(value: Any) -> float | None:
-    return float(value) if isinstance(value, (int, float)) else None
+    return numeric(value) if type(value) in (int, float) else None
 
 
 AUTHORITATIVE_RESOURCE_KEYS = {
@@ -152,10 +153,8 @@ def run_value(run: dict[str, Any], key: str) -> float | None:
         value = number(summary.get("drop_rate"))
         return value * 100.0 if value is not None else None
     if key == "completeness":
-        value = report.get("admitted_completeness")
-        if not isinstance(value, (int, float)):
-            value = report.get("completeness_ratio")
-        return number(value)
+        value = number(report.get("admitted_completeness"))
+        return value if value is not None else number(report.get("completeness_ratio"))
     if key == "token_accuracy":
         return number(report.get("token_accuracy"))
     if key == "fd_slope":
