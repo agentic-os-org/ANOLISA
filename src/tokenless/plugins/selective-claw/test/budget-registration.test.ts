@@ -20,7 +20,7 @@ function register(summary = "short summary") {
     return db;
   });
   let engine: SelectiveContextEngine | undefined;
-  let toolFactory: any;
+  let expandTurnFactory: any;
   const complete = vi.fn(async () => ({ text: summary }));
   activate({
     pluginConfig: { dbPath: ":memory:", freshTailTurns: 1 },
@@ -28,15 +28,15 @@ function register(summary = "short summary") {
     registerContextEngine: (_id, factory) => {
       engine = factory() as SelectiveContextEngine;
     },
-    registerTool: (factory: any) => {
-      toolFactory = factory;
+    registerTool: (factory: any, options: { name: string }) => {
+      if (options.name === "expand_turn") expandTurnFactory = factory;
     },
   });
   expect(engine).toBeDefined();
   return {
     engine: engine!,
     complete,
-    tool: toolFactory({ sessionId: "budget" }),
+    tool: expandTurnFactory({ sessionId: "budget" }),
   };
 }
 
