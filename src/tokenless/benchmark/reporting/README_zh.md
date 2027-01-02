@@ -26,6 +26,10 @@ python3 -m reportgen --l2 <round-one.json> --l2 <round-two.json> --out <report-d
 python3 -m reportgen --l3 <scenario-report.json> --llm l3=<model-results-directory> --out <report-directory>
 ```
 
+如果标准输出的编码无法表示某条中文帮助或完成提示，命令行会用英文显示该提示。
+标准错误流中的诊断信息仍为中文，在不支持中文的编码下可能显示为转义序列。
+两份 Markdown 报告仍使用 UTF-8 编码。
+
 生成 `tokenless-report_zh.md`（仅 Tokenless 与必要未压缩对照）和
 `comparison-report_zh.md`（已测双侧数据）。每份包含逐行测量、数据支持的
 优势和不足、直白指标解释以及未测范围。报告属于生成产物，不作为代码提交。
