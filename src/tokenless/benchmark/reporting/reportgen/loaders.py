@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 from .model import ReportError, Row, count, digest, number, read_json
-from .terms import L3_NATIVE, L3_OVERLAY
+from .terms import L2_INPUT_ASYMMETRY, L3_NATIVE, L3_OVERLAY
 
 
 def latency(value, scale=1):
@@ -102,6 +102,9 @@ def legacy_l2(doc):
     mode = (doc.get("summary") or {}).get("mode") or "unknown"
     for index, category in enumerate(doc["categories"]):
         label = text_field(category.get("category"), "l2", index, "category")
+        reason = category.get("input_asymmetry")
+        if reason is not None and (not isinstance(reason, str) or not reason.strip()):
+            raise ReportError(f"L2 行 {index} 的 input_asymmetry 必须是非空白字符串或 null")
         for side in ("tokenless", "headroom"):
             values = category.get(side)
             if values is not None:
@@ -115,6 +118,8 @@ def legacy_l2(doc):
                     mode if side == "tokenless" else "router",
                     "o200k_base",
                 )
+                if reason is not None:
+                    row.notes.append(L2_INPUT_ASYMMETRY)
                 rows.append(row)
     return bind_aggregate_source(rows, doc)
 

@@ -12,6 +12,7 @@ from .terms import (
     CATEGORIES,
     COMPONENT_OPERATIONS,
     DISPOSITIONS,
+    L2_INPUT_ASYMMETRY,
     L3_ORIGINS,
     MODES,
     OPERATIONS,
@@ -87,6 +88,7 @@ def operation_name(row):
 
 def limitations(row):
     allowed = {
+        L2_INPUT_ASYMMETRY,
         "单组件尝试结果，不是生产入口最终结果",
         "显式手动 RTK 路径，不代表默认执行前处理",
         "处理后 Token 由原报告比例还原；不是新增实测",
@@ -294,9 +296,20 @@ def findings(rows):
         groups.items()
     ):
         if kind != "row":
-            text.append(
+            note = (
                 f"- {PRODUCTS[side]}：只有源汇总数据，不反推逐行样本，不参与新的独立N或配对统计。"
             )
+            affected = list(
+                dict.fromkeys(
+                    safe_choice(row.category, CATEGORIES)
+                    for row in items
+                    if L2_INPUT_ASYMMETRY in row.notes
+                )
+            )
+            if affected:
+                categories = "、".join(affected)
+                note += f"对于源数据集 {dataset_name(items[0])} 中的{categories}，{L2_INPUT_ASYMMETRY}。"
+            text.append(note)
             continue
         if items[0].layer == "l4":
             text.append(

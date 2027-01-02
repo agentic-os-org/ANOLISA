@@ -3,6 +3,7 @@
 """全文使用直白展示名，保留原模式标识用于对应输入记录。"""
 
 PRODUCTS = {"tokenless": "Tokenless", "headroom": "Headroom", "baseline": "未压缩对照"}
+L2_INPUT_ASYMMETRY = "源报告标明两侧输入不同，节省率不可直接比较"
 L3_NATIVE = "l3-native"
 L3_OVERLAY = "l3-capability-overlay"
 L3_ORIGINS = {L3_NATIVE: "原生场景", L3_OVERLAY: "能力补充场景"}
