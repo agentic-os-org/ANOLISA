@@ -31,6 +31,31 @@ def test_warmup_slope_excludes_future_samples() -> None:
     assert at_two == pytest.approx(0.0, abs=1e-9)
 
 
+@pytest.mark.parametrize(
+    ("values", "fit"),
+    [
+        ([463.0, 720.0], -18633.0),
+        ([-4629.0, -7200.0], -5349.0),
+        ([-0.125, 0.1], -0.25),
+    ],
+)
+def test_rolling_rss_axis_includes_negative_slopes(values: list[float], fit: float) -> None:
+    from plot_metrics import PlotSeries, build_chart
+
+    series = PlotSeries("Rolling slope", "MiB/h", "blue", "--series-1", values, 0)
+    svg, data = build_chart(
+        "rolling", "RSS", [55.0, 60.0], [series], (fit, "Post-warmup fit"), False, 700
+    )
+    assert data["yMin"] <= min(min(values), fit)
+    assert "Post-warmup fit" in svg
+    labels = re.findall(r'<text class="axis"[^>]*text-anchor="end">([^<]+)', svg)
+    ticks = [float(label) for label in labels]
+    assert min(ticks) == pytest.approx(data["yMin"])
+    assert len(set(ticks)) == len(ticks)
+    assert 0 in ticks
+    assert max(ticks) == pytest.approx(data["yMax"])
+
+
 @pytest.mark.parametrize(("warmup", "has_trend"), [(3, True), (19, False)])
 def test_rss_trend_uses_full_post_warmup_samples(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, warmup: int, has_trend: bool

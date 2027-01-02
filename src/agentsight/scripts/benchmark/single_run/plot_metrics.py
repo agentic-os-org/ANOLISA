@@ -453,19 +453,15 @@ def build_chart(
     ]
 
     valid = [value for plot in reduced for value in plot.values if value is not None]
-    data_max = max(valid) if valid else 0.0
-    if references:
-        data_max = max(data_max, max(value for value, _ in references))
-    if data_max > 0:
-        data_max *= 1.05
-    ticks = nice_ticks(data_max)
-    y_max = ticks[-1] if ticks[-1] > 0 else 1.0
+    # The fitted RSS slope can be negative even when every rolling window rises.
+    valid.extend(value for value, _ in references)
+    extent = max((abs(value) for value in valid), default=0.0)
+    ticks = nice_ticks(extent * 1.05)
+    y_max = ticks[-1]
     axis_digits = 0 if all(plot.digits == 0 for plot in reduced) else (0 if y_max >= 10 else 1)
-    y_min = min(0.0, min(valid) if valid else 0.0)
+    y_min = -y_max if any(value < 0 for value in valid) else 0.0
     if y_min < 0:
-        ticks = nice_ticks(max(abs(y_min), y_max))
-        y_max = ticks[-1]
-        y_min = -y_max
+        ticks = [-tick for tick in reversed(ticks[1:])] + ticks
 
     valid_times = [time for time in times if time is not None]
     x_min = min(valid_times) if valid_times else 0.0
@@ -488,13 +484,14 @@ def build_chart(
 
     for tick in ticks:
         y = y_of(tick)
+        label = f"{tick:g}" if y_min < 0 else fmt_value(tick, "", axis_digits)
         parts.append(
             f'<line class="gridline" x1="{left}" y1="{y:.1f}" x2="{left + plot_width}" '
             f'y2="{y:.1f}"/>'
         )
         parts.append(
             f'<text class="axis" x="{left - 8}" y="{y + 4:.1f}" text-anchor="end">'
-            f"{html.escape(fmt_value(tick, '', axis_digits))}</text>"
+            f"{html.escape(label)}</text>"
         )
 
     for index in range(5):
