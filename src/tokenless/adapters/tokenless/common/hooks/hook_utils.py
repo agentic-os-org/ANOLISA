@@ -110,6 +110,7 @@ _FALLBACK_SHELL_TOOLS = [
     "execute_command",
     "process",
     "run_command",
+    "shell_command",
 ]
 
 
