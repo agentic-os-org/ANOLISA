@@ -35,8 +35,10 @@ INSTALL_MISSING=()
 note_prereq_missing() { PREREQ_MISSING+=("$1"); }
 note_install_missing() { INSTALL_MISSING+=("$1"); }
 
-if [ -z "$HERMES_BIN" ]; then
-    HERMES_BIN="$(command -v hermes 2>/dev/null || true)"
+# Bare names must resolve to external files on PATH, even for defaults.
+# type -P ignores shell functions and builtins; explicit paths stay literal.
+if [[ "$HERMES_BIN" != */* ]]; then
+    HERMES_BIN="$(type -P -- "${HERMES_BIN:-hermes}" 2>/dev/null || true)"
 fi
 
 line "${AGENT} detect"
