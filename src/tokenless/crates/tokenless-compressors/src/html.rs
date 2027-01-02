@@ -700,9 +700,22 @@ fn tags(input: &str) -> impl Iterator<Item = Tag> + '_ {
                 && !bytes[..i].ends_with(b"/>")
                 && i < absent[kind]
             {
-                match find(i, format!("</{name}").as_bytes()) {
+                let needle = format!("</{name}");
+                let mut search = i;
+                let mut found = None;
+                while let Some(after) = find(search, needle.as_bytes()) {
+                    if matches!(
+                        bytes.get(after),
+                        Some(b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\x0c' | b'\r')
+                    ) {
+                        found = Some(after);
+                        break;
+                    }
+                    search = after;
+                }
+                match found {
                     Some(after) => {
-                        i = after;
+                        i = find(after, b">").unwrap_or(bytes.len());
                         continue;
                     }
                     None => absent[kind] = i,

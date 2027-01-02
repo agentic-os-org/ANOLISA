@@ -1388,3 +1388,37 @@ fn table_footers_render_below_the_body_wherever_they_are_written() {
         )
     );
 }
+
+#[test]
+fn raw_text_end_tag_requires_delimiter_before_splitting_trailer() {
+    let html = format!(
+        "{}\ntrailer line",
+        page(&format!(
+            "<main><p>{PARAGRAPH}</p>\
+             <script>const a = \"</scripture>\"; const b = \"</html>\";</script>\
+             <style>/* </styleguide> </html> */</style>\
+             <script>const c = \"</html>\";</script attr=\"</html>\">\
+             <p>Second section</p></main>"
+        ))
+    );
+    let view = HtmlExtractor.render(&html).unwrap();
+    assert_eq!(body_of(&view), format!("{PARAGRAPH}\n\nSecond section"));
+    assert!(
+        view.output.ends_with("\n[End page]\ntrailer line"),
+        "expected trailer to start after the real </html>:\n{}",
+        view.output
+    );
+    let (doc, trailer) =
+        split_trailer("<html><script>\"</scripture></html>\"</script\n></html>\ntail");
+    assert_eq!(
+        doc,
+        "<html><script>\"</scripture></html>\"</script\n></html>"
+    );
+    assert_eq!(trailer, "\ntail");
+    let (doc, trailer) = split_trailer("<html><script>\"</script<</html>\"</script ></html>\ntail");
+    assert_eq!(doc, "<html><script>\"</script<</html>\"</script ></html>");
+    assert_eq!(trailer, "\ntail");
+    let (doc, trailer) = split_trailer("<html><script>\"</scripture>\"</script/></html>\ntail");
+    assert_eq!(doc, "<html><script>\"</scripture>\"</script/></html>");
+    assert_eq!(trailer, "\ntail");
+}
