@@ -11,15 +11,61 @@
     python3 sandbox_policy.py --cwd /workspace "rm -rf /"
 """
 
+import argparse
 import json
+import re
 import shlex
-from typing import Any, Dict, List, Optional
+from pathlib import PurePosixPath
+from typing import Any
 
 from agent_sec_cli.sandbox.classify_command import CommandClassifier
 
 # ============================================================================
 # linux-sandbox FileSystemSandboxPolicy JSON 构建
 # ============================================================================
+
+
+def _validate_command(command: Any) -> str:
+    if not isinstance(command, str) or not command.strip() or "\x00" in command:
+        raise ValueError("command must be nonempty text without NUL")
+    return command
+
+
+def _command_args(command: str) -> list[str]:
+    # Match the classifier's fallback for unmatched quotes.
+    try:
+        args = shlex.split(command)
+    except ValueError:
+        args = command.split()
+    if not args or not args[0].strip():
+        raise ValueError("command must specify an executable")
+    return args
+
+
+def _validate_path(path: str, field: str) -> None:
+    # Check POSIX syntax without resolving paths on the policy builder's host.
+    if (
+        not isinstance(path, str)
+        or not path.startswith("/")
+        or path.startswith("//")
+        or re.search(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", path)
+        or ".." in path.split("/")
+        or str(PurePosixPath(path)) != path
+    ):
+        raise ValueError(f"{field} requires a canonical absolute path")
+
+
+def _permission_section(permissions: dict | None, name: str) -> dict:
+    if permissions is None:
+        return {}
+    if not isinstance(permissions, dict):
+        raise ValueError("additional_permissions must be an object")
+    section = permissions.get(name)
+    if section is None:
+        return {}
+    if not isinstance(section, dict):
+        raise ValueError(f"{name} must be an object")
+    return section
 
 
 def _special_entry(kind: str, access: str) -> dict[str, Any]:
@@ -56,7 +102,7 @@ class SandboxPolicyBuilder:
     LINUX_SANDBOX_BIN = "linux-sandbox"
 
     @staticmethod
-    def build(classification: Dict[str, Any], cwd: str) -> Dict[str, Any]:
+    def build(classification: dict[str, Any], cwd: str) -> dict[str, Any]:
         """
         根据分类结果生成最终的沙箱策略。
 
@@ -65,9 +111,17 @@ class SandboxPolicyBuilder:
         - 其他:       {"decision": "sandbox", "classification": "...", "reason": "...",
                        "sandbox_argv": [...], "sandbox_command": "..."}
         """
-        decision = classification["decision"]
+        decision = classification.get("decision")
+        if not isinstance(decision, str) or decision not in {
+            "destructive",
+            "safe",
+            "default",
+            "dangerous",
+        }:
+            raise ValueError("unknown command classification decision")
+        command = _validate_command(classification.get("command"))
+        _validate_path(cwd, "cwd")
         reason = classification["reason"]
-        command = classification["command"]
 
         if decision == "destructive":
             return {
@@ -107,7 +161,7 @@ class SandboxPolicyBuilder:
 
     @staticmethod
     def _build_filesystem_policy(
-        decision: str, additional_permissions: Optional[dict]
+        decision: str, additional_permissions: dict | None
     ) -> dict:
         """根据分类和额外权限构建 FileSystemSandboxPolicy JSON。"""
         if decision == "safe":
@@ -116,27 +170,33 @@ class SandboxPolicyBuilder:
             entries = list(_WORKSPACE_WRITE_ENTRIES)
 
         # 仅 default 分类允许合并额外权限
-        if decision == "default" and additional_permissions:
-            filesystem_perms = additional_permissions.get("file_system", {})
-            for write_path in filesystem_perms.get("write", []):
-                entries.append(_absolute_path_entry(write_path, "write"))
-            for read_path in filesystem_perms.get("read", []):
-                entries.append(_absolute_path_entry(read_path, "read"))
+        if decision == "default":
+            filesystem = _permission_section(additional_permissions, "file_system")
+            for access in ("write", "read"):
+                paths = filesystem.get(access)
+                if paths is None:
+                    continue
+                if not isinstance(paths, list):
+                    raise ValueError(f"file_system.{access} must be a list")
+                for path in paths:
+                    _validate_path(path, access)
+                    if access == "write" and path == "/":
+                        raise ValueError("cannot grant write access to root")
+                    entries.append(_absolute_path_entry(path, access))
 
         return {"kind": "restricted", "entries": entries}
 
     @staticmethod
     def _build_network_policy(
-        decision: str, additional_permissions: Optional[dict]
+        decision: str, additional_permissions: dict | None
     ) -> str:
         """根据分类和额外权限确定 NetworkSandboxPolicy。"""
-        if (
-            decision == "default"
-            and additional_permissions
-            and additional_permissions.get("network", {}).get("enabled")
-        ):
-            return "enabled"
-        return "restricted"
+        if decision != "default":
+            return "restricted"
+        enabled = _permission_section(additional_permissions, "network").get("enabled")
+        if enabled is not None and not isinstance(enabled, bool):
+            raise ValueError("network.enabled must be a boolean")
+        return "enabled" if enabled is True else "restricted"
 
     @staticmethod
     def _build_argv(
@@ -144,12 +204,12 @@ class SandboxPolicyBuilder:
         filesystem_policy: dict,
         network_policy: str,
         command: str,
-    ) -> List[str]:
+    ) -> list[str]:
         """拼接 linux-sandbox 命令行参数数组（供 subprocess 使用）。"""
         filesystem_policy_json = json.dumps(filesystem_policy, separators=(",", ":"))
         network_policy_json = json.dumps(network_policy)
 
-        argv = [
+        return [
             SandboxPolicyBuilder.LINUX_SANDBOX_BIN,
             "--sandbox-policy-cwd",
             cwd,
@@ -157,16 +217,9 @@ class SandboxPolicyBuilder:
             filesystem_policy_json,
             "--network-sandbox-policy",
             network_policy_json,
+            "--",
+            *_command_args(command),
         ]
-
-        argv.append("--")
-
-        try:
-            argv.extend(shlex.split(command))
-        except ValueError:
-            argv.extend(command.split())
-
-        return argv
 
     @staticmethod
     def _build_shell_command(
@@ -177,12 +230,15 @@ class SandboxPolicyBuilder:
     ) -> str:
         """生成人类可读的 shell 命令预览（隐藏冗长的 JSON 策略细节）。"""
         entry_count = len(filesystem_policy.get("entries", []))
+        preview = (
+            shlex.join(_command_args(command)).replace("\n", r"\n").replace("\r", r"\r")
+        )
         return (
             f"linux-sandbox"
             f" --sandbox-policy-cwd {shlex.quote(cwd)}"
             f" --file-system-sandbox-policy '<{entry_count} entries>'"
             f" --network-sandbox-policy {network_policy}"
-            f" -- {command}"
+            f" -- {preview}"
         )
 
     @staticmethod
@@ -207,15 +263,14 @@ class SandboxPolicyBuilder:
         return " | ".join(parts)
 
 
-def generate_sandbox_policy(command: str, cwd: str) -> Dict[str, Any]:
+def generate_sandbox_policy(command: str, cwd: str) -> dict[str, Any]:
     """一步完成：命令分类 → 沙箱策略生成。"""
+    _validate_command(command)
     classification = CommandClassifier().classify(command)
     return SandboxPolicyBuilder.build(classification, cwd)
 
 
 def main() -> None:
-    import argparse
-
     parser = argparse.ArgumentParser(
         description="沙箱策略生成器（命令分类 + linux-sandbox 命令行生成）"
     )
