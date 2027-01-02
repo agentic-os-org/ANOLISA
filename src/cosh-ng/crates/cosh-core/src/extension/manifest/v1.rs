@@ -459,7 +459,9 @@ fn validate_and_convert_hooks(
                     command: hook.command,
                     name: Some(hook.name),
                     description: hook.description,
-                    timeout: hook.timeout,
+                    // Strict v1 manifests declare hook timeouts in seconds (1..=300),
+                    // whereas `CommandHookConfig` and `HookEngine` use milliseconds.
+                    timeout: hook.timeout.map(|seconds| seconds.saturating_mul(1_000)),
                     fail_open: hook.fail_open,
                     require_output_when_env: hook.require_output_when_env,
                     env: hook.env,
