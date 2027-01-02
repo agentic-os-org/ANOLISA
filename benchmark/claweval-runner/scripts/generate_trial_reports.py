@@ -228,7 +228,10 @@ def infer_failure_reason(grading: dict, scores: dict, primary_dimensions: list |
 
 
 def _valid_classification(result: object) -> bool:
-    if not isinstance(result, dict) or result.get("category") not in FAILURE_CATEGORIES:
+    if not isinstance(result, dict):
+        return False
+    category = result.get("category")
+    if not isinstance(category, str) or category not in FAILURE_CATEGORIES:
         return False
     reason = _text(result.get("key_reason_zh")).strip()
     return bool(reason) and not reason.startswith("LLM error:")
