@@ -131,6 +131,31 @@ fetch_token() {
   curl_imds -X PUT -H "X-aliyun-ecs-metadata-token-ttl-seconds: $TOKEN_TTL" -- "$TOKEN_URL"
 }
 
+read_token() {
+  local output="" extra=""
+  # Append a NUL sentinel inside an isolated producer so embedded or trailing
+  # NUL bytes in the token response cannot be silently dropped by command
+  # substitution, even if curl is a shell function calling exec or exit.
+  if ! {
+    local rc=0
+    ( fetch_token ) || rc=$?
+    printf '\0'
+    exit "$rc"
+  } | (
+    # Keep exit local to the reader even if Bash inherited lastpipe.
+    if ! IFS= read -r -d '' output; then
+      exit 42
+    fi
+    if IFS= read -r -d '' extra; then
+      while IFS= read -r -d '' _; do :; done
+      exit 42
+    fi
+    printf '%s' "$output"
+  ); then
+    return 1
+  fi
+}
+
 fetch_metadata() {
   local path="$1"
   if [ "$#" -ge 2 ]; then
@@ -201,8 +226,9 @@ main() {
     validate_token_ttl "$TOKEN_TTL" || return 2
     validate_token_url || return 2
     local token=""
-    # Keep trailing newlines in the captured response so validation can reject extra lines.
-    if ! token=$(fetch_token && printf '.'); then
+    # Keep trailing newlines in the captured response so validation can reject extra lines,
+    # and reject embedded or trailing NUL bytes before command substitution drops them.
+    if ! token=$(read_token && printf '.'); then
       printf 'Failed to obtain valid IMDSv2 token\n' >&2
       return 1
     fi
