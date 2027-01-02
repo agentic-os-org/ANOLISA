@@ -462,6 +462,50 @@ fn schema_with_numeric_constraint(number: &str) -> String {
 }
 
 #[test]
+fn compress_schema_preserves_repeated_members_in_request_and_batch() {
+    let tool = schema_with_numeric_constraint("1");
+    // Repeated names can occur outside tools, e.g. in a SQL JSON aggregate.
+    let request = format!(r#"{{"tools":[{tool}],"metadata":{{"North":17,"South":5,"North":22}}}}"#);
+    let repeated =
+        r#"{"name":"lookup","parameters":{"properties":{"id":{},"\u0069d":{"type":"string"}}}}"#;
+    let batch = format!("[\n    {tool},\n    {repeated}\n]\n");
+    let compact = format!("[{tool},{repeated}]");
+    assert!(estimate_tokens(&compact) < estimate_tokens(&batch));
+    for enabled in ["1", "0"] {
+        for no_stash in [false, true] {
+            let fixture = TempDataDir::new().expect("isolated schema directory");
+            let mut args = vec!["compress-schema"];
+            if no_stash {
+                args.push("--no-stash");
+            }
+            let single = run_stdin_command(&fixture, enabled, &args, &request);
+            assert!(single.status.success());
+            assert_eq!(single.stdout, request.as_bytes());
+            args.push("--batch");
+            let result = run_stdin_command(&fixture, enabled, &args, &batch);
+            assert!(result.status.success());
+            let expected = if enabled == "1" { &compact } else { &batch };
+            assert_eq!(result.stdout, expected.as_bytes());
+            assert!(!fixture.data_dir.join("stash.db").exists());
+        }
+    }
+}
+
+#[test]
+fn compress_schema_keeps_identical_names_in_separate_objects_compressible() {
+    let tool = schema_with_numeric_constraint("1");
+    let metadata = r#"{"first":{"id":17},"second":{"id":22}}"#;
+    let request = format!(r#"{{"tools":[{tool}],"metadata":{metadata}}}"#);
+    let fixture = TempDataDir::new().expect("isolated schema directory");
+    let result = run_stdin_command(&fixture, "1", &["compress-schema"], &request);
+    assert!(result.status.success());
+    let output: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(output["metadata"].to_string(), metadata);
+    let function = &output["tools"][0]["function"];
+    assert!(extract_hash(function["description"].as_str().unwrap()).is_some());
+}
+
+#[test]
 fn compress_schema_inexact_numbers_pass_through_without_state_or_stats() {
     for number in ["18446744073709551617", "1.234567890123456789", "1e-400"] {
         let input = schema_with_numeric_constraint(number);
@@ -562,11 +606,18 @@ fn compress_schema_inexact_batch_only_compacts_formatting_without_stash() {
 }
 
 #[test]
-fn compress_schema_validates_json_and_batch_shape_before_numeric_passthrough() {
+fn compress_schema_validates_json_and_batch_shape_before_passthrough() {
     let input = schema_with_numeric_constraint("1e-400");
+    let repeated = r#"{"id":1,"id":2}"#;
     for (payload, code, message) in [
         (input.clone(), 1, "Expected a JSON array for --batch mode"),
         (format!("{input} trailing"), 2, "JSON parse error"),
+        (
+            repeated.to_string(),
+            1,
+            "Expected a JSON array for --batch mode",
+        ),
+        (format!("[{repeated}, tru e]"), 2, "JSON parse error"),
     ] {
         let fixture = TempDataDir::new().expect("create isolated data directory");
         let output = run_stdin_command(&fixture, "1", &["compress-schema", "--batch"], &payload);

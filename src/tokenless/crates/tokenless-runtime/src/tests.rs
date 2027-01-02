@@ -826,6 +826,21 @@ fn schema_with_numeric_minimum(literal: &str) -> String {
 }
 
 #[test]
+fn schema_repeated_members_pass_through_before_stashing_descriptions() {
+    let tool = schema_with_numeric_minimum("10");
+    let input = format!(r#"{{"tools":[{tool}],"metadata":{{"id":1,"\u0069d":2}}}}"#);
+    let store = Arc::new(InMemoryStore::new()) as Arc<dyn StashStore>;
+    for enabled in [true, false] {
+        let result = compress_schema_with_store(&input, enabled, Some(&store)).unwrap();
+        assert_eq!(result.disposition, Disposition::Passthrough);
+        assert_eq!(result.output, input);
+        assert_eq!(result.compressed_output, input);
+        assert_eq!(result.before_tokens, result.after_tokens);
+        assert_eq!(store.len(), 0);
+    }
+}
+
+#[test]
 fn schema_inexact_numbers_pass_through_without_stash_or_stats() {
     for literal in ["18446744073709551617", "1.234567890123456789", "1e-400"] {
         for compression_enabled in [true, false] {
