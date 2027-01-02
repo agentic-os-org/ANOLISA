@@ -474,7 +474,8 @@ def write_headroom_evidence(
     delta = dict(proxy_delta) if isinstance(proxy_delta, dict) else {}
     delta["attribution_scope"] = "instance" if single_worker else "arm"
     # 并发运行的全局计数不能证明这个实例发生了压缩。
-    proxy_traffic_observed = single_worker and delta.get("traffic_observed") is True
+    arm_traffic_observed = delta.get("traffic_observed") is True
+    proxy_traffic_observed = single_worker and arm_traffic_observed
     proxy_compression_observed = single_worker and delta.get("compression_observed") is True
     configured = bool(config_enabled and context_engine_active and profile_extension_present)
     strong = bool(configured and proxy_compression_observed)
@@ -513,9 +514,8 @@ def write_headroom_evidence(
         _tristate(plugin_loaded),
         evidence_path,
     )
-    if configured and not proxy_traffic_observed:
-        # Loud on purpose: this is the shape of an arm that quietly became a
-        # duplicate of the baseline, and it is invisible in the run summary.
+    if configured and not arm_traffic_observed:
+        # Shared counters can rule out zero traffic without attributing it to a case.
         before = delta.get("before")
         logger.error(
             "OPENCLAW_HEADROOM_NO_PROXY_TRAFFIC instance=%s proxy=%s",

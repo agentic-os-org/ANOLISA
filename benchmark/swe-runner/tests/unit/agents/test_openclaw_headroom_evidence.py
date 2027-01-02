@@ -258,18 +258,25 @@ def test_resolve_proxy_url_reads_the_plugin_entry(tmp_path: Path) -> None:
     assert resolve_proxy_url(tmp_path / "absent.json") is None
 
 
-def test_parallel_proxy_counts_are_not_instance_evidence(tmp_path: Path) -> None:
+@pytest.mark.parametrize("traffic_observed", [True, False])
+def test_parallel_proxy_counts_are_not_instance_evidence(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, traffic_observed: bool
+) -> None:
     metadata = _prepare_profile(tmp_path, context_engine="headroom")
+    delta = _compressing_delta() if traffic_observed else {"traffic_observed": False}
     updates = write_headroom_evidence(
         output_dir=tmp_path / "run",
         instance_id="case-1",
         metadata=metadata,
-        proxy_delta=_compressing_delta(),
+        proxy_delta=delta,
         workers=4,
     )
     evidence = json.loads(Path(updates["openclaw_headroom_evidence_path"]).read_text())
     assert updates["openclaw_headroom_evidence_strong"] == "false"
+    assert updates["openclaw_headroom_proxy_traffic_observed"] == "false"
     assert evidence["proxy"]["attribution_scope"] == "arm"
+    assert evidence["proxy"]["traffic_observed"] is traffic_observed
+    assert ("OPENCLAW_HEADROOM_NO_PROXY_TRAFFIC" in caplog.text) is not traffic_observed
 
 
 def test_headroom_recovery_count_uses_the_requested_store_and_session(tmp_path: Path) -> None:
