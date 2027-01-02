@@ -20,8 +20,13 @@ from benchmark_stats import (
     stats,
 )
 from h2load_stats import summarize_h2load
-from validate_results import json_lines
+from validate_results import json_lines, outcome_count
 
+LOAD_COUNTERS = {
+    "benchmark_requests": "requests",
+    "benchmark_http_success": "http_success",
+    "benchmark_timeouts": "timeouts",
+}
 LOAD_METRICS = {
     "benchmark_latency": "custom latency (ms)",
     "http_req_duration": "HTTP request duration (ms)",
@@ -103,20 +108,19 @@ def summarize_load(path: Path | None) -> dict[str, Any]:
             continue
         if metric == "http_req_duration" and latency["benchmark_latency"]:
             continue
-        value = numeric(data.get("value"))
-        if (
-            metric == "benchmark_requests"
-            and value is not None
-            and value >= 0
-            and value.is_integer()
-        ):
-            result["requests"] += int(value)
-            result["requests_observed"] = True
-        elif metric == "benchmark_http_success" and value is not None:
-            result["http_success"] += int(value)
-        elif metric == "benchmark_timeouts" and value is not None:
-            result["timeouts"] += int(value)
-        elif metric in LOAD_METRICS and value is not None:
+        if metric in LOAD_COUNTERS:
+            if item.get("type") == "Metric":  # k6 schema declaration, not a sample
+                continue
+            count = outcome_count(metric, data.get("value"))
+            if count is None:
+                continue
+            result[LOAD_COUNTERS[metric]] += count
+            if metric == "benchmark_requests":
+                result["requests_observed"] = True
+        elif metric in LOAD_METRICS:
+            value = numeric(data.get("value"))
+            if value is None:
+                continue
             latency[metric].append(value)
             if metric == "benchmark_latency":
                 latency["http_req_duration"].clear()
