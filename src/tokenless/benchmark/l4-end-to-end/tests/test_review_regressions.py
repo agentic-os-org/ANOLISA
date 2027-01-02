@@ -3111,3 +3111,128 @@ def test_solve_rate_marks_submitted_patch_missing_from_verdicts_as_unscored(
     assert doc["instances_failing_most_often"] == [
         {"instance_id": "timeout", "failed_cells": 1}
     ]
+
+
+@pytest.mark.parametrize(
+    "target_usage",
+    [
+        pytest.param({"requests": 2}, id="missing-prompt-tokens"),
+        pytest.param({"prompt_tokens": None, "requests": 2}, id="null-prompt-tokens"),
+        pytest.param({"prompt_tokens": 50}, id="missing-requests"),
+        pytest.param({"prompt_tokens": 50, "requests": None}, id="null-requests"),
+    ],
+)
+def test_analyze_runs_paired_skips_unknown_target_usage_without_crashing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    target_usage: dict[str, object],
+) -> None:
+    analysis = load_analysis()
+    analysis.ARMS = ["a", "b"]
+    repeat = tmp_path / "host1" / "out" / "repeat-1"
+    repeat.mkdir(parents=True, exist_ok=True)
+    (repeat / "sweep-summary.txt").write_text(
+        "[sweep] sweep repeat=1 arms=a,b instances=1\n"
+        "[sweep] --- arm a ---\n[sweep] runner rc=0\n"
+        "[sweep] --- arm b ---\n[sweep] runner rc=0\n"
+        "[sweep] all arms produced evidence-backed results\n",
+        encoding="utf-8",
+    )
+    for arm, inst in (
+        (
+            "a",
+            {
+                "requests": 2,
+                "prompt_tokens": 100,
+                "input_tokens": 30,
+                "cache_read_tokens": 60,
+                "output_tokens": 10,
+            },
+        ),
+        ("b", {**target_usage, "input_tokens": 20, "cache_read_tokens": 20, "output_tokens": 5}),
+    ):
+        root = repeat / f"arm-{arm}"
+        (root / "run" / "results").mkdir(parents=True)
+        (root / "report.json").write_text(
+            json.dumps(
+                {
+                    "totals": {
+                        "requests": 2,
+                        "prompt_tokens": 100 if arm == "a" else 50,
+                        "input_tokens": 30 if arm == "a" else 20,
+                        "cache_read_tokens": 60 if arm == "a" else 20,
+                        "output_tokens": 10 if arm == "a" else 5,
+                        "instances": 1,
+                    },
+                    "instances": {"good": inst},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (root / "run" / "results" / "good.json").write_text(
+            json.dumps(
+                {
+                    "instance_id": "good",
+                    "status": "completed",
+                    "patch_produced": True,
+                    "success": True,
+                    "openclaw_returncode": 0,
+                    "duration_seconds": 12.0,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (root / "run" / "run_metadata.json").write_text(
+            json.dumps(
+                {
+                    "started_at": "2026-12-28T00:00:00Z",
+                    "ended_at": "2026-12-28T00:01:00Z",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    out = tmp_path / "out.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["analyze_runs", "--runs", str(tmp_path), "-o", str(out)],
+    )
+    analysis.main()
+    doc = json.loads(out.read_text(encoding="utf-8"))
+    paired_b = doc["paired_prompt_tokens"]["guard_clean_pool"]["b"]
+    if "prompt_tokens" in target_usage and isinstance(target_usage["prompt_tokens"], int):
+        assert paired_b["n"] == 1
+        assert paired_b["prompt_token_ratio_median"] == 0.5
+        assert paired_b["requests_ratio_median"] is None
+    else:
+        assert paired_b["n"] == 0
+        assert paired_b["prompt_token_ratio_median"] is None
+        assert paired_b["requests_ratio_median"] is None
+
+
+def test_totals_propagates_null_when_report_usage_is_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    analysis = load_analysis()
+    analysis.ARMS = ["a", "b"]
+    _write_report_host(tmp_path / "host1")
+    rep_path = tmp_path / "host1" / "out" / "repeat-1" / "arm-b" / "report.json"
+    rep = json.loads(rep_path.read_text(encoding="utf-8"))
+    inst = rep["instances"]["case-host1"]
+    rep["totals"] = {
+        "instances": len(rep["instances"]),
+        "requests": sum(v.get("requests", 0) for v in rep["instances"].values()),
+        "prompt_tokens": sum(v.get("prompt_tokens", 0) for v in rep["instances"].values()),
+        "input_tokens": sum(v.get("input_tokens", 0) for v in rep["instances"].values()),
+        "cache_read_tokens": sum(v.get("cache_read_tokens", 0) for v in rep["instances"].values()),
+        "output_tokens": sum(v.get("output_tokens", 0) for v in rep["instances"].values()),
+    }
+    rep["totals"]["prompt_tokens"] = None
+    inst["prompt_tokens"] = None
+    rep_path.write_text(json.dumps(rep), encoding="utf-8")
+
+    result = analysis.totals(str(tmp_path), {"host1": "host1"}, {"host1": {"a": 1, "b": 1}})
+    assert result["b"]["prompt_tokens"] is None
+    assert result["b"]["fresh_input_share"] is None
+    assert result["b"]["cache_read_share"] is None
