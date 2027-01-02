@@ -85,8 +85,9 @@ install: check-layout check-python
 		echo "error: $(DESTDIR)$(MANIFEST) records a different skill collection; pass MANIFEST= to keep a separate receipt" >&2; \
 		exit 1; \
 	fi
-# Renaming the receipt into place commits the install: restore() rolls back only
-# while the new receipt is still .tmp, so payloads and receipt always agree.
+# Stage on the receipt filesystem for an atomic rename. A sibling named
+# MANIFEST.new or MANIFEST.tmp may itself belong to another collection.
+# Renaming the receipt commits the install. Only roll back before that point.
 # After that it only finishes cleanup, so the trap stays until the recipe exits.
 	@echo "==> Installing os-skills to $(DESTDIR)$(SKILLS_DIR)"; \
 	manifest_dir=$$(dirname "$(DESTDIR)$(MANIFEST)") || exit 1; \
@@ -94,12 +95,14 @@ install: check-layout check-python
 	stage=$$(mktemp -d "$(DESTDIR)$(SKILLS_DIR)/.os-skills.XXXXXX") || exit 1; \
 	mkdir "$$stage/.old" || { rm -rf "$$stage"; exit 1; }; \
 	: > "$$stage/.published"; \
+	receipt_stage=$$(mktemp -d "$$manifest_dir/.os-skills.XXXXXX") || { rm -rf "$$stage"; exit 1; }; \
+	new_receipt="$$receipt_stage/install-manifest.new"; \
+	tmp_receipt="$$receipt_stage/install-manifest.tmp"; \
 	receipt=pending; \
 	restore() { \
 		trap '' HUP INT TERM; \
-		if [ "$$receipt" = committing ] && [ ! -e "$(DESTDIR)$(MANIFEST).tmp" ]; then \
-			rm -f "$(DESTDIR)$(MANIFEST).new"; \
-			rm -rf "$$stage"; \
+		if [ "$$receipt" = committing ] && [ ! -e "$$tmp_receipt" ]; then \
+			rm -rf "$$receipt_stage" "$$stage"; \
 			echo "error: install stopped after $(DESTDIR)$(MANIFEST) recorded the new skills; run make install again to finish" >&2; \
 			exit 1; \
 		fi; \
@@ -117,7 +120,7 @@ install: check-layout check-python
 			target="$(DESTDIR)$(SKILLS_DIR)/$${backup##*/}"; \
 			if [ -e "$$target" ] || [ -L "$$target" ] || ! mv "$$backup" "$$target"; then lost=yes; fi; \
 		done; \
-		rm -f "$(DESTDIR)$(MANIFEST).new" "$(DESTDIR)$(MANIFEST).tmp"; \
+		rm -rf "$$receipt_stage"; \
 		if [ "$$lost" = yes ]; then \
 			find "$$stage" -mindepth 1 -maxdepth 1 ! -name .old -exec rm -rf {} +; \
 			echo "error: install failed and some previous skills could not be restored; they are kept in $$stage/.old" >&2; \
@@ -147,7 +150,7 @@ install: check-layout check-python
 		cp -pr "$$skill_dir" "$$stage/$$skill_name" || restore; \
 		printf '%s\n' "$$skill_name" >> "$$stage/.names"; \
 	done < "$$stage/.sources"; \
-	printf '# skills_dir=%s\n' "$(SKILLS_DIR)" > "$(DESTDIR)$(MANIFEST).new" || restore; \
+	printf '# skills_dir=%s\n' "$(SKILLS_DIR)" > "$$new_receipt" || restore; \
 	while IFS= read -r skill_name; do \
 		target="$(DESTDIR)$(SKILLS_DIR)/$$skill_name"; \
 		owned=no; \
@@ -164,18 +167,17 @@ install: check-layout check-python
 		fi; \
 		printf '%s\n' "$$skill_name" >> "$$stage/.published"; \
 		mv "$$stage/$$skill_name" "$$target" || restore; \
-		printf '%s\n' "$$skill_name" >> "$(DESTDIR)$(MANIFEST).new" || restore; \
+		printf '%s\n' "$$skill_name" >> "$$new_receipt" || restore; \
 	done < "$$stage/.names"; \
 	if [ -f "$(DESTDIR)$(MANIFEST)" ]; then \
-		cat "$(DESTDIR)$(MANIFEST).new" "$(DESTDIR)$(MANIFEST)" | LC_ALL=C sort -u > "$(DESTDIR)$(MANIFEST).tmp" || restore; \
+		LC_ALL=C sort -u "$$new_receipt" "$(DESTDIR)$(MANIFEST)" > "$$tmp_receipt" || restore; \
 	else \
-		LC_ALL=C sort -u "$(DESTDIR)$(MANIFEST).new" > "$(DESTDIR)$(MANIFEST).tmp" || restore; \
+		LC_ALL=C sort -u "$$new_receipt" > "$$tmp_receipt" || restore; \
 	fi; \
 	receipt=committing; \
-	mv -f "$(DESTDIR)$(MANIFEST).tmp" "$(DESTDIR)$(MANIFEST)" || restore; \
-	rm -f "$(DESTDIR)$(MANIFEST).new"; \
+	mv -f "$$tmp_receipt" "$(DESTDIR)$(MANIFEST)" || restore; \
 	install -p -m 0644 "$$stage/.component.toml" "$(DESTDIR)$(COMPONENT_DIR)/component.toml" || restore; \
-	rm -rf "$$stage"
+	rm -rf "$$receipt_stage" "$$stage"
 
 uninstall: check-layout
 	@if [ ! -f "$(DESTDIR)$(MANIFEST)" ]; then \
