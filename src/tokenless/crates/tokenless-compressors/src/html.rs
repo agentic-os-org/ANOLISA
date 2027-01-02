@@ -693,6 +693,19 @@ fn tags(input: &str) -> impl Iterator<Item = Tag> + '_ {
                 i += 1;
                 continue;
             }
+            // A name only counts when a delimiter follows it: the tokenizer
+            // reads `<script-foo>` and `</html-foo>` as one tag whose name
+            // contains the hyphen, not as a `script` or `html` tag. Skip
+            // such a tag whole, without raw-text skipping, so a real
+            // `</html>` after it is still seen and a hyphenated closing
+            // tag does not split the trailer early.
+            if !matches!(
+                bytes.get(end),
+                None | Some(b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\x0c' | b'\r')
+            ) {
+                i = find(end, b">").unwrap_or(bytes.len());
+                continue;
+            }
             let name = input[start..end].to_ascii_lowercase();
             i = find(end, b">").unwrap_or(bytes.len());
             if !closing
