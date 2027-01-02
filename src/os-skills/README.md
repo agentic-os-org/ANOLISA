@@ -47,6 +47,9 @@ A curated collection of operational skills for AI Agents, covering system admini
 ### Security
 - **alinux-cve-query** — Check CVE impact and fixes for Alibaba Cloud Linux, Debian and Ubuntu
 
+### Monitoring & Perf
+- **load-triage** — One-shot bottleneck attribution from `/proc` snapshots (CPU steal, I/O saturation, memory pressure, run-queue backlog, dirty-page writeback); read-only, tuning stays in `ktuner`
+
 ### Others
 - **anolisa-guide** — ANOLISA components usage, configuration, and billing guide
 - **anolisa-register** — Manage ANOLISA registration and data upload status

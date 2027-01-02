@@ -47,6 +47,9 @@
 ### 安全
 - **alinux-cve-query** — 查询 CVE 对 Alibaba Cloud Linux、Debian 和 Ubuntu 的影响及修复情况
 
+### 监控与性能
+- **load-triage** — 基于 `/proc` 快照一分钟定位主导瓶颈（CPU 抢占、I/O 饱和、内存压力、运行队列积压、脏页回写压力）；只读归因，调参落地走 `ktuner`
+
 ### 其他
 - **anolisa-guide** — ANOLISA 各组件使用、配置与计费指南
 - **anolisa-register** — 管理 ANOLISA 注册状态与数据上传开关

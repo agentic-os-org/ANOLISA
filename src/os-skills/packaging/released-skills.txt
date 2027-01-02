@@ -13,6 +13,7 @@ devops/mysql-admin
 devops/redis-admin
 devops/sysom-agentsight
 devops/sysom-diagnosis
+monitor-perf/load-triage
 others/anolisa-guide
 others/anolisa-register
 others/clawhub-skill-mng

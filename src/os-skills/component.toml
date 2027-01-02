@@ -121,6 +121,10 @@ source = "{datadir}/skills/ktuner/"
 name = "storage-resize"
 source = "{datadir}/skills/storage-resize/"
 
+[[adapters.openclaw.skills]]
+name = "load-triage"
+source = "{datadir}/skills/load-triage/"
+
 [[adapters]]
 framework = "hermes"
 name = "os-skills-hermes"
@@ -227,3 +231,7 @@ source = "{datadir}/skills/ktuner/"
 [[adapters.hermes.skills]]
 name = "storage-resize"
 source = "{datadir}/skills/storage-resize/"
+
+[[adapters.hermes.skills]]
+name = "load-triage"
+source = "{datadir}/skills/load-triage/"
