@@ -82,6 +82,35 @@ class ReleaseCatalogCliTest(unittest.TestCase):
             source = (ROOT / "packaging" / name).read_text(encoding="utf-8")
             ast.parse(source, filename=name, feature_version=(3, 6))
 
+    def test_release_manifest_accepts_crlf_line_endings(self) -> None:
+        manifest = (
+            "[[adapters]]\r\n"
+            'framework = "openclaw"\r\n'
+            'name = "openclaw"\r\n'
+            'display_name = "OpenClaw"\r\n'
+            'adapter_type = "skill"\r\n'
+            'trust = "verified"\r\n'
+            'dest = "~/.openclaw/skills"\r\n'
+            'detect = { binary = "openclaw" }\r\n'
+            "\r\n"
+            "[[adapters.openclaw.skills]]\r\n"
+            'name = "released"\r\n'
+            'source = "{datadir}/skills/released/"\r\n'
+            "\r\n"
+            "[[adapters.openclaw.skills]]\r\n"
+            'name = "incubating"\r\n'
+            'source = "{datadir}/skills/incubating/"\r\n'
+        )
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "release_catalog_crlf", ROOT / "packaging" / "release_catalog.py"
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        output = mod.release_manifest(manifest, [Path("ai/released")])
+        self.assertIn('name = "released"', output)
+        self.assertNotIn('name = "incubating"', output)
+
 
 if __name__ == "__main__":
     unittest.main()

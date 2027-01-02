@@ -13,10 +13,10 @@ SKILL_PATH = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*"
 TABLE = re.compile(r"(?m)^[ \t]*\[")
 ADAPTER_SKILL = re.compile(r"\[\[adapters\.(openclaw|hermes)\.skills\]\][ \t]*(?:#.*)?")
 NAME = re.compile(
-    r"""(?m)^[ \t]*name[ \t]*=[ \t]*["']([A-Za-z0-9][A-Za-z0-9_.-]*)["'][ \t]*(?:#.*)?$"""
+    r"""(?m)^[ \t]*name[ \t]*=[ \t]*["']([A-Za-z0-9][A-Za-z0-9_.-]*)["'][ \t]*(?:#[^\r\n]*)?\r?$"""
 )
 SOURCE = re.compile(
-    r"""(?m)^[ \t]*source[ \t]*=[ \t]*["']\{datadir\}/skills/([A-Za-z0-9][A-Za-z0-9_.-]*)/["'][ \t]*(?:#.*)?$"""
+    r"""(?m)^[ \t]*source[ \t]*=[ \t]*["']\{datadir\}/skills/([A-Za-z0-9][A-Za-z0-9_.-]*)/["'][ \t]*(?:#[^\r\n]*)?\r?$"""
 )
 SKILLS_KEY = re.compile(
     r"""(?m)^[ \t]*(?:(?:[\w-]+|["'][^"'\n]+["'])[ \t]*\.[ \t]*)*["']?skills["']?[ \t]*="""
@@ -72,6 +72,7 @@ def release_manifest(text: str, released: List[Path]) -> str:
     for start, end in zip(starts, starts[1:] + [len(text)]):
         section = text[start:end]
         header, _, contents = section.lstrip().partition("\n")
+        header = header.rstrip("\r")
         lines = [
             line.strip()
             for line in contents.splitlines()
