@@ -28,7 +28,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--resource-summary",
         type=Path,
-        help="authoritative resource-summary.json; defaults to the A/B output sibling",
+        help="authoritative resource-summary.json, detected only when shared by both runs",
     )
     parser.add_argument("--title", default="AgentSight A/B 对比")
     parser.add_argument("--rss-target-mb", type=float, default=350.0)
@@ -76,13 +76,13 @@ def resource_summary_path(args: argparse.Namespace) -> Path | None:
     """Resolve the authoritative resource summary for an A/B pair."""
     if args.resource_summary is not None:
         return args.resource_summary
-    for candidate in (
-        args.baseline_dir.parent / "resource-summary.json",
-        args.optimized_dir.parent / "resource-summary.json",
-    ):
-        if candidate.is_file():
-            return candidate
-    return None
+    baseline = args.baseline_dir.parent / "resource-summary.json"
+    optimized = args.optimized_dir.parent / "resource-summary.json"
+    # Different experiments can both have runs named "before" and "after".
+    try:
+        return baseline if baseline.is_file() and baseline.samefile(optimized) else None
+    except OSError:
+        return None
 
 
 def load_resource_summary(path: Path | None) -> dict[str, Any]:
@@ -472,8 +472,8 @@ def render(args: argparse.Namespace) -> Path:
     elif validity == "unknown":
         validity_note = (
             '<p class="delta-warn" style="margin-top:16px">'
-            "Validity unavailable (missing or unreadable resource-summary.json); "
-            "do not infer a resource improvement. "
+            "No readable resource-summary.json for this pair. "
+            "Do not infer a resource improvement. "
             "Pass --resource-summary to enable the validity check.</p>"
         )
     else:

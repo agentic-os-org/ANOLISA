@@ -320,6 +320,63 @@ def test_ab_missing_summary_is_unverified(
     assert 'class="delta-good"' not in html
 
 
+def write_ab_summary(root: Path, before: int, after: int) -> Path:
+    summary = {
+        "valid": True,
+        "runs": {"before": {"rss_peak_mib": before}, "after": {"rss_peak_mib": after}},
+    }
+    path = root / "resource-summary.json"
+    path.write_text(json.dumps(summary))
+    return path
+
+
+def test_ab_discovers_shared_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_ab_summary(tmp_path, 100, 40)
+    html = render_ab(tmp_path, monkeypatch, None)
+    assert 'data-validity="valid"' in html
+    assert "-60.0%" in html
+
+
+@pytest.mark.parametrize("available", ["baseline", "optimized", "both"])
+def test_ab_separate_runs_need_an_explicit_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, available: str
+) -> None:
+    import plot_ab_comparison
+
+    baseline = write_ab_run(tmp_path / "a", "before", 0.666)
+    optimized = write_ab_run(tmp_path / "b", "after", 0.333)
+    if available in ("baseline", "both"):
+        write_ab_summary(baseline.parent, 100, 40)
+    if available in ("optimized", "both"):
+        write_ab_summary(optimized.parent, 20, 200)
+    output = tmp_path / "ab.html"
+    argv = [
+        "plot_ab_comparison.py",
+        "--baseline-dir",
+        str(baseline),
+        "--optimized-dir",
+        str(optimized),
+        "--output",
+        str(output),
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    plot_ab_comparison.render(plot_ab_comparison.parse_args())
+    html = output.read_text(encoding="utf-8")
+    assert 'data-validity="unknown"' in html
+    assert 'class="delta-good"' not in html
+    assert "<td>40.0 MiB</td>" not in html
+    assert "<td>20.0 MiB</td>" not in html
+
+    combined = write_ab_summary(tmp_path, 100, 200)
+    monkeypatch.setattr(sys, "argv", [*argv, "--resource-summary", str(combined)])
+    plot_ab_comparison.render(plot_ab_comparison.parse_args())
+    html = output.read_text(encoding="utf-8")
+    assert 'data-validity="valid"' in html
+    assert "+100.0%" in html
+
+
 def test_run_sh_passes_metrics_args_to_validator() -> None:
     script = (SINGLE_RUN / "run.sh").read_text(encoding="utf-8")
     block = script.split("start_validator()", 1)[1].split("\n}", 1)[0]
