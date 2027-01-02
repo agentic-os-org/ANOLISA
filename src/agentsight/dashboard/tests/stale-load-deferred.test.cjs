@@ -165,6 +165,100 @@ function deferredFetchStubs(names) {
 
 const componentStub = (name) => ({ [name]: () => null });
 
+async function diagnosisFixture(t) {
+  const driver = createHooksDriver();
+  const { calls, stubs } = deferredFetchStubs(['fetchAnomalies', 'requestDiagnosis']);
+  const target = { pid: 42, process_start_ticks: 7 };
+  const i18n = { t: (key) => key };
+  const page = loadPageModule('src/pages/ResourceAnomaliesPage.tsx', {
+    '../i18n': { useI18n: () => i18n, useLocaleTag: () => 'en' },
+    '../components/ResourceEvidence': {},
+    '../utils/apiClient': {},
+    '../utils/datetime': {},
+    '../utils/resources': {
+      ...stubs, groupProcesses: () => [],
+      fetchTargets: async () => ({ targets: [target] }),
+    },
+  }, driver).ResourceAnomaliesPage;
+  const previousWindow = global.window;
+  t.after(() => {
+    if (previousWindow === undefined) delete global.window;
+    else global.window = previousWindow;
+  });
+  const timers = new Map();
+  global.window = {
+    setTimeout(fn, ms) { timers.set(fn, ms); return fn; },
+    clearTimeout(fn) { timers.delete(fn); },
+  };
+  let now = 0;
+  t.mock.method(Date, 'now', () => now);
+  const render = () => driver.render(page);
+  const initial = render().effects[1]();
+  calls.fetchAnomalies[0].resolve({ observations: [] });
+  await settle();
+  t.after(initial);
+  const request = () => findElement(render().element,
+    n => n.type === 'button' && n.children.includes('res.request'));
+  return { render, request, calls, timers, tick(ms) { now += ms; } };
+}
+
+test('manual diagnosis does not let a late POST replace a retry', async (t) => {
+  const { render, request, calls, timers, tick } = await diagnosisFixture(t);
+  const first = request().props.onClick();
+  const cleanup = render().effects[0]();
+  assert.deepEqual([...timers.values()], [15000]);
+  tick(15000);
+  timers.keys().next().value();
+  cleanup();
+  assert.equal(calls.requestDiagnosis[0].args[1].aborted, true);
+  assert.ok(findElement(render().element, n => n.props?.role === 'alert' && n.children.includes('res.expired')));
+  assert.equal(request().props.disabled, false);
+
+  const second = request().props.onClick();
+  const before = render().effects[1].__deps;
+  calls.requestDiagnosis[0].resolve({ request_id: 'late' });
+  await first;
+  assert.deepEqual(render().effects[1].__deps, before);
+  calls.requestDiagnosis[1].resolve({ request_id: 'current' });
+  await second;
+  assert.notDeepEqual(render().effects[1].__deps, before);
+});
+
+test('manual diagnosis waits for a slow refresh without losing its deadline', async (t) => {
+  const { render, request, calls, timers, tick } = await diagnosisFixture(t);
+  const submit = request().props.onClick();
+  calls.requestDiagnosis[0].resolve({ request_id: 'manual' });
+  await submit;
+  const [poll, load] = render().effects;
+  const stop = load();
+  const waiting = render().effects[0];
+  const cancel = waiting();
+  // A poll here would change refresh and abort the still-pending read.
+  assert.deepEqual([...timers.values()], [15000]);
+  assert.notDeepEqual(waiting.__deps, poll.__deps);
+  tick(2000);
+  calls.fetchAnomalies[1].resolve({ observations: [] });
+  await settle();
+  cancel();
+  const retry = render().effects[0]();
+  assert.deepEqual([...timers.values()], [1500]);
+  tick(1500);
+  timers.keys().next().value();
+  retry();
+  stop();
+  const reload = render().effects[1];
+  assert.notDeepEqual(reload.__deps, load.__deps);
+  const unmount = reload();
+  const cleanup = render().effects[0]();
+  assert.deepEqual([...timers.values()], [11500]);
+  tick(11500);
+  timers.keys().next().value();
+  assert.ok(findElement(render().element, n => n.props?.role === 'alert' && n.children.includes('res.expired')));
+  cleanup();
+  unmount();
+  assert.equal(timers.size, 0);
+});
+
 async function renderReuseReview(label = '', state = '') {
   const driver = createHooksDriver();
   const { calls, stubs } = deferredFetchStubs([
