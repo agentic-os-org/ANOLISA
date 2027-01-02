@@ -37,7 +37,8 @@ make -C src/os-skills install
 
 `INSTALL_PROFILE=user` 的默认路径由 `HOME` 推导；`HOME` 未设置、为空、为相对路径
 或为 `/` 时安装直接失败，不会写到 `/` 下。没有家目录时，请显式传入 `PREFIX`、
-`DATADIR` 和 `SKILLS_DIR`。
+`DATADIR` 和 `SKILLS_DIR`。`DESTDIR` 在合并重复斜杠后等于 `/`（例如 `//` 或
+`///`）时同样会被拒绝，不会作为暂存根目录。
 
 技能同名时，本地系统副本优先于 `/usr/share/anolisa/skills/` 中的 RPM 副本。
 同一集合应选择一种交付方式；管理旧的源码安装时，将 `SKILLS_DIR` 指向原目录。
@@ -45,7 +46,9 @@ make -C src/os-skills install
 `make uninstall` 只删除 `make install` 记录在
 `<datadir>/anolisa/components/os-skills/install-manifest` 中的技能目录。
 缺少该记录时不会删除任何内容，并以非零状态退出，因此不会误删 os-skills
-从未安装过的同名技能目录。`make install` 反向同理：遇到不是自己安装的同名目录
+从未安装过的同名技能目录。记录文件必须是普通文件：`make install` 与
+`make uninstall` 都会拒绝该路径上的符号链接，避免卸载跟随链接读取其他文件；
+记录末尾缺少换行时，`make uninstall` 仍会处理最后一条技能名。`make install` 反向同理：遇到不是自己安装的同名目录
 会直接拒绝，只有显式传入 `REPLACE_UNOWNED=1` 才会整体替换并记录，供后续卸载删除。
 只有 `1` 会开启替换；`0` 或不设置时保持拒绝，其他取值会在改动任何内容前报错。
 因此在此版本之前完成的安装，需要先执行一次 `REPLACE_UNOWNED=1 make install`，

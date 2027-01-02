@@ -55,19 +55,30 @@ check-layout:
 		*) echo 'INSTALL_PROFILE=user derives paths from HOME; set an absolute HOME other than / or pass PREFIX, DATADIR and SKILLS_DIR' >&2; exit 1 ;; \
 		esac; \
 	fi
-	@if [ "$(strip $(DESTDIR))" = / ]; then echo 'DESTDIR must be a package root other than /' >&2; exit 1; fi
+	@if [ -n "$(strip $(DESTDIR))" ]; then \
+		case "$$(printf '%s' "$(strip $(DESTDIR))" | tr -s '/')" in /) echo 'DESTDIR must be a package root other than /' >&2; exit 1 ;; esac; \
+	fi
 	@case "$(AWPRJ)" in ''|[a-zA-Z0-9]*) ;; *) echo 'AWPRJ must start with a letter or digit' >&2; exit 1 ;; esac
 	@case "$(AWPRJ)" in *[!a-zA-Z0-9_.-]*) echo 'AWPRJ must be a single namespace segment' >&2; exit 1 ;; esac
-	@for path in "$(if $(PREFIX),$(PREFIX),/)" "$(DATADIR)" "$(SKILLS_DIR)" "$(COMPONENT_DIR)" "$(MANIFEST)" "$(if $(DESTDIR),$(DESTDIR),/)"; do \
+	@for path in "$(PREFIX)" "$(DESTDIR)"; do \
+		[ -n "$$path" ] || continue; \
 		case "$$path" in /*) ;; *) echo "Installation path must be absolute: $$path" >&2; exit 1 ;; esac; \
 		case "/$$path/" in */../*|*/./*) echo "Installation path contains a dot segment: $$path" >&2; exit 1 ;; esac; \
+		normalized=$$(printf '%s' "$$path" | tr -s '/'); \
+		[ "$$normalized" != / ] || { echo "Installation path must not resolve to /: $$path" >&2; exit 1; }; \
+	done
+	@for path in "$(DATADIR)" "$(SKILLS_DIR)" "$(COMPONENT_DIR)" "$(MANIFEST)"; do \
+		case "$$path" in /*) ;; *) echo "Installation path must be absolute: $$path" >&2; exit 1 ;; esac; \
+		case "/$$path/" in */../*|*/./*) echo "Installation path contains a dot segment: $$path" >&2; exit 1 ;; esac; \
+		normalized=$$(printf '%s' "$$path" | tr -s '/'); \
+		[ "$$normalized" != / ] || { echo "Installation path must not resolve to /: $$path" >&2; exit 1; }; \
 	done
 
 build:
 	@echo "os-skills has no compile step"
 
 install: check-layout check-python
-	@if [ -e "$(DESTDIR)$(MANIFEST)" ] && [ ! -f "$(DESTDIR)$(MANIFEST)" ]; then \
+	@if [ -L "$(DESTDIR)$(MANIFEST)" ] || { [ -e "$(DESTDIR)$(MANIFEST)" ] && [ ! -f "$(DESTDIR)$(MANIFEST)" ]; }; then \
 		echo "error: $(DESTDIR)$(MANIFEST) exists but is not a regular file" >&2; \
 		exit 1; \
 	fi
@@ -167,7 +178,7 @@ install: check-layout check-python
 		printf '%s\n' "$$skill_name" >> "$(DESTDIR)$(MANIFEST).new" || restore; \
 	done < "$$stage/.names"; \
 	if [ -f "$(DESTDIR)$(MANIFEST)" ]; then \
-		cat "$(DESTDIR)$(MANIFEST).new" "$(DESTDIR)$(MANIFEST)" | LC_ALL=C sort -u > "$(DESTDIR)$(MANIFEST).tmp" || restore; \
+		LC_ALL=C sort -u "$(DESTDIR)$(MANIFEST).new" "$(DESTDIR)$(MANIFEST)" > "$(DESTDIR)$(MANIFEST).tmp" || restore; \
 	else \
 		LC_ALL=C sort -u "$(DESTDIR)$(MANIFEST).new" > "$(DESTDIR)$(MANIFEST).tmp" || restore; \
 	fi; \
@@ -178,6 +189,10 @@ install: check-layout check-python
 	rm -rf "$$stage"
 
 uninstall: check-layout
+	@if [ -L "$(DESTDIR)$(MANIFEST)" ]; then \
+		echo "error: $(DESTDIR)$(MANIFEST) is a symlink; refusing to read or remove it" >&2; \
+		exit 1; \
+	fi
 	@if [ ! -f "$(DESTDIR)$(MANIFEST)" ]; then \
 		echo "error: no os-skills install manifest at $(DESTDIR)$(MANIFEST); nothing removed" >&2; \
 		echo "error: os-skills removes only the skills recorded by its own install" >&2; \
@@ -189,7 +204,7 @@ uninstall: check-layout
 	fi
 	@echo "==> Removing os-skills from $(DESTDIR)$(SKILLS_DIR)"; \
 	status=0; \
-	while IFS= read -r skill_name; do \
+	while IFS= read -r skill_name || [ -n "$$skill_name" ]; do \
 		case "$$skill_name" in ''|'#'*) continue ;; esac; \
 		case "$$skill_name" in \
 		'.'|'..'|.*|*[!a-zA-Z0-9_.-]*) \
@@ -199,7 +214,7 @@ uninstall: check-layout
 	if [ $$status -ne 0 ]; then \
 		echo "error: fix $(DESTDIR)$(MANIFEST) before uninstalling; nothing removed" >&2; exit 1; \
 	fi; \
-	while IFS= read -r skill_name; do \
+	while IFS= read -r skill_name || [ -n "$$skill_name" ]; do \
 		case "$$skill_name" in ''|'#'*) continue ;; esac; \
 		if ! rm -rf "$(DESTDIR)$(SKILLS_DIR)/$$skill_name"; then \
 			echo "error: cannot remove $(DESTDIR)$(SKILLS_DIR)/$$skill_name" >&2; status=1; \

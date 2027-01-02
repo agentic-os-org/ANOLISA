@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Source `make install` and `make uninstall` reject symlinked install
+  receipts, process a final receipt entry without a trailing newline, fail
+  instead of dropping earlier records when merging a receipt, and reject root
+  path aliases such as `DESTDIR=//` or `SKILLS_DIR=/` (#13950, #15541, #15631)
+
 ## [0.9.2] - 2026-12-24
 
 ### Fixed
