@@ -1422,3 +1422,14 @@ fn raw_text_end_tag_requires_delimiter_before_splitting_trailer() {
     assert_eq!(doc, "<html><script>\"</scripture>\"</script/></html>");
     assert_eq!(trailer, "\ntail");
 }
+
+#[test]
+fn hyphenated_tag_names_do_not_split_trailer() {
+    let (doc, trailer) = split_trailer("<html><body>before</html-foo>after</body></html>\ntail");
+    assert_eq!(doc, "<html><body>before</html-foo>after</body></html>");
+    assert_eq!(trailer, "\ntail");
+    let (doc, trailer) =
+        split_trailer("<html><body><script-foo>text</body></html>\ntail<script>var a=1;</script>");
+    assert_eq!(doc, "<html><body><script-foo>text</body></html>");
+    assert_eq!(trailer, "\ntail<script>var a=1;</script>");
+}
