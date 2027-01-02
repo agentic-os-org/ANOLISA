@@ -312,7 +312,26 @@ class TestCleanupConfigPathResolution:
         saved = json.loads(iso_cfg.read_text(encoding="utf-8"))
         assert saved["agents"]["list"] == [{"id": "main"}]
         assert list(saved["mcp"]["servers"].keys()) == ["user-mcp"]
-        assert saved["tools"] == {"profile": "coding", "web": {"enabled": True}, "deny": ["custom-deny"]}
+        assert saved["tools"] == {
+            "profile": "minimal",
+            "web": {"enabled": True},
+            "deny": ["custom-deny"],
+        }
+
+    def test_batch_cleanup_uses_default_only_for_absent_tools(
+        self, tmp_path: Path
+    ) -> None:
+        from ce_runner import infra
+
+        cfg = tmp_path / "openclaw.json"
+        cfg.write_text(
+            json.dumps({"agents": {"list": [{"id": "main"}]}}), encoding="utf-8"
+        )
+        infra.cleanup_config(config_path=str(cfg), skip_dirs=True)
+
+        saved = json.loads(cfg.read_text(encoding="utf-8"))
+        assert saved["tools"] == {"profile": "coding"}
+        assert saved["agents"]["list"] == [{"id": "main"}]
 
     def test_batch_cleanup_tolerates_null_sections_and_logs_non_dict_root(
         self, tmp_path: Path, monkeypatch
@@ -327,7 +346,7 @@ class TestCleanupConfigPathResolution:
         infra.cleanup_config(context=None, config_path=str(null_cfg), skip_dirs=True)
         saved = json.loads(null_cfg.read_text(encoding="utf-8"))
         assert saved["agents"]["list"] == []
-        assert saved["tools"] == {"profile": "coding"}
+        assert saved["tools"] is None
         assert logs == []
 
         non_dict_cfg = tmp_path / "list_root.json"

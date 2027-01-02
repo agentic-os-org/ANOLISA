@@ -79,11 +79,12 @@ before blank fallback, requiring a positive ASCII integer when set.
 `ce-runner` follows the same rules when it registers or removes task tools. It
 does not start a task with such a config, and cleanup logs an error and keeps
 `openclaw.json`, `openclaw.json.last-good` and `openclaw.json.bak` as they are.
-During cleanup, `ce-runner` preserves user `tools.*` settings while restoring
-`tools.profile` to `"coding"`, validates `claweval-*` agent directory IDs before
-removing directories, preserves existing directory links during bulk cleanup,
-and retains the agent directory and any directory links needed to reach an
-unarchived session transcript.
+Parallel worker cleanup leaves the global `tools` section unchanged, even
+when it is absent. Fallback cleanup without a task context supplies the
+legacy `"coding"` profile only when the entire `tools` key is absent. Cleanup
+still validates `claweval-*` agent directory IDs before removing directories,
+preserves existing directory links during bulk cleanup, and retains the agent
+directory and links needed to reach an unarchived session transcript.
 It also runs the script against the active OpenClaw config path before each
 task; if the script fails for another reason, the log shows a warning and the
 task continues without the ClawEval defaults. When `ce_runner.tool_injector`

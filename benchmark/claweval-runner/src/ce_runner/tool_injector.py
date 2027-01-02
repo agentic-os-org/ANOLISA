@@ -1052,10 +1052,7 @@ class ToolInjector:
                 a for a in agents_list if not _is_claweval_agent_entry(a)
             ]
 
-            # Restore tools profile without discarding other user tools settings
-            tools_section = _ensure_dict(config, "tools")
-            tools_section["profile"] = "coding"
-
+            # Worker tool policy belongs to the removed agent entries.
             atomic_write_config(self.config_path, config)
         except Exception as exc:
             log(f"[cleanup] config rewrite failed: {exc}\n{traceback.format_exc()}")

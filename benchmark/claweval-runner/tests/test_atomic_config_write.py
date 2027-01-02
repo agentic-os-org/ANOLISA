@@ -197,7 +197,7 @@ class TestCleanupConfigNoCliCalls:
         assert "keep-me" in agent_ids
         assert "claw-eval-T001" not in result["mcp"]["servers"]
         assert "user-server" in result["mcp"]["servers"]
-        assert result["tools"] == {"profile": "coding"}
+        assert result["tools"] == config["tools"]
 
 
 class TestToolInjectorCleanupNoCliCalls:

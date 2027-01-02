@@ -1203,9 +1203,8 @@ def cleanup_config(context=None, config_path: str = None, skip_dirs: bool = Fals
             for k in stale_keys:
                 del servers[k]
 
-        # Restore tools profile without discarding other user tools settings
-        tools_section = _ensure_dict(config, "tools")
-        tools_section["profile"] = "coding"
+        # Only the fallback cleanup supplies the legacy default for a missing key.
+        config.setdefault("tools", {"profile": "coding"})
         atomic_write_config(cleanup_path, config)
 
         for aid in removed_ids:
