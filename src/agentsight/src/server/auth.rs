@@ -396,8 +396,9 @@ fn normalize_path(mut path: String) -> String {
 /// credential to work: rewriting where the server sends its LLM credential
 /// (`POST /api/optimize/config`), rewriting the hookless runtime configuration
 /// (`POST /api/storage/config`), killing and re-execing an agent process as
-/// root (`POST /api/agent-health/{pid}/restart`), and the endpoints that spend
-/// that LLM credential (`POST /api/sessions/search`,
+/// root (`POST /api/agent-health/{pid}/restart`), previewing sensitive-file
+/// paths inside an agent's workspace (`GET /api/enforcement/agent-protection/{pid}`),
+/// and the endpoints that spend that LLM credential (`POST /api/sessions/search`,
 /// `POST /api/causal-attribution`, `POST /api/reuse/judge`, and
 /// `POST /api/optimize/sessions/{session}/{dimension}`). Data-plane writes
 /// (labels, triage, evaluations) stay on the loopback path: they change what
@@ -463,6 +464,9 @@ fn is_credential_required_path(method: &actix_web::http::Method, path: &str) -> 
                 || path
                     .strip_prefix("/api/tokenless/records/")
                     .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+                || path
+                    .strip_prefix("/api/enforcement/agent-protection/")
+                    .is_some_and(|pid| !pid.is_empty() && !pid.contains('/'))
         }
         actix_web::http::Method::DELETE => path
             .strip_prefix("/api/enforcement/bindings/")

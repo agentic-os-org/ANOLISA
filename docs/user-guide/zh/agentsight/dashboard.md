@@ -34,6 +34,9 @@ sudo agentsight serve --host 0.0.0.0 --port 7396
 Dashboard 凭据。规则模式偏好查询、`/api/preferences/export` 和 `/api/preferences/turns`
 的现有访问行为不变。
 
+`GET /api/enforcement/agent-protection/{pid}` 会以服务端权限枚举敏感文件路径，因此即使从
+loopback 访问也需要 Dashboard 凭据；且扫描目录必须归目标 Agent 进程 UID 所有。
+
 回环免认证只是给本地非浏览器调用方和 Dashboard 自身同源调用的位置捷径。从**其他源**加载的
 浏览器页面不会继承这一捷径或关闭认证后的直通：Linux 上受保护 API 在没有有效凭据时返回 `401`，
 无令牌本地查看器则返回 `403 cross_origin_forbidden`。`Origin` 与 `Host` 恰好一致也不受信任——

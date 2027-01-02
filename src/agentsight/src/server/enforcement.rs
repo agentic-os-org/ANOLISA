@@ -201,6 +201,32 @@ pub(super) async fn preview_agent_protection(
             );
         }
     };
+    #[cfg(unix)]
+    let process_uid = read_process_uid(Path::new("/proc"), pid);
+    #[cfg(unix)]
+    let Some(process_uid) = process_uid else {
+        return error_response(
+            actix_web::http::StatusCode::FORBIDDEN,
+            "unauthorized_protection_directory",
+            "agent process ownership could not be verified",
+            false,
+        );
+    };
+    #[cfg(unix)]
+    if validate_scan_root_owner(&root, process_uid).is_err()
+        || (query.directory.is_some()
+            && workspace
+                .canonicalize()
+                .ok()
+                .is_none_or(|boundary| validate_scan_root_owner(&boundary, process_uid).is_err()))
+    {
+        return error_response(
+            actix_web::http::StatusCode::FORBIDDEN,
+            "unauthorized_protection_directory",
+            "protection directory must be owned by the agent process user",
+            false,
+        );
+    }
     // Run the recursive filesystem scan on the blocking pool so a large or slow
     // directory never ties up an async Actix worker. HOME is only a fallback for
     // an empty default-workspace scan; an explicit directory remains authoritative.
@@ -245,10 +271,11 @@ enum ProtectionRootError {
 ///
 /// `candidate` is the caller-supplied `directory` query parameter; `None` scans
 /// the agent's own workspace. An explicit directory must resolve *inside* the
-/// workspace: this preview answers with full sensitive-file paths, loopback
-/// requests reach it without a token, and permissive CORS lets a visited web
-/// page read the response — so an unbounded `directory` would enumerate
-/// credential-file paths anywhere on the machine the server can read. Both
+/// workspace: this preview answers with full sensitive-file paths and requires
+/// a Dashboard credential even on loopback, while permissive CORS can still
+/// expose responses to authorized browsers — so an unbounded `directory` would
+/// enumerate credential-file paths anywhere on the machine the server can read.
+/// Callers also verify directory ownership against the target process UID. Both
 /// sides are canonicalized before comparison, so a symlinked workspace alias
 /// and an in-workspace symlink that points outside are both judged by their
 /// resolved location.
@@ -374,16 +401,32 @@ fn parse_home_from_environ(environ: &[u8]) -> Option<PathBuf> {
 }
 
 #[cfg(unix)]
-fn validated_process_home(proc_root: &Path, pid: u32) -> Option<PathBuf> {
-    let process_dir = proc_root.join(pid.to_string());
+fn read_process_uid(proc_root: &Path, pid: u32) -> Option<u32> {
     // `/proc/<pid>/status` embeds the process name, and the kernel allows
     // non-UTF-8 bytes in a name; `read_to_string` rejected the whole file, so
-    // the `Uid:` line — ASCII — was lost and the caller silently dropped the
-    // HOME fallback from the scan. Decode lossily, as the cmdline/environ
-    // readers here already do.
-    let status_bytes = fs::read(process_dir.join("status")).ok()?;
+    // the `Uid:` line — ASCII — was lost. Decode lossily, as the
+    // cmdline/environ readers here already do.
+    let status_bytes = fs::read(proc_root.join(pid.to_string()).join("status")).ok()?;
     let status = String::from_utf8_lossy(&status_bytes);
-    let process_uid = parse_process_uid(&status)?;
+    parse_process_uid(&status)
+}
+
+#[cfg(unix)]
+fn validate_scan_root_owner(root: &Path, process_uid: u32) -> Result<(), ProtectionRootError> {
+    let metadata = fs::metadata(root).map_err(|_| ProtectionRootError::NotADirectory)?;
+    if !metadata.is_dir() {
+        return Err(ProtectionRootError::NotADirectory);
+    }
+    if metadata.uid() != process_uid {
+        return Err(ProtectionRootError::OutsideWorkspace);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn validated_process_home(proc_root: &Path, pid: u32) -> Option<PathBuf> {
+    let process_uid = read_process_uid(proc_root, pid)?;
+    let process_dir = proc_root.join(pid.to_string());
     let home = parse_home_from_environ(&fs::read(process_dir.join("environ")).ok()?)?;
     if !home.is_absolute() || home == Path::new("/") {
         return None;
@@ -1370,6 +1413,45 @@ mod tests {
             protection_scan_root(Some(Path::new("/etc")), Path::new("/")),
             Err(ProtectionRootError::WorkspaceUnavailable)
         );
+
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_scan_root_owner_rejects_foreign_uid_and_non_directories() {
+        let base = std::env::temp_dir().join(format!("agentsight-owner-{}", Uuid::new_v4()));
+        let owned = base.join("owned");
+        let file = base.join("secret.env");
+        fs::create_dir_all(&owned).expect("owned directory fixture");
+        fs::write(&file, b"SECRET=1").expect("file fixture");
+        let owner_uid = fs::metadata(&owned).expect("metadata").uid();
+        let foreign_uid = owner_uid.wrapping_add(1);
+
+        assert_eq!(validate_scan_root_owner(&owned, owner_uid), Ok(()));
+        assert_eq!(
+            validate_scan_root_owner(&owned, foreign_uid),
+            Err(ProtectionRootError::OutsideWorkspace)
+        );
+        assert_eq!(
+            validate_scan_root_owner(&file, owner_uid),
+            Err(ProtectionRootError::NotADirectory)
+        );
+        assert_eq!(
+            validate_scan_root_owner(&base.join("missing"), owner_uid),
+            Err(ProtectionRootError::NotADirectory)
+        );
+
+        let proc_root = base.join("proc");
+        let pid_dir = proc_root.join("4242");
+        fs::create_dir_all(&pid_dir).expect("proc fixture");
+        let mut status = b"Name:\t\xffbad\nUid:\t".to_vec();
+        status.extend_from_slice(
+            format!("{owner_uid}\t{owner_uid}\t{owner_uid}\t{owner_uid}\n").as_bytes(),
+        );
+        fs::write(pid_dir.join("status"), status).expect("status fixture");
+        assert_eq!(read_process_uid(&proc_root, 4242), Some(owner_uid));
+        assert_eq!(read_process_uid(&proc_root, 9999), None);
 
         fs::remove_dir_all(&base).ok();
     }

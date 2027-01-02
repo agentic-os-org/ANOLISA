@@ -592,6 +592,48 @@ async fn tokenless_record_routes_require_a_dashboard_credential() {
 }
 
 #[actix_web::test]
+async fn agent_protection_preview_route_requires_a_dashboard_credential() {
+    let fixture = AuthFixture::new();
+    let app = awtest::init_service(
+        App::new()
+            .wrap(AuthMiddleware::new(Arc::clone(&fixture.auth)))
+            .route(
+                "/api/enforcement/agent-protection/{pid}",
+                web::get().to(|| async { HttpResponse::Ok().finish() }),
+            ),
+    )
+    .await;
+    let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 12345);
+    let token = fixture.auth.read_token_from_file().unwrap();
+    for uri in [
+        "/api/enforcement/agent-protection/4242",
+        "/api/enforcement/agent-protection/4242?directory=/tmp",
+        "/%61pi/enforcement/agent-protection/4242",
+        "/api/enforcement/%61gent-protection/4242",
+    ] {
+        let request = awtest::TestRequest::get()
+            .uri(uri)
+            .peer_addr(loopback)
+            .to_request();
+        assert_eq!(
+            awtest::call_service(&app, request).await.status(),
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated loopback request must be rejected for {uri}"
+        );
+        let request = awtest::TestRequest::get()
+            .uri(uri)
+            .peer_addr(loopback)
+            .insert_header(("Authorization", format!("Bearer {token}")))
+            .to_request();
+        assert_eq!(
+            awtest::call_service(&app, request).await.status(),
+            StatusCode::OK,
+            "authenticated loopback request must be accepted for {uri}"
+        );
+    }
+}
+
+#[actix_web::test]
 async fn configured_tokenless_savings_queries_require_credentials() {
     let fixture = AuthFixture::new();
     let credential = fixture.directory.join("service-token");
