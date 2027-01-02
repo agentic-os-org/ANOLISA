@@ -18,7 +18,8 @@
 #   DASHSCOPE_API_KEY   provider key; referenced by the arm configs as ${DASHSCOPE_API_KEY}
 # Optional:
 #   L4_ARMS             comma-separated arm letters      (default: a,b,c,d)
-#   L4_REPEAT           repeat index, recorded in paths  (default: 1)
+#   L4_REPEAT           ASCII decimal index (default: 1); leading zeros stripped
+#                       invalid values exit 2 before creating directories
 #   L4_INSTANCE_LIST    instance id list                 (default: $W/l4_instances.txt)
 #   L4_TEMPERATURE      sampling temperature; defaults to runner's greedy 0
 #   L4_ALLOW_GREEDY_REPEAT=1  explicitly allow repeat >1 at temperature 0
@@ -57,7 +58,8 @@ HEADROOM=$W/venv-headroom/bin/headroom
 PROMPTS=$W/prompts
 
 L4_ARMS=${L4_ARMS:-a,b,c,d}
-L4_REPEAT=${L4_REPEAT:-1}
+# shellcheck source=l4_repeat.sh
+. "$(dirname "${BASH_SOURCE[0]}")/l4_repeat.sh" || exit 2
 L4_INSTANCE_LIST=${L4_INSTANCE_LIST:-$W/l4_instances.txt}
 L4_TIMEOUT=${L4_TIMEOUT:-1200}
 L4_WORKERS=${L4_WORKERS:-1}
@@ -164,7 +166,7 @@ fi
 # provider-side nondeterminism. That is a valid reproducibility check but a
 # useless variance study, so it must be opted into explicitly with
 # L4_ALLOW_GREEDY_REPEAT=1 rather than reached by forgetting --temperature.
-if [ "$L4_REPEAT" -gt 1 ]; then
+if [[ "$L4_REPEAT" != 0 && "$L4_REPEAT" != 1 ]]; then
     case "${L4_TEMPERATURE:-0}" in
         0|0.0|"")
             [ "${L4_ALLOW_GREEDY_REPEAT:-0}" = "1" ] || die \
