@@ -107,9 +107,26 @@ pub fn check_lossless(
     strip_sgr: impl Fn(&str) -> String,
     decode: impl Fn(&str) -> String,
 ) -> String {
+    check_lossless_with_recovery(
+        input,
+        header,
+        expect_compacted,
+        strip_sgr,
+        decode,
+        &RecoveryMethod::Shell,
+    )
+}
+
+pub fn check_lossless_with_recovery(
+    input: &str,
+    header: &str,
+    expect_compacted: bool,
+    strip_sgr: impl Fn(&str) -> String,
+    decode: impl Fn(&str) -> String,
+    recovery: &RecoveryMethod,
+) -> String {
     let store = InMemoryStore::new();
-    let outcome =
-        BuildLogCompressor.compress_with_recovery(input, Some(&store), &RecoveryMethod::Shell);
+    let outcome = BuildLogCompressor.compress_with_recovery(input, Some(&store), recovery);
     let cleaned = strip_sgr(input);
     assert_eq!(decode(&outcome.output), cleaned);
     assert_eq!(
@@ -126,11 +143,7 @@ pub fn check_lossless(
         assert!(estimate_tokens(&outcome.output) < estimate_tokens(&cleaned));
         assert!(outcome.output.chars().count() < cleaned.chars().count());
     }
-    let again = BuildLogCompressor.compress_with_recovery(
-        &outcome.output,
-        Some(&store),
-        &RecoveryMethod::Shell,
-    );
+    let again = BuildLogCompressor.compress_with_recovery(&outcome.output, Some(&store), recovery);
     assert_eq!(again.output, outcome.output);
     outcome.output
 }

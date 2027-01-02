@@ -1,0 +1,54 @@
+=== RUN   TestSerial00
+--- PASS: TestSerial00 (0.00s)
+=== RUN   TestSerial01
+--- PASS: TestSerial01 (0.00s)
+=== RUN   TestSerial02
+--- PASS: TestSerial02 (0.00s)
+=== RUN   TestSerial03
+--- PASS: TestSerial03 (0.00s)
+=== RUN   TestSerial04
+--- PASS: TestSerial04 (0.00s)
+=== RUN   TestSerial05
+--- PASS: TestSerial05 (0.00s)
+=== RUN   TestSerial06
+--- PASS: TestSerial06 (0.00s)
+=== RUN   TestSerial07
+--- PASS: TestSerial07 (0.00s)
+=== RUN   TestSerial08
+--- PASS: TestSerial08 (0.00s)
+=== RUN   TestSerial09
+--- PASS: TestSerial09 (0.00s)
+=== RUN   TestSerial10
+--- PASS: TestSerial10 (0.00s)
+=== RUN   TestSerial11
+--- PASS: TestSerial11 (0.00s)
+=== RUN   TestSerial12
+--- PASS: TestSerial12 (0.00s)
+=== RUN   TestSerial13
+--- PASS: TestSerial13 (0.00s)
+=== RUN   TestSerial14
+--- PASS: TestSerial14 (0.00s)
+=== RUN   TestSerial15
+--- PASS: TestSerial15 (0.00s)
+=== RUN   TestSerial16
+--- PASS: TestSerial16 (0.00s)
+=== RUN   TestSerial17
+--- PASS: TestSerial17 (0.00s)
+=== RUN   TestSerial18
+--- PASS: TestSerial18 (0.00s)
+=== RUN   TestSerial19
+--- PASS: TestSerial19 (0.00s)
+=== RUN   TestSerial20
+--- PASS: TestSerial20 (0.00s)
+=== RUN   TestSerial21
+--- PASS: TestSerial21 (0.00s)
+=== RUN   TestSerial22
+--- PASS: TestSerial22 (0.00s)
+=== RUN   TestSerial23
+--- PASS: TestSerial23 (0.00s)
+=== RUN   TestFixtureFailure
+    serial_test.go:155: intentional fixture failure: expected three records, got two
+--- FAIL: TestFixtureFailure (0.00s)
+FAIL
+FAIL	example.test/fixture	0.006s
+FAIL

@@ -1,0 +1,1264 @@
+=== RUN   TestMarshal
+--- PASS: TestMarshal (0.00s)
+=== RUN   TestMarshalInvalidUTF8
+=== RUN   TestMarshalInvalidUTF8/#00
+=== RUN   TestMarshalInvalidUTF8/#01
+=== RUN   TestMarshalInvalidUTF8/#02
+=== RUN   TestMarshalInvalidUTF8/#03
+=== RUN   TestMarshalInvalidUTF8/#04
+=== RUN   TestMarshalInvalidUTF8/#05
+--- PASS: TestMarshalInvalidUTF8 (0.00s)
+    --- PASS: TestMarshalInvalidUTF8/#00 (0.00s)
+    --- PASS: TestMarshalInvalidUTF8/#01 (0.00s)
+    --- PASS: TestMarshalInvalidUTF8/#02 (0.00s)
+    --- PASS: TestMarshalInvalidUTF8/#03 (0.00s)
+    --- PASS: TestMarshalInvalidUTF8/#04 (0.00s)
+    --- PASS: TestMarshalInvalidUTF8/#05 (0.00s)
+=== RUN   TestMarshalNumberZeroVal
+--- PASS: TestMarshalNumberZeroVal (0.00s)
+=== RUN   TestMarshalEmbeds
+--- PASS: TestMarshalEmbeds (0.00s)
+=== RUN   TestUnmarshal
+=== RUN   TestUnmarshal/#00
+=== RUN   TestUnmarshal/#01
+=== RUN   TestUnmarshal/#02
+=== RUN   TestUnmarshal/#03
+=== RUN   TestUnmarshal/#04
+=== RUN   TestUnmarshal/#05
+=== RUN   TestUnmarshal/#06
+=== RUN   TestUnmarshal/#07
+=== RUN   TestUnmarshal/#08
+=== RUN   TestUnmarshal/#09
+=== RUN   TestUnmarshal/#10
+=== RUN   TestUnmarshal/#11
+=== RUN   TestUnmarshal/#12
+=== RUN   TestUnmarshal/#13
+=== RUN   TestUnmarshal/#14
+=== RUN   TestUnmarshal/#15
+=== RUN   TestUnmarshal/#16
+=== RUN   TestUnmarshal/#17
+=== RUN   TestUnmarshal/#18
+=== RUN   TestUnmarshal/#19
+=== RUN   TestUnmarshal/#20
+=== RUN   TestUnmarshal/#21
+=== RUN   TestUnmarshal/#22
+=== RUN   TestUnmarshal/#23
+=== RUN   TestUnmarshal/#24
+=== RUN   TestUnmarshal/#25
+=== RUN   TestUnmarshal/#26
+=== RUN   TestUnmarshal/#27
+=== RUN   TestUnmarshal/#28
+=== RUN   TestUnmarshal/#29
+=== RUN   TestUnmarshal/#30
+=== RUN   TestUnmarshal/#31
+=== RUN   TestUnmarshal/#32
+=== RUN   TestUnmarshal/#33
+=== RUN   TestUnmarshal/#34
+=== RUN   TestUnmarshal/#35
+=== RUN   TestUnmarshal/#36
+=== RUN   TestUnmarshal/#37
+=== RUN   TestUnmarshal/#38
+=== RUN   TestUnmarshal/#39
+=== RUN   TestUnmarshal/#40
+=== RUN   TestUnmarshal/#41
+=== RUN   TestUnmarshal/#42
+=== RUN   TestUnmarshal/#43
+=== RUN   TestUnmarshal/#44
+=== RUN   TestUnmarshal/#45
+=== RUN   TestUnmarshal/#46
+=== RUN   TestUnmarshal/#47
+=== RUN   TestUnmarshal/#48
+=== RUN   TestUnmarshal/#49
+=== RUN   TestUnmarshal/#50
+=== RUN   TestUnmarshal/#51
+=== RUN   TestUnmarshal/#52
+=== RUN   TestUnmarshal/#53
+=== RUN   TestUnmarshal/#54
+=== RUN   TestUnmarshal/#55
+=== RUN   TestUnmarshal/#56
+=== RUN   TestUnmarshal/#57
+=== RUN   TestUnmarshal/#58
+=== RUN   TestUnmarshal/#59
+=== RUN   TestUnmarshal/#60
+=== RUN   TestUnmarshal/#61
+=== RUN   TestUnmarshal/#62
+=== RUN   TestUnmarshal/#63
+=== RUN   TestUnmarshal/#64
+=== RUN   TestUnmarshal/#65
+=== RUN   TestUnmarshal/#66
+=== RUN   TestUnmarshal/#67
+=== RUN   TestUnmarshal/#68
+=== RUN   TestUnmarshal/#69
+=== RUN   TestUnmarshal/#70
+=== RUN   TestUnmarshal/#71
+=== RUN   TestUnmarshal/#72
+=== RUN   TestUnmarshal/#73
+=== RUN   TestUnmarshal/#74
+=== RUN   TestUnmarshal/#75
+=== RUN   TestUnmarshal/#76
+=== RUN   TestUnmarshal/#77
+=== RUN   TestUnmarshal/#78
+=== RUN   TestUnmarshal/#79
+=== RUN   TestUnmarshal/#80
+=== RUN   TestUnmarshal/#81
+=== RUN   TestUnmarshal/#82
+=== RUN   TestUnmarshal/#83
+=== RUN   TestUnmarshal/#84
+=== RUN   TestUnmarshal/#85
+=== RUN   TestUnmarshal/#86
+=== RUN   TestUnmarshal/#87
+=== RUN   TestUnmarshal/#88
+=== RUN   TestUnmarshal/#89
+=== RUN   TestUnmarshal/#90
+=== RUN   TestUnmarshal/#91
+=== RUN   TestUnmarshal/#92
+=== RUN   TestUnmarshal/#93
+=== RUN   TestUnmarshal/#94
+=== RUN   TestUnmarshal/#95
+=== RUN   TestUnmarshal/#96
+=== RUN   TestUnmarshal/#97
+=== RUN   TestUnmarshal/#98
+=== RUN   TestUnmarshal/#99
+=== RUN   TestUnmarshal/#100
+=== RUN   TestUnmarshal/#101
+=== RUN   TestUnmarshal/#102
+=== RUN   TestUnmarshal/#103
+=== RUN   TestUnmarshal/#104
+=== RUN   TestUnmarshal/#105
+=== RUN   TestUnmarshal/#106
+=== RUN   TestUnmarshal/#107
+=== RUN   TestUnmarshal/#108
+=== RUN   TestUnmarshal/#109
+=== RUN   TestUnmarshal/#110
+=== RUN   TestUnmarshal/#111
+=== RUN   TestUnmarshal/#112
+=== RUN   TestUnmarshal/#113
+=== RUN   TestUnmarshal/#114
+=== RUN   TestUnmarshal/#115
+=== RUN   TestUnmarshal/#116
+=== RUN   TestUnmarshal/#117
+=== RUN   TestUnmarshal/#118
+=== RUN   TestUnmarshal/#119
+=== RUN   TestUnmarshal/#120
+=== RUN   TestUnmarshal/#121
+=== RUN   TestUnmarshal/#122
+=== RUN   TestUnmarshal/#123
+=== RUN   TestUnmarshal/#124
+=== RUN   TestUnmarshal/#125
+=== RUN   TestUnmarshal/#126
+=== RUN   TestUnmarshal/#127
+=== RUN   TestUnmarshal/#128
+=== RUN   TestUnmarshal/#129
+=== RUN   TestUnmarshal/#130
+=== RUN   TestUnmarshal/#131
+=== RUN   TestUnmarshal/#132
+=== RUN   TestUnmarshal/#133
+=== RUN   TestUnmarshal/#134
+=== RUN   TestUnmarshal/#135
+=== RUN   TestUnmarshal/#136
+=== RUN   TestUnmarshal/#137
+=== RUN   TestUnmarshal/#138
+=== RUN   TestUnmarshal/#139
+=== RUN   TestUnmarshal/#140
+=== RUN   TestUnmarshal/#141
+=== RUN   TestUnmarshal/#142
+=== RUN   TestUnmarshal/#143
+=== RUN   TestUnmarshal/#144
+=== RUN   TestUnmarshal/#145
+=== RUN   TestUnmarshal/#146
+=== RUN   TestUnmarshal/#147
+=== RUN   TestUnmarshal/#148
+=== RUN   TestUnmarshal/#149
+=== RUN   TestUnmarshal/#150
+=== RUN   TestUnmarshal/#151
+=== RUN   TestUnmarshal/#152
+=== RUN   TestUnmarshal/#153
+=== RUN   TestUnmarshal/#154
+=== RUN   TestUnmarshal/#155
+=== RUN   TestUnmarshal/#156
+=== RUN   TestUnmarshal/#157
+=== RUN   TestUnmarshal/#158
+=== RUN   TestUnmarshal/#159
+=== RUN   TestUnmarshal/#160
+=== RUN   TestUnmarshal/#161
+=== RUN   TestUnmarshal/#162
+=== RUN   TestUnmarshal/#163
+=== RUN   TestUnmarshal/#164
+=== RUN   TestUnmarshal/DashComma
+=== RUN   TestUnmarshal/DashCommaOmitEmpty
+=== RUN   TestUnmarshal/ErrorForNestedUnamed
+=== RUN   TestUnmarshal/ErrorInterface
+=== RUN   TestUnmarshal/ErrorChan
+=== RUN   TestUnmarshal/QuotedInt/GoSyntax
+=== RUN   TestUnmarshal/QuotedInt/Invalid
+=== RUN   TestUnmarshal/QuotedUint/GoSyntax
+=== RUN   TestUnmarshal/QuotedUint/Invalid
+=== RUN   TestUnmarshal/QuotedFloat/GoSyntax
+=== RUN   TestUnmarshal/QuotedFloat/Invalid
+=== RUN   TestUnmarshal/UnsupportedTypes
+=== RUN   TestUnmarshal/QuotedNull
+--- PASS: TestUnmarshal (0.01s)
+    --- PASS: TestUnmarshal/#00 (0.00s)
+    --- PASS: TestUnmarshal/#01 (0.00s)
+    --- PASS: TestUnmarshal/#02 (0.00s)
+    --- PASS: TestUnmarshal/#03 (0.00s)
+    --- PASS: TestUnmarshal/#04 (0.00s)
+    --- PASS: TestUnmarshal/#05 (0.00s)
+    --- PASS: TestUnmarshal/#06 (0.00s)
+    --- PASS: TestUnmarshal/#07 (0.00s)
+    --- PASS: TestUnmarshal/#08 (0.00s)
+    --- PASS: TestUnmarshal/#09 (0.00s)
+    --- PASS: TestUnmarshal/#10 (0.00s)
+    --- PASS: TestUnmarshal/#11 (0.00s)
+    --- PASS: TestUnmarshal/#12 (0.00s)
+    --- PASS: TestUnmarshal/#13 (0.00s)
+    --- PASS: TestUnmarshal/#14 (0.00s)
+    --- PASS: TestUnmarshal/#15 (0.00s)
+    --- PASS: TestUnmarshal/#16 (0.00s)
+    --- PASS: TestUnmarshal/#17 (0.00s)
+    --- PASS: TestUnmarshal/#18 (0.00s)
+    --- PASS: TestUnmarshal/#19 (0.00s)
+    --- PASS: TestUnmarshal/#20 (0.00s)
+    --- PASS: TestUnmarshal/#21 (0.00s)
+    --- PASS: TestUnmarshal/#22 (0.00s)
+    --- PASS: TestUnmarshal/#23 (0.00s)
+    --- PASS: TestUnmarshal/#24 (0.00s)
+    --- PASS: TestUnmarshal/#25 (0.00s)
+    --- PASS: TestUnmarshal/#26 (0.00s)
+    --- PASS: TestUnmarshal/#27 (0.00s)
+    --- PASS: TestUnmarshal/#28 (0.00s)
+    --- PASS: TestUnmarshal/#29 (0.00s)
+    --- PASS: TestUnmarshal/#30 (0.00s)
+    --- PASS: TestUnmarshal/#31 (0.00s)
+    --- PASS: TestUnmarshal/#32 (0.00s)
+    --- PASS: TestUnmarshal/#33 (0.00s)
+    --- PASS: TestUnmarshal/#34 (0.00s)
+    --- PASS: TestUnmarshal/#35 (0.00s)
+    --- PASS: TestUnmarshal/#36 (0.00s)
+    --- PASS: TestUnmarshal/#37 (0.00s)
+    --- PASS: TestUnmarshal/#38 (0.00s)
+    --- PASS: TestUnmarshal/#39 (0.00s)
+    --- PASS: TestUnmarshal/#40 (0.00s)
+    --- PASS: TestUnmarshal/#41 (0.00s)
+    --- PASS: TestUnmarshal/#42 (0.00s)
+    --- PASS: TestUnmarshal/#43 (0.00s)
+    --- PASS: TestUnmarshal/#44 (0.00s)
+    --- PASS: TestUnmarshal/#45 (0.00s)
+    --- PASS: TestUnmarshal/#46 (0.00s)
+    --- PASS: TestUnmarshal/#47 (0.00s)
+    --- PASS: TestUnmarshal/#48 (0.00s)
+    --- PASS: TestUnmarshal/#49 (0.00s)
+    --- PASS: TestUnmarshal/#50 (0.00s)
+    --- PASS: TestUnmarshal/#51 (0.00s)
+    --- PASS: TestUnmarshal/#52 (0.00s)
+    --- PASS: TestUnmarshal/#53 (0.00s)
+    --- PASS: TestUnmarshal/#54 (0.00s)
+    --- PASS: TestUnmarshal/#55 (0.00s)
+    --- PASS: TestUnmarshal/#56 (0.00s)
+    --- PASS: TestUnmarshal/#57 (0.00s)
+    --- PASS: TestUnmarshal/#58 (0.00s)
+    --- PASS: TestUnmarshal/#59 (0.00s)
+    --- PASS: TestUnmarshal/#60 (0.00s)
+    --- PASS: TestUnmarshal/#61 (0.00s)
+    --- PASS: TestUnmarshal/#62 (0.00s)
+    --- PASS: TestUnmarshal/#63 (0.00s)
+    --- PASS: TestUnmarshal/#64 (0.00s)
+    --- PASS: TestUnmarshal/#65 (0.00s)
+    --- PASS: TestUnmarshal/#66 (0.00s)
+    --- PASS: TestUnmarshal/#67 (0.00s)
+    --- PASS: TestUnmarshal/#68 (0.00s)
+    --- PASS: TestUnmarshal/#69 (0.00s)
+    --- PASS: TestUnmarshal/#70 (0.00s)
+    --- PASS: TestUnmarshal/#71 (0.00s)
+    --- PASS: TestUnmarshal/#72 (0.00s)
+    --- PASS: TestUnmarshal/#73 (0.00s)
+    --- PASS: TestUnmarshal/#74 (0.00s)
+    --- PASS: TestUnmarshal/#75 (0.00s)
+    --- PASS: TestUnmarshal/#76 (0.00s)
+    --- PASS: TestUnmarshal/#77 (0.00s)
+    --- PASS: TestUnmarshal/#78 (0.00s)
+    --- PASS: TestUnmarshal/#79 (0.00s)
+    --- PASS: TestUnmarshal/#80 (0.00s)
+    --- PASS: TestUnmarshal/#81 (0.00s)
+    --- PASS: TestUnmarshal/#82 (0.00s)
+    --- PASS: TestUnmarshal/#83 (0.00s)
+    --- PASS: TestUnmarshal/#84 (0.00s)
+    --- PASS: TestUnmarshal/#85 (0.00s)
+    --- PASS: TestUnmarshal/#86 (0.00s)
+    --- PASS: TestUnmarshal/#87 (0.00s)
+    --- PASS: TestUnmarshal/#88 (0.00s)
+    --- PASS: TestUnmarshal/#89 (0.00s)
+    --- PASS: TestUnmarshal/#90 (0.00s)
+    --- PASS: TestUnmarshal/#91 (0.00s)
+    --- PASS: TestUnmarshal/#92 (0.00s)
+    --- PASS: TestUnmarshal/#93 (0.00s)
+    --- PASS: TestUnmarshal/#94 (0.00s)
+    --- PASS: TestUnmarshal/#95 (0.00s)
+    --- PASS: TestUnmarshal/#96 (0.00s)
+    --- PASS: TestUnmarshal/#97 (0.00s)
+    --- PASS: TestUnmarshal/#98 (0.00s)
+    --- PASS: TestUnmarshal/#99 (0.00s)
+    --- PASS: TestUnmarshal/#100 (0.00s)
+    --- PASS: TestUnmarshal/#101 (0.00s)
+    --- PASS: TestUnmarshal/#102 (0.00s)
+    --- PASS: TestUnmarshal/#103 (0.00s)
+    --- PASS: TestUnmarshal/#104 (0.00s)
+    --- PASS: TestUnmarshal/#105 (0.00s)
+    --- PASS: TestUnmarshal/#106 (0.00s)
+    --- PASS: TestUnmarshal/#107 (0.00s)
+    --- PASS: TestUnmarshal/#108 (0.00s)
+    --- PASS: TestUnmarshal/#109 (0.00s)
+    --- PASS: TestUnmarshal/#110 (0.00s)
+    --- PASS: TestUnmarshal/#111 (0.00s)
+    --- PASS: TestUnmarshal/#112 (0.00s)
+    --- PASS: TestUnmarshal/#113 (0.00s)
+    --- PASS: TestUnmarshal/#114 (0.00s)
+    --- PASS: TestUnmarshal/#115 (0.00s)
+    --- PASS: TestUnmarshal/#116 (0.00s)
+    --- PASS: TestUnmarshal/#117 (0.00s)
+    --- PASS: TestUnmarshal/#118 (0.00s)
+    --- PASS: TestUnmarshal/#119 (0.00s)
+    --- PASS: TestUnmarshal/#120 (0.00s)
+    --- PASS: TestUnmarshal/#121 (0.00s)
+    --- PASS: TestUnmarshal/#122 (0.00s)
+    --- PASS: TestUnmarshal/#123 (0.00s)
+    --- PASS: TestUnmarshal/#124 (0.00s)
+    --- PASS: TestUnmarshal/#125 (0.00s)
+    --- PASS: TestUnmarshal/#126 (0.00s)
+    --- PASS: TestUnmarshal/#127 (0.00s)
+    --- PASS: TestUnmarshal/#128 (0.00s)
+    --- PASS: TestUnmarshal/#129 (0.00s)
+    --- PASS: TestUnmarshal/#130 (0.00s)
+    --- PASS: TestUnmarshal/#131 (0.00s)
+    --- PASS: TestUnmarshal/#132 (0.00s)
+    --- PASS: TestUnmarshal/#133 (0.00s)
+    --- PASS: TestUnmarshal/#134 (0.00s)
+    --- PASS: TestUnmarshal/#135 (0.00s)
+    --- PASS: TestUnmarshal/#136 (0.00s)
+    --- PASS: TestUnmarshal/#137 (0.00s)
+    --- PASS: TestUnmarshal/#138 (0.00s)
+    --- PASS: TestUnmarshal/#139 (0.00s)
+    --- PASS: TestUnmarshal/#140 (0.00s)
+    --- PASS: TestUnmarshal/#141 (0.00s)
+    --- PASS: TestUnmarshal/#142 (0.00s)
+    --- PASS: TestUnmarshal/#143 (0.00s)
+    --- PASS: TestUnmarshal/#144 (0.00s)
+    --- PASS: TestUnmarshal/#145 (0.00s)
+    --- PASS: TestUnmarshal/#146 (0.00s)
+    --- PASS: TestUnmarshal/#147 (0.00s)
+    --- PASS: TestUnmarshal/#148 (0.00s)
+    --- PASS: TestUnmarshal/#149 (0.00s)
+    --- PASS: TestUnmarshal/#150 (0.00s)
+    --- PASS: TestUnmarshal/#151 (0.00s)
+    --- PASS: TestUnmarshal/#152 (0.00s)
+    --- PASS: TestUnmarshal/#153 (0.00s)
+    --- PASS: TestUnmarshal/#154 (0.00s)
+    --- PASS: TestUnmarshal/#155 (0.00s)
+    --- PASS: TestUnmarshal/#156 (0.00s)
+    --- PASS: TestUnmarshal/#157 (0.00s)
+    --- PASS: TestUnmarshal/#158 (0.00s)
+    --- PASS: TestUnmarshal/#159 (0.00s)
+    --- PASS: TestUnmarshal/#160 (0.00s)
+    --- PASS: TestUnmarshal/#161 (0.00s)
+    --- PASS: TestUnmarshal/#162 (0.00s)
+    --- PASS: TestUnmarshal/#163 (0.00s)
+    --- PASS: TestUnmarshal/#164 (0.00s)
+    --- PASS: TestUnmarshal/DashComma (0.00s)
+    --- PASS: TestUnmarshal/DashCommaOmitEmpty (0.00s)
+    --- PASS: TestUnmarshal/ErrorForNestedUnamed (0.00s)
+    --- PASS: TestUnmarshal/ErrorInterface (0.00s)
+    --- PASS: TestUnmarshal/ErrorChan (0.00s)
+    --- PASS: TestUnmarshal/QuotedInt/GoSyntax (0.00s)
+    --- PASS: TestUnmarshal/QuotedInt/Invalid (0.00s)
+    --- PASS: TestUnmarshal/QuotedUint/GoSyntax (0.00s)
+    --- PASS: TestUnmarshal/QuotedUint/Invalid (0.00s)
+    --- PASS: TestUnmarshal/QuotedFloat/GoSyntax (0.00s)
+    --- PASS: TestUnmarshal/QuotedFloat/Invalid (0.00s)
+    --- PASS: TestUnmarshal/UnsupportedTypes (0.00s)
+    --- PASS: TestUnmarshal/QuotedNull (0.00s)
+=== RUN   TestUnmarshalMarshal
+--- PASS: TestUnmarshalMarshal (0.24s)
+=== RUN   TestNumberAccessors
+=== RUN   TestNumberAccessors/#00
+=== RUN   TestNumberAccessors/#01
+=== RUN   TestNumberAccessors/#02
+--- PASS: TestNumberAccessors (0.00s)
+    --- PASS: TestNumberAccessors/#00 (0.00s)
+    --- PASS: TestNumberAccessors/#01 (0.00s)
+    --- PASS: TestNumberAccessors/#02 (0.00s)
+Go passing tests (name<TAB>seconds; each row expands to `=== RUN   {name}` and `--- PASS: {name} ({seconds}s)`): 4 rows
+TestLargeByteSlice	0.00
+TestUnmarshalInterface	0.00
+TestUnmarshalPtrPtr	0.00
+TestEscape	0.00
+=== RUN   TestErrorMessageFromMisusedString
+=== RUN   TestErrorMessageFromMisusedString/#00
+=== RUN   TestErrorMessageFromMisusedString/#01
+=== RUN   TestErrorMessageFromMisusedString/#02
+=== RUN   TestErrorMessageFromMisusedString/#03
+=== RUN   TestErrorMessageFromMisusedString/#04
+=== RUN   TestErrorMessageFromMisusedString/#05
+--- PASS: TestErrorMessageFromMisusedString (0.00s)
+    --- PASS: TestErrorMessageFromMisusedString/#00 (0.00s)
+    --- PASS: TestErrorMessageFromMisusedString/#01 (0.00s)
+    --- PASS: TestErrorMessageFromMisusedString/#02 (0.00s)
+    --- PASS: TestErrorMessageFromMisusedString/#03 (0.00s)
+    --- PASS: TestErrorMessageFromMisusedString/#04 (0.00s)
+    --- PASS: TestErrorMessageFromMisusedString/#05 (0.00s)
+=== RUN   TestRefUnmarshal
+--- PASS: TestRefUnmarshal (0.00s)
+=== RUN   TestEmptyString
+--- PASS: TestEmptyString (0.00s)
+=== RUN   TestNullString
+--- PASS: TestNullString (0.00s)
+=== RUN   TestInterfaceSet
+=== RUN   TestInterfaceSet/#00
+=== RUN   TestInterfaceSet/#01
+=== RUN   TestInterfaceSet/#02
+=== RUN   TestInterfaceSet/#03
+=== RUN   TestInterfaceSet/#04
+=== RUN   TestInterfaceSet/#05
+=== RUN   TestInterfaceSet/#06
+=== RUN   TestInterfaceSet/#07
+=== RUN   TestInterfaceSet/#08
+=== RUN   TestInterfaceSet/#09
+=== RUN   TestInterfaceSet/#10
+=== RUN   TestInterfaceSet/#11
+=== RUN   TestInterfaceSet/#12
+=== RUN   TestInterfaceSet/#13
+=== RUN   TestInterfaceSet/#14
+=== RUN   TestInterfaceSet/#15
+=== RUN   TestInterfaceSet/#16
+=== RUN   TestInterfaceSet/#17
+=== RUN   TestInterfaceSet/#18
+=== RUN   TestInterfaceSet/#19
+=== RUN   TestInterfaceSet/#20
+=== RUN   TestInterfaceSet/#21
+=== RUN   TestInterfaceSet/#22
+=== RUN   TestInterfaceSet/#23
+=== RUN   TestInterfaceSet/#24
+=== RUN   TestInterfaceSet/#25
+=== RUN   TestInterfaceSet/#26
+=== RUN   TestInterfaceSet/#27
+=== RUN   TestInterfaceSet/#28
+=== RUN   TestInterfaceSet/#29
+=== RUN   TestInterfaceSet/#30
+=== RUN   TestInterfaceSet/#31
+=== RUN   TestInterfaceSet/#32
+=== RUN   TestInterfaceSet/#33
+=== RUN   TestInterfaceSet/#34
+=== RUN   TestInterfaceSet/#35
+=== RUN   TestInterfaceSet/#36
+=== RUN   TestInterfaceSet/#37
+=== RUN   TestInterfaceSet/#38
+=== RUN   TestInterfaceSet/#39
+=== RUN   TestInterfaceSet/#40
+--- PASS: TestInterfaceSet (0.00s)
+    --- PASS: TestInterfaceSet/#00 (0.00s)
+    --- PASS: TestInterfaceSet/#01 (0.00s)
+    --- PASS: TestInterfaceSet/#02 (0.00s)
+    --- PASS: TestInterfaceSet/#03 (0.00s)
+    --- PASS: TestInterfaceSet/#04 (0.00s)
+    --- PASS: TestInterfaceSet/#05 (0.00s)
+    --- PASS: TestInterfaceSet/#06 (0.00s)
+    --- PASS: TestInterfaceSet/#07 (0.00s)
+    --- PASS: TestInterfaceSet/#08 (0.00s)
+    --- PASS: TestInterfaceSet/#09 (0.00s)
+    --- PASS: TestInterfaceSet/#10 (0.00s)
+    --- PASS: TestInterfaceSet/#11 (0.00s)
+    --- PASS: TestInterfaceSet/#12 (0.00s)
+    --- PASS: TestInterfaceSet/#13 (0.00s)
+    --- PASS: TestInterfaceSet/#14 (0.00s)
+    --- PASS: TestInterfaceSet/#15 (0.00s)
+    --- PASS: TestInterfaceSet/#16 (0.00s)
+    --- PASS: TestInterfaceSet/#17 (0.00s)
+    --- PASS: TestInterfaceSet/#18 (0.00s)
+    --- PASS: TestInterfaceSet/#19 (0.00s)
+    --- PASS: TestInterfaceSet/#20 (0.00s)
+    --- PASS: TestInterfaceSet/#21 (0.00s)
+    --- PASS: TestInterfaceSet/#22 (0.00s)
+    --- PASS: TestInterfaceSet/#23 (0.00s)
+    --- PASS: TestInterfaceSet/#24 (0.00s)
+    --- PASS: TestInterfaceSet/#25 (0.00s)
+    --- PASS: TestInterfaceSet/#26 (0.00s)
+    --- PASS: TestInterfaceSet/#27 (0.00s)
+    --- PASS: TestInterfaceSet/#28 (0.00s)
+    --- PASS: TestInterfaceSet/#29 (0.00s)
+    --- PASS: TestInterfaceSet/#30 (0.00s)
+    --- PASS: TestInterfaceSet/#31 (0.00s)
+    --- PASS: TestInterfaceSet/#32 (0.00s)
+    --- PASS: TestInterfaceSet/#33 (0.00s)
+    --- PASS: TestInterfaceSet/#34 (0.00s)
+    --- PASS: TestInterfaceSet/#35 (0.00s)
+    --- PASS: TestInterfaceSet/#36 (0.00s)
+    --- PASS: TestInterfaceSet/#37 (0.00s)
+    --- PASS: TestInterfaceSet/#38 (0.00s)
+    --- PASS: TestInterfaceSet/#39 (0.00s)
+    --- PASS: TestInterfaceSet/#40 (0.00s)
+Go passing tests (name<TAB>seconds; each row expands to `=== RUN   {name}` and `--- PASS: {name} ({seconds}s)`): 4 rows
+TestUnmarshalNulls	0.00
+TestStringKind	0.00
+TestByteKind	0.00
+TestSliceOfCustomByte	0.00
+=== RUN   TestUnmarshalTypeError
+=== RUN   TestUnmarshalTypeError/#00
+=== RUN   TestUnmarshalTypeError/#01
+=== RUN   TestUnmarshalTypeError/#02
+=== RUN   TestUnmarshalTypeError/#03
+=== RUN   TestUnmarshalTypeError/#04
+=== RUN   TestUnmarshalTypeError/#05
+--- PASS: TestUnmarshalTypeError (0.00s)
+    --- PASS: TestUnmarshalTypeError/#00 (0.00s)
+    --- PASS: TestUnmarshalTypeError/#01 (0.00s)
+    --- PASS: TestUnmarshalTypeError/#02 (0.00s)
+    --- PASS: TestUnmarshalTypeError/#03 (0.00s)
+    --- PASS: TestUnmarshalTypeError/#04 (0.00s)
+    --- PASS: TestUnmarshalTypeError/#05 (0.00s)
+=== RUN   TestUnmarshalTypeErrorMessage
+--- PASS: TestUnmarshalTypeErrorMessage (0.00s)
+=== RUN   TestUnmarshalSyntax
+=== RUN   TestUnmarshalSyntax/#00
+=== RUN   TestUnmarshalSyntax/#01
+=== RUN   TestUnmarshalSyntax/#02
+=== RUN   TestUnmarshalSyntax/#03
+=== RUN   TestUnmarshalSyntax/#04
+=== RUN   TestUnmarshalSyntax/#05
+=== RUN   TestUnmarshalSyntax/#06
+=== RUN   TestUnmarshalSyntax/#07
+--- PASS: TestUnmarshalSyntax (0.00s)
+    --- PASS: TestUnmarshalSyntax/#00 (0.00s)
+    --- PASS: TestUnmarshalSyntax/#01 (0.00s)
+    --- PASS: TestUnmarshalSyntax/#02 (0.00s)
+    --- PASS: TestUnmarshalSyntax/#03 (0.00s)
+    --- PASS: TestUnmarshalSyntax/#04 (0.00s)
+    --- PASS: TestUnmarshalSyntax/#05 (0.00s)
+    --- PASS: TestUnmarshalSyntax/#06 (0.00s)
+    --- PASS: TestUnmarshalSyntax/#07 (0.00s)
+Go passing tests (name<TAB>seconds; each row expands to `=== RUN   {name}` and `--- PASS: {name} ({seconds}s)`): 3 rows
+TestUnmarshalUnexported	0.00
+TestUnmarshalJSONLiteralError	0.00
+TestSkipArrayObjects	0.00
+=== RUN   TestPrefilled
+=== RUN   TestPrefilled/#00
+=== RUN   TestPrefilled/#01
+=== RUN   TestPrefilled/#02
+=== RUN   TestPrefilled/#03
+=== RUN   TestPrefilled/#04
+=== RUN   TestPrefilled/#05
+=== RUN   TestPrefilled/#06
+=== RUN   TestPrefilled/#07
+--- PASS: TestPrefilled (0.00s)
+    --- PASS: TestPrefilled/#00 (0.00s)
+    --- PASS: TestPrefilled/#01 (0.00s)
+    --- PASS: TestPrefilled/#02 (0.00s)
+    --- PASS: TestPrefilled/#03 (0.00s)
+    --- PASS: TestPrefilled/#04 (0.00s)
+    --- PASS: TestPrefilled/#05 (0.00s)
+    --- PASS: TestPrefilled/#06 (0.00s)
+    --- PASS: TestPrefilled/#07 (0.00s)
+=== RUN   TestInvalidUnmarshal
+=== RUN   TestInvalidUnmarshal/#00
+=== RUN   TestInvalidUnmarshal/#01
+=== RUN   TestInvalidUnmarshal/#02
+=== RUN   TestInvalidUnmarshal/#03
+=== RUN   TestInvalidUnmarshal/#04
+=== RUN   TestInvalidUnmarshal/#05
+=== RUN   TestInvalidUnmarshal/#06
+--- PASS: TestInvalidUnmarshal (0.00s)
+    --- PASS: TestInvalidUnmarshal/#00 (0.00s)
+    --- PASS: TestInvalidUnmarshal/#01 (0.00s)
+    --- PASS: TestInvalidUnmarshal/#02 (0.00s)
+    --- PASS: TestInvalidUnmarshal/#03 (0.00s)
+    --- PASS: TestInvalidUnmarshal/#04 (0.00s)
+    --- PASS: TestInvalidUnmarshal/#05 (0.00s)
+    --- PASS: TestInvalidUnmarshal/#06 (0.00s)
+=== RUN   TestInvalidStringOption
+--- PASS: TestInvalidStringOption (0.00s)
+=== RUN   TestUnmarshalEmbeddedUnexported
+=== RUN   TestUnmarshalEmbeddedUnexported/#00
+=== RUN   TestUnmarshalEmbeddedUnexported/#01
+=== RUN   TestUnmarshalEmbeddedUnexported/#02
+=== RUN   TestUnmarshalEmbeddedUnexported/#03
+=== RUN   TestUnmarshalEmbeddedUnexported/#04
+=== RUN   TestUnmarshalEmbeddedUnexported/#05
+=== RUN   TestUnmarshalEmbeddedUnexported/#06
+=== RUN   TestUnmarshalEmbeddedUnexported/#07
+=== RUN   TestUnmarshalEmbeddedUnexported/#08
+--- PASS: TestUnmarshalEmbeddedUnexported (0.00s)
+    --- PASS: TestUnmarshalEmbeddedUnexported/#00 (0.00s)
+    --- PASS: TestUnmarshalEmbeddedUnexported/#01 (0.00s)
+    --- PASS: TestUnmarshalEmbeddedUnexported/#02 (0.00s)
+    --- PASS: TestUnmarshalEmbeddedUnexported/#03 (0.00s)
+    --- PASS: TestUnmarshalEmbeddedUnexported/#04 (0.00s)
+    --- PASS: TestUnmarshalEmbeddedUnexported/#05 (0.00s)
+    --- PASS: TestUnmarshalEmbeddedUnexported/#06 (0.00s)
+    --- PASS: TestUnmarshalEmbeddedUnexported/#07 (0.00s)
+    --- PASS: TestUnmarshalEmbeddedUnexported/#08 (0.00s)
+=== RUN   TestUnmarshalErrorAfterMultipleJSON
+=== RUN   TestUnmarshalErrorAfterMultipleJSON/#00
+=== RUN   TestUnmarshalErrorAfterMultipleJSON/#01
+=== RUN   TestUnmarshalErrorAfterMultipleJSON/#02
+=== RUN   TestUnmarshalErrorAfterMultipleJSON/#03
+=== RUN   TestUnmarshalErrorAfterMultipleJSON/#04
+--- PASS: TestUnmarshalErrorAfterMultipleJSON (0.00s)
+    --- PASS: TestUnmarshalErrorAfterMultipleJSON/#00 (0.00s)
+    --- PASS: TestUnmarshalErrorAfterMultipleJSON/#01 (0.00s)
+    --- PASS: TestUnmarshalErrorAfterMultipleJSON/#02 (0.00s)
+    --- PASS: TestUnmarshalErrorAfterMultipleJSON/#03 (0.00s)
+    --- PASS: TestUnmarshalErrorAfterMultipleJSON/#04 (0.00s)
+Go passing tests (name<TAB>seconds; each row expands to `=== RUN   {name}` and `--- PASS: {name} ({seconds}s)`): 3 rows
+TestUnmarshalPanic	0.00
+TestUnmarshalMapWithTextUnmarshalerStringKey	0.00
+TestUnmarshalRescanLiteralMangledUnquote	0.00
+=== RUN   TestUnmarshalMaxDepth
+=== RUN   TestUnmarshalMaxDepth/unstructured-ArrayUnderMaxNestingDepth
+=== RUN   TestUnmarshalMaxDepth/typed_named_field-ArrayUnderMaxNestingDepth
+=== RUN   TestUnmarshalMaxDepth/typed_missing_field-ArrayUnderMaxNestingDepth
+=== RUN   TestUnmarshalMaxDepth/custom_unmarshaler-ArrayUnderMaxNestingDepth
+=== RUN   TestUnmarshalMaxDepth/unstructured-ArrayOverMaxNestingDepth
+=== RUN   TestUnmarshalMaxDepth/typed_named_field-ArrayOverMaxNestingDepth
+=== RUN   TestUnmarshalMaxDepth/typed_missing_field-ArrayOverMaxNestingDepth
+=== RUN   TestUnmarshalMaxDepth/custom_unmarshaler-ArrayOverMaxNestingDepth
+=== RUN   TestUnmarshalMaxDepth/unstructured-ArrayOverStackDepth
+=== RUN   TestUnmarshalMaxDepth/typed_named_field-ArrayOverStackDepth
+=== RUN   TestUnmarshalMaxDepth/typed_missing_field-ArrayOverStackDepth
+=== RUN   TestUnmarshalMaxDepth/custom_unmarshaler-ArrayOverStackDepth
+=== RUN   TestUnmarshalMaxDepth/unstructured-ObjectUnderMaxNestingDepth
+=== RUN   TestUnmarshalMaxDepth/typed_named_field-ObjectUnderMaxNestingDepth
+=== RUN   TestUnmarshalMaxDepth/typed_missing_field-ObjectUnderMaxNestingDepth
+=== RUN   TestUnmarshalMaxDepth/custom_unmarshaler-ObjectUnderMaxNestingDepth
+=== RUN   TestUnmarshalMaxDepth/unstructured-ObjectOverMaxNestingDepth
+=== RUN   TestUnmarshalMaxDepth/typed_named_field-ObjectOverMaxNestingDepth
+=== RUN   TestUnmarshalMaxDepth/typed_missing_field-ObjectOverMaxNestingDepth
+=== RUN   TestUnmarshalMaxDepth/custom_unmarshaler-ObjectOverMaxNestingDepth
+=== RUN   TestUnmarshalMaxDepth/unstructured-ObjectOverStackDepth
+=== RUN   TestUnmarshalMaxDepth/typed_named_field-ObjectOverStackDepth
+=== RUN   TestUnmarshalMaxDepth/typed_missing_field-ObjectOverStackDepth
+=== RUN   TestUnmarshalMaxDepth/custom_unmarshaler-ObjectOverStackDepth
+--- PASS: TestUnmarshalMaxDepth (0.37s)
+    --- PASS: TestUnmarshalMaxDepth/unstructured-ArrayUnderMaxNestingDepth (0.02s)
+    --- PASS: TestUnmarshalMaxDepth/typed_named_field-ArrayUnderMaxNestingDepth (0.02s)
+    --- PASS: TestUnmarshalMaxDepth/typed_missing_field-ArrayUnderMaxNestingDepth (0.00s)
+    --- PASS: TestUnmarshalMaxDepth/custom_unmarshaler-ArrayUnderMaxNestingDepth (0.00s)
+    --- PASS: TestUnmarshalMaxDepth/unstructured-ArrayOverMaxNestingDepth (0.00s)
+    --- PASS: TestUnmarshalMaxDepth/typed_named_field-ArrayOverMaxNestingDepth (0.00s)
+    --- PASS: TestUnmarshalMaxDepth/typed_missing_field-ArrayOverMaxNestingDepth (0.00s)
+    --- PASS: TestUnmarshalMaxDepth/custom_unmarshaler-ArrayOverMaxNestingDepth (0.00s)
+    --- PASS: TestUnmarshalMaxDepth/unstructured-ArrayOverStackDepth (0.01s)
+    --- PASS: TestUnmarshalMaxDepth/typed_named_field-ArrayOverStackDepth (0.01s)
+    --- PASS: TestUnmarshalMaxDepth/typed_missing_field-ArrayOverStackDepth (0.00s)
+    --- PASS: TestUnmarshalMaxDepth/custom_unmarshaler-ArrayOverStackDepth (0.01s)
+    --- PASS: TestUnmarshalMaxDepth/unstructured-ObjectUnderMaxNestingDepth (0.03s)
+    --- PASS: TestUnmarshalMaxDepth/typed_named_field-ObjectUnderMaxNestingDepth (0.03s)
+    --- PASS: TestUnmarshalMaxDepth/typed_missing_field-ObjectUnderMaxNestingDepth (0.01s)
+    --- PASS: TestUnmarshalMaxDepth/custom_unmarshaler-ObjectUnderMaxNestingDepth (0.01s)
+    --- PASS: TestUnmarshalMaxDepth/unstructured-ObjectOverMaxNestingDepth (0.01s)
+    --- PASS: TestUnmarshalMaxDepth/typed_named_field-ObjectOverMaxNestingDepth (0.01s)
+    --- PASS: TestUnmarshalMaxDepth/typed_missing_field-ObjectOverMaxNestingDepth (0.01s)
+    --- PASS: TestUnmarshalMaxDepth/custom_unmarshaler-ObjectOverMaxNestingDepth (0.01s)
+    --- PASS: TestUnmarshalMaxDepth/unstructured-ObjectOverStackDepth (0.04s)
+    --- PASS: TestUnmarshalMaxDepth/typed_named_field-ObjectOverStackDepth (0.05s)
+    --- PASS: TestUnmarshalMaxDepth/typed_missing_field-ObjectOverStackDepth (0.01s)
+    --- PASS: TestUnmarshalMaxDepth/custom_unmarshaler-ObjectOverStackDepth (0.01s)
+Go passing tests (name<TAB>seconds; each row expands to `=== RUN   {name}` and `--- PASS: {name} ({seconds}s)`): 5 rows
+TestUnmarshalRepeatedErrorAllocs	0.00
+TestOmitEmpty	0.00
+TestOmitZero	0.00
+TestOmitZeroMap	0.00
+TestOmitEmptyZero	0.00
+=== RUN   TestRoundtripStringTag
+=== RUN   TestRoundtripStringTag/AllTypes
+=== RUN   TestRoundtripStringTag/StringDoubleEscapes
+--- PASS: TestRoundtripStringTag (0.00s)
+    --- PASS: TestRoundtripStringTag/AllTypes (0.00s)
+    --- PASS: TestRoundtripStringTag/StringDoubleEscapes (0.00s)
+Go passing tests (name<TAB>seconds; each row expands to `=== RUN   {name}` and `--- PASS: {name} ({seconds}s)`): 3 rows
+TestEncodeRenamedByteSlice	0.00
+TestSamePointerNoCycle	0.00
+TestSliceNoCycle	0.00
+=== RUN   TestUnsupportedValues
+=== RUN   TestUnsupportedValues/#00
+=== RUN   TestUnsupportedValues/#01
+=== RUN   TestUnsupportedValues/#02
+=== RUN   TestUnsupportedValues/#03
+=== RUN   TestUnsupportedValues/#04
+=== RUN   TestUnsupportedValues/#05
+=== RUN   TestUnsupportedValues/#06
+=== RUN   TestUnsupportedValues/#07
+--- PASS: TestUnsupportedValues (0.00s)
+    --- PASS: TestUnsupportedValues/#00 (0.00s)
+    --- PASS: TestUnsupportedValues/#01 (0.00s)
+    --- PASS: TestUnsupportedValues/#02 (0.00s)
+    --- PASS: TestUnsupportedValues/#03 (0.00s)
+    --- PASS: TestUnsupportedValues/#04 (0.00s)
+    --- PASS: TestUnsupportedValues/#05 (0.00s)
+    --- PASS: TestUnsupportedValues/#06 (0.00s)
+    --- PASS: TestUnsupportedValues/#07 (0.00s)
+=== RUN   TestUnsupportedValueErrorValue
+=== RUN   TestUnsupportedValueErrorValue/#00
+=== RUN   TestUnsupportedValueErrorValue/#01
+=== RUN   TestUnsupportedValueErrorValue/#02
+=== RUN   TestUnsupportedValueErrorValue/#03
+=== RUN   TestUnsupportedValueErrorValue/#04
+=== RUN   TestUnsupportedValueErrorValue/#05
+--- PASS: TestUnsupportedValueErrorValue (0.00s)
+    --- PASS: TestUnsupportedValueErrorValue/#00 (0.00s)
+    --- PASS: TestUnsupportedValueErrorValue/#01 (0.00s)
+    --- PASS: TestUnsupportedValueErrorValue/#02 (0.00s)
+    --- PASS: TestUnsupportedValueErrorValue/#03 (0.00s)
+    --- PASS: TestUnsupportedValueErrorValue/#04 (0.00s)
+    --- PASS: TestUnsupportedValueErrorValue/#05 (0.00s)
+=== RUN   TestUnsupportedValueErrorValueCycle
+=== RUN   TestUnsupportedValueErrorValueCycle/#00
+=== RUN   TestUnsupportedValueErrorValueCycle/#01
+=== RUN   TestUnsupportedValueErrorValueCycle/#02
+=== RUN   TestUnsupportedValueErrorValueCycle/#03
+=== RUN   TestUnsupportedValueErrorValueCycle/#04
+--- PASS: TestUnsupportedValueErrorValueCycle (0.00s)
+    --- PASS: TestUnsupportedValueErrorValueCycle/#00 (0.00s)
+    --- PASS: TestUnsupportedValueErrorValueCycle/#01 (0.00s)
+    --- PASS: TestUnsupportedValueErrorValueCycle/#02 (0.00s)
+    --- PASS: TestUnsupportedValueErrorValueCycle/#03 (0.00s)
+    --- PASS: TestUnsupportedValueErrorValueCycle/#04 (0.00s)
+Go passing tests (name<TAB>seconds; each row expands to `=== RUN   {name}` and `--- PASS: {name} ({seconds}s)`): 3 rows
+TestMarshalTextFloatMap	0.00
+TestRefValMarshal	0.00
+TestMarshalerEscaping	0.00
+=== RUN   TestAnonymousFields
+=== RUN   TestAnonymousFields/AmbiguousField
+=== RUN   TestAnonymousFields/DominantField
+=== RUN   TestAnonymousFields/UnexportedEmbeddedInt
+=== RUN   TestAnonymousFields/ExportedEmbeddedInt
+=== RUN   TestAnonymousFields/UnexportedEmbeddedIntPointer
+=== RUN   TestAnonymousFields/ExportedEmbeddedIntPointer
+=== RUN   TestAnonymousFields/EmbeddedStruct
+=== RUN   TestAnonymousFields/EmbeddedStructPointer
+=== RUN   TestAnonymousFields/NestedStructAndInts
+=== RUN   TestAnonymousFields/EmbeddedFieldBehindNilPointer
+--- PASS: TestAnonymousFields (0.00s)
+    --- PASS: TestAnonymousFields/AmbiguousField (0.00s)
+    --- PASS: TestAnonymousFields/DominantField (0.00s)
+    --- PASS: TestAnonymousFields/UnexportedEmbeddedInt (0.00s)
+    --- PASS: TestAnonymousFields/ExportedEmbeddedInt (0.00s)
+    --- PASS: TestAnonymousFields/UnexportedEmbeddedIntPointer (0.00s)
+    --- PASS: TestAnonymousFields/ExportedEmbeddedIntPointer (0.00s)
+    --- PASS: TestAnonymousFields/EmbeddedStruct (0.00s)
+    --- PASS: TestAnonymousFields/EmbeddedStructPointer (0.00s)
+    --- PASS: TestAnonymousFields/NestedStructAndInts (0.00s)
+    --- PASS: TestAnonymousFields/EmbeddedFieldBehindNilPointer (0.00s)
+=== RUN   TestNilMarshal
+=== RUN   TestNilMarshal/#00
+=== RUN   TestNilMarshal/#01
+=== RUN   TestNilMarshal/#02
+=== RUN   TestNilMarshal/#03
+=== RUN   TestNilMarshal/#04
+=== RUN   TestNilMarshal/#05
+=== RUN   TestNilMarshal/#06
+=== RUN   TestNilMarshal/#07
+=== RUN   TestNilMarshal/#08
+=== RUN   TestNilMarshal/#09
+=== RUN   TestNilMarshal/#10
+=== RUN   TestNilMarshal/#11
+=== RUN   TestNilMarshal/#12
+--- PASS: TestNilMarshal (0.00s)
+    --- PASS: TestNilMarshal/#00 (0.00s)
+    --- PASS: TestNilMarshal/#01 (0.00s)
+    --- PASS: TestNilMarshal/#02 (0.00s)
+    --- PASS: TestNilMarshal/#03 (0.00s)
+    --- PASS: TestNilMarshal/#04 (0.00s)
+    --- PASS: TestNilMarshal/#05 (0.00s)
+    --- PASS: TestNilMarshal/#06 (0.00s)
+    --- PASS: TestNilMarshal/#07 (0.00s)
+    --- PASS: TestNilMarshal/#08 (0.00s)
+    --- PASS: TestNilMarshal/#09 (0.00s)
+    --- PASS: TestNilMarshal/#10 (0.00s)
+    --- PASS: TestNilMarshal/#11 (0.00s)
+    --- PASS: TestNilMarshal/#12 (0.00s)
+Go passing tests (name<TAB>seconds; each row expands to `=== RUN   {name}` and `--- PASS: {name} ({seconds}s)`): 8 rows
+TestEmbeddedBug	0.00
+TestTaggedFieldDominates	0.00
+TestDuplicatedFieldDisappears	0.00
+TestIssue10281	0.00
+TestMarshalErrorAndReuseEncodeState	0.00
+TestHTMLEscape	0.00
+TestEncodePointerString	0.00
+TestEncodeString	0.00
+=== RUN   TestEncodeBytekind
+=== RUN   TestEncodeBytekind/#00
+=== RUN   TestEncodeBytekind/#01
+=== RUN   TestEncodeBytekind/#02
+=== RUN   TestEncodeBytekind/#03
+=== RUN   TestEncodeBytekind/#04
+=== RUN   TestEncodeBytekind/#05
+=== RUN   TestEncodeBytekind/#06
+=== RUN   TestEncodeBytekind/#07
+=== RUN   TestEncodeBytekind/#08
+=== RUN   TestEncodeBytekind/#09
+=== RUN   TestEncodeBytekind/#10
+=== RUN   TestEncodeBytekind/#11
+=== RUN   TestEncodeBytekind/#12
+--- PASS: TestEncodeBytekind (0.00s)
+    --- PASS: TestEncodeBytekind/#00 (0.00s)
+    --- PASS: TestEncodeBytekind/#01 (0.00s)
+    --- PASS: TestEncodeBytekind/#02 (0.00s)
+    --- PASS: TestEncodeBytekind/#03 (0.00s)
+    --- PASS: TestEncodeBytekind/#04 (0.00s)
+    --- PASS: TestEncodeBytekind/#05 (0.00s)
+    --- PASS: TestEncodeBytekind/#06 (0.00s)
+    --- PASS: TestEncodeBytekind/#07 (0.00s)
+    --- PASS: TestEncodeBytekind/#08 (0.00s)
+    --- PASS: TestEncodeBytekind/#09 (0.00s)
+    --- PASS: TestEncodeBytekind/#10 (0.00s)
+    --- PASS: TestEncodeBytekind/#11 (0.00s)
+    --- PASS: TestEncodeBytekind/#12 (0.00s)
+Go passing tests (name<TAB>seconds; each row expands to `=== RUN   {name}` and `--- PASS: {name} ({seconds}s)`): 3 rows
+TestTextMarshalerMapKeysAreSorted	0.00
+TestNilMarshalerTextMapKey	0.00
+TestStringKindTextMarshalerMapKey	0.00
+=== RUN   TestMarshalFloat
+=== PAUSE TestMarshalFloat
+=== RUN   TestMarshalRawMessageValue
+=== RUN   TestMarshalRawMessageValue/#00
+=== RUN   TestMarshalRawMessageValue/#01
+=== RUN   TestMarshalRawMessageValue/#02
+=== RUN   TestMarshalRawMessageValue/#03
+=== RUN   TestMarshalRawMessageValue/#04
+=== RUN   TestMarshalRawMessageValue/#05
+=== RUN   TestMarshalRawMessageValue/#06
+=== RUN   TestMarshalRawMessageValue/#07
+=== RUN   TestMarshalRawMessageValue/#08
+=== RUN   TestMarshalRawMessageValue/#09
+=== RUN   TestMarshalRawMessageValue/#10
+=== RUN   TestMarshalRawMessageValue/#11
+=== RUN   TestMarshalRawMessageValue/#12
+=== RUN   TestMarshalRawMessageValue/#13
+=== RUN   TestMarshalRawMessageValue/#14
+=== RUN   TestMarshalRawMessageValue/#15
+=== RUN   TestMarshalRawMessageValue/#16
+=== RUN   TestMarshalRawMessageValue/#17
+=== RUN   TestMarshalRawMessageValue/#18
+=== RUN   TestMarshalRawMessageValue/#19
+=== RUN   TestMarshalRawMessageValue/#20
+=== RUN   TestMarshalRawMessageValue/#21
+=== RUN   TestMarshalRawMessageValue/#22
+=== RUN   TestMarshalRawMessageValue/#23
+=== RUN   TestMarshalRawMessageValue/#24
+=== RUN   TestMarshalRawMessageValue/#25
+=== RUN   TestMarshalRawMessageValue/#26
+=== RUN   TestMarshalRawMessageValue/#27
+=== RUN   TestMarshalRawMessageValue/#28
+=== RUN   TestMarshalRawMessageValue/#29
+=== RUN   TestMarshalRawMessageValue/#30
+=== RUN   TestMarshalRawMessageValue/#31
+=== RUN   TestMarshalRawMessageValue/#32
+=== RUN   TestMarshalRawMessageValue/#33
+=== RUN   TestMarshalRawMessageValue/#34
+=== RUN   TestMarshalRawMessageValue/#35
+=== RUN   TestMarshalRawMessageValue/#36
+=== RUN   TestMarshalRawMessageValue/#37
+=== RUN   TestMarshalRawMessageValue/#38
+=== RUN   TestMarshalRawMessageValue/#39
+=== RUN   TestMarshalRawMessageValue/#40
+=== RUN   TestMarshalRawMessageValue/#41
+=== RUN   TestMarshalRawMessageValue/#42
+=== RUN   TestMarshalRawMessageValue/#43
+=== RUN   TestMarshalRawMessageValue/#44
+=== RUN   TestMarshalRawMessageValue/#45
+=== RUN   TestMarshalRawMessageValue/#46
+=== RUN   TestMarshalRawMessageValue/#47
+=== RUN   TestMarshalRawMessageValue/#48
+=== RUN   TestMarshalRawMessageValue/#49
+=== RUN   TestMarshalRawMessageValue/#50
+=== RUN   TestMarshalRawMessageValue/#51
+=== RUN   TestMarshalRawMessageValue/#52
+=== RUN   TestMarshalRawMessageValue/#53
+--- PASS: TestMarshalRawMessageValue (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#00 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#01 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#02 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#03 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#04 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#05 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#06 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#07 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#08 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#09 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#10 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#11 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#12 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#13 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#14 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#15 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#16 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#17 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#18 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#19 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#20 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#21 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#22 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#23 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#24 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#25 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#26 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#27 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#28 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#29 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#30 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#31 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#32 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#33 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#34 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#35 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#36 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#37 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#38 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#39 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#40 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#41 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#42 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#43 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#44 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#45 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#46 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#47 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#48 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#49 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#50 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#51 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#52 (0.00s)
+    --- PASS: TestMarshalRawMessageValue/#53 (0.00s)
+=== RUN   TestMarshalPanic
+--- PASS: TestMarshalPanic (0.00s)
+=== RUN   TestMarshalUncommonFieldNames
+--- PASS: TestMarshalUncommonFieldNames (0.00s)
+=== RUN   TestMarshalerError
+=== RUN   TestMarshalerError/#00
+=== RUN   TestMarshalerError/#01
+--- PASS: TestMarshalerError (0.00s)
+    --- PASS: TestMarshalerError/#00 (0.00s)
+    --- PASS: TestMarshalerError/#01 (0.00s)
+=== RUN   TestIssue63379
+--- PASS: TestIssue63379 (0.00s)
+=== RUN   TestSynctestMarshal
+--- PASS: TestSynctestMarshal (0.00s)
+=== RUN   TestValid
+=== RUN   TestValid/#00
+=== RUN   TestValid/#01
+=== RUN   TestValid/#02
+=== RUN   TestValid/#03
+=== RUN   TestValid/#04
+=== RUN   TestValid/#05
+--- PASS: TestValid (0.00s)
+    --- PASS: TestValid/#00 (0.00s)
+    --- PASS: TestValid/#01 (0.00s)
+    --- PASS: TestValid/#02 (0.00s)
+    --- PASS: TestValid/#03 (0.00s)
+    --- PASS: TestValid/#04 (0.00s)
+    --- PASS: TestValid/#05 (0.00s)
+=== RUN   TestCompactAndIndent
+=== RUN   TestCompactAndIndent/#00
+=== RUN   TestCompactAndIndent/#01
+=== RUN   TestCompactAndIndent/#02
+=== RUN   TestCompactAndIndent/#03
+=== RUN   TestCompactAndIndent/#04
+=== RUN   TestCompactAndIndent/#05
+=== RUN   TestCompactAndIndent/#06
+=== RUN   TestCompactAndIndent/#07
+=== RUN   TestCompactAndIndent/#08
+=== RUN   TestCompactAndIndent/#09
+--- PASS: TestCompactAndIndent (0.00s)
+    --- PASS: TestCompactAndIndent/#00 (0.00s)
+    --- PASS: TestCompactAndIndent/#01 (0.00s)
+    --- PASS: TestCompactAndIndent/#02 (0.00s)
+    --- PASS: TestCompactAndIndent/#03 (0.00s)
+    --- PASS: TestCompactAndIndent/#04 (0.00s)
+    --- PASS: TestCompactAndIndent/#05 (0.00s)
+    --- PASS: TestCompactAndIndent/#06 (0.00s)
+    --- PASS: TestCompactAndIndent/#07 (0.00s)
+    --- PASS: TestCompactAndIndent/#08 (0.00s)
+    --- PASS: TestCompactAndIndent/#09 (0.00s)
+=== RUN   TestIndentPrefix
+=== RUN   TestIndentPrefix/#00
+=== RUN   TestIndentPrefix/#01
+=== RUN   TestIndentPrefix/#02
+--- PASS: TestIndentPrefix (0.00s)
+    --- PASS: TestIndentPrefix/#00 (0.00s)
+    --- PASS: TestIndentPrefix/#01 (0.00s)
+    --- PASS: TestIndentPrefix/#02 (0.00s)
+=== RUN   TestCompactSeparators
+=== RUN   TestCompactSeparators/#00
+=== RUN   TestCompactSeparators/#01
+--- PASS: TestCompactSeparators (0.00s)
+    --- PASS: TestCompactSeparators/#00 (0.00s)
+    --- PASS: TestCompactSeparators/#01 (0.00s)
+=== RUN   TestCompactBig
+--- PASS: TestCompactBig (0.11s)
+=== RUN   TestIndentBig
+=== PAUSE TestIndentBig
+=== RUN   TestIndentErrors
+=== RUN   TestIndentErrors/#00
+=== RUN   TestIndentErrors/#01
+--- PASS: TestIndentErrors (0.00s)
+    --- PASS: TestIndentErrors/#00 (0.00s)
+    --- PASS: TestIndentErrors/#01 (0.00s)
+Go passing tests (name<TAB>seconds; each row expands to `=== RUN   {name}` and `--- PASS: {name} ({seconds}s)`): 3 rows
+TestEncoder	0.00
+TestEncoderErrorAndReuseEncodeState	0.00
+TestEncoderIndent	0.00
+=== RUN   TestEncoderSetEscapeHTML
+=== RUN   TestEncoderSetEscapeHTML/c
+=== RUN   TestEncoderSetEscapeHTML/ct
+=== RUN   TestEncoderSetEscapeHTML/"<&>"
+=== RUN   TestEncoderSetEscapeHTML/tagStruct
+=== RUN   TestEncoderSetEscapeHTML/"<str>"
+=== RUN   TestEncoderSetEscapeHTML/stringOption
+--- PASS: TestEncoderSetEscapeHTML (0.00s)
+    --- PASS: TestEncoderSetEscapeHTML/c (0.00s)
+    --- PASS: TestEncoderSetEscapeHTML/ct (0.00s)
+    --- PASS: TestEncoderSetEscapeHTML/"<&>" (0.00s)
+    --- PASS: TestEncoderSetEscapeHTML/tagStruct (0.00s)
+    --- PASS: TestEncoderSetEscapeHTML/"<str>" (0.00s)
+    --- PASS: TestEncoderSetEscapeHTML/stringOption (0.00s)
+Go passing tests (name<TAB>seconds; each row expands to `=== RUN   {name}` and `--- PASS: {name} ({seconds}s)`): 4 rows
+TestDecoder	0.00
+TestDecoderBuffered	0.00
+TestRawMessage	0.00
+TestNullRawMessage	0.00
+=== RUN   TestBlocking
+=== RUN   TestBlocking/#00
+=== RUN   TestBlocking/#01
+--- PASS: TestBlocking (0.00s)
+    --- PASS: TestBlocking/#00 (0.00s)
+    --- PASS: TestBlocking/#01 (0.00s)
+=== RUN   TestDecodeInStream
+=== RUN   TestDecodeInStream/#00
+=== RUN   TestDecodeInStream/#01
+=== RUN   TestDecodeInStream/#02
+=== RUN   TestDecodeInStream/#03
+=== RUN   TestDecodeInStream/#04
+=== RUN   TestDecodeInStream/#05
+=== RUN   TestDecodeInStream/#06
+=== RUN   TestDecodeInStream/#07
+=== RUN   TestDecodeInStream/#08
+=== RUN   TestDecodeInStream/#09
+=== RUN   TestDecodeInStream/#10
+=== RUN   TestDecodeInStream/#11
+=== RUN   TestDecodeInStream/#12
+=== RUN   TestDecodeInStream/#13
+=== RUN   TestDecodeInStream/#14
+=== RUN   TestDecodeInStream/#15
+=== RUN   TestDecodeInStream/#16
+=== RUN   TestDecodeInStream/#17
+=== RUN   TestDecodeInStream/#18
+--- PASS: TestDecodeInStream (0.00s)
+    --- PASS: TestDecodeInStream/#00 (0.00s)
+    --- PASS: TestDecodeInStream/#01 (0.00s)
+    --- PASS: TestDecodeInStream/#02 (0.00s)
+    --- PASS: TestDecodeInStream/#03 (0.00s)
+    --- PASS: TestDecodeInStream/#04 (0.00s)
+    --- PASS: TestDecodeInStream/#05 (0.00s)
+    --- PASS: TestDecodeInStream/#06 (0.00s)
+    --- PASS: TestDecodeInStream/#07 (0.00s)
+    --- PASS: TestDecodeInStream/#08 (0.00s)
+    --- PASS: TestDecodeInStream/#09 (0.00s)
+    --- PASS: TestDecodeInStream/#10 (0.00s)
+    --- PASS: TestDecodeInStream/#11 (0.00s)
+    --- PASS: TestDecodeInStream/#12 (0.00s)
+    --- PASS: TestDecodeInStream/#13 (0.00s)
+    --- PASS: TestDecodeInStream/#14 (0.00s)
+    --- PASS: TestDecodeInStream/#15 (0.00s)
+    --- PASS: TestDecodeInStream/#16 (0.00s)
+    --- PASS: TestDecodeInStream/#17 (0.00s)
+    --- PASS: TestDecodeInStream/#18 (0.00s)
+=== RUN   TestHTTPDecoding
+--- PASS: TestHTTPDecoding (0.01s)
+=== RUN   TestTokenError
+--- PASS: TestTokenError (0.00s)
+=== RUN   TestDecoderInputOffset
+=== RUN   TestDecoderInputOffset/ArrayEOF
+=== RUN   TestDecoderInputOffset/ObjectEOF
+--- PASS: TestDecoderInputOffset (0.00s)
+    --- PASS: TestDecoderInputOffset/ArrayEOF (0.00s)
+    --- PASS: TestDecoderInputOffset/ObjectEOF (0.00s)
+=== RUN   TestDecoderMaxBytesError
+--- PASS: TestDecoderMaxBytesError (0.00s)
+=== RUN   TestStructTagObjectKey
+=== RUN   TestStructTagObjectKey/#00
+=== RUN   TestStructTagObjectKey/#01
+=== RUN   TestStructTagObjectKey/#02
+=== RUN   TestStructTagObjectKey/#03
+=== RUN   TestStructTagObjectKey/#04
+=== RUN   TestStructTagObjectKey/#05
+=== RUN   TestStructTagObjectKey/#06
+=== RUN   TestStructTagObjectKey/#07
+=== RUN   TestStructTagObjectKey/#08
+=== RUN   TestStructTagObjectKey/#09
+=== RUN   TestStructTagObjectKey/#10
+=== RUN   TestStructTagObjectKey/#11
+=== RUN   TestStructTagObjectKey/#12
+=== RUN   TestStructTagObjectKey/#13
+=== RUN   TestStructTagObjectKey/#14
+=== RUN   TestStructTagObjectKey/#15
+--- PASS: TestStructTagObjectKey (0.00s)
+    --- PASS: TestStructTagObjectKey/#00 (0.00s)
+    --- PASS: TestStructTagObjectKey/#01 (0.00s)
+    --- PASS: TestStructTagObjectKey/#02 (0.00s)
+    --- PASS: TestStructTagObjectKey/#03 (0.00s)
+    --- PASS: TestStructTagObjectKey/#04 (0.00s)
+    --- PASS: TestStructTagObjectKey/#05 (0.00s)
+    --- PASS: TestStructTagObjectKey/#06 (0.00s)
+    --- PASS: TestStructTagObjectKey/#07 (0.00s)
+    --- PASS: TestStructTagObjectKey/#08 (0.00s)
+    --- PASS: TestStructTagObjectKey/#09 (0.00s)
+    --- PASS: TestStructTagObjectKey/#10 (0.00s)
+    --- PASS: TestStructTagObjectKey/#11 (0.00s)
+    --- PASS: TestStructTagObjectKey/#12 (0.00s)
+    --- PASS: TestStructTagObjectKey/#13 (0.00s)
+    --- PASS: TestStructTagObjectKey/#14 (0.00s)
+    --- PASS: TestStructTagObjectKey/#15 (0.00s)
+=== RUN   TestCaseSensitivity
+=== RUN   TestCaseSensitivity/Unmarshal/v1
+=== RUN   TestCaseSensitivity/Unmarshal/v2
+--- PASS: TestCaseSensitivity (0.00s)
+    --- PASS: TestCaseSensitivity/Unmarshal/v1 (0.00s)
+    --- PASS: TestCaseSensitivity/Unmarshal/v2 (0.00s)
+=== RUN   TestOmitEmptyOption
+=== RUN   TestOmitEmptyOption/Marshal/v1
+=== RUN   TestOmitEmptyOption/Marshal/v2
+--- PASS: TestOmitEmptyOption (0.00s)
+    --- PASS: TestOmitEmptyOption/Marshal/v1 (0.00s)
+    --- PASS: TestOmitEmptyOption/Marshal/v2 (0.00s)
+=== RUN   TestStringOption
+=== RUN   TestStringOption/Marshal/v1
+=== RUN   TestStringOption/Marshal/v2
+=== RUN   TestStringOption/Unmarshal/Null/v1
+=== RUN   TestStringOption/Unmarshal/Bool/v1
+=== RUN   TestStringOption/Unmarshal/Shallow/v1
+=== RUN   TestStringOption/Unmarshal/Null/v2
+=== RUN   TestStringOption/Unmarshal/Bool/v2
+=== RUN   TestStringOption/Unmarshal/Shallow/v2
+--- PASS: TestStringOption (0.00s)
+    --- PASS: TestStringOption/Marshal/v1 (0.00s)
+    --- PASS: TestStringOption/Marshal/v2 (0.00s)
+    --- PASS: TestStringOption/Unmarshal/Null/v1 (0.00s)
+    --- PASS: TestStringOption/Unmarshal/Bool/v1 (0.00s)
+    --- PASS: TestStringOption/Unmarshal/Shallow/v1 (0.00s)
+    --- PASS: TestStringOption/Unmarshal/Null/v2 (0.00s)
+    --- PASS: TestStringOption/Unmarshal/Bool/v2 (0.00s)
+    --- PASS: TestStringOption/Unmarshal/Shallow/v2 (0.00s)
+=== RUN   TestNilSlicesAndMaps
+=== RUN   TestNilSlicesAndMaps/Marshal/v1
+=== RUN   TestNilSlicesAndMaps/Marshal/v2
+--- PASS: TestNilSlicesAndMaps (0.00s)
+    --- PASS: TestNilSlicesAndMaps/Marshal/v1 (0.00s)
+    --- PASS: TestNilSlicesAndMaps/Marshal/v2 (0.00s)
+=== RUN   TestArrays
+=== RUN   TestArrays/Unmarshal/TooFew/v1
+=== RUN   TestArrays/Unmarshal/TooFew/v2
+=== RUN   TestArrays/Unmarshal/TooMany/v1
+=== RUN   TestArrays/Unmarshal/TooMany/v2
+--- PASS: TestArrays (0.00s)
+    --- PASS: TestArrays/Unmarshal/TooFew/v1 (0.00s)
+    --- PASS: TestArrays/Unmarshal/TooFew/v2 (0.00s)
+    --- PASS: TestArrays/Unmarshal/TooMany/v1 (0.00s)
+    --- PASS: TestArrays/Unmarshal/TooMany/v2 (0.00s)
+=== RUN   TestByteArrays
+=== RUN   TestByteArrays/Marshal/v1
+=== RUN   TestByteArrays/Marshal/v2
+=== RUN   TestByteArrays/Unmarshal/v1
+=== RUN   TestByteArrays/Unmarshal/v2
+--- PASS: TestByteArrays (0.00s)
+    --- PASS: TestByteArrays/Marshal/v1 (0.00s)
+    --- PASS: TestByteArrays/Marshal/v2 (0.00s)
+    --- PASS: TestByteArrays/Unmarshal/v1 (0.00s)
+    --- PASS: TestByteArrays/Unmarshal/v2 (0.00s)
+=== RUN   TestPointerReceiver
+=== RUN   TestPointerReceiver/Marshal/v1
+=== RUN   TestPointerReceiver/Marshal/v2
+=== RUN   TestPointerReceiver/Unmarshal/v1
+=== RUN   TestPointerReceiver/Unmarshal/v2
+--- PASS: TestPointerReceiver (0.00s)
+    --- PASS: TestPointerReceiver/Marshal/v1 (0.00s)
+    --- PASS: TestPointerReceiver/Marshal/v2 (0.00s)
+    --- PASS: TestPointerReceiver/Unmarshal/v1 (0.00s)
+    --- PASS: TestPointerReceiver/Unmarshal/v2 (0.00s)
+=== RUN   TestMapDeterminism
+=== RUN   TestMapDeterminism/Marshal/v1
+=== RUN   TestMapDeterminism/Marshal/v2
+--- PASS: TestMapDeterminism (0.00s)
+    --- PASS: TestMapDeterminism/Marshal/v1 (0.00s)
+    --- PASS: TestMapDeterminism/Marshal/v2 (0.00s)
+=== RUN   TestEscapeHTML
+=== RUN   TestEscapeHTML/Marshal/v1
+=== RUN   TestEscapeHTML/Marshal/v2
+--- PASS: TestEscapeHTML (0.00s)
+    --- PASS: TestEscapeHTML/Marshal/v1 (0.00s)
+    --- PASS: TestEscapeHTML/Marshal/v2 (0.00s)
+=== RUN   TestInvalidUTF8
+=== RUN   TestInvalidUTF8/Marshal/v1
+=== RUN   TestInvalidUTF8/Marshal/v2
+=== RUN   TestInvalidUTF8/Unmarshal/v1
+=== RUN   TestInvalidUTF8/Unmarshal/v2
+--- PASS: TestInvalidUTF8 (0.00s)
+    --- PASS: TestInvalidUTF8/Marshal/v1 (0.00s)
+    --- PASS: TestInvalidUTF8/Marshal/v2 (0.00s)
+    --- PASS: TestInvalidUTF8/Unmarshal/v1 (0.00s)
+    --- PASS: TestInvalidUTF8/Unmarshal/v2 (0.00s)
+=== RUN   TestDuplicateNames
+=== RUN   TestDuplicateNames/Unmarshal/v1
+=== RUN   TestDuplicateNames/Unmarshal/v2
+--- PASS: TestDuplicateNames (0.00s)
+    --- PASS: TestDuplicateNames/Unmarshal/v1 (0.00s)
+    --- PASS: TestDuplicateNames/Unmarshal/v2 (0.00s)
+=== RUN   TestMergeNull
+=== RUN   TestMergeNull/Unmarshal/v1
+=== RUN   TestMergeNull/Unmarshal/v2
+--- PASS: TestMergeNull (0.00s)
+    --- PASS: TestMergeNull/Unmarshal/v1 (0.00s)
+    --- PASS: TestMergeNull/Unmarshal/v2 (0.00s)
+=== RUN   TestMergeComposite
+=== RUN   TestMergeComposite/Unmarshal/v1
+=== RUN   TestMergeComposite/Unmarshal/v2
+--- PASS: TestMergeComposite (0.00s)
+    --- PASS: TestMergeComposite/Unmarshal/v1 (0.00s)
+    --- PASS: TestMergeComposite/Unmarshal/v2 (0.00s)
+=== RUN   TestTimeDurations
+--- SKIP: TestTimeDurations (0.00s)
+=== RUN   TestEmptyStructs
+=== RUN   TestEmptyStructs/Marshal
+=== RUN   TestEmptyStructs/Marshal#01
+=== RUN   TestEmptyStructs/Unmarshal
+=== RUN   TestEmptyStructs/Unmarshal#01
+--- PASS: TestEmptyStructs (0.00s)
+    --- PASS: TestEmptyStructs/Marshal (0.00s)
+    --- PASS: TestEmptyStructs/Marshal#01 (0.00s)
+    --- PASS: TestEmptyStructs/Unmarshal (0.00s)
+    --- PASS: TestEmptyStructs/Unmarshal#01 (0.00s)
+=== CONT  TestMarshalFloat
+=== CONT  TestIndentBig
+--- PASS: TestMarshalFloat (0.08s)
+--- PASS: TestIndentBig (0.30s)
+=== RUN   FuzzUnmarshalJSON
+=== RUN   FuzzUnmarshalJSON/seed#0
+--- PASS: FuzzUnmarshalJSON (0.00s)
+    --- PASS: FuzzUnmarshalJSON/seed#0 (0.00s)
+=== RUN   FuzzDecoderToken
+=== RUN   FuzzDecoderToken/seed#0
+--- PASS: FuzzDecoderToken (0.00s)
+    --- PASS: FuzzDecoderToken/seed#0 (0.00s)
+Go passing tests (name<TAB>seconds; each row expands to `=== RUN   {name}` and `--- PASS: {name} ({seconds}s)`): 13 rows
+Example_customMarshalJSON	0.00
+ExampleMarshal	0.00
+ExampleUnmarshal	0.00
+ExampleDecoder	0.00
+ExampleDecoder_Token	0.00
+ExampleDecoder_Decode_stream	0.00
+ExampleRawMessage_unmarshal	0.00
+ExampleRawMessage_marshal	0.00
+ExampleIndent	0.00
+ExampleMarshalIndent	0.00
+ExampleValid	0.00
+ExampleHTMLEscape	0.00
+Example_textMarshalJSON	0.00
+PASS
+ok  	encoding/json	1.064s
