@@ -114,6 +114,47 @@ fn evict_expired_reports_count() {
 }
 
 #[test]
+fn zero_capacity_rejects_stash_without_evicting_existing_rows() {
+    let (store, dir) = tmp_store(60, 1);
+    let key = store.stash("a").unwrap().key;
+    assert!(SqliteStore::with_limits(dir.path().join("stash.db"), 60, 0).is_err());
+    assert_eq!(store.retrieve(&key).unwrap().as_deref(), Some("a"));
+}
+
+#[test]
+fn zero_ttl_rejects_refresh_without_changing_generation() {
+    let (store, dir) = tmp_store(60, 1);
+    let original = store.stash("a").unwrap();
+    assert!(SqliteStore::with_limits(dir.path().join("stash.db"), 0, 1).is_err());
+    assert!(store.delete(&original.key, original.generation).unwrap());
+}
+
+#[test]
+fn shorter_ttl_stash_cannot_return_an_evicted_key() {
+    let (store, dir) = tmp_store(3600, 1);
+    let key = store.stash("a").unwrap().key;
+    let short = SqliteStore::with_limits(dir.path().join("stash.db"), 60, 1).unwrap();
+    assert!(short.stash("b").is_err());
+    assert_eq!(store.retrieve(&key).unwrap().as_deref(), Some("a"));
+    let replacement = store.stash("b").unwrap();
+    assert_eq!(store.retrieve(&key).unwrap(), None);
+    assert_eq!(
+        store.retrieve(&replacement.key).unwrap().as_deref(),
+        Some("b")
+    );
+}
+
+#[test]
+fn evicted_refresh_rolls_back_the_previous_generation() {
+    let (store, dir) = tmp_store(3600, 2);
+    let original = store.stash("a").unwrap();
+    let _ = store.stash("b").unwrap();
+    let short = SqliteStore::with_limits(dir.path().join("stash.db"), 60, 1).unwrap();
+    assert!(short.stash("a").is_err());
+    assert!(store.delete(&original.key, original.generation).unwrap());
+}
+
+#[test]
 fn fifo_eviction_when_over_capacity() {
     let (store, _dir) = tmp_store(60, 3);
     let k0 = store.stash("0").unwrap().key;

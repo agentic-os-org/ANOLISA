@@ -157,7 +157,9 @@ Both backends enforce:
   SQLite file nor guarantees secure erasure of disk data.
 - **Capacity** (FIFO): once the live entry count exceeds the limit (InMemory
   1000; SQLite 10 000), the oldest entries are evicted. This prevents
-  unbounded growth from runaway compression.
+  unbounded growth from runaway compression. If SQLite evicts the write
+  itself (for example, a refresh with a shorter TTL), it rolls back the
+  transaction and returns an error instead of an unusable key.
 
 SQLite deletes expired rows, allocates ownership tokens, and performs the
 live-row check, `created` decision, upsert, and capacity enforcement in one `BEGIN IMMEDIATE`
@@ -165,8 +167,9 @@ transaction. A singleton `stash_metadata` row persists the generation
 high-water mark across row deletion, expiry, lazy purge, and eviction; opening
 older databases migrates the generation column and repairs that high-water
 mark from the existing rows. InMemory keeps the equivalent high-water counter
-under its store lock. Both backends fail without changing stash state when the
-signed SQLite generation limit is exhausted.
+under its store lock. A write fails without changing stash state when capacity
+or TTL is zero, the signed SQLite generation limit is exhausted, or SQLite
+evicts the new generation during the write.
 
 ## CLI
 
