@@ -7,8 +7,8 @@ import json
 import math
 import os
 import sys
+from fractions import Fraction
 from pathlib import Path
-from typing import Any
 
 EXPECTED_SETTINGS = {
     "agents": 32,
@@ -31,7 +31,7 @@ LIMITS = {
 }
 
 
-def evaluate(summary: Any) -> tuple[bool, str]:
+def evaluate(summary: object) -> tuple[bool, str]:
     """Reject invalid evidence before accepting measurements within the limits."""
     if not isinstance(summary, dict):
         raise ValueError("resource summary must be a JSON object")
@@ -55,16 +55,18 @@ def evaluate(summary: Any) -> tuple[bool, str]:
         actual = settings.get(name)
         if isinstance(actual, bool) or actual != expected:
             errors.append(f"Expected settings.{name} = {expected!r}, got {actual!r}.")
+
     window = run.get("measurement_window")
     if not isinstance(window, dict) or not all(
-        type(window.get(key)) in (int, float) and math.isfinite(window[key])
-        for key in ("start", "end")
+        type(value) in (int, float) and abs(value) <= sys.float_info.max
+        for value in (window.get("start"), window.get("end"))
     ):
         errors.append("Missing or invalid load measurement window.")
-    elif not math.isclose(
-        window["end"] - window["start"], duration, rel_tol=0, abs_tol=1e-6
-    ):
-        errors.append(f"The measured load window must span {duration} seconds.")
+    else:
+        # Preserve the exact difference when one bound is an int and the other is a float.
+        span = Fraction(window["end"]) - Fraction(window["start"])
+        if abs(span - duration) > Fraction(1, 1_000_000):
+            errors.append(f"The measured load window must span {duration} seconds.")
 
     lines = [
         "### AgentSight resource limits",
