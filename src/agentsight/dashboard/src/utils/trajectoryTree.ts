@@ -72,17 +72,20 @@ function subagentKey(doc: AtifDocument, index: number): string {
  * which collapse `layoutTree`'s centre map and make later siblings unreachable
  * via `findNodeByPath`.
  */
-function allocateSegment(preferred: string, usedSegments: Set<string>): string {
-  if (!usedSegments.has(preferred)) {
-    usedSegments.add(preferred);
+function allocateSegment(preferred: string, nextSuffix: Map<string, number>): string {
+  // Keys reserve sibling paths. Values skip suffixes already assigned for each base.
+  const start = nextSuffix.get(preferred);
+  if (start === undefined) {
+    nextSuffix.set(preferred, 2);
     return preferred;
   }
-  let suffix = 2;
-  while (usedSegments.has(`${preferred}#${suffix}`)) {
+  let suffix = start;
+  while (nextSuffix.has(`${preferred}#${suffix}`)) {
     suffix += 1;
   }
   const unique = `${preferred}#${suffix}`;
-  usedSegments.add(unique);
+  nextSuffix.set(preferred, suffix + 1);
+  nextSuffix.set(unique, 2);
   return unique;
 }
 
@@ -105,9 +108,9 @@ function collectRefs(doc: AtifDocument): SubagentTrajectoryRef[] {
 
 function buildNode(doc: AtifDocument, path: string[], depth: number): TrajNode {
   const embedded = subagentsOf(doc);
-  const usedSegments = new Set<string>();
+  const nextSuffix = new Map<string, number>();
   const children: TrajNode[] = embedded.map((sub, i) => {
-    const key = allocateSegment(subagentKey(sub, i), usedSegments);
+    const key = allocateSegment(subagentKey(sub, i), nextSuffix);
     return buildNode(sub, [...path, key], depth + 1);
   });
 
@@ -131,8 +134,8 @@ function buildNode(doc: AtifDocument, path: string[], depth: number): TrajNode {
       }
       continue;
     }
-    const preferred = usedSegments.has(ref.session_id) ? refId : ref.session_id;
-    const segment = allocateSegment(preferred, usedSegments);
+    const preferred = nextSuffix.has(ref.session_id) ? refId : ref.session_id;
+    const segment = allocateSegment(preferred, nextSuffix);
     const nodePath = [...path, segment];
     const extNode: TrajNode = {
       path: nodePath,
