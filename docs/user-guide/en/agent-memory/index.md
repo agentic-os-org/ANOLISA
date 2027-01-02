@@ -790,10 +790,12 @@ guard. Invalid archives are deleted and counted separately in the sweep
 summary; their sidecars are removed once they too exceed the age guard.
 Valid pairs are retained without rewriting their metadata. This validation
 reads each eligible archive in full during mount opening.
-If opening or reading an archive fails, the sweep retains the archive and
-its sidecar, logs a warning, and counts a validation failure. Permission or
-storage access failures do not establish corruption; restore access and
-open the mount again to retry validation.
+For an archive past the age guard, an error opening or reading the archive
+or its sidecar leaves both files in place. The sweep logs a warning and
+counts a validation failure. Restore access and reopen the mount to retry.
+If the sidecar can be read in full but ends partway through a UTF-8
+character, the sweep treats it as truncated JSON and repairs it only
+after validating the archive.
 
 `mem_snapshot_list` excludes entries without a regular archive file; it does
 not perform a full integrity check. A directory named `<id>.tar.gz` cannot
