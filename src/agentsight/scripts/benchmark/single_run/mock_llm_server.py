@@ -52,8 +52,7 @@ class RequestRecorder:
         )
         with self.lock:
             if self.run_id != run_id:
-                if self.handle is not None:
-                    self.handle.close()
+                self._close_ledger()
                 self.handle = (self.directory / f"{run_id}.jsonl").open(
                     "a", encoding="utf-8", buffering=1
                 )
@@ -64,10 +63,15 @@ class RequestRecorder:
     def close(self) -> None:
         """Close the active per-run ledger owned by the server."""
         with self.lock:
-            if self.handle is not None:
-                self.handle.close()
-            self.handle = None
-            self.run_id = None
+            self._close_ledger()
+
+    def _close_ledger(self) -> None:
+        # The caller holds the lock. Closing can fail while flushing the ledger.
+        handle = self.handle
+        self.handle = None
+        self.run_id = None
+        if handle is not None:
+            handle.close()
 
 
 def header_value(headers: dict[str, str], name: str) -> str | None:
