@@ -481,7 +481,7 @@ V2 loads custom business rules from `/etc/agent-sec/pii-checker/rules.yaml` at d
 `agent-sec-daemon --pii-rules /absolute/path/rules.yaml` selects an alternative. Restart to update.
 Scanner 2.2.4 classifies standalone AWS access key IDs starting with `ASIA` as `api_key`.
 Scanner 2.2.5 also classifies Slack `xoxe-` tokens as `api_key` findings.
-V1 retains `~/.config/agent-sec/pii-checker/rules.yaml`. V2 reports coverage, rule identity and `summary.scanner_version: "2.2.5"`;
+V1 retains `~/.config/agent-sec/pii-checker/rules.yaml`. V2 reports coverage, rule identity and `summary.scanner_version: "2.2.6"`;
 a `pass` result with partial coverage does not establish complete detection. This phase preserves
 Hook contracts without switching live hosts or adding PDP enforcement.
 The shared CLI `--trace-context` adapter propagates attribution through the top-level OTel
