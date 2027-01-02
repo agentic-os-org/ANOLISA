@@ -579,6 +579,19 @@ test('authenticated dashboard mutators redirect unauthenticated 401 responses to
   }
 });
 
+test('interruption paging forwards the page and preserves server totals', async (t) => {
+  const original = global.fetch;
+  t.after(() => { global.fetch = original; });
+  const result = { page: 2, total: 16, unresolved: 5, events: [{ interruption_id: 'oldest' }] };
+  global.fetch = async (url) => {
+    const query = new URL(url).searchParams;
+    assert.equal(query.get('limit'), '15');
+    assert.equal(query.get('page'), '2');
+    return Response.json(result);
+  };
+  assert.deepEqual(await fetchInterruptions({ page: 2, limit: 15 }), result);
+});
+
 test('agent-health and latency fetch helpers forward AbortSignal when provided', async (t) => {
   const originalFetch = global.fetch;
   t.after(() => {

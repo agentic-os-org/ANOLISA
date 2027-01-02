@@ -231,6 +231,15 @@ curl -s "$BASE/api/interruptions/session-counts"
 curl -s -X POST "$BASE/api/interruptions/11111111222222223333333344444444/resolve"
 ```
 
+On Linux, `GET /api/interruptions` returns an array of the newest matching events by default.
+Add `page=1` to request a page with `events`, the current `page`, and counts for the
+whole filtered window (`total` and `unresolved`). The page size is `limit` (default
+200, maximum 1,000). Pages start at 1. Out-of-range page numbers are clamped to
+the nearest page. An empty result has page 1 and zero counts. Keep the time
+window and filters fixed when reading subsequent pages. Events with identical
+timestamps appear in reverse insertion order. Each request reads a fresh snapshot,
+so changes to matching events can move rows between pages.
+
 `count` and `stats` always report unresolved events only. Add
 `-H "Authorization: Bearer $TOKEN"` for non-loopback access.
 

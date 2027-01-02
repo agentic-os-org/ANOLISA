@@ -221,6 +221,13 @@ curl -s "$BASE/api/interruptions/session-counts"
 curl -s -X POST "$BASE/api/interruptions/11111111222222223333333344444444/resolve"
 ```
 
+在 Linux 上，`GET /api/interruptions` 默认按时间从新到旧返回匹配事件的数组。加上 `page=1` 后，
+响应包含当前页事件 `events`、实际页码 `page`，以及整个筛选范围内的事件总数 `total`
+和未解决数 `unresolved`。`limit` 指定每页条数，默认 200，最多 1,000。页码从 1 开始，
+超出范围时返回最接近的有效页，无记录时返回第 1 页且计数为零。翻页时请保持时间范围和
+筛选条件一致。时间戳相同的事件按写入顺序倒序排列。每次请求读取独立的快照，
+匹配事件发生变化时，部分记录可能移到其他页。
+
 `count` 与 `stats` 固定只统计未解决事件。非本机访问请加
 `-H "Authorization: Bearer $TOKEN"`。
 

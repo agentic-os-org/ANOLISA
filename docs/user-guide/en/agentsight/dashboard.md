@@ -107,6 +107,11 @@ Live Agent health plus the interruption inbox: every unresolved event with its t
 session, and conversation. **Resolve** closes an event, **Details** opens the captured evidence.
 The latency panel switches between the last 24 hours, 7 days, and 30 days.
 
+The server filters events before paging, so you can reach matches beyond the newest 200.
+The unresolved count covers all matching pages. Changing a filter or the page size returns
+you to page 1. The macOS local viewer returns an empty list. If an older server returns
+a nonempty list without page counts, the inbox prompts you to update the server.
+
 The **Prompt cache** panel below the Agent cards uses the same range. Each row is one Agent,
 provider, and model with its token-weighted hit rate, the rate of the preceding window of the same
 length, and a status; rows that need review open by default and list the causes of low hits with a
