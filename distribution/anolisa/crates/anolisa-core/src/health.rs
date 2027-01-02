@@ -8,6 +8,7 @@
 //! slice (systemd, ports, HTTP, capabilities) lands.
 
 mod engine;
+mod pattern;
 mod spec;
 
 pub use engine::{CheckEnv, ServiceProbes, run_check};
