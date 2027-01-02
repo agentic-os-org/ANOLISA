@@ -334,6 +334,71 @@ class QwenWorkInstallTests(unittest.TestCase):
         self.assertIn(str(hooks), error)
         self.assertFalse(self.target.exists())
 
+    def test_runtime_requires_post_tool_commands(self) -> None:
+        hooks = self.source / "hooks/hooks.json"
+        valid_groups = json.loads(hooks.read_text(encoding="utf-8"))["hooks"]["PostToolUse"]
+        for manifest, message in (
+            ({}, "hooks must be an object"),
+            ({"hooks": []}, "hooks must be an object"),
+            ({"hooks": {}}, "hooks.PostToolUse is required"),
+            ({"hooks": {"PostToolUse": []}}, "hooks.PostToolUse must contain a hook group"),
+            ({"hooks": {"PostToolUse": {}}}, "hooks.PostToolUse must be an array"),
+            ({"hooks": {"PostToolUse": [None]}}, "hooks.PostToolUse[0] must be an object"),
+            (
+                {"hooks": {"PostToolUse": [{"hooks": []}]}},
+                "hooks.PostToolUse[0].hooks must contain a command hook",
+            ),
+            (
+                {"hooks": {"PostToolUse": [{"hooks": [{"type": "command", "command": " "}]}]}},
+                "hooks.PostToolUse[0].hooks[0].command must be nonempty",
+            ),
+            (
+                {"hooks": {"PostToolUse": valid_groups, "SessionStart": "x"}},
+                "hooks.SessionStart must be an array",
+            ),
+            (
+                {"hooks": {"PostToolUse": [{"hooks": [{"type": "prompt", "command": "x"}]}]}},
+                "hooks.PostToolUse[0].hooks[0] must be a command hook",
+            ),
+            (
+                {"hooks": {"PostToolUse": [{"hooks": [{"type": "command", "command": "true"}]}]}},
+                "hooks.PostToolUse must run compress_response_hook.py",
+            ),
+        ):
+            hooks.write_text(json.dumps(manifest), encoding="utf-8")
+            before = snapshot(self.root)
+            for action in (("detect",), ("install", "--dry-run"), ("install",)):
+                with self.subTest(manifest=manifest, action=action):
+                    _, error = self.run_action(*action, success=False)
+                    self.assertIn(f"{hooks}: {message}", error)
+                    self.assertFalse(self.target.exists())
+            with self.subTest(manifest=manifest):
+                self.assertEqual(snapshot(self.root), before)
+
+    def test_detect_warns_about_incomplete_pre_tool_coverage(self) -> None:
+        hooks = self.source / "hooks/hooks.json"
+        manifest = json.loads(hooks.read_text(encoding="utf-8"))
+        pre_tool = manifest["hooks"].pop("PreToolUse")
+        _, error = self.run_action("detect")
+        self.assertNotIn("PreToolUse coverage", error)
+
+        pre_tool[0]["matcher"] = "Bash"
+        post_only = manifest["hooks"]
+        for reason, events in (
+            ("missing", post_only),
+            ("empty", {**post_only, "PreToolUse": []}),
+            ("missing workspace tools", {**post_only, "PreToolUse": pre_tool}),
+        ):
+            with self.subTest(reason=reason):
+                hooks.write_text(json.dumps({"hooks": events}), encoding="utf-8")
+                out, error = self.run_action("detect")
+                self.assertIn("Resources ready", out)
+                self.assertIn("WARNING: PreToolUse coverage is incomplete", error)
+
+        hooks.write_text(json.dumps(manifest), encoding="utf-8")
+        self.run_action("install")
+        self.assertTrue(self.target.is_dir())
+
     def test_staged_runtime_validation_precedes_replacement(self) -> None:
         self.run_action("install")
         self.upgrade_source()
