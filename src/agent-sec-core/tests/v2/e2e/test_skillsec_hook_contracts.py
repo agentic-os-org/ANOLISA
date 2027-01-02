@@ -549,6 +549,33 @@ def test_out_of_scope_show_preserves_error_policy_without_config_changes(
     assert config.read_bytes() == before
 
 
+@pytest.mark.parametrize("hook_case", ["qwen"], indirect=True)
+@pytest.mark.parametrize(
+    "frontmatter",
+    [
+        "\tname: example\n\tdescription: Tab-indented fallback fixture\n\tmetadata:\n  disable-model-invocation: true",
+        "  seed: value\nname: example\ndescription: Mixed-indent fallback fixture",
+        "description: |\n  name: decoy\n  disable-model-invocation: true\n  ---\nname: example\ndisable-model-invocation: false",
+    ],
+)
+def test_qwen_fallback_and_block_scalar_frontmatter_reach_ledger_policy(
+    hook_case: HookCase, frontmatter: str
+) -> None:
+    _prepare(hook_case, "pass")
+    host, skill, _, _, _ = hook_case
+    (skill / "SKILL.md").write_text(
+        f"---\n{frontmatter}\n---\nDrifted post-certification body\n",
+        encoding="utf-8",
+    )
+    output, _ = _invoke(hook_case, policy="block")
+    _risk(host, output)
+    assert (
+        "Skill Ledger [drifted]"
+        in output["hookSpecificOutput"]["permissionDecisionReason"]
+    )
+    _audit(hook_case)
+
+
 @pytest.mark.parametrize(
     "hook_case", ["qwen", "cosh", "hermes", "openclaw"], indirect=True
 )

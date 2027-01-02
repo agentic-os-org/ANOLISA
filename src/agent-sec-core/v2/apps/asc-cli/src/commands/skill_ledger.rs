@@ -509,13 +509,95 @@ fn qwen_frontmatter(bytes: &[u8], limit: u64) -> Result<Option<Value>, &'static 
         if line.trim_ascii_end() == b"---" {
             return Ok(std::str::from_utf8(&bytes[start..end])
                 .ok()
-                .and_then(asc_capability_skill_sec::scanner::qwen_metadata));
+                .and_then(|source| {
+                    asc_capability_skill_sec::scanner::qwen_metadata(source)
+                        .or_else(|| qwen_simple_frontmatter(source))
+                }));
         }
     }
     if bytes.len() as u64 > limit {
         return Err("skill_frontmatter_limit");
     }
     Ok(None)
+}
+
+fn qwen_simple_value(value: &str) -> Option<Value> {
+    match value {
+        "true" => Some(Value::Bool(true)),
+        "false" => Some(Value::Bool(false)),
+        "null" => None,
+        _ => Some(Value::String(
+            value
+                .strip_prefix('"')
+                .and_then(|inner| inner.strip_suffix('"'))
+                .map_or_else(
+                    || value.to_owned(),
+                    |inner| inner.replace("\\\"", "\"").replace("\\\\", "\\"),
+                ),
+        )),
+    }
+}
+
+fn qwen_simple_frontmatter(source: &str) -> Option<Value> {
+    let filtered: Vec<&str> = source
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim();
+            !trimmed.is_empty() && !trimmed.starts_with('#')
+        })
+        .collect();
+    let mut fields = serde_json::Map::new();
+    let mut array_key: Option<String> = None;
+    let mut array_items = Vec::new();
+    let mut object_key: Option<String> = None;
+
+    for (index, line) in filtered.iter().copied().enumerate() {
+        if let Some(item) = line.strip_prefix("  - ")
+            && array_key.is_some()
+        {
+            if let Some(parsed) = qwen_simple_value(item.trim()) {
+                array_items.push(parsed);
+            }
+            continue;
+        }
+        if let Some(key) = array_key.take() {
+            fields.insert(key, Value::Array(std::mem::take(&mut array_items)));
+        }
+        if object_key.is_some() && line.starts_with("  ") {
+            continue;
+        }
+        if let Some(key) = object_key.take() {
+            fields.insert(key, Value::Object(serde_json::Map::new()));
+        }
+        let Some((raw_key, raw_value)) = line.split_once(':') else {
+            continue;
+        };
+        let key = raw_key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let value = raw_value.trim();
+        if value.is_empty() {
+            if let Some(next) = filtered.get(index + 1) {
+                if next.starts_with("  - ") {
+                    array_key = Some(key.to_owned());
+                } else if next.starts_with("  ") {
+                    object_key = Some(key.to_owned());
+                }
+            }
+        } else if let Some(parsed) = qwen_simple_value(value) {
+            fields.insert(key.to_owned(), parsed);
+        } else {
+            fields.remove(key);
+        }
+    }
+    if let Some(key) = array_key {
+        fields.insert(key, Value::Array(array_items));
+    }
+    if let Some(key) = object_key {
+        fields.insert(key, Value::Object(serde_json::Map::new()));
+    }
+    (!fields.is_empty()).then_some(Value::Object(fields))
 }
 
 impl SkillLedgerCommand {
@@ -1127,6 +1209,128 @@ mod tests {
             Err("skill_frontmatter_limit")
         );
         assert_eq!(super::qwen_frontmatter(b"# No metadata\n", 64), Ok(None));
+    }
+
+    #[test]
+    fn qwen_lookup_preserves_top_level_fields_across_nested_and_block_scalars() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().join("project");
+        let user = directory.path().join("user");
+        for (metadata, expected_disabled) in [
+            (
+                "name: greeting\ndescription: \"safe # not comment\" # trailing\nmetadata:\n  name: decoy\n  disable-model-invocation: true",
+                false,
+            ),
+            (
+                "description: |\n  name: decoy\n  disable-model-invocation: true\n\n  ---\nname: greeting\ndisable-model-invocation: false",
+                false,
+            ),
+            (
+                "description: >\n  name: decoy\n  disable-model-invocation: false\n  ---\nname: greeting\ndisable-model-invocation: true",
+                true,
+            ),
+            ("name: greeting\ndescription: |\n  # literal heading", false),
+        ] {
+            let skill = write_qwen_skill(&project.join("skills"), "project-skill", metadata);
+            let mut diagnostics = BTreeSet::new();
+            assert_eq!(
+                super::qwen_select(&project, &user, "greeting", &mut diagnostics),
+                Ok((skill.canonicalize().unwrap(), expected_disabled)),
+                "metadata:\n{metadata}"
+            );
+            assert!(diagnostics.is_empty());
+        }
+
+        // A comment-only plain description in the project tier does not shadow a valid user skill.
+        write_qwen_skill(
+            &project.join("skills"),
+            "project-skill",
+            "name: greeting\ndescription:\n  # comment only",
+        );
+        let fallback = write_qwen_skill(
+            &user.join("skills"),
+            "user-skill",
+            "name: greeting\ndescription: User tier fallback",
+        );
+        assert_eq!(
+            super::qwen_select(&project, &user, "greeting", &mut BTreeSet::new()),
+            Ok((fallback.canonicalize().unwrap(), false))
+        );
+    }
+
+    #[test]
+    fn qwen_frontmatter_falls_back_to_simple_parser_when_yaml_is_malformed() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        for (metadata, expected_disabled) in [
+            ("  seed: value\nname: greeting\ndescription: ok", false),
+            ("\tname: greeting\n\tdescription: ok", false),
+            ("name: greeting\n\tdescription: ok", false),
+            (
+                "  \tname: \"greeting\"\n  \tdescription: \"say \\\"hi\\\" \\\\ ok\"",
+                false,
+            ),
+            (
+                "  seed: value\nname: greeting\ndescription: ok\nmetadata:\n  name: decoy\n  disable-model-invocation: true",
+                false,
+            ),
+            (
+                "\tname: greeting\n\tdescription: ok\n\tmetadata:\n  disable-model-invocation: true",
+                false,
+            ),
+            (
+                "metadata:\n  broken: \"unclosed\nname: greeting\ndescription: Run check: fast\ndisable-model-invocation: false",
+                false,
+            ),
+            (
+                "\tname: greeting\n\tdescription: ok\n\tdisable-model-invocation: true",
+                true,
+            ),
+        ] {
+            let skill = write_qwen_skill(root, "example-folder", metadata);
+            let mut diagnostics = BTreeSet::new();
+            assert_eq!(
+                super::qwen_match(root, "greeting", &mut diagnostics),
+                Ok(Some((skill.canonicalize().unwrap(), expected_disabled))),
+                "metadata:\n{metadata}"
+            );
+            assert!(diagnostics.is_empty());
+        }
+
+        for rejected in [
+            "\tname: greeting\n\tdescription:",
+            "\tname: greeting\n\tdescription: null",
+            "\tname: greeting\n\tdescription: ok\n\tdescription: null",
+        ] {
+            write_qwen_skill(root, "example-folder", rejected);
+            assert_eq!(
+                super::qwen_match(root, "greeting", &mut BTreeSet::new()),
+                Ok(None),
+                "rejected:\n{rejected}"
+            );
+        }
+
+        let parsed = super::qwen_frontmatter(
+            b"---\n\t# comment\n\t: empty-key\n\torphan line\n\tnotes:\n\ttags:\n  - \"one\"\n  - null\n  - two\n\tname: greeting\n\tdescription: \"say \\\"hi\\\" \\\\ ok\"\n\tdisable-model-invocation: true\n\tdisable-model-invocation: null\n\ttrailing:\n  nested: 1\n---\n",
+            512,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(parsed["name"], "greeting");
+        assert_eq!(parsed["description"], "say \"hi\" \\ ok");
+        assert_eq!(parsed["tags"], json!(["one", "two"]));
+        assert_eq!(parsed["trailing"], json!({}));
+        assert!(parsed.get("disable-model-invocation").is_none());
+
+        let eof_array =
+            super::qwen_frontmatter(b"---\n\tname: greeting\n\ttags:\n  - alpha\n---\n", 256)
+                .unwrap()
+                .unwrap();
+        assert_eq!(eof_array["tags"], json!(["alpha"]));
+        assert_eq!(
+            super::qwen_frontmatter(b"---\n\t@invalid\n---\n", 128),
+            Ok(None)
+        );
     }
 
     #[test]
