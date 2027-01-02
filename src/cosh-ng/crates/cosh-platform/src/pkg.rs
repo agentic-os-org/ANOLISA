@@ -71,7 +71,7 @@ pub fn pkg_install(
                 format!("No package manager detected for {}", distro),
                 "pkg",
             )
-            .with_hint("Specify --pkg-backend to override detection"));
+            .with_hint("cosh-cli pkg supports dnf, apt, zypper and Homebrew"));
         }
     };
 

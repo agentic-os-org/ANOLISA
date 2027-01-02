@@ -19,11 +19,11 @@ cosh-ng的交互式终端可在Linux和macOS上运行。软件包和服务命令
 | `ubuntu`、`debian` | apt |
 | `opensuse-leap`、`opensuse-tumbleweed`、`sles` | zypper |
 
-未列出的发行版如果`ID_LIKE`包含以下值之一，可以复用对应的软件包家族：
+未列出的发行版如果`ID`或`ID_LIKE`包含以下值之一，可以复用对应的软件包家族。Anolis OS 23 和 openEuler 只设置了`ID`：
 
-| `ID_LIKE`家族 | 包管理器 |
+| `ID`或`ID_LIKE`家族 | 包管理器 |
 |---|---|
-| `alinux`、`centos`、`fedora`、`rhel` | dnf |
+| `alinux`、`anolis`、`centos`、`fedora`、`openeuler`、`rhel` | dnf |
 | `debian`、`ubuntu` | apt |
 | `opensuse`、`suse` | zypper |
 
