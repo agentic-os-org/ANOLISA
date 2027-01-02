@@ -107,6 +107,66 @@ def run_report(monkeypatch: pytest.MonkeyPatch, metrics: Path) -> dict[str, Any]
     return rendered
 
 
+@pytest.mark.parametrize(
+    ("source", "destination", "alias"),
+    [
+        ("--metrics", "--output", "same"),
+        ("--validation-report", "--summary-output", "same"),
+        ("--load-results", "--output", "hardlink"),
+        ("--load-log", "--summary-output", "symlink"),
+        ("--output", "--summary-output", "missing"),
+    ],
+)
+def test_report_rejects_collisions_before_writing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    source: str,
+    destination: str,
+    alias: str,
+) -> None:
+    paths = {
+        "--output": tmp_path / "report.md",
+        "--summary-output": tmp_path / "summary.json",
+    }
+    if alias == "missing":
+        paths[destination] = paths[source]
+    else:
+        evidence = tmp_path / "evidence"
+        evidence.write_text(
+            REPORT_METRICS if source == "--metrics" else "{}", encoding="utf-8"
+        )
+        paths[source] = evidence
+        if alias == "hardlink":
+            paths[destination].hardlink_to(evidence)
+        elif alias == "symlink":
+            paths[destination].symlink_to(evidence)
+        else:
+            paths[destination] = evidence
+        if destination == "--summary-output":
+            paths["--output"].write_text("previous report", encoding="utf-8")
+
+    before = {p: p.read_bytes() for p in tmp_path.iterdir()}
+    argv = [
+        "render_report.py",
+        "--protocol",
+        "h2" if source == "--load-log" else "sse",
+        "--qps",
+        "20",
+        "--duration",
+        "2",
+    ]
+    for flag, path in paths.items():
+        argv.extend([flag, str(path)])
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as exc:
+        render_report.main()
+    assert exc.value.code == 2
+    error = capsys.readouterr().err.splitlines()[-1]
+    assert source in error and destination in error
+    assert {p: p.read_bytes() for p in tmp_path.iterdir()} == before
+
+
 def test_report_main_reads_one_plain_snapshot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -558,6 +558,36 @@ def render_markdown(
     return "\n".join(lines) + "\n"
 
 
+def _check_output_paths(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> None:
+    """Protect input artifacts and keep the two report destinations distinct."""
+    protected = {
+        "--load-results": args.load_results,
+        "--load-log": args.load_log,
+        "--metrics": args.metrics,
+        "--validation-report": args.validation_report,
+        "--agent-summary": args.agent_summary,
+    }
+    for flag, path in (
+        ("--output", args.output),
+        ("--summary-output", args.summary_output),
+    ):
+        if path is None:
+            continue
+        for other_flag, other in protected.items():
+            if other is None:
+                continue
+            try:
+                same = path.samefile(other)
+            except FileNotFoundError:
+                # Both outputs can point to the same file before it exists.
+                same = path.resolve() == other.resolve()
+            if same:
+                parser.error(f"{flag} must use a different file from {other_flag}")
+        protected[flag] = path
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
@@ -571,6 +601,7 @@ def main() -> int:
     parser.add_argument("--summary-output", type=Path)
     parser.add_argument("--agent-summary", type=Path)
     args = parser.parse_args()
+    _check_output_paths(parser, args)
     validation = None
     if args.validation_report and args.validation_report.exists():
         try:
