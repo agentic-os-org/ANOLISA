@@ -425,3 +425,36 @@ fn failure_mode_anchors_do_not_promote_midline_substrings_in_routine_lines() {
         );
     }
 }
+
+#[test]
+fn npm_http_fetch_checks_status_field_not_arbitrary_tokens() {
+    let templates = HashSet::new();
+    for mode in [BuildLogMode::Success, BuildLogMode::DiagnosticFailure] {
+        for line in [
+            "npm http fetch GET 200 https://registry.npmjs.org/accepts 23ms",
+            "npm http fetch POST 201 https://registry.npmjs.org/pkg 45ms (cache hit)",
+            "npm http fetch HEAD 204 https://registry.npmjs.org/pkg 12ms",
+        ] {
+            assert_eq!(
+                classify(line, BuildLogFormat::Npm, &templates, mode),
+                LineRole::Routine(RoutineFamily::NpmFetch),
+                "expected routine fetch for `{line}` in {mode:?}"
+            );
+        }
+        for line in [
+            "npm http fetch GET 404 https://registry.npmjs.org/missing 200 ms",
+            "npm http fetch GET 503 https://registry.npmjs.org/pkg 204 ms",
+            "npm http fetch GET 500 https://registry.npmjs.org/pkg/200 15ms",
+            "npm http fetch GET 403 https://registry.npmjs.org/pkg 200",
+            "npm http fetch 404 https://registry.npmjs.org/pkg 200 ms",
+            "npm http fetch get 200 https://registry.npmjs.org/pkg 20ms",
+            "npm http fetch GET 2001 https://registry.npmjs.org/pkg 200 ms",
+        ] {
+            assert_eq!(
+                classify(line, BuildLogFormat::Npm, &templates, mode),
+                LineRole::Unknown,
+                "expected failing or malformed fetch to stay unknown for `{line}` in {mode:?}"
+            );
+        }
+    }
+}
