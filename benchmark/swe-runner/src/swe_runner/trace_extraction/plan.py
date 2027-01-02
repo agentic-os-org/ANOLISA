@@ -79,6 +79,8 @@ class TraceCollectionPlan(BaseModel):
         )
 
         metadata = _load_metadata(resolved_metadata_path)
+        fallback = bool(resolved_metadata_path and (resolved_metadata_path.parent / "openclaw-profiles").is_dir())
+        source_metadata = _sanitize_trace_metadata(metadata, fallback=fallback)
 
         resolved_start_ns = _resolve_start_ns(start, metadata)
         # Match parse_time_value before deciding whether the recorded end applies.
@@ -108,7 +110,7 @@ class TraceCollectionPlan(BaseModel):
             TraceSourceResolveContext(
                 start_ns=resolved_start_ns,
                 end_ns=resolved_end_ns,
-                metadata=metadata,
+                metadata=source_metadata,
                 run_metadata_path=resolved_metadata_path,
                 source_options={"openclaw_profiles_dir": resolved_profiles_dir},
             )
@@ -150,6 +152,62 @@ class TraceCollectionPlan(BaseModel):
         if self.source_plan is None:
             raise ExtractionError("Trace collection plan is missing a trace source")
         return cast(TraceSourcePlan, self.source_plan).collect(resolved_trace_root)
+
+
+def _clean_metadata_text(value: object) -> str | None:
+    """Return a trimmed metadata string, ignoring blank or non-printable values."""
+    if not isinstance(value, str) or not value.isprintable():
+        return None
+    return value.strip() or None
+
+
+def _clean_metadata_ids(raw: object) -> list[str] | None:
+    """Keep printable, non-empty instance IDs from metadata."""
+    if not isinstance(raw, list):
+        return None
+    cleaned: list[str] = []
+    for item in raw:
+        text = _clean_metadata_text(item)
+        if text is not None and text not in cleaned:
+            cleaned.append(text)
+    return cleaned or None
+
+
+def _clean_metadata_mapping(raw: object) -> dict[str, str] | None:
+    """Keep printable, non-empty keys and values from a metadata mapping."""
+    if not isinstance(raw, dict):
+        return None
+    cleaned: dict[str, str] = {}
+    for key, value in raw.items():
+        clean_key, clean_value = _clean_metadata_text(key), _clean_metadata_text(value)
+        if clean_key is None or clean_value is None or clean_key in cleaned:
+            continue
+        cleaned[clean_key] = clean_value
+    return cleaned or None
+
+
+def _sanitize_trace_metadata(metadata: dict[str, object] | None, *, fallback: bool) -> dict[str, object] | None:
+    """Sanitize recorded trace identifiers before source resolution."""
+    if metadata is None:
+        return None
+    sanitized = dict(metadata)
+    for field, cleaner in (
+        ("instance_ids", _clean_metadata_ids),
+        ("session_ids", _clean_metadata_mapping),
+    ):
+        if field in sanitized:
+            cleaned = cleaner(sanitized[field])
+            if cleaned is None:
+                sanitized.pop(field)
+            else:
+                sanitized[field] = cleaned
+    raw_dirs = sanitized.get("openclaw_profile_dirs")
+    cleaned_dirs = _clean_metadata_mapping(raw_dirs)
+    if cleaned_dirs is not None:
+        sanitized["openclaw_profile_dirs"] = cleaned_dirs
+    elif not (isinstance(raw_dirs, dict) and raw_dirs and not fallback):
+        sanitized.pop("openclaw_profile_dirs", None)
+    return sanitized
 
 
 def _load_metadata(run_metadata_path: Path | None) -> dict[str, object] | None:
