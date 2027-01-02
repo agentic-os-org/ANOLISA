@@ -15,7 +15,7 @@ blake3 = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 chrono = { workspace = true, features = ["serde"] }
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["functions"] }
 thiserror.workspace = true
 dirs.workspace = true
 libc.workspace = true
