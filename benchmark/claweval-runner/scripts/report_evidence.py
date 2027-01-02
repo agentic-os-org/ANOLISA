@@ -104,10 +104,8 @@ def load_task_info(task_id: str, tasks_dir: str, *, selected: dict | None = None
     with yaml_path.open(encoding="utf-8") as file:
         try:
             data = load_yaml_unique(file)
-        except RecursionError:
-            raise ValueError(
-                f"task.yaml is nested too deeply to load: {yaml_path}"
-            ) from None
+        except yaml.YAMLError as exc:
+            raise ValueError(f"Invalid task.yaml {yaml_path}: {exc}") from exc
     if not isinstance(data, dict):
         return {"task_id": task_id, "error": "task.yaml must contain a mapping"}
     return project_task(task_id, data)
@@ -149,10 +147,8 @@ def index_report_tasks(tasks_dir: str, task_ids: set[str], *, inputs: list[Path]
                     inputs.append(manifest_path)
                 try:
                     data = load_yaml_unique(stream)
-                except RecursionError:
-                    raise ValueError(
-                        f"task.yaml is nested too deeply to load: {manifest_path}"
-                    ) from None
+                except yaml.YAMLError as exc:
+                    raise ValueError(f"Invalid task.yaml {manifest_path}: {exc}") from exc
         except (ValueError, RuntimeError, yaml.YAMLError, UnicodeDecodeError, OSError):
             if dir_name in task_ids:
                 raise

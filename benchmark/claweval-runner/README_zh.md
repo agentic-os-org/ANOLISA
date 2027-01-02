@@ -391,6 +391,9 @@ C 类任务的 `trace_end.user_agent_rounds` 记录实际发给 OpenClaw 的回�
 `--prefix`、`--filter`、`--tag` 或 `--range` 时，会先拒绝 Unicode `Cc` 控制字符，
 且参数值必须包含至少一个非空白字符。使用 `--dry-run` 预览时也会检查。
 `--tag` 与 YAML `tags` 列表中的标签逐字匹配，区分大小写，并保留首尾空白。
+如果候选任务清单不可读、不是有效的 YAML 或不包含映射，标签筛选会在环境初始化前
+停止并报告 `task.yaml` 的路径。请修正清单后重试；即使使用 `--dry-run`，runner
+也不会悄悄跳过该清单。
 使用 `--tasks-file` 或 `--tasks-string` 时，指定的每个任务目录都必须包含
 `task.yaml`。如果目录或文件缺失，命令会列出对应的任务名并在环境初始化前
 报错退出，不会只运行或预览剩余的任务。`--tasks-dir` 与 `--tasks-file`

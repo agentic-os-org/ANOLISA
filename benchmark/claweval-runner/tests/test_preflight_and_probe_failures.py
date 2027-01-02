@@ -123,6 +123,34 @@ class TestPreflightSubprocessFailures:
         with patch.object(preflight.subprocess, "run", return_value=_completed(stdout=out, returncode=1)):
             assert preflight.check_openclaw_plugins() == []
 
+    @pytest.mark.parametrize(
+        ("output", "expected"),
+        [
+            ("Plugin errors:\t0\r\nNo plugin issues detected.\r\n", []),
+            ("Plugin errors: 2\n", ["openclaw reported 'Plugin errors'"]),
+            ("Plugin errors:\n", ["openclaw reported 'Plugin errors'"]),
+            (
+                "Plugin errors: 0\nFailed to start CLI: boom\n",
+                ["openclaw reported 'Failed to start CLI'"],
+            ),
+            (
+                "Plugin errors: 0\n- alpha [load]:   \n",
+                ["plugin 'alpha' failed to load"],
+            ),
+            (
+                "\x9b31m- alpha [init]: boom\x1b[0m\n",
+                ["plugin 'alpha' failed to init: boom"],
+            ),
+            (
+                "\x9d0;doctor\x9c\x9b31m- alpha [init]: boom\x9b0m\n",
+                ["plugin 'alpha' failed to init: boom"],
+            ),
+        ],
+    )
+    def test_plugin_doctor_diagnostics(self, output: str, expected: list[str]) -> None:
+        with patch.object(preflight.subprocess, "run", return_value=_completed(stdout=output)):
+            assert preflight.check_openclaw_plugins(env={}) == expected
+
     def test_openclaw_permission_error_returns_actionable_error(self):
         with patch.object(preflight.subprocess, "run", side_effect=PermissionError("Permission denied")):
             errs = preflight.check_openclaw_plugins()

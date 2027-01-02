@@ -201,7 +201,15 @@ def discover_tasks(tasks_dir: str, tag: str = None, range_str: str = None,
     if tag:
         filtered = []
         for d in task_dirs:
-            td = load_task_yaml(os.path.join(d, "task.yaml"))
+            manifest = os.path.join(d, "task.yaml")
+            try:
+                td = load_task_yaml(manifest)
+            except KeyError:
+                log(f"[ERROR] Invalid batch task inputs: {manifest}: invalid YAML scalar")
+                sys.exit(1)
+            except (OSError, ValueError, yaml.YAMLError) as exc:
+                log(f"[ERROR] Invalid batch task inputs: {manifest}: {exc}")
+                sys.exit(1)
             tags = td.get("tags")
             if isinstance(tags, list) and tag in tags:
                 filtered.append(d)

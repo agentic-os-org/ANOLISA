@@ -136,6 +136,33 @@ def test_incomplete_exact_selection_stops_before_setup(
     assert "Dry run:" not in output
 
 
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize(
+    "manifest", ["tags: [unterminated\n", "- general\n", "tags: !!bool maybe\n"]
+)
+def test_tag_discovery_reports_invalid_manifest(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], dry_run: bool, manifest: str
+) -> None:
+    root = _tasks(tmp_path)
+    path = root / "T002_email" / "task.yaml"
+    path.write_text(manifest, encoding="utf-8")
+    argv = ["ce-runner", "batch", "--tasks-dir", str(root), "--tag", "general"]
+    if dry_run:
+        argv.append("--dry-run")
+    with (
+        patch.object(sys, "argv", argv),
+        patch.object(batch_runner, "load_config") as load_config,
+        pytest.raises(SystemExit) as error,
+    ):
+        main()
+    assert error.value.code == 1
+    output = capsys.readouterr().out
+    assert "Invalid batch task inputs" in output
+    assert str(path) in output
+    assert "Traceback" not in output
+    load_config.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "options",
     [
