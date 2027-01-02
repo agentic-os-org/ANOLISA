@@ -843,8 +843,8 @@ fn build_log_config() -> PostToolPipelineConfig {
 
 fn diff_input(context_width: usize) -> String {
     format!(
-        "diff --git a/f b/f\nindex 123..456 100644\n--- a/f\n+++ b/f\n@@ -1,12 +1,12 @@\n{}-old\n+new\n tail\n",
-        format!(" {}\n", "x".repeat(context_width)).repeat(10)
+        "diff --git a/f b/f\nindex 123..456 100644\n--- a/f\n+++ b/f\n@@ -1,72 +1,72 @@\n{}-old\n+new\n tail\n",
+        format!(" {}\n", "x".repeat(context_width)).repeat(70)
     )
 }
 
@@ -902,8 +902,8 @@ fn diff_retains_changes_and_recovers_original_with_one_stash_write() {
         );
         assert_eq!(run.response.recoverability, Recoverability::Retrievable);
         assert!(run.response.output.contains("-old\n+new\n tail\n"));
-        assert!(run.response.output.contains("@@ -9,4 +9,4 @@"));
-        assert!(run.response.before_tokens - run.response.after_tokens >= 16);
+        assert!(run.response.output.contains("@@ -69,4 +69,4 @@"));
+        assert!(run.response.before_tokens - run.response.after_tokens >= 250);
         assert_eq!(run.response.stash_keys.len(), 1);
         assert_eq!(
             concrete.retrieve(&run.response.stash_keys[0]).unwrap(),
@@ -924,7 +924,7 @@ fn diff_rejection_rolls_back_and_dry_run_uses_temporary_stash() {
         config.diff_compression_enabled = true;
         let mut req = request(&input);
         let (disposition, writes, deletes) = match mode {
-            0 => (Disposition::NoSavings, 1, 1),
+            0 => (Disposition::NoSavings, 0, 0),
             1 => {
                 config.timeout = Duration::ZERO;
                 (Disposition::Timeout, 1, 1)
@@ -1038,11 +1038,11 @@ fn diff_error_fact_guard_falls_back_to_stage1_lossless_and_rolls_back_stage2_sta
     let mut colored = String::from(
         "\x1b[1m--- old/lib.rs\x1b[0m\n\
          \x1b[1m+++ new/lib.rs\x1b[0m\n\
-         \x1b[36m@@ -1,12 +1,12 @@\x1b[0m\n \
+         \x1b[36m@@ -1,72 +1,72 @@\x1b[0m\n \
          error[E0308]: mismatched types in context line\n",
     );
-    for _ in 0..9 {
-        colored.push_str(&format!(" {}\n", "x".repeat(80)));
+    for _ in 0..69 {
+        colored.push_str(&format!(" {}\n", "x".repeat(100)));
     }
     colored.push_str("\x1b[31m-old_val\x1b[0m\n\x1b[32m+new_val\x1b[0m\n tail\n");
 
@@ -1102,8 +1102,8 @@ fn bare_diff_u_exit_code_1_and_git_show_compress_through_pipeline() {
     let bare = format!(
         "--- old/app.rs\t2026-12-03 10:00:00\n\
          +++ new/app.rs\t2026-12-03 10:01:00\n\
-         @@ -1,12 +1,12 @@\n{}-old\n+new\n tail\n",
-        format!(" {}\n", "y".repeat(80)).repeat(10)
+         @@ -1,72 +1,72 @@\n{}-old\n+new\n tail\n",
+        format!(" {}\n", "y".repeat(100)).repeat(70)
     );
     let concrete = Arc::new(CountingStore::default());
     let store: Arc<dyn StashStore> = concrete.clone();
@@ -1133,8 +1133,8 @@ fn bare_diff_u_exit_code_1_and_git_show_compress_through_pipeline() {
          index 123..456 100644\n\
          --- a/app.rs\n\
          +++ b/app.rs\n\
-         @@ -1,12 +1,12 @@\n{}-old\n+new\n tail\n",
-        format!(" {}\n", "z".repeat(80)).repeat(10)
+         @@ -1,72 +1,72 @@\n{}-old\n+new\n tail\n",
+        format!(" {}\n", "z".repeat(100)).repeat(70)
     );
     let req_show = request(&git_show);
     let run_show = PostToolPipeline::run(&req_show, &config, Some(&store));
@@ -1144,7 +1144,7 @@ fn bare_diff_u_exit_code_1_and_git_show_compress_through_pipeline() {
         [AppliedOperation::DiffReduction]
     );
     assert!(run_show.response.output.contains("feat: update app"));
-    assert!(run_show.response.output.contains("@@ -9,4 +9,4 @@"));
+    assert!(run_show.response.output.contains("@@ -69,4 +69,4 @@"));
 }
 
 #[test]
@@ -1317,10 +1317,10 @@ fn host_trimmed_bash_diffs_compress_retrievably_and_stay_strict_without_recovery
          index 1111111..2222222 100644\n\
          --- a/src/lib.rs\n\
          +++ b/src/lib.rs\n\
-         @@ -1,13 +1,13 @@\n",
+         @@ -1,73 +1,73 @@\n",
     );
-    for i in 1..=10 {
-        plain.push_str(&format!(" line_{i:02}_{}\n", "x".repeat(60)));
+    for i in 1..=70 {
+        plain.push_str(&format!(" line_{i:02}_{}\n", "x".repeat(100)));
     }
     plain.push_str("-old_value\n+new_value\n tail_line_01\n tail_line_02");
 
@@ -1350,10 +1350,10 @@ fn host_trimmed_bash_diffs_compress_retrievably_and_stay_strict_without_recovery
     let mut bare = String::from(
         "--- a.txt\t2026-12-07 10:00:00\n\
          +++ b.txt\t2026-12-07 10:01:00\n\
-         @@ -1,13 +1,13 @@\n",
+         @@ -1,73 +1,73 @@\n",
     );
-    for i in 1..=10 {
-        bare.push_str(&format!(" ctx_{i:02}_{}\n", "y".repeat(60)));
+    for i in 1..=70 {
+        bare.push_str(&format!(" ctx_{i:02}_{}\n", "y".repeat(100)));
     }
     bare.push_str("-before\n+after\n end_01\n end_02");
     let mut req_err = request(&bare);
@@ -2890,10 +2890,10 @@ fn diff_folding_fixtures() -> (String, String, String) {
          index 1234567..89abcde 100644\n\
          --- a/src/lib.rs\n\
          +++ b/src/lib.rs\n\
-         @@ -1,14 +1,14 @@ fn run()\n",
+         @@ -1,72 +1,72 @@ fn run()\n",
     );
-    for i in 1..=12 {
-        code.push_str(&format!(" let ctx_{i:02} = \"{}\";\n", "c".repeat(48)));
+    for i in 1..=70 {
+        code.push_str(&format!(" let ctx_{i:02} = \"{}\";\n", "c".repeat(100)));
     }
     code.push_str("-let mode = old_mode();\n+let mode = new_mode();\n let tail = true;\n");
 

@@ -110,7 +110,7 @@ class HookParity(unittest.TestCase):
             + '</nav><main><h1>Results</h1><p>' + 'Relevant report content. ' * 20
             + '</p></main></body></html>',
             "diff_reduction": "diff --git a/f b/f\nindex 123..456 100644\n--- a/f\n+++ b/f\n"
-            + "@@ -1,12 +1,12 @@\n" + (" " + "unchanged context " * 20 + "\n") * 10
+            + "@@ -1,22 +1,22 @@\n" + (" " + "unchanged context " * 20 + "\n") * 20
             + "-old\n+new\n tail\n",
             "vcs_status_reduction": (
                 "On branch feat/vcs-status\n"

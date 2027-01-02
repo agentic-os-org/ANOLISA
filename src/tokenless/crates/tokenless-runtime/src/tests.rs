@@ -1781,15 +1781,15 @@ fn runtime_records_accurate_artifact_kind_for_each_stash_domain() {
          index 1111111..2222222 100644\n\
          --- a/src/lib.rs\n\
          +++ b/src/lib.rs\n\
-         @@ -1,41 +1,41 @@\n",
+         @@ -1,81 +1,81 @@\n",
     );
-    for index in 0..20 {
+    for index in 0..40 {
         diff.push_str(&format!(
             " unchanged_context_before_line_{index:02}(); // padding to exceed minimum token savings\n"
         ));
     }
     diff.push_str("-let old_value = compute_before();\n+let new_value = compute_after();\n");
-    for index in 0..20 {
+    for index in 0..40 {
         diff.push_str(&format!(
             " unchanged_context_after_line_{index:02}(); // padding to exceed minimum token savings\n"
         ));
