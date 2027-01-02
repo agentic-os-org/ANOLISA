@@ -17,7 +17,7 @@ import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from release_catalog import check_payload, read_catalog, release_manifest
+from release_catalog import check_payload, read_catalog, release_manifest, write_text_atomic
 
 
 def sha256(data: bytes) -> str:
@@ -40,10 +40,17 @@ def decode_git_path(raw: bytes) -> str:
 
 
 def package(source: Path, output: Path, version: str, arch: str, epoch: int) -> Path:
+    try:
+        timestamp = datetime.datetime.fromtimestamp(epoch, datetime.UTC).isoformat()
+    except (OverflowError, OSError, ValueError) as error:
+        raise ValueError(f"epoch is out of range: {epoch}") from error
     released = read_catalog(source)
     check_payload(source, released)
+    component_toml = source / "component.toml"
+    if component_toml.is_symlink() or not component_toml.is_file():
+        raise ValueError(f"component.toml must be a regular file: {component_toml}")
     source_contract = release_manifest(
-        (source / "component.toml").read_text(encoding="utf-8"), released
+        component_toml.read_text(encoding="utf-8"), released
     )
     manifest = tomllib.loads(source_contract)
     if manifest["component"]["name"] != "os-skills" or manifest["component"]["version"] != version:
@@ -65,7 +72,10 @@ def package(source: Path, output: Path, version: str, arch: str, epoch: int) -> 
     contract = contract.replace('modes = ["system"]', 'modes = ["user", "system"]')
     for framework in ("openclaw", "hermes"):
         contract = contract.replace(old_adapter, new_adapter.replace("{framework}", framework), 1)
-    contract += "\n" + (Path(__file__).with_name("layout.toml")).read_text(encoding="utf-8")
+    layout_toml = Path(__file__).with_name("layout.toml")
+    if layout_toml.is_symlink() or not layout_toml.is_file():
+        raise ValueError(f"layout.toml must be a regular file: {layout_toml}")
+    contract += "\n" + layout_toml.read_text(encoding="utf-8")
     raw_manifest = tomllib.loads(contract)
     platform = raw_manifest["component"]["platform"]
     if "linux" not in platform["os"] or arch not in platform["arch"]:
@@ -111,9 +121,15 @@ def package(source: Path, output: Path, version: str, arch: str, epoch: int) -> 
                 raise ValueError(f"duplicate package path: {destination}")
             with open(source_file, "rb") as handle:
                 files[destination] = handle.read()
+    if output.is_symlink():
+        raise ValueError(f"output directory must not be a symlink: {output}")
+    if output.exists() and not output.is_dir():
+        raise ValueError(f"output path must be a directory: {output}")
     archive_name = f"os-skills-{version}-linux-{arch}.tar.gz"
     output.mkdir(parents=True, exist_ok=True)
     archive = output / archive_name
+    if archive.is_symlink() or (archive.exists() and not archive.is_file()):
+        raise ValueError(f"archive output path must be a regular file: {archive}")
     directories = {"."}
     for name in files:
         directories.update(str(parent) for parent in Path(name).parents)
@@ -144,7 +160,7 @@ def package(source: Path, output: Path, version: str, arch: str, epoch: int) -> 
                         tar.addfile(entry, io.BytesIO(data))
         staged.replace(archive)
     archive_hash = sha256(archive.read_bytes())
-    (output / f"{archive_name}.sha256").write_text(f"{archive_hash}  {archive_name}\n")
+    write_text_atomic(output / f"{archive_name}.sha256", f"{archive_hash}  {archive_name}\n")
     identity = f"os-skills-{version}-linux-{arch}-tar"
     components = [
         {
@@ -161,7 +177,7 @@ def package(source: Path, output: Path, version: str, arch: str, epoch: int) -> 
         "serialNumber": f"urn:uuid:{uuid.uuid5(uuid.NAMESPACE_URL, archive_hash)}",
         "version": 1,
         "metadata": {
-            "timestamp": datetime.datetime.fromtimestamp(epoch, datetime.UTC).isoformat(),
+            "timestamp": timestamp,
             "tools": [{"vendor": "ANOLISA", "name": "os-skills-packager", "version": "1"}],
             "component": {
                 "type": "application",
@@ -181,9 +197,11 @@ def package(source: Path, output: Path, version: str, arch: str, epoch: int) -> 
         + [{"ref": c["bom-ref"], "dependsOn": []} for c in components],
     }
     sbom_path = output / f"{archive_name}.cdx.json"
-    sbom_path.write_text(json.dumps(sbom, sort_keys=True, separators=(",", ":")) + "\n")
-    (output / f"{sbom_path.name}.sha256").write_text(
-        f"{sha256(sbom_path.read_bytes())}  {sbom_path.name}\n"
+    sbom_text = json.dumps(sbom, sort_keys=True, separators=(",", ":")) + "\n"
+    write_text_atomic(sbom_path, sbom_text)
+    write_text_atomic(
+        output / f"{sbom_path.name}.sha256",
+        f"{sha256(sbom_text.encode('utf-8'))}  {sbom_path.name}\n",
     )
     return archive
 

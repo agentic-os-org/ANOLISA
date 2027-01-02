@@ -2,9 +2,12 @@
 """Select the Skill directories and adapter entries used by default delivery."""
 
 import argparse
+import os
 from pathlib import Path
 import re
 import shutil
+import stat
+import tempfile
 from typing import List
 
 
@@ -31,11 +34,62 @@ ADAPTER_DETECT = re.compile(
 )
 
 
+def _default_file_mode() -> int:
+    """Return the default 0666 file mode masked by the process umask."""
+    current_umask = os.umask(0)
+    os.umask(current_umask)
+    return 0o666 & ~current_umask
+
+
+def write_text_atomic(path: Path, text: str) -> None:
+    """Write UTF-8 text atomically while refusing symlinks and preserving file mode."""
+    if path.parent.is_symlink():
+        raise ValueError(f"refusing to write through symlinked directory: {path.parent}")
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        target_mode = _default_file_mode()
+    else:
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"refusing to overwrite non-regular path: {path}")
+        target_mode = stat.S_IMODE(st.st_mode)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = -1
+            handle.write(text)
+            handle.flush()
+            os.fchmod(handle.fileno(), target_mode)
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, str(path))
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def read_catalog(source: Path) -> List[Path]:
     """Read the release list and verify every entry names a real Skill."""
+    catalog_path = source / CATALOG
+    if (
+        (source / CATALOG.parent).is_symlink()
+        or catalog_path.is_symlink()
+        or not catalog_path.is_file()
+    ):
+        raise ValueError(f"OS Skills release list must be a regular file: {catalog_path}")
     result = []
     names = set()
-    for line in (source / CATALOG).read_text(encoding="utf-8").splitlines():
+    for line in catalog_path.read_text(encoding="utf-8").splitlines():
         item = line.split("#", 1)[0].strip()
         if not item:
             continue
@@ -120,8 +174,12 @@ def release_manifest(text: str, released: List[Path]) -> str:
 
 
 def stage(source: Path, destination: Path, released: List[Path], layout: str) -> None:
+    if destination.is_symlink():
+        raise ValueError(f"OS Skills staging destination must not be a symlink: {destination}")
+    if destination.exists() and not destination.is_dir():
+        raise ValueError(f"OS Skills staging destination must be a directory: {destination}")
     destination.mkdir(parents=True, exist_ok=True)
-    if destination.is_symlink() or any(destination.iterdir()):
+    if any(destination.iterdir()):
         raise ValueError(f"OS Skills staging destination must be empty: {destination}")
     for path in released:
         target = destination / (path if layout == "source" else path.name)
@@ -167,8 +225,11 @@ def main() -> None:
             for path in released:
                 print(f"./{path.as_posix()}/SKILL.md")
         elif args.action == "manifest":
-            text = (args.source / "component.toml").read_text(encoding="utf-8")
-            args.output.write_text(release_manifest(text, released), encoding="utf-8")
+            component_toml = args.source / "component.toml"
+            if component_toml.is_symlink() or not component_toml.is_file():
+                raise ValueError(f"component.toml must be a regular file: {component_toml}")
+            text = component_toml.read_text(encoding="utf-8")
+            write_text_atomic(args.output, release_manifest(text, released))
         else:
             check_payload(args.source, released)
             stage(args.source, args.destination, released, args.layout)
