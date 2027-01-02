@@ -56,7 +56,13 @@ impl ServeCommand {
         {
             use agentsight::server::run_server;
 
-            let mut server_config = super::load_server_config(&self.config);
+            let mut server_config = match super::try_load_server_config(&self.config) {
+                Ok(config) => config,
+                Err(error) => {
+                    eprintln!("Configuration error: {error}");
+                    std::process::exit(1);
+                }
+            };
             let db_path = self
                 .db
                 .as_ref()
@@ -123,11 +129,16 @@ impl ServeCommand {
 
         #[cfg(not(target_os = "linux"))]
         {
-            let mut config = self
-                .config
-                .as_deref()
-                .map(super::load_server_config)
-                .unwrap_or_default();
+            let mut config = match self.config.as_deref() {
+                Some(path) => match super::try_load_server_config(path) {
+                    Ok(config) => config,
+                    Err(error) => {
+                        eprintln!("Configuration error: {error}");
+                        std::process::exit(1);
+                    }
+                },
+                None => agentsight::config::AgentsightConfig::default(),
+            };
             if self.config.is_none() {
                 config.storage.base_path = dirs::data_local_dir()
                     .unwrap_or_else(|| std::path::PathBuf::from("."))

@@ -116,10 +116,12 @@ AgentSight 只读一个 JSON 文件：`/etc/agentsight/config.json`（可用 `--
 阶段。物理占用超过 `max_db_size_mb` 时触发淘汰，并以逻辑占用降到上限的 90% 为目标。维护不会执行
 `VACUUM`，释放页会留在 SQLite freelist 中供后续写入复用。
 
-`check_interval_inserts` 已不再支持。`schema_version` 缺失或低于当前版本时，AgentSight 会先备份文件，
-将文件中的顶层键覆盖到当前默认配置上，再把 `schema_version` 设为 `7`。这是浅合并：如果已有 `storage`
-等某个配置节，该节会整体替代对应默认配置节，已移除的嵌套键不会自动迁移。自定义配置请从随包发布的
-`agentsight.json` 开始修改，不要把旧字段复制到合并后的文件。
+`check_interval_inserts` 已不再支持。`schema_version` 缺失或低于当前版本时，AgentSight 会先将文件中的
+顶层键浅合并到当前默认配置并做校验：校验通过后，才会备份原文件并重写为 `schema_version` 设为 `7` 的
+新文件；若合并结果未通过校验（例如已有的 `storage` 配置节仍保留 `check_interval_inserts` 等已移除
+的嵌套键），AgentSight 会跳过备份与重写（若已注册日志器则同时输出 `log::warn!`）并保持原文件不动，
+随后由 `serve` 向 `stderr` 输出包含被拒绝配置项的报错并以非零退出码终止。自定义配置请从随包发布的
+`agentsight.json` 开始修改，不要把旧字段复制到配置文件。
 
 ## 功能开关
 
@@ -318,8 +320,10 @@ sudo agentsight discover                                   # 跑一次自己的 
 `schema_version`（当前为 `7`）标记配置格式版本。启动时 AgentSight 会与内置版本比对：
 
 - 相同或更新 → 保留文件不动；
-- 缺失或更旧 → 先复制为 `config.json.bak.<unix秒>`，再把用户配置的顶层键浅合并到当前默认配置中，
-  并将版本更新为当前值。
+- 缺失或更旧 → 先把用户配置的顶层键浅合并到当前默认配置、更新版本为当前值并做校验：
+  - 校验通过 → 复制原文件为 `config.json.bak.<unix秒>` 并写入合并后的文件；
+  - 校验失败 → 跳过备份与重写（若已注册日志器则同时输出 `log::warn!`）并保留原文件不动，`serve`
+    会向 `stderr` 输出包含被拒绝配置项的报错并以非零退出码终止。
 
 已有顶层配置节会保留，缺失的顶层配置节会从默认配置补齐；配置节内部不会递归合并，已有配置节中的嵌套值
 保持原样。升级后请对照随包发布的 `agentsight.json` 检查已经废弃的嵌套字段，然后 reload 服务。
@@ -351,9 +355,13 @@ systemctl is-active agentsight.service
 sudo agentsight summary --last 1
 ```
 
-JSON 语法错误不会阻止 `trace` 或 `serve` 运行。AgentSight 会记录解析错误，不修改原文件、不生成
-schema 备份，并使用内嵌默认配置；`serve` 同时禁用可选的 `tokenless_api` 集成。其他启动错误
-（包括非法的 `tokenless_api` 设置）仍可能阻止服务启动。可用以下命令检查文件和启动告警：
+JSON 语法错误不会阻止 `trace` 或 `serve` 运行。AgentSight 会记录解析错误（`serve` 同时向 `stderr`
+输出告警），不修改原文件、不生成 schema 备份，并使用内嵌默认配置；`serve` 同时禁用可选的 `tokenless_api`
+集成。相反，当配置文件是合法 JSON 但未通过 schema 或语义校验（例如 `storage.max_total_size_mb` 超出
+允许范围，或包含已移除的 `check_interval_inserts` 字段），或者配置文件已存在但无法读取（例如权限不足
+或路径是目录）时，`serve` 会以非零退出码（`1`）终止，向 `stderr` 输出包含被拒绝配置项或读取失败原因
+的报错，不会回退到内嵌默认配置，也不会生成 `.dashboard_token`。其他启动错误（包括非法的
+`tokenless_api` 设置）仍可能阻止服务启动。可用以下命令检查文件和启动告警：
 
 ```bash
 python3 -m json.tool /etc/agentsight/config.json > /dev/null && echo "JSON ok"

@@ -281,9 +281,12 @@ agentsight --version
 ```
 
 RPM 会保留你的 `/etc/agentsight/config.json`（`%config(noreplace)`）。如果新版本提升了
-`schema_version`，AgentSight 会在下次启动时把你的文件复制为 `config.json.bak.<unix秒>`，并写入合并后的
-配置：以当前默认配置为底、叠加你设置过的顶层键，因此自定义 Agent 规则能在升级后保留。数据库可直接沿用，
-无需迁移步骤。
+`schema_version`，AgentSight 会在下次启动时先把你设置过的顶层键浅合并到当前默认配置、更新
+`schema_version` 并校验合并后的文档：校验通过后，才会把原文件复制为 `config.json.bak.<unix秒>` 并写
+入合并后的文件，使顶层自定义项（含自定义 Agent 规则）在升级后保留；若校验失败（例如已有配置节仍保留
+`check_interval_inserts` 等已移除的嵌套键），AgentSight 会跳过备份与重写（若已注册日志器则同时输出
+`log::warn!`）并保持原文件不动，随后由 `serve` 向 `stderr` 输出包含被拒绝配置项的报错并以非零退出码终
+止。数据库可直接沿用，无需迁移步骤。
 
 ## 卸载
 

@@ -262,8 +262,11 @@ const DEFAULT_AGENTS_JSON: &str = include_str!("../agentsight.json");
 /// Current schema version of `agentsight.json`.
 ///
 /// At startup the on-disk config's `schema_version` is compared against this
-/// value. If the on-disk version is missing or older, the config file is
-/// backed up (`.bak`) and overwritten with the embedded default.
+/// value. If the on-disk version is missing or older, its top-level keys are
+/// shallow-merged onto the embedded default and validated; if the merged
+/// document is valid, the old file is backed up (`.bak.<unix-seconds>`) and
+/// rewritten with the merged document. If validation fails, the on-disk file
+/// is left untouched with no backup created.
 pub const CURRENT_SCHEMA_VERSION: u32 = 7;
 
 // ==================== TCP Target Configuration ====================
@@ -893,9 +896,11 @@ pub fn parse_json_rules(
 /// Ensure the agents configuration file exists and is up to date.
 ///
 /// - If the file does not exist, creates it with the embedded default.
-/// - If the file exists but `schema_version` is missing or older than
-///   `CURRENT_SCHEMA_VERSION`, backs up the old file and shallow-merges its
-///   top-level settings into the embedded default.
+/// - If the file exists and `schema_version` is missing or older than
+///   `CURRENT_SCHEMA_VERSION`, shallow-merges its top-level settings onto the
+///   embedded default and validates the merged document: if valid, backs up
+///   the old file and rewrites it with the merged document; if invalid, leaves
+///   the on-disk file untouched with no backup created.
 /// - If the file exists and `schema_version` matches or exceeds the current
 ///   version, leaves it untouched.
 pub fn ensure_default_agents_config(path: &Path) -> anyhow::Result<()> {
@@ -957,6 +962,19 @@ pub fn ensure_default_agents_config(path: &Path) -> anyhow::Result<()> {
 
     let merged =
         serde_json::to_string_pretty(&base).context("Failed to serialize merged agents config")?;
+
+    // Do not overwrite an outdated config with a bumped schema_version that
+    // `load_from_json` would immediately reject (for example a schema-5 file
+    // carrying removed `check_interval_inserts` or an out-of-range
+    // `storage.max_total_size_mb`). Leaving the original file untouched lets
+    // the caller surface the exact semantic/schema rejection instead of
+    // self-rejecting a rewritten schema-7 file.
+    if let Err(err) = AgentsightConfig::new().load_from_json(&merged) {
+        log::warn!(
+            "Config schema_version {on_disk_version:?} < {CURRENT_SCHEMA_VERSION}, merged config at {path:?} failed validation ({err}); skipping schema upgrade"
+        );
+        return Ok(());
+    }
 
     let backup = {
         let ts = std::time::SystemTime::now()
@@ -3256,6 +3274,46 @@ mod tests {
             })
             .collect();
         assert!(backups.is_empty());
+    }
+
+    #[test]
+    fn ensure_default_agents_config_leaves_semantically_invalid_stale_config_untouched() {
+        // Regression for issue #17692: an outdated config containing a removed
+        // nested key (such as `check_interval_inserts`) or an out-of-range
+        // setting must not be backed up and rewritten to CURRENT_SCHEMA_VERSION
+        // only to be immediately rejected by `load_from_file`.
+        let dir = unique_temp_dir();
+        let path = dir.join("agentsight.json");
+        let stale_obsolete = r#"{
+            "schema_version": 5,
+            "storage": {
+                "primary": {
+                    "retention_days": 7,
+                    "check_interval_inserts": 5
+                }
+            },
+            "server": {
+                "auth": { "enabled": false }
+            }
+        }"#;
+        std::fs::write(&path, stale_obsolete).unwrap();
+        ensure_default_agents_config(&path).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), stale_obsolete);
+        let parent = path.parent().unwrap();
+        let backups: Vec<_> = std::fs::read_dir(parent)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("agentsight.json.bak.")
+            })
+            .collect();
+        assert!(
+            backups.is_empty(),
+            "semantically invalid stale config must not trigger backup+overwrite"
+        );
     }
 
     #[test]

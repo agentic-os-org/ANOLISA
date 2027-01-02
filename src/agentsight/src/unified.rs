@@ -462,8 +462,10 @@ impl AgentSight {
         if let Some(path) = config.config_path.clone() {
             // ensure_default_agents_config handles both cases:
             // - File missing: creates it with the embedded default.
-            // - File exists: checks schema_version; if outdated, backs up and
-            //   shallow-merges user top-level sections over the current defaults.
+            // - File exists: checks schema_version; if outdated, shallow-merges
+            //   user top-level sections over the current defaults and validates
+            //   the merged document, backing up and rewriting only when valid
+            //   (otherwise logs a warning and leaves the file untouched).
             let load_result = match crate::config::ensure_default_agents_config(&path) {
                 Ok(()) => config.load_from_file(&path),
                 Err(e) => Err(e),

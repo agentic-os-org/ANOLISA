@@ -534,8 +534,12 @@ AgentSight 通过 `agentsight.json` 配置文件进行统一管理（默认路�
 还应计入 ring buffer、解码器工作内存及 allocator 开销。超时、raw 捕获与过载语义见
 [配置参考](../../docs/user-guide/zh/agentsight/configuration.md#运行时上限)。
 
-配置 schema v5 随包提供上述默认值。启动升级时会备份并整体替换旧配置，自定义规则与设置需从备份恢复。
-实现说明见 [HTTP payload 所有权与内存限额](docs/design/payload-memory_zh.md)。
+配置 schema v7 随包提供上述默认值。启动时，旧配置文件会先将顶层键浅合并到当前默认配置、更新
+`schema_version` 并校验合并后的文档：校验通过后，才会将原文件备份为 `config.json.bak.<unix秒>` 并
+写入合并后的配置，使顶层自定义项（含自定义 Agent 规则）在升级后保留；若校验失败（例如保留的配置节
+仍包含已移除的嵌套键），启动升级会跳过备份与重写（若已注册日志器则同时输出 `log::warn!`）并保持原
+文件不动，随后由 `serve` 向 `stderr` 输出包含被拒绝配置项的报错并以非零退出码终止。实现说明见
+[HTTP payload 所有权与内存限额](docs/design/payload-memory_zh.md)。
 
 ### 运行时指标导出
 

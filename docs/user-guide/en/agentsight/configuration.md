@@ -122,11 +122,14 @@ the pass deletes the oldest eligible records until logical usage is at most 90% 
 does not run `VACUUM`, so freed pages remain on the SQLite freelist for later writes.
 
 `check_interval_inserts` is no longer supported. When `schema_version` is missing or older than the
-current version, AgentSight backs up the file, overlays its top-level keys on the current defaults,
-and sets `schema_version` to `7`. This is a shallow merge: an existing section such as `storage`
-replaces the corresponding default section in full, so removed nested keys are not migrated
-automatically. Start custom files from the shipped `agentsight.json` and do not copy obsolete keys
-into the merged file.
+current version, AgentSight shallow-merges its top-level keys onto the current defaults and
+validates the merged document first: if valid, it backs up the file and rewrites it with
+`schema_version` set to `7`; if validation fails (for example, because an existing `storage`
+section still carries removed nested keys such as `check_interval_inserts`), AgentSight skips
+the backup and rewrite (emitting a `log::warn!` when a logger is active) and leaves the
+original file untouched so `serve` prints the rejection error naming the rejected setting to
+`stderr` and exits non-zero. Start custom files from the shipped `agentsight.json` and
+do not copy obsolete keys into the file.
 
 ## Feature switches
 
@@ -344,8 +347,12 @@ this table. If a new Codex release is not captured, regenerate the entry with
 built-in version:
 
 - equal or newer → your file is left untouched;
-- missing or older → AgentSight copies your file to `config.json.bak.<unix-seconds>`, shallow-merges
-  its top-level keys into the current defaults, and sets the current schema version.
+- missing or older → AgentSight shallow-merges its top-level keys into the current defaults, sets
+  the current schema version, and validates the merged document:
+  - if valid → copies your file to `config.json.bak.<unix-seconds>` and writes the merged file;
+  - if invalid → skips the backup and rewrite (emitting a `log::warn!` when a logger is active)
+    and leaves your file untouched so `serve` prints the rejection error naming the rejected
+    setting to `stderr` and exits non-zero.
 
 Existing top-level sections are preserved and missing sections are added from the defaults. Nested
 values within an existing section are kept as written rather than recursively merged. After an
@@ -382,10 +389,16 @@ systemctl is-active agentsight.service
 sudo agentsight summary --last 1
 ```
 
-Malformed JSON does not stop `trace` or `serve`. AgentSight logs the parse error, leaves the file
-unchanged without creating a schema backup, and uses the embedded defaults. `serve` also disables
-the optional `tokenless_api` integration. Other startup errors, including invalid `tokenless_api`
-settings, can still stop the service. Check the file and startup warnings with:
+Malformed JSON syntax does not stop `trace` or `serve`. AgentSight logs the parse error (and
+`serve` also prints the warning to `stderr`), leaves the file unchanged without creating a schema
+backup, and uses the embedded defaults; `serve` also disables the optional `tokenless_api`
+integration. By contrast, when the config file is valid JSON that fails schema or semantic
+validation (such as an out-of-range `storage.max_total_size_mb` or a removed key like
+`check_interval_inserts`), or when the config path exists but cannot be read (for example, wrong
+permissions or a directory at that path), `serve` exits non-zero (`1`), prints the error naming the
+rejected setting or read failure to `stderr`, and stops without falling back to embedded defaults
+or creating `.dashboard_token`. Other startup errors, including invalid `tokenless_api` settings,
+can still stop the service. Check the file and startup warnings with:
 
 ```bash
 python3 -m json.tool /etc/agentsight/config.json > /dev/null && echo "JSON ok"
