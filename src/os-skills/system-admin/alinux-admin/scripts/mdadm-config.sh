@@ -302,6 +302,13 @@ main() {
     shift
   done
 
+  if [[ -n "${HOME:-}" ]]; then
+    case "$CONFIG_FILE" in
+      "~") CONFIG_FILE="$HOME" ;;
+      "~/"*) CONFIG_FILE="$HOME/${CONFIG_FILE:2}" ;;
+    esac
+  fi
+
   if [[ "$CONFIG_FILE" == -* ]]; then
     CONFIG_FILE="./$CONFIG_FILE"
   fi

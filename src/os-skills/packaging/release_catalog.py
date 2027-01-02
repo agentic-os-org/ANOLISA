@@ -2,10 +2,28 @@
 """Select the Skill directories and adapter entries used by default delivery."""
 
 import argparse
+import os
 from pathlib import Path
 import re
 import shutil
 from typing import List
+
+
+def _expand_user_path(text: str) -> str:
+    """Expand a leading current-user ``~``, ``~/`` or Windows backslash tilde when home is known."""
+    if text != "~" and not text.startswith("~/") and not (
+        os.name == "nt" and text.startswith("~\\")
+    ):
+        return text
+    if os.name != "nt" and os.environ.get("HOME") == "":
+        return text
+    home = os.path.expanduser("~")
+    if not home or home == "~":
+        return text
+    if text == "~":
+        return home
+    rest = text[2:].lstrip("/\\") if os.name == "nt" else text[2:].lstrip("/")
+    return os.path.join(home, rest) if rest else home
 
 
 CATALOG = Path("packaging/released-skills.txt")
@@ -160,6 +178,11 @@ def main() -> None:
     staging.add_argument("destination", type=Path)
     staging.add_argument("--layout", required=True, choices=("source", "flat"))
     args = parser.parse_args()
+    args.source = Path(_expand_user_path(os.fspath(args.source)))
+    for name in ("output", "destination"):
+        value = getattr(args, name, None)
+        if value is not None:
+            setattr(args, name, Path(_expand_user_path(os.fspath(value))))
     try:
         released = read_catalog(args.source)
         if args.action == "paths":

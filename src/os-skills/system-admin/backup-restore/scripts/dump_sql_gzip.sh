@@ -107,6 +107,12 @@ if (( $# < 2 )); then
     exit 2
 fi
 output=$1
+if [[ -n "${HOME:-}" ]]; then
+    case "$output" in
+        "~") output="$HOME" ;;
+        "~/"*) output="$HOME/${output:2}" ;;
+    esac
+fi
 shift
 case "$1" in
     mysqldump|mariadb-dump|pg_dump|pg_dumpall) ;;
