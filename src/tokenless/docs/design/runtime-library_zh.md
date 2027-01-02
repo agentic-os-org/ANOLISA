@@ -59,6 +59,11 @@ PreTool 使用与 `find` 相同的直接调用及内置 Wrapper 识别规则，�
 不会读取自定义 `hooks.transparent_prefixes`，因此这些前缀下的调用仍可能被改写。
 该规则独立于搜索路径共享开关，保留现有 PostTool 文件读取策略。
 
+PreTool 和 PostTool 按相同的规则识别 PowerShell 搜索命令。
+识别 `rg.exe` 和 `grep.exe` 时忽略 ASCII 大小写，也支持调用运算符 `&` 后带引号的程序路径。
+例如，`try { rg.exe match src } finally {}` 中无行号的命中即使看起来像表格也会保留原文。
+关闭路径共享时同样如此。
+
 同一原生命令识别覆盖 `grep`、`rg` 的所有模式；`git grep`、`xargs grep` 和自定义 Wrapper
 前缀不在此识别范围。PostTool 复用该解析器识别 `command_output` 来源的搜索，
 与原生 `Grep` 工具一样，只调用 `SearchResultsCompressor`。统一入口识别带路径和行号的
@@ -175,7 +180,8 @@ PostTool 在搜索路径共享已开启且支持文本替换时，将识别为 `
 不要求内容检测先判为搜索结果。其他工具保留按内容派发：带行号记录要求 `api_response`
 来源，纯路径列表也接受命令输出。
 成功的 `path:line:text` 列表至少包含三条记录，连续记录可以共享完整文件路径。
-行号、正文、顺序和换行保持字节可逆。输入契约不包含路径内的冒号和上下文列表；
+行号、正文、顺序和换行保持字节可逆。
+普通带行号匹配的路径仅允许 Windows 盘符绝对路径前缀（如 `C:\` 或 `C:/`）中的冒号。
 任意不支持的记录都会拒绝整份候选。字节数与估算 Token 均减少后，再经过现有 Runtime 仲裁。
 实际采用时操作为 `search_path_sharing`，Python SDK 对应 `AppliedOperation.SEARCH_PATH_SHARING`；
 恢复等级为 `lossless`，不写入 Stash。
