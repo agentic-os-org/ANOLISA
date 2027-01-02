@@ -170,6 +170,62 @@ def test_l3_companion_alias_cannot_be_overwritten(tmp_path, alias):
     assert destination.read_bytes() == original and companion.read_bytes() == original
 
 
+@pytest.mark.parametrize("blocked", ["tokenless", "headroom", None])
+def test_l1_pairable_limits_only_the_comparison(tmp_path: Path, blocked: str | None) -> None:
+    # The first pair predates the flag. The second still has valid timings and
+    # token counts even when output fact checking was unavailable.
+    left, right = [], []
+    for name, after in [("a", 12), ("b", 3)]:
+        case = {"id": name, "input": name, "domain": "json", "mode": "default"}
+        left.append({"case": case, "tokens_before": 12, "tokens_after": 9, "latency_s": 0.002})
+        right.append(
+            {
+                "sample_id": name,
+                "input": name,
+                "domain": "json",
+                "mode": "default",
+                "tokens_before": 12,
+                "tokens_after": after,
+                "latency_ms": {"p50": 4},
+            }
+        )
+    left[1]["pairable"] = blocked != "tokenless"
+    right[1]["pairable"] = blocked != "headroom"
+    tl = save(tmp_path / "tl.json", {"rows": left})
+    hr = save(tmp_path / "hr.json", {"rows": right})
+    args = parser().parse_args(["--l1", str(tl), "--l1", str(hr), "--out", str(tmp_path / "out")])
+    lines = generate(args)["comparison-report_zh.md"].splitlines()
+    pairs = [line.split(" | ")[3:7] for line in lines if line.startswith("| L1 |")]
+    assert pairs == (
+        [["1", "25.0%", "0.0%", "25.000"]] if blocked else [["2", "25.0%", "37.5%", "-12.500"]]
+    )
+    assert any("标记为不可配对" in line for line in lines) == (blocked is not None)
+    assert any("12→3" in line and "4.000 ms" in line for line in lines)
+    assert any("12→9" in line and "2.000 ms" in line for line in lines)
+    assert any(line.startswith("- Headroom／") and "总Token节省 37.5%" in line for line in lines)
+
+
+@pytest.mark.parametrize("other_id", ["a", "b", "z"])
+def test_l1_pairable_survives_duplicates_and_aliases(tmp_path: Path, other_id: str) -> None:
+    raw = {"sample_id": "b", "input": "shared", "tokens_before": 10, "tokens_after": 7}
+    excluded = dict(raw, sample_id=other_id, pairable=False)
+    measured = {"case": {"id": "a", "input": "shared"}, "tokens_before": 10, "tokens_after": 5}
+    left = l1(save(tmp_path / "tl.json", {"rows": [measured]}))
+    right = l1(save(tmp_path / "hr.json", {"rows": [raw]}))
+    assert any(line.startswith("| L1 |") for line in comparisons(left + right))
+    for entries in ([raw, excluded], [excluded, raw]):
+        rows = combine(l1(save(tmp_path / "hr.json", {"rows": entries})))
+        assert summary(rows)["measured"] == 1
+        assert not any(line.startswith("| L1 |") for line in comparisons(left + rows))
+
+
+@pytest.mark.parametrize("value", ["false", 0, None])
+def test_l1_pairable_requires_boolean(tmp_path: Path, value: object) -> None:
+    path = save(tmp_path / "tl.json", {"rows": [{"case": {"id": "a"}, "pairable": value}]})
+    with pytest.raises(ReportError, match="pairable"):
+        l1(path)
+
+
 def test_l3_reports_keep_capability_overlays_out_of_native_savings(tmp_path):
     scenarios, lifecycle = [], []
     for name, overlay, rate in [

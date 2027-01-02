@@ -121,6 +121,8 @@ def limitations(row):
         "同一运行存在不同采集窗口；任务与计量不可直接累加",
     }
     visible, unknown = [], 0
+    if not row.pairable:
+        visible.append("测量来源标记为不可配对，保留单侧测量")
     for note in dict.fromkeys(row.notes):
         if note in allowed:
             visible.append(note)
@@ -355,6 +357,7 @@ def comparisons(rows):
     for row in independent(rows):
         if (
             row.layer != "l4"
+            and row.pairable
             and row.input_hash is not None
             and row.rate is not None
             and len(row.output_hashes) <= 1

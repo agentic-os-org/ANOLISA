@@ -75,6 +75,7 @@ class Row:
     resolved_set_hash: str | None = None
     # 目录级导入状态不属于任何测量行的成绩或限制。
     unbound_score_directories: list[tuple[str, int]] = field(default_factory=list)
+    pairable: bool = True
 
     @property
     def rate(self):
@@ -148,6 +149,8 @@ def combine(rows):
                     f"{row.layer.upper()} 同一测量的重要信息检查计数不一致："
                     f"{existing.facts[0]}/{existing.facts[1]} 与 {row.facts[0]}/{row.facts[1]}"
                 )
+            # Reimporting a measurement must not undo an explicit exclusion.
+            existing.pairable = existing.pairable and row.pairable
             existing.latency_ms.extend(row.latency_ms)
             existing.observations += row.observations
             existing.notes = list(dict.fromkeys([*existing.notes, *row.notes]))

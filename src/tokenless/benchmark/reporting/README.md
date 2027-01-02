@@ -48,6 +48,12 @@ the source files untouched and writes both reports as UTF-8 without a BOM.
 | L3 | `report.json` with scenarios and optional sibling `lifecycle.json` | Source-document fingerprints keep different runs separate. Native scenarios and capability overlays have separate savings and paired comparisons. Rows with neither origin flag form a separate group labelled 场景来源未记录 (origin unrecorded). When present, `headroom_native` and `capability_overlay` must be booleans. If both are present they must be opposite, or report generation stops with a row error. Lifecycle supplies actual input/output identity and mode. Only confirmed non-empty string entry arrays count as applicable; gap rows retain token counts but no efficacy, fact or model scores. Without lifecycle, model scores cannot be bound. Shared reference timing is labelled. Conflicting retention counts for duplicate scenarios within one document stop generation. |
 | L4 | Root containing `out/repeat-N/arm-X`, optional `eval/`; or collected host directories with that layout | Selection, prediction digest and matching scoring evidence determine solved counts. Each resolved ID must occur in the selected tasks and in the predictions matching that digest. Object-form predictions use a non-empty nested `instance_id` when present, otherwise the dictionary key; list-form entries require a unique, nonblank `instance_id`; colliding or blank identities are refused. Missing recorded run identity is explicit: evidence fingerprints identify an input window, not a stable production run; cumulative metadata and duplicate observations remain visible. Invalid recorded IDs are refused. Missing scoring stays unscored; a partial evaluation whose submitted task is listed in `error_ids` also stays unscored, and completed zero-prediction tasks stay in the denominator. |
 
+For L1 rows, `pairable` is an optional boolean. If either side marks a
+measurement `false`, the paired comparison excludes that input for the
+affected configuration, even across duplicate imports and sample aliases.
+The reports retain individual measurements and per-product summaries.
+Rows without the field follow the existing matching rules.
+
 For L2 rows with `input_ref` or `output_ref`, omit the corresponding inline
 field or set it to `null` to use only the referenced text. Any other inline
 value must be a string identical to the stored text. An empty string matches

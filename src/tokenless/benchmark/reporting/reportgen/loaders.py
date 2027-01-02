@@ -173,6 +173,9 @@ def l1(path):
         if isinstance(milliseconds, dict):
             milliseconds = milliseconds.get("p50")
         measured_latency = latency(raw.get("latency_s"), 1000) or latency(milliseconds)
+        pairable = raw.get("pairable", True)
+        if not isinstance(pairable, bool):
+            raise ReportError(f"L1 行 {index} 的 pairable 必须是布尔值")
         row = Row(
             "l1",
             "headroom" if reference else "tokenless",
@@ -197,6 +200,7 @@ def l1(path):
             recovery=raw.get("retention_form", "unknown"),
             mechanism=raw.get("mechanism", raw.get("entry", "unknown")),
             latency_ms=measured_latency,
+            pairable=pairable,
             facts=facts(raw.get("facts")),
         )
         row.notes.append("单组件尝试结果，不是生产入口最终结果")
