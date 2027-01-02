@@ -21,6 +21,7 @@ use std::collections::BTreeMap;
 mod approval;
 mod markdown;
 mod question;
+mod terminal_controls;
 #[test]
 fn wraps_long_agent_text_with_ratatui() {
     let event = GovernedEvent {

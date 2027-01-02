@@ -17,8 +17,8 @@ use ratatui::{
 };
 
 use crate::ui::agent_render::{
-    buffer_to_lines, buffer_to_styled_lines, display_width, wrap_plain_line,
-    wrap_plain_line_with_prefix, RatatuiInlineRenderer,
+    buffer_to_lines, buffer_to_styled_lines, display_width, sanitize_terminal_text,
+    wrap_plain_line, wrap_plain_line_with_prefix, RatatuiInlineRenderer,
 };
 
 #[path = "question/cursor.rs"]
@@ -161,7 +161,8 @@ impl RatatuiInlineRenderer {
             .title
             .unwrap_or_else(|| i18n.t(crate::MessageId::QuestionTitle))
             .to_string()];
-        lines.extend(wrap_plain_line(model.question, content_width));
+        let question = sanitize_terminal_text(model.question);
+        lines.extend(wrap_plain_line(&question, content_width));
         if !model.options.is_empty() {
             let selected = selected_option(&model);
             lines.push(question_option_heading(&model, i18n).to_string());
@@ -329,7 +330,7 @@ fn render_question_panel(
     ])
     .split(inner);
 
-    Paragraph::new(model.question.to_string())
+    Paragraph::new(sanitize_terminal_text(model.question))
         .wrap(Wrap { trim: true })
         .render(chunks[0], buffer);
 
@@ -402,7 +403,7 @@ fn question_content_width(width: u16) -> usize {
 }
 
 fn question_rows(model: &QuestionPanelModel<'_>, width: usize) -> u16 {
-    wrapped_row_count(model.question, width)
+    wrapped_row_count(&sanitize_terminal_text(model.question), width)
 }
 
 fn option_rows(model: &QuestionPanelModel<'_>, i18n: crate::I18n, width: usize) -> u16 {
@@ -459,6 +460,7 @@ fn option_line_text(model: &QuestionPanelModel<'_>, idx: usize, option: &str) ->
     } else {
         "  "
     };
+    let option = sanitize_terminal_text(option);
     if model.selection_mode == QuestionSelectionMode::Multiple {
         let checkbox = if option_is_checked(model, idx) {
             "x"
@@ -563,7 +565,7 @@ fn custom_option_label(i18n: crate::I18n, custom_answer: &str) -> String {
         format!(
             "{}: {}",
             i18n.t(crate::MessageId::QuestionAnswerLabel),
-            custom_answer
+            sanitize_terminal_text(custom_answer)
         )
     }
 }
@@ -593,7 +595,7 @@ fn custom_option_visual_label(
 
 fn question_input_text(model: &QuestionPanelModel<'_>, i18n: crate::I18n, plain: bool) -> String {
     if !model.custom_answer.trim().is_empty() {
-        return model.custom_answer.to_string();
+        return sanitize_terminal_text(model.custom_answer);
     }
     let text = match model.input_feedback {
         QuestionInputFeedback::Required => i18n.t(crate::MessageId::QuestionRequiredGhost),
@@ -611,7 +613,7 @@ fn wrapped_question_label_rows(label: &str, text: &str, width: usize) -> Vec<Str
     let prefix = format!("{label}: ");
     let continuation = " ".repeat(display_width(&prefix));
     let content_width = width.saturating_sub(display_width(&prefix)).max(1);
-    wrap_plain_line(text, content_width)
+    wrap_plain_line(&sanitize_terminal_text(text), content_width)
         .into_iter()
         .enumerate()
         .map(|(idx, line)| {
@@ -688,7 +690,7 @@ fn free_text_answer_render_lines(
 fn wrap_option_text(prefix: &str, text: &str, width: usize) -> Vec<String> {
     let width = width.max(display_width(prefix) + 1);
     let continuation = " ".repeat(display_width(prefix));
-    wrap_plain_line_with_prefix(text, prefix, &continuation, width)
+    wrap_plain_line_with_prefix(&sanitize_terminal_text(text), prefix, &continuation, width)
 }
 
 fn option_is_checked(model: &QuestionPanelModel<'_>, idx: usize) -> bool {

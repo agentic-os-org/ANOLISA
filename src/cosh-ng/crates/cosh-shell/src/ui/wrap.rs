@@ -14,6 +14,15 @@ pub(super) fn line_to_string(line: &Line<'static>) -> String {
         .join("")
 }
 
+/// Make model-authored text inert for terminal output while keeping line
+/// breaks and shell-significant tabs readable.
+pub(crate) fn sanitize_terminal_text(text: &str) -> String {
+    text.chars()
+        .map(|ch| if ch == '\t' { ' ' } else { ch })
+        .filter(|ch| *ch == '\n' || (!ch.is_control() && !matches!(ch, '\u{2028}' | '\u{2029}')))
+        .collect()
+}
+
 pub(super) fn ordered_list_item(line: &str) -> Option<(&str, &str)> {
     let trimmed = line.trim_start();
     let marker_end = trimmed.find(". ")?;

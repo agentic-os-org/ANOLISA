@@ -11,7 +11,8 @@ use ratatui::{
 };
 
 use super::{
-    buffer_to_lines, buffer_to_styled_lines, display_width, wrap_plain_line, RatatuiInlineRenderer,
+    buffer_to_lines, buffer_to_styled_lines, display_width, sanitize_terminal_text,
+    wrap_plain_line, RatatuiInlineRenderer,
 };
 use crate::tools::display::ToolPresentationKind;
 use crate::types::CardKind;
@@ -240,23 +241,23 @@ impl RatatuiInlineRenderer {
         let mut lines = vec![format!(
             "{} {}",
             i18n.t(crate::MessageId::ActivityDetailsTitle),
-            model.id
+            sanitize_terminal_text(model.id)
         )];
         lines.extend(wrap_plain_line(
-            &format!(
+            &sanitize_terminal_text(&format!(
                 "{} - {} - {}",
                 activity_kind_label(&i18n, model.kind),
                 activity_summary(&i18n, model.status, model.summary),
                 model.subject
-            ),
+            )),
             content_width,
         ));
         lines.extend(wrap_plain_line(
-            &format!(
+            &sanitize_terminal_text(&format!(
                 "{}: {}",
                 i18n.t(crate::MessageId::ActivityRunLabel),
                 model.run_id
-            ),
+            )),
             content_width,
         ));
         lines.push(format!(
@@ -264,7 +265,10 @@ impl RatatuiInlineRenderer {
             i18n.t(crate::MessageId::ActivityDetailLabel)
         ));
         for detail_line in model.detail.lines() {
-            lines.extend(wrap_plain_line(detail_line, content_width));
+            lines.extend(wrap_plain_line(
+                &sanitize_terminal_text(detail_line),
+                content_width,
+            ));
         }
         lines
     }
@@ -275,7 +279,7 @@ fn plain_tool_invocation_card_lines(
     content_width: usize,
 ) -> Vec<String> {
     let mut lines = Vec::new();
-    lines.push(CardKind::ToolCall.title(&card.title));
+    lines.push(CardKind::ToolCall.title(&sanitize_terminal_text(&card.title)));
     lines.extend(wrapped_tool_invocation_semantic_lines(
         card,
         card.debug_ref.is_some(),
@@ -301,7 +305,10 @@ fn styled_tool_invocation_card_lines(
     let block = Block::bordered()
         .padding(Padding::horizontal(1))
         .title(Line::from(Span::styled(
-            format!(" {} ", CardKind::ToolCall.title(&card.title)),
+            format!(
+                " {} ",
+                CardKind::ToolCall.title(&sanitize_terminal_text(&card.title))
+            ),
             Style::default().add_modifier(Modifier::BOLD),
         )))
         .border_set(ROUNDED)
@@ -343,7 +350,7 @@ fn wrapped_tool_invocation_semantic_lines(
         .flat_map(|semantic| {
             let max_lines = max_tool_invocation_physical_lines(card.density, semantic.role);
             cap_wrapped_lines(
-                wrap_plain_line(&semantic.text, content_width),
+                wrap_plain_line(&sanitize_terminal_text(&semantic.text), content_width),
                 max_lines,
                 content_width,
             )
@@ -498,6 +505,10 @@ fn activity_summary(i18n: &crate::I18n, status: &str, summary: &str) -> String {
 }
 
 fn activity_row_text(i18n: &crate::I18n, row: &ActivityRowModel<'_>) -> String {
+    sanitize_terminal_text(&activity_row_text_raw(i18n, row))
+}
+
+fn activity_row_text_raw(i18n: &crate::I18n, row: &ActivityRowModel<'_>) -> String {
     if let Some(tool) = &row.tool {
         return activity_tool_row_text(i18n, row, tool);
     }
@@ -715,7 +726,7 @@ fn render_activity_details_panel(
                 format!(" {} ", i18n.t(crate::MessageId::ActivityDetailsTitle)),
                 Style::default().add_modifier(Modifier::BOLD),
             ),
-            Span::raw(format!("{} ", model.id)),
+            Span::raw(format!("{} ", sanitize_terminal_text(model.id))),
         ]))
         .border_set(ROUNDED)
         .border_style(Style::default().fg(Color::Blue));
@@ -738,21 +749,21 @@ fn activity_details_lines(
     let mut lines = Vec::new();
     push_wrapped_line(
         &mut lines,
-        &format!(
+        &sanitize_terminal_text(&format!(
             "{} - {} - {}",
             activity_kind_label(i18n, model.kind),
             activity_summary(i18n, model.status, model.summary),
             model.subject
-        ),
+        )),
         width,
     );
     push_wrapped_line(
         &mut lines,
-        &format!(
+        &sanitize_terminal_text(&format!(
             "{}: {}",
             i18n.t(crate::MessageId::ActivityRunLabel),
             model.run_id
-        ),
+        )),
         width,
     );
     push_wrapped_line(
@@ -761,7 +772,7 @@ fn activity_details_lines(
         width,
     );
     for detail_line in model.detail.lines() {
-        push_wrapped_line(&mut lines, detail_line, width);
+        push_wrapped_line(&mut lines, &sanitize_terminal_text(detail_line), width);
     }
     if lines.is_empty() {
         lines.push(Line::from(""));
@@ -770,7 +781,11 @@ fn activity_details_lines(
 }
 
 fn push_wrapped_line(lines: &mut Vec<Line<'static>>, text: &str, width: usize) {
-    lines.extend(wrap_plain_line(text, width).into_iter().map(Line::from));
+    lines.extend(
+        wrap_plain_line(&sanitize_terminal_text(text), width)
+            .into_iter()
+            .map(Line::from),
+    );
 }
 
 fn panel_content_width(width: u16) -> usize {

@@ -72,7 +72,8 @@ pub(super) fn bound_plain_lines(
     )
     .len();
     let footer_start = lines.len().saturating_sub(instruction_rows);
-    let question_rows = super::wrap_plain_line(model.question, width).len();
+    let question_rows =
+        super::wrap_plain_line(&super::sanitize_terminal_text(model.question), width).len();
     let block_start = 1 + question_rows;
     let available = budget.saturating_sub(1 + instruction_rows);
     let (start, len) = if model.options.is_empty() {
@@ -135,11 +136,14 @@ impl RatatuiInlineRenderer {
     ) -> Option<String> {
         let width = self.question_body_width();
         let (details, required) = model.question.split_at(tail_start);
-        let required = super::wrap_plain_line(required.trim_start_matches('\n'), width);
+        let required = super::wrap_plain_line(
+            &super::sanitize_terminal_text(required.trim_start_matches('\n')),
+            width,
+        );
         let detail_rows = self
             .question_body_budget(model, self.i18n(), presentation)?
             .checked_sub(required.len())?;
-        let mut rows = super::wrap_plain_line(details, width);
+        let mut rows = super::wrap_plain_line(&super::sanitize_terminal_text(details), width);
         rows.truncate(detail_rows);
         rows.extend(required);
         Some(rows.join("\n"))

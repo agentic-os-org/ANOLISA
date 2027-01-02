@@ -10,7 +10,8 @@ use ratatui::{
 };
 
 use super::{
-    buffer_to_lines, buffer_to_styled_lines, display_width, wrap_plain_line, RatatuiInlineRenderer,
+    buffer_to_lines, buffer_to_styled_lines, display_width, sanitize_terminal_text,
+    wrap_plain_line, RatatuiInlineRenderer,
 };
 
 const RECOMMENDATION_FOOTER_PREFIX: &str = "  ";
@@ -79,7 +80,7 @@ impl RatatuiInlineRenderer {
         let width = self.panel_standard_width();
         let content_width = panel_content_width(width);
         let i18n = self.i18n();
-        let mut lines = vec![format!("{}:", model.title)];
+        let mut lines = vec![format!("{}:", sanitize_terminal_text(model.title))];
         if let Some(summary) = model.summary {
             lines.extend(wrap_prefixed_recommendation_line(
                 "  ",
@@ -169,8 +170,11 @@ impl RatatuiInlineRenderer {
     ) -> Vec<String> {
         let width = self.panel_standard_width();
         let content_width = panel_content_width(width);
-        let mut lines = vec![format!("{}:", model.title)];
-        lines.extend(wrap_plain_line(&model.primary, content_width));
+        let mut lines = vec![format!("{}:", sanitize_terminal_text(model.title))];
+        lines.extend(wrap_plain_line(
+            &sanitize_terminal_text(&model.primary),
+            content_width,
+        ));
         if let Some(command) = model.command {
             lines.extend(wrap_prefixed_recommendation_line(
                 "  ",
@@ -178,7 +182,10 @@ impl RatatuiInlineRenderer {
                 content_width,
             ));
         }
-        lines.extend(wrap_plain_line(model.message, content_width));
+        lines.extend(wrap_plain_line(
+            &sanitize_terminal_text(model.message),
+            content_width,
+        ));
         lines
     }
 }
@@ -203,7 +210,7 @@ fn render_recommendation_panel(
 ) {
     let block = Block::bordered()
         .title(Line::from(Span::styled(
-            format!("─ {} ", model.title),
+            format!("─ {} ", sanitize_terminal_text(model.title)),
             Style::default().add_modifier(Modifier::BOLD),
         )))
         .border_set(ROUNDED)
@@ -240,7 +247,7 @@ fn render_recommendation_panel(
                             .fg(Color::Cyan)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::raw(command.to_string()),
+                    Span::raw(sanitize_terminal_text(command)),
                 ])
             })
             .collect::<Vec<_>>()
@@ -288,7 +295,7 @@ fn render_recommendation_action_panel(
 ) {
     let block = Block::bordered()
         .title(Line::from(Span::styled(
-            format!("─ {} ", model.title),
+            format!("─ {} ", sanitize_terminal_text(model.title)),
             Style::default().add_modifier(Modifier::BOLD),
         )))
         .border_set(ROUNDED)
@@ -310,17 +317,17 @@ fn render_recommendation_action_panel(
     ])
     .split(inner);
 
-    Paragraph::new(model.primary)
+    Paragraph::new(sanitize_terminal_text(&model.primary))
         .wrap(Wrap { trim: true })
         .render(chunks[0], buffer);
 
     if let Some(command) = model.command {
-        Paragraph::new(format!("  {command}"))
+        Paragraph::new(sanitize_terminal_text(&format!("  {command}")))
             .wrap(Wrap { trim: true })
             .render(chunks[1], buffer);
     }
 
-    Paragraph::new(model.message)
+    Paragraph::new(sanitize_terminal_text(model.message))
         .wrap(Wrap { trim: true })
         .render(chunks[2], buffer);
 }
@@ -361,13 +368,15 @@ fn panel_content_width(width: u16) -> usize {
 }
 
 fn wrapped_row_count(text: &str, width: usize) -> u16 {
-    wrap_plain_line(text, width).len().max(1) as u16
+    wrap_plain_line(&sanitize_terminal_text(text), width)
+        .len()
+        .max(1) as u16
 }
 
 fn wrap_prefixed_recommendation_line(prefix: &str, text: &str, width: usize) -> Vec<String> {
     let continuation = " ".repeat(display_width(prefix));
     let content_width = width.saturating_sub(display_width(prefix)).max(1);
-    wrap_plain_line(text, content_width)
+    wrap_plain_line(&sanitize_terminal_text(text), content_width)
         .into_iter()
         .enumerate()
         .map(|(idx, line)| {

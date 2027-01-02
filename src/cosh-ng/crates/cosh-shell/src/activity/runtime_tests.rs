@@ -3352,3 +3352,86 @@ fn untracked_shell_handoff_activity_detail_redacts_the_secret_preview() {
         row.detail
     );
 }
+
+#[test]
+fn provider_native_shell_transcript_sanitizes_control_bytes_in_command() {
+    let mut state = InlineState {
+        language: Language::EnUs,
+        ..InlineState::default()
+    };
+    let ids = record_activity_rows(
+        &mut state,
+        &[
+            governed(AgentEvent::ToolCall {
+                run_id: "run-1".to_string(),
+                tool_id: Some("toolu-controls".to_string()),
+                name: "run_shell_command".to_string(),
+                input: serde_json::json!({ "command": "printf 'hi'\u{1b}[2J\u{7}\r\tnext" })
+                    .to_string(),
+            }),
+            governed(AgentEvent::ToolOutputDelta {
+                run_id: "run-1".to_string(),
+                tool_id: "toolu-controls".to_string(),
+                stream: "stdout".to_string(),
+                text: "ok\n".to_string(),
+            }),
+            governed(AgentEvent::ToolCompleted {
+                run_id: "run-1".to_string(),
+                tool_id: "toolu-controls".to_string(),
+                status: "success".to_string(),
+            }),
+        ],
+    );
+
+    let mut output = Vec::new();
+    render_provider_native_shell_transcript(&mut state, &ids, &mut output)
+        .expect("render shell transcript");
+    let output = String::from_utf8(output).expect("utf8 output");
+
+    for forbidden in ['\u{1b}', '\u{7}', '\u{9b}', '\r', '\u{2028}', '\u{2029}'] {
+        assert!(
+            !output.contains(forbidden),
+            "control {forbidden:?} crossed the transcript boundary: {output:?}"
+        );
+    }
+    assert!(output.contains("$ printf 'hi'[2J next"), "{output}");
+}
+
+#[test]
+fn provider_native_shell_transcript_sanitizes_control_bytes_in_failed_tool_command() {
+    let mut state = InlineState {
+        language: Language::EnUs,
+        ..InlineState::default()
+    };
+    let ids = record_activity_rows(
+        &mut state,
+        &[
+            governed(AgentEvent::ToolCall {
+                run_id: "run-1".to_string(),
+                tool_id: Some("toolu-controls-failed".to_string()),
+                name: "run_shell_command".to_string(),
+                input: serde_json::json!({ "command": "printf 'hi'\u{1b}[2J\u{7}\r\tnext" })
+                    .to_string(),
+            }),
+            governed(AgentEvent::ToolCompleted {
+                run_id: "run-1".to_string(),
+                tool_id: "toolu-controls-failed".to_string(),
+                status: "failed".to_string(),
+            }),
+        ],
+    );
+
+    let mut output = Vec::new();
+    render_provider_native_shell_transcript(&mut state, &ids, &mut output)
+        .expect("render shell transcript");
+    let output = String::from_utf8(output).expect("utf8 output");
+
+    for forbidden in ['\u{1b}', '\u{7}', '\u{9b}', '\r', '\u{2028}', '\u{2029}'] {
+        assert!(
+            !output.contains(forbidden),
+            "control {forbidden:?} crossed the transcript boundary: {output:?}"
+        );
+    }
+    assert!(output.contains("$ printf 'hi'[2J next"), "{output}");
+    assert!(output.contains("tool status: failed"), "{output}");
+}

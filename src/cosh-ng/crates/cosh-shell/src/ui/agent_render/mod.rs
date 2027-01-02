@@ -68,7 +68,9 @@ pub use recommendation::{RecommendationActionPanelModel, RecommendationPanelMode
 pub use status::AgentStatusAnimation;
 pub use stream::{MarkdownStreamBlock, StreamingAgentBlock};
 use wrap::{char_width, compact_rendered_lines, line_to_string, strip_ansi_escape};
-pub(crate) use wrap::{display_width, wrap_plain_line, wrap_plain_line_with_prefix};
+pub(crate) use wrap::{
+    display_width, sanitize_terminal_text, wrap_plain_line, wrap_plain_line_with_prefix,
+};
 
 const DEFAULT_WIDTH: u16 = 100;
 const MIN_WIDTH: u16 = 40;
