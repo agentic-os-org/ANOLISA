@@ -90,7 +90,8 @@ def selected_tasks(run_dir):
     return None, False
 
 
-def submitted_task_ids(run_dir):
+def submitted_task_ids(run_dir: str) -> set[str] | None:
+    """Use unverified task IDs only to detect missing legacy verdicts."""
     preds_path = os.path.join(run_dir, "preds.json")
     if not os.path.isfile(preds_path):
         return None
@@ -209,13 +210,10 @@ def unscored_cells(evals, runs, seen_runs):
         submitted = 0
         if os.path.isfile(preds_path):
             try:
-                with open(preds_path, encoding="utf-8") as predictions:
-                    preds = json.load(predictions)
-            except (OSError, ValueError, RecursionError):
+                with open(preds_path, "rb") as predictions:
+                    submitted = len(parse_predictions(predictions.read(), preds_path))
+            except OSError:
                 raise SystemExit(f"invalid predictions document: {preds_path}") from None
-            if not isinstance(preds, (dict, list)):
-                raise SystemExit(f"invalid predictions document: {preds_path}")
-            submitted = len(preds)
         no_predictions = finished and submitted == 0
         host_dir = os.path.dirname(os.path.dirname(os.path.dirname(arm_dir)))
         yield {
@@ -236,6 +234,54 @@ def unscored_cells(evals, runs, seen_runs):
             if no_predictions
             else "unverified",
         }
+
+
+def unique_fields(pairs: list[tuple[str, object]]) -> dict:
+    # As in SWE Runner, reject ambiguous IDs or patches before JSON drops a key.
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate predictions field")
+    return fields
+
+
+def parse_predictions(raw: bytes, path: str) -> dict | list:
+    try:
+        predictions = json.loads(
+            raw.decode("utf-8-sig"), object_pairs_hook=unique_fields
+        )
+    except (ValueError, RecursionError):
+        raise SystemExit(f"invalid predictions document: {path}") from None
+    if not isinstance(predictions, (dict, list)):
+        raise SystemExit(f"invalid predictions document: {path}")
+    return predictions
+
+
+def verified_task_ids(raw: bytes, path: str) -> set[str]:
+    """Mirror SWE Runner's _load_normalized_predictions on digest-matched bytes."""
+    predictions = parse_predictions(raw, path)
+    if isinstance(predictions, dict):
+        rows = predictions.items()
+    else:
+        rows = (
+            (record.get("instance_id"), record)
+            for record in predictions
+            if isinstance(record, dict)
+        )
+    submitted = set()
+    for iid, record in rows:
+        if not isinstance(iid, str) or not iid.strip() or not isinstance(record, dict):
+            continue
+        patch = record.get("model_patch")
+        if patch is None:
+            continue
+        if not isinstance(patch, str):
+            raise SystemExit(f"invalid model_patch for {iid!r} in predictions: {path}")
+        if not patch.strip():
+            continue
+        if record.get("instance_id") != iid or iid in submitted:
+            raise SystemExit(f"invalid prediction identity for {iid!r}: {path}")
+        submitted.add(iid)
+    return submitted
 
 
 def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False):
@@ -283,7 +329,8 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
         run_dir = os.path.join(
             run_root, "out", f"repeat-{m.group(1)}", f"arm-{m.group(2)}", "run"
         )
-        verified = False
+        # An empty set is verified evidence too. Only None denotes an unbound report.
+        submitted_ids = None
         if marker:
             completed = marker.split()
             if len(completed) != 2 or not re.fullmatch(r"[0-9a-f]{64}", completed[0]):
@@ -292,12 +339,15 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
                 continue
             preds_path = os.path.join(run_dir, "preds.json")
             if os.path.isfile(preds_path):
-                with open(preds_path, "rb") as predictions:
-                    digest = hashlib.sha256(predictions.read()).hexdigest()
-                if digest != completed[0]:
+                try:
+                    with open(preds_path, "rb") as predictions:
+                        raw = predictions.read()
+                except OSError:
+                    raise SystemExit(f"invalid predictions document: {preds_path}") from None
+                if hashlib.sha256(raw).hexdigest() != completed[0]:
                     continue
-                verified = True
-        if not verified and not allow_legacy:
+                submitted_ids = verified_task_ids(raw, preds_path)
+        if submitted_ids is None and not allow_legacy:
             raise SystemExit(
                 f"cannot bind evaluation to current predictions: {path}; supply --runs, "
                 "or --allow-legacy for explicitly unverified historical reports"
@@ -345,9 +395,16 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
                 "evaluation report marks the same ID as both resolved and error: "
                 f"{sorted(resolved & error)} in {path}"
             )
+        if submitted_ids is not None and not resolved <= submitted_ids:
+            raise SystemExit(
+                f"evaluation resolved IDs are outside the submitted predictions: {path}"
+            )
+        task_ids = submitted_ids
+        if task_ids is None and selected is not None:
+            task_ids = submitted_task_ids(run_dir)
         unscored = unscored_submissions(
             selected,
-            submitted_task_ids(run_dir) if selected is not None else None,
+            task_ids,
             error,
             resolved | reported_unresolved | empty_patch,
         )
@@ -369,9 +426,9 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
                 "evaluation_status": "incomplete" if unscored else "scored",
                 "unscored": sorted(unscored),
                 "selected": len(selected) if selected is not None else None,
-                "prediction_verification": "current"
-                if verified
-                else "legacy_unverified",
+                "prediction_verification": (
+                    "current" if submitted_ids is not None else "legacy_unverified"
+                ),
                 "repeat": int(m.group(1)),
                 "arm": m.group(2),
                 "submitted": doc.get("submitted_instances"),

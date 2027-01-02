@@ -25,7 +25,7 @@ def seed_run_tree(evals_root: Path, runs_root: Path, case_name: str) -> None:
     repeat = runs_root / "host1" / "out" / "repeat-1"
     solved = f"{case_name}-solved"
     predictions = repeat / "arm-a" / "run" / "preds.json"
-    write_json(predictions, [{"instance_id": solved}])
+    write_json(predictions, [{"instance_id": solved, "model_patch": "patch"}])
     write_json(
         repeat / "arm-a" / "selection.json",
         {"instance_ids": [solved, f"{case_name}-timeout"]},
@@ -82,7 +82,7 @@ def test_reject_overlapping_shards(tmp_path: Path, scored_hosts: int) -> None:
         if index >= scored_hosts:
             continue
         preds = arm / "run/preds.json"
-        write_json(preds, [{"instance_id": "a"}])
+        write_json(preds, [{"instance_id": "a", "model_patch": "patch"}])
         evaluation = tmp_path / host / "eval/repeat-1-arm-a"
         write_json(
             evaluation / "evaluate/model.run.json",
@@ -190,6 +190,98 @@ def test_solve_rate_infers_the_literal_run_root(
     seed_run_tree(sibling, sibling, "neighbor")
 
     assert_target_cells(solve_rate_cells(tmp_path, str(collected / evals_suffix)))
+
+
+def replace_predictions(tmp_path: Path, raw: bytes) -> None:
+    seed_run_tree(tmp_path, tmp_path, "target")
+    host = tmp_path / "host1"
+    (host / "out/repeat-1/arm-a/run/preds.json").write_bytes(raw)
+    marker = host / "eval/repeat-1-arm-a/.eval-complete"
+    marker.write_text(
+        f"{hashlib.sha256(raw).hexdigest()} local-run\n", encoding="utf-8"
+    )
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [b"{", b"null", b'"scalar"', b"\xff", b'{"target-solved":{"model_patch":true}}'],
+)
+def test_scored_cell_rejects_unreadable_predictions(tmp_path: Path, raw: bytes) -> None:
+    replace_predictions(tmp_path, raw)
+    with pytest.raises(SystemExit, match=r"invalid .*prediction.*preds\.json"):
+        runpy.run_path(str(SOLVE_RATE))["load_reports"](str(tmp_path))
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        None,
+        {"model_patch": "unused"},
+        {"instance_id": "target-solved", "model_patch": ""},
+        {"instance_id": "target-timeout", "model_patch": " "},
+    ],
+)
+def test_solve_rate_accepts_predictions_after_normalization(
+    tmp_path: Path, extra: object
+) -> None:
+    valid = {"instance_id": "target-solved", "model_patch": "patch"}
+    replace_predictions(tmp_path, json.dumps([extra, valid]).encode())
+    assert_target_cells(solve_rate_cells(tmp_path, str(tmp_path)))
+
+
+def test_empty_retry_does_not_clear_submitted_patch(tmp_path: Path) -> None:
+    valid = {"instance_id": "target-solved", "model_patch": "patch"}
+    replace_predictions(
+        tmp_path, json.dumps([valid, dict(valid, model_patch="")]).encode()
+    )
+    assert_target_cells(solve_rate_cells(tmp_path, str(tmp_path)))
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'{"target-solved":{"model_patch":"p"}}',
+        b'{"target-solved":{"instance_id":"other","model_patch":"p"}}',
+        b'{"target-solved":{"instance_id":"other","instance_id":"target-solved","model_patch":"p"}}',
+        b'[{"instance_id":"target-solved","model_patch":"p"},'
+        b'{"instance_id":"target-solved","model_patch":"q"}]',
+    ],
+)
+def test_scored_cell_rejects_ambiguous_predictions(tmp_path: Path, raw: bytes) -> None:
+    replace_predictions(tmp_path, raw)
+    with pytest.raises(SystemExit, match=r"invalid prediction.*preds\.json"):
+        runpy.run_path(str(SOLVE_RATE))["load_reports"](str(tmp_path))
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+def test_solve_rate_uses_prediction_keys_for_missing_verdicts(
+    tmp_path: Path, encoding: str
+) -> None:
+    predictions = {
+        "target-solved": {"instance_id": "target-solved", "model_patch": "patch"}
+    }
+    replace_predictions(tmp_path, json.dumps(predictions).encode(encoding))
+    assert_target_cells(solve_rate_cells(tmp_path, str(tmp_path)))
+
+
+@pytest.mark.parametrize(
+    "predictions",
+    [
+        [],
+        {},
+        [None, {}],
+        {"target-solved": None},
+        {"target-solved": {"model_patch": ""}},
+        {"target-solved": {"model_patch": " \t\n"}},
+    ],
+)
+def test_solve_rate_cannot_credit_skipped_predictions(
+    tmp_path: Path, predictions: object
+) -> None:
+    replace_predictions(tmp_path, json.dumps(predictions).encode())
+    load_reports = runpy.run_path(str(SOLVE_RATE))["load_reports"]
+    with pytest.raises(SystemExit, match="outside the submitted predictions"):
+        load_reports(str(tmp_path), allow_legacy=True)
 
 
 @pytest.mark.parametrize("layout", ["collected", "separate"])
