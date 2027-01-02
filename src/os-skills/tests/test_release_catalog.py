@@ -83,5 +83,42 @@ class ReleaseCatalogCliTest(unittest.TestCase):
             ast.parse(source, filename=name, feature_version=(3, 6))
 
 
+    def test_release_manifest_accepts_crlf_line_endings(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("release_catalog_crlf", SCRIPT)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        crlf_manifest = (
+            '[component]\r\nname = "os-skills"\r\n'
+            '[[adapters]]\r\nframework = "hermes"\r\n'
+            '[[adapters.hermes.skills]]\r\nname = "released"\r\n'
+            'source = "{datadir}/skills/released/"\r\n'
+            '[[adapters.hermes.skills]]\r\nname = "incubating"\r\n'
+            'source = "{datadir}/skills/incubating/"\r\n'
+        )
+        filtered = module.release_manifest(crlf_manifest, [Path("devops/released")])
+        self.assertIn('name = "released"\r\n', filtered)
+        self.assertNotIn("incubating", filtered)
+
+    def test_read_catalog_and_manifest_accept_utf8_bom(self) -> None:
+        (self.source / "packaging/released-skills.txt").write_bytes(
+            b"\xef\xbb\xbf# default delivery\r\ndevops/released\r\n"
+        )
+        (self.source / "component.toml").write_bytes(
+            b"\xef\xbb\xbf"
+            + (self.source / "component.toml")
+            .read_text(encoding="utf-8")
+            .encode("utf-8")
+        )
+        output = self.source / "filtered-bom.toml"
+        result = self.run_catalog("manifest", str(self.source), str(output))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rendered = output.read_text(encoding="utf-8")
+        self.assertIn('name = "released"', rendered)
+        self.assertNotIn("incubating", rendered)
+        self.assertFalse(rendered.startswith("\ufeff"))
+
 if __name__ == "__main__":
     unittest.main()
