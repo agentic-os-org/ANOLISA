@@ -67,7 +67,16 @@ def package(source: Path, output: Path, version: str, arch: str, epoch: int) -> 
         contract = contract.replace(old_adapter, new_adapter.replace("{framework}", framework), 1)
     contract += "\n" + (Path(__file__).with_name("layout.toml")).read_text(encoding="utf-8")
     raw_manifest = tomllib.loads(contract)
-    platform = raw_manifest["component"]["platform"]
+    # A text replacement can match a TOML comment instead of the live field.
+    component = raw_manifest["component"]
+    install = raw_manifest.get("install")
+    modes = component["layout"]["modes"]
+    if not isinstance(install, dict) or install.get("modes") != modes:
+        raise ValueError("raw install.modes does not match component.layout.modes")
+    minimum = component["contract"]["min_anolisa_version"]
+    if raw_manifest.get("anolisa_min_version") != minimum:
+        raise ValueError("raw anolisa_min_version does not match the package contract")
+    platform = component["platform"]
     if "linux" not in platform["os"] or arch not in platform["arch"]:
         raise ValueError(f"raw contract does not support linux/{arch}")
     for adapter in raw_manifest["adapters"]:
