@@ -61,6 +61,19 @@ class TestCheckOpenclawPlugins:
         assert "lmstudio" in errs[0]
         assert "load" in errs[0]
 
+    def test_zero_plugin_error_summary_is_healthy(self):
+        out = "Plugin errors: 0\n"
+        with patch.object(preflight.subprocess, "run",
+                          return_value=_completed(stdout=out)):
+            assert preflight.check_openclaw_plugins() == []
+
+    def test_structured_plugin_error_without_message_is_reported(self):
+        out = "Plugin errors:\n- broken [load]:\n"
+        with patch.object(preflight.subprocess, "run",
+                          return_value=_completed(stdout=out)):
+            errs = preflight.check_openclaw_plugins()
+        assert errs == ["plugin 'broken' failed to load:"]
+
     def test_multiple_plugin_errors(self):
         out = (
             "Plugin errors:\n"

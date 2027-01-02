@@ -47,7 +47,7 @@ from .worker_paths import (
 #   - lmstudio [load]: No "exports" main defined in .../package.json
 #     - foo [init]: boom
 _PLUGIN_ERROR_RE = re.compile(
-    r"^[ \t]*-[ \t]+(\S+)[ \t]+\[(load|init)\]:[ \t]*(.+)$",
+    r"^[ \t]*-[ \t]+(\S+)[ \t]+\[(load|init)\]:[ \t]*(.*)$",
     re.MULTILINE,
 )
 
@@ -62,6 +62,7 @@ _FATAL_MARKERS = (
     "Failed to start CLI:",
     "PluginLoadFailureError",
 )
+_PLUGIN_ERROR_COUNT_RE = re.compile(r"Plugin errors:[ \t]*(\d+)\b")
 
 _DOCTOR_TIMEOUT = 30
 _DOCKER_TIMEOUT = 15
@@ -128,12 +129,18 @@ def check_openclaw_plugins(
 
     errors: list[str] = []
     for plugin, phase, msg in _PLUGIN_ERROR_RE.findall(output):
-        errors.append(f"plugin '{plugin}' failed to {phase}: {msg.strip()}")
+        detail = msg.strip()
+        suffix = f": {detail}" if detail else ":"
+        errors.append(f"plugin '{plugin}' failed to {phase}{suffix}")
 
     if not errors:
         # No structured plugin lines parsed, but a fatal marker may still
         # signal a broken install (e.g. CLI failed to start at all).
         for marker in _FATAL_MARKERS:
+            if marker == "Plugin errors:":
+                summary = _PLUGIN_ERROR_COUNT_RE.search(output)
+                if summary and summary.group(1) == "0":
+                    continue
             if marker in output:
                 errors.append(f"openclaw reported '{marker.rstrip(':')}'")
                 break
