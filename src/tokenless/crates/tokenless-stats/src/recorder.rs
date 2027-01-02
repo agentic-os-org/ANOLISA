@@ -1341,7 +1341,7 @@ impl StatsRecorder {
         let newest_first = format!(
             "SELECT {} FROM stats
              WHERE session_id = ? AND tool_use_id = ?
-             ORDER BY id DESC LIMIT ?",
+             ORDER BY timestamp_ns DESC, id DESC LIMIT ?",
             Self::SELECT_COLS
         );
         let mut stmt = conn.prepare(&newest_first)?;
@@ -1378,7 +1378,7 @@ impl StatsRecorder {
                 SELECT id
                 FROM stats
                 WHERE session_id = ?
-                ORDER BY id DESC
+                ORDER BY timestamp_ns DESC, id DESC
                 LIMIT ?
             ),
             ordered AS (

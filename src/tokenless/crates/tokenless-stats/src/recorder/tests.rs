@@ -3225,3 +3225,66 @@ fn unsupported_vfs_uri_leaves_database_path_untouched() {
     }
     drop(recorder);
 }
+
+#[test]
+fn records_for_diff_selects_newest_window_by_timestamp_ns() {
+    let (rec, _dir) = new_recorder();
+    let newest_ts = chrono::DateTime::parse_from_rfc3339("2026-11-15T02:00:00+00:00")
+        .unwrap()
+        .with_timezone(&chrono::Local);
+    let newest = sample(
+        OperationType::CompressResponse,
+        CompressionMode::Active,
+        "diff-window",
+    )
+    .with_tool_use_id("tool-window")
+    .with_timestamp(newest_ts);
+    let newest_id = rec.record(&newest).unwrap();
+
+    // Insert DEFAULT_LIMIT older rows with higher ids so an `ORDER BY id DESC`
+    // window would evict `newest_id`, while instant ordering retains it and
+    // evicts the earliest timestamp instead.
+    let base_ns = chrono::DateTime::parse_from_rfc3339("2026-11-15T01:00:00+00:00")
+        .unwrap()
+        .timestamp_nanos_opt()
+        .unwrap();
+    {
+        let conn = rec.lock_conn();
+        conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        let op = OperationType::CompressResponse.as_str();
+        let mut stmt = conn
+            .prepare(
+                "INSERT INTO stats (
+                    timestamp, timestamp_ns, operation, agent_id,
+                    session_id, tool_use_id,
+                    before_chars, before_tokens, after_chars, after_tokens, mode
+                ) VALUES (?1, ?2, ?3, 'cli', 'diff-window', 'tool-window', 1000, 400, 500, 200, 'active')",
+            )
+            .unwrap();
+        for i in 0..StatsRecorder::DEFAULT_LIMIT {
+            let ns = base_ns + i as i64;
+            let text = chrono::DateTime::from_timestamp_nanos(ns).to_rfc3339();
+            stmt.execute(rusqlite::params![text, ns, op]).unwrap();
+        }
+        drop(stmt);
+        conn.execute_batch("COMMIT;").unwrap();
+    }
+
+    let tool_diff = rec
+        .records_for_diff("diff-window", Some("tool-window"))
+        .unwrap();
+    assert_eq!(tool_diff.as_slice().len(), StatsRecorder::DEFAULT_LIMIT);
+    assert_eq!(
+        tool_diff.as_slice().last().map(|r| r.id),
+        Some(newest_id),
+        "records_for_tool_diff must retain newest timestamp_ns across DEFAULT_LIMIT"
+    );
+
+    let session_diff = rec.records_for_diff("diff-window", None).unwrap();
+    assert_eq!(session_diff.as_slice().len(), StatsRecorder::DEFAULT_LIMIT);
+    assert_eq!(
+        session_diff.as_slice().last().map(|r| r.id),
+        Some(newest_id),
+        "records_for_session_diff must retain newest timestamp_ns across DEFAULT_LIMIT"
+    );
+}
