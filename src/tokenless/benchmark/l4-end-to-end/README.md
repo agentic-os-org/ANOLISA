@@ -456,11 +456,22 @@ isolate them, and the runner's stale-container cleanup will `docker rm -f` a
 concurrently running peer. Parallelism therefore has to come from `--workers`
 inside a single run, not from concurrent runs.
 
-The L4 analysis report marks a host's sweep as contiguous when its consecutive
-arms do not overlap and each gap rounds to at most 30 minutes. Any overlap
-sets `contiguous` to `false`, even when the displayed gap in
-`inter_arm_gap_seconds` rounds to zero. With fewer than two recorded arms,
-`contiguous` is `null`.
+The L4 analysis report marks a host's sweep as `contiguous: true` only when
+there are at least two recorded arms, every consecutive gap is known, the arms
+do not overlap, and each gap rounds to at most 30 minutes. A known overlap
+sets `contiguous` to `false` even when the displayed gap in
+`inter_arm_gap_seconds` rounds to zero; a known gap beyond the 30-minute bound
+also sets it to `false`, even if another gap is unknown. With fewer than two
+recorded arms, or incomplete timing without a known violation, `contiguous`
+is `null`.
+
+If an arm's `ended_at` precedes its `started_at`, the raw timestamps are
+retained, but `arms[*].duration_minutes` is `null` and gaps adjoining that
+arm are `null` entries in `inter_arm_gap_seconds`. A genuine zero duration
+remains a measured interval. `max_gap_seconds` is `null` unless there is at
+least one gap and every gap on the host is known; individual known gaps
+remain visible even when the maximum is unknown. `arm_duration_minutes_range`
+covers only measured intervals across hosts and is `null` when none exist.
 
 **At `temperature=0` the seed is inert.** The runner pins greedy decoding for
 byte-comparable regression runs. Under greedy decoding a seed changes nothing, so
