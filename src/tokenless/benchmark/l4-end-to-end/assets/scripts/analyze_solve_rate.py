@@ -19,13 +19,14 @@ from __future__ import annotations
 
 import argparse
 import collections
-import glob
 import hashlib
 import json
 import os
 import re
+import stat
 import sys
 from datetime import datetime
+from pathlib import PurePath
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 L4 = os.path.normpath(os.path.join(HERE, "..", ".."))
@@ -49,13 +50,72 @@ def valid_end_time(value: object) -> bool:
     return True
 
 
+def discover(root, *, arms=False):
+    """Walk the collected tree without mistaking a failed scan for missing data."""
+    pattern = "out/repeat-*/arm-*" if arms else "repeat-*-arm-*/evaluate/*.json"
+    # A broken link at any prefix of the suffix can hide a complete shard.
+    required = [pattern, *(str(p) for p in PurePath(pattern).parents if p.parts)]
+    required.append(f"{pattern}/run" if arms else "eval")
+
+    def scan(directory, relative):
+        with os.scandir(directory) as entries:
+            children = list(entries)
+        for entry in children:
+            # Only evaluation logs contain per-instance copies of reports.
+            if entry.name.startswith(".") or (not arms and entry.name == "logs"):
+                continue
+            child = relative / entry.name
+            if entry.is_symlink():
+                try:
+                    entry.stat()
+                except FileNotFoundError:
+                    if (
+                        # Any visible root entry can name an entire shard.
+                        not relative.parts
+                        or any(child.match(part) for part in required)
+                        or entry.name in {"preds.json", "selection.json", "run_metadata.json"}
+                    ):
+                        raise
+                    # Archived workspaces can refer to the runner's local HOME.
+                    print(f"skipping unrelated broken link: {entry.path}", file=sys.stderr)
+                    continue
+            is_dir = entry.is_dir()
+            if is_dir == arms and child.match(pattern):
+                yield entry.path
+            if is_dir:
+                yield from scan(entry.path, child)
+
+    try:
+        try:
+            os.lstat(root)
+        except FileNotFoundError:
+            # A fresh checkout may not have collected any runs yet.
+            return
+        yield from scan(root, PurePath())
+    except OSError as exc:
+        raise SystemExit(f"cannot scan solve-rate inputs: {exc}") from None
+
+
+def evidence_file(path):
+    # A missing file is optional. A broken link must not enable legacy fallback.
+    try:
+        info = os.stat(path)
+    except OSError as exc:
+        if isinstance(exc, FileNotFoundError) and not os.path.islink(path):
+            return False
+        raise SystemExit(f"cannot inspect solve-rate input: {exc}") from None
+    if not stat.S_ISREG(info.st_mode):
+        raise SystemExit(f"expected a regular solve-rate input: {path}")
+    return True
+
+
 def selected_tasks(run_dir):
     finished = None
     for path in (
         os.path.join(os.path.dirname(run_dir), "selection.json"),
         os.path.join(run_dir, "run_metadata.json"),
     ):
-        if os.path.isfile(path):
+        if evidence_file(path):
             try:
                 with open(path, encoding="utf-8") as selection_file:
                     evidence = json.load(selection_file)
@@ -92,7 +152,7 @@ def selected_tasks(run_dir):
 
 def submitted_task_ids(run_dir):
     preds_path = os.path.join(run_dir, "preds.json")
-    if not os.path.isfile(preds_path):
+    if not evidence_file(preds_path):
         return None
     try:
         with open(preds_path, encoding="utf-8") as predictions:
@@ -178,22 +238,17 @@ def unscored_cells(evals, runs, seen_runs):
     """保留没有评分报告的选定任务；尚未完成的尝试不能发布解决率。"""
     roots = {runs or evals}
     if runs is None and os.path.basename(os.path.normpath(evals)) == "eval":
-        roots.add(os.path.dirname(os.path.normpath(evals)))
+        roots.add(os.path.dirname(os.path.normpath(evals)) or os.curdir)
     arms = set()
     for root in roots:
-        arms.update(
-            glob.glob(
-                f"{glob.escape(root)}/**/out/repeat-*/arm-*",
-                recursive=True,
-            )
-        )
+        arms.update(discover(root, arms=True))
     for arm_dir in sorted(arms):
         run_dir = os.path.join(arm_dir, "run")
         if os.path.abspath(run_dir) in seen_runs:
             continue
         if not (
-            os.path.isfile(os.path.join(arm_dir, "selection.json"))
-            or os.path.isfile(os.path.join(run_dir, "run_metadata.json"))
+            evidence_file(os.path.join(arm_dir, "selection.json"))
+            or evidence_file(os.path.join(run_dir, "run_metadata.json"))
         ):
             continue
         match = re.fullmatch(
@@ -207,7 +262,7 @@ def unscored_cells(evals, runs, seen_runs):
             raise SystemExit(f"selected task denominator is missing: {arm_dir}")
         preds_path = os.path.join(run_dir, "preds.json")
         submitted = 0
-        if os.path.isfile(preds_path):
+        if evidence_file(preds_path):
             try:
                 with open(preds_path, encoding="utf-8") as predictions:
                     preds = json.load(predictions)
@@ -254,14 +309,7 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
     """
     out = []
     seen_runs = set()
-    for path in sorted(
-        glob.glob(
-            f"{glob.escape(evals)}/**/repeat-*-arm-*/evaluate/*.json",
-            recursive=True,
-        )
-    ):
-        if f"{os.sep}logs{os.sep}" in path:
-            continue
+    for path in sorted(discover(evals)):
         cell_root = os.path.dirname(os.path.dirname(path))
         marker_path = os.path.join(cell_root, ".eval-complete")
         m = re.fullmatch(r"repeat-(\d+)-arm-([a-z])", os.path.basename(cell_root))
@@ -269,7 +317,7 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
             print(f"skipping noncanonical evaluation: {cell_root}", file=sys.stderr)
             continue
         marker = ""
-        if os.path.exists(marker_path):
+        if evidence_file(marker_path):
             with open(marker_path, encoding="utf-8") as marker_file:
                 marker = marker_file.read().strip()
         if marker == "pending":
@@ -291,7 +339,7 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
             if not os.path.basename(path).endswith(f".{completed[1]}.json"):
                 continue
             preds_path = os.path.join(run_dir, "preds.json")
-            if os.path.isfile(preds_path):
+            if evidence_file(preds_path):
                 with open(preds_path, "rb") as predictions:
                     digest = hashlib.sha256(predictions.read()).hexdigest()
                 if digest != completed[0]:
