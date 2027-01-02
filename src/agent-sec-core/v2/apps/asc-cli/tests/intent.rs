@@ -3199,3 +3199,34 @@ fn local_wizard_resolves_overlapping_output_without_changing_unrelated_choices()
         1
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn long_initial_task_reports_inactive_checks_without_recording_a_prefix() {
+    let directory = common::Directory::new();
+    let socket = directory.0.join("daemon.sock");
+    let server = Server::start(&socket, aligned_provider(), None).await;
+    let session = "long-goal";
+    let run = |goal: &str| {
+        output_json(
+            &run_native_hook(
+                &socket,
+                &directory.0,
+                "cosh",
+                "",
+                true,
+                &native_prompt(session, goal),
+            ),
+            0,
+        )
+    };
+    let text = "文".repeat(512);
+    let notice = run(&format!("{text}x"));
+    let message = notice["systemMessage"].as_str().unwrap();
+    assert!(message.contains("1536") && message.contains("inactive"));
+    assert!(!message.contains('文'));
+    assert!(server.requests.lock().unwrap().is_empty());
+    assert_eq!(run(&text), json!({}));
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+    assert_eq!(run(&format!("{text}x")), json!({}));
+    server.stop().await;
+}
