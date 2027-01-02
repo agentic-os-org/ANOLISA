@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import math
 import os
 import socket
 import sys
@@ -65,6 +66,50 @@ def thresholds() -> dict[str, float]:
         "max_socket_slope_per_hour": 1,
         "max_recovery_seconds": 10,
     }
+
+
+@pytest.mark.parametrize(
+    "protocol,seconds,sent,expected",
+    [
+        ("sse", 300, 5048, "FAIL"),
+        ("sse", 300, 5049, "PASS"),
+        ("sse", 300, 5050, "PASS"),
+        ("json", 900, 15147, "PASS"),
+    ],
+)
+def test_k6_throughput_gate_at_exact_request_boundary(
+    protocol: str, seconds: int, sent: int, expected: str
+) -> None:
+    measured = render_report.build_summary(
+        protocol=protocol,
+        qps="17",
+        duration=str(seconds),
+        load={"requests": sent, "http_success": sent, "latency": {"p99": 10}},
+        resources={"process_alive": {"min": 1}, "rss_mb": {"max": 100}},
+        drops={"drop_rate": 0},
+        validation={"completeness_ratio": 1.0, "token_accuracy": 1.0},
+    )
+    measured["runtime_clean"] = True
+    gates = {**thresholds(), "min_throughput_ratio": 0.99}
+    result = campaign.evaluate(measured, gates)
+    assert campaign.capacity_verdict({"evaluation": result}) == expected
+    if sent * 100 == 99 * 17 * seconds:
+        assert result["checks"]["throughput_ratio"][0] == 0.99
+
+
+def test_throughput_gate_preserves_independent_and_missing_rates() -> None:
+    measured = summary(qps=17)
+    measured.update(protocol="h2", measured_seconds=300, sent_requests=5100)
+    measured["effective_qps"] = 16
+    gates = {**thresholds(), "min_throughput_ratio": 0.99}
+    assert campaign.evaluate(measured, gates)["failed"] == ["throughput_ratio"]
+
+    # A supplied rate below the gate must not gain an epsilon allowance.
+    measured.update(protocol="json", input_qps=1, effective_qps=math.nextafter(0.99, 0))
+    assert campaign.evaluate(measured, gates)["failed"] == ["throughput_ratio"]
+
+    measured.update(protocol="sse", sent_requests=0, effective_qps=None)
+    assert campaign.evaluate(measured, gates)["missing"] == ["throughput_ratio"]
 
 
 def test_h2load_summary_preserves_protocol_specific_measurements(
