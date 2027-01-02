@@ -407,6 +407,11 @@ fn malformed_overwrite_does_not_treat_file_ancestors_as_cleared() {
 fn overwrite_persists_a_private_recoverable_backup() {
     let (_tmp, svc) = setup();
     svc.write("notes/keep.md", "ORIGINAL\n", false).unwrap();
+    // A successful overwrite can still leave a backup the importer rejects.
+    let reserved = svc.mount.root.join(".gitlab/local.md");
+    std::fs::create_dir_all(reserved.parent().unwrap()).unwrap();
+    std::fs::write(&reserved, b"local only").unwrap();
+    svc.write(".github/template.md", "template", false).unwrap();
     let json = archive(&entry("notes/new.md"));
     let preview = memory_import(&svc, &json, ImportStrategy::Overwrite, true).unwrap();
     assert!(!preview.contains("Backup:"), "{preview}");
@@ -429,6 +434,12 @@ fn overwrite_persists_a_private_recoverable_backup() {
         b"ORIGINAL\n"
     );
     assert!(!recovery.mount.root.join("notes/new.md").exists());
+    assert_eq!(std::fs::read(&reserved).unwrap(), b"local only");
+    assert!(!recovery.mount.root.join(".gitlab/local.md").exists());
+    assert_eq!(
+        std::fs::read(recovery.mount.root.join(".github/template.md")).unwrap(),
+        b"template"
+    );
     let second = memory_import(&svc, &json, ImportStrategy::Overwrite, false).unwrap();
     assert_ne!(
         second.split_once("\nBackup: ").unwrap().1,
