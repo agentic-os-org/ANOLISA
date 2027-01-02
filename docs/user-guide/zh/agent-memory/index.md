@@ -489,6 +489,10 @@ Rust API 调用者使用 `ExportFilter.include_tasks = false` 时，会在遍历
 `notes/old.md` 转换为目录以导入 `notes/old.md/new.md`。预览也会考虑这类转换；
 符号链接祖先路径仍会被拒绝。
 
+整库清空前，`overwrite` 会核对 `total_memories` 与 `memories` 数组的长度。
+`tasks` 中的任务不计入该总数。如果数量不一致，预览和实际导入都会报错，
+不会创建备份或写入文件。请重新导出源数据，先预览再重试。
+
 对合法归档执行清空之前，`overwrite` 会将 AMA 备份保存到
 `<mount>/.anolisa/import-backup-<ULID>.json`，仅文件所有者可读。
 导出、写入或同步失败会在清空和导入之前中止。备份与清空成功后，返回结果包含
