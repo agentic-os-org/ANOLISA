@@ -22,6 +22,7 @@ import stat
 import time
 import unicodedata
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from fractions import Fraction
 from hashlib import sha256
 from math import floor, isfinite
@@ -313,9 +314,18 @@ def _trimmed_mean(values: list[int], trim_ratio: float) -> Fraction:
     return _mean(ordered[trim_count:-trim_count])
 
 
+def _format_count(value: int) -> str:
+    """Keep derived counts exact even when a sum has more digits than its inputs."""
+    try:
+        return str(value)
+    except ValueError:
+        # Decimal construction from an int is exact and does not change the JSON input limit.
+        return format(Decimal(value), "f")
+
+
 def _format_metric(value: Fraction) -> str:
     """Round once to hundredths, including exact ties to even."""
     hundredths = round(value * 100)
     whole, remainder = divmod(abs(hundredths), 100)
     sign = "-" if hundredths < 0 else ""
-    return f"{sign}{whole}.{remainder:02d}"
+    return f"{sign}{_format_count(whole)}.{remainder:02d}"

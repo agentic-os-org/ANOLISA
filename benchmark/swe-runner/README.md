@@ -1368,7 +1368,8 @@ without a recorded model use a blank model group.
 
 CSV means, including trimmed means, are rounded from the exact counts
 to two decimal places. Ties go to the even hundredth. For example,
-107 input tokens over 40 executions give `2.68`.
+107 input tokens over 40 executions give `2.68`. Derived totals remain exact
+in CSV even when they have more digits than the accepted input counts.
 
 If an object in a trace JSON file or `run_metadata.json` repeats a field,
 analysis stops and reports the file path and field name. Both normal and

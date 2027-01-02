@@ -51,6 +51,28 @@ def test_token_means_round_only_once(tmp_path: Path, total: int, expected: str) 
     assert row["总输入Token数"] == str(total)
 
 
+@pytest.mark.parametrize("paired", [True, False], ids=["paired-counts", "model-sum"])
+def test_export_formats_totals_larger_than_input_counts(tmp_path: Path, paired: bool) -> None:
+    root = tmp_path / "traces"
+    count = 9 * 10**4299
+    count_text = "9" + "0" * 4299
+    combined_text = "18" + "0" * 4299
+    _trace(root, "case", 1, model="m", total_input_tokens=count, total_output_tokens=count if paired else 0)
+    if not paired:
+        _trace(root, "case", 2, model="m", total_input_tokens=count)
+
+    _, cases = analyze_trace_files(root)
+    assert cases[0]["avg_total_tokens"] == (combined_text if paired else count_text) + ".00"
+
+    output = tmp_path / "report"
+    model = _model_rows(root, output)[0]
+    assert model["总Token数"] == combined_text
+    assert model["总输入Token数"] == (count_text if paired else combined_text)
+    with (output / "trace_summary.csv").open(encoding="utf-8", newline="") as source:
+        (instance,) = list(csv.DictReader(source))
+    assert instance["最大总Token数"] == (combined_text if paired else count_text)
+
+
 def test_repeated_model_names_share_one_summary_with_step_metadata(tmp_path: Path) -> None:
     root = tmp_path / "traces"
     _trace(root, "case-1", 1, models=["a", "a"], total_input_tokens=10, total_output_tokens=5)
