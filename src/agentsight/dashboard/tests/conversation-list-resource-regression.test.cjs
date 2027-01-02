@@ -351,6 +351,44 @@ test('conversation list: commits queryRangeNs and savings links only on successf
   assert.equal(savingsParams(rendered.element).get('agent'), 'codex');
 });
 
+test('conversation list: only a successful query resets pagination, even after paging while loading', async () => {
+  const { driver, calls, page, resolveQuery } = createConversationListHarness();
+  const sessions = Array.from({ length: 11 }, (_, i) => ({
+    session_id: `s${i + 1}`, conversation_count: 1, first_seen_ns: 1, last_seen_ns: 2,
+    total_input_tokens: 1, total_output_tokens: 1, model: 'm', agent_name: i < 2 ? 'claude' : 'codex',
+  }));
+  const elements = () => collectElements(driver.render(page.ConversationList).element);
+  const button = label => elements().find(n => n.type === 'button' && n.children.includes(label));
+  const visible = () => elements().filter(n => n.props['aria-controls']?.startsWith('session-details-'))
+    .map(n => n.props['aria-label']);
+
+  for (const effect of driver.render(page.ConversationList).effects) effect();
+  calls.fetchAgentNames[0].resolve(['claude', 'codex']);
+  resolveQuery(0, { sessions });
+  await settle();
+  assert.equal(visible().length, 10);
+  elements().find(n => n.type === 'select').props.onChange({ target: { value: 'claude' } });
+  const query = button('common.query').props.onClick();
+  assert.equal(button('common.querying').props.disabled, true);
+  button(2).props.onClick();
+  assert.deepEqual(visible(), ['common.expand s11']);
+
+  resolveQuery(1, { sessions });
+  await query;
+  assert.deepEqual(visible(), ['common.expand s1', 'common.expand s2']);
+  assert.equal(button('common.next'), undefined);
+
+  elements().find(n => n.type === 'select').props.onChange({ target: { value: '' } });
+  const reload = button('common.query').props.onClick();
+  resolveQuery(2, { sessions });
+  await reload;
+  button('common.next').props.onClick();
+  const failed = button('common.query').props.onClick();
+  calls.fetchSessions[3].reject(new Error('query failed'));
+  await failed;
+  assert.deepEqual(visible(), ['common.expand s11'], 'the previous results keep their page on failure');
+});
+
 test('conversation list: TraceSubTable key includes endNs and resets rows/panels on endNs change', async () => {
   const { driver, calls, page, resolveQuery } = createConversationListHarness('start=1000&end=2000');
   const sess = {

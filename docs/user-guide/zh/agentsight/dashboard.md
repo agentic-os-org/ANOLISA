@@ -108,6 +108,8 @@ Agent 卡片下方的 **提示词缓存** 面板使用同一时间范围。每�
 
 ![Agent 可观测页面](../../../images/agentsight/zh/dashboard-observability.png)
 
+查询期间可以继续翻看上次的结果。查询成功后，会话表从新结果的第一页开始显示。查询失败时，表格停留在当前页。
+
 点击会话行会展开其中的对话。每条对话展示用户问题、Token、中断标记，以及质量评估入口：
 
 ![展开会话查看其中的对话](../../../images/agentsight/zh/dashboard-session-expanded.png)
