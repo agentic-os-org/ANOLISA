@@ -129,11 +129,19 @@ export interface ResolvedEventInfo {
 interface Props {
   sessionId?: string;
   conversationId?: string;
+  startNs?: number;
+  endNs?: number;
+  agent?: string;
   onClose?: () => void;
   onResolvedEvent?: (info: ResolvedEventInfo) => void;
 }
 
-export const InterruptionPanel: React.FC<Props> = ({ sessionId, conversationId, onClose, onResolvedEvent }) => {
+// SQLite NOCASE folds ASCII letters only.
+const foldAgent = (name: string) => name.replace(/[A-Z]/g, c => c.toLowerCase());
+
+export const InterruptionPanel: React.FC<Props> = ({
+  sessionId, conversationId, startNs, endNs, agent, onClose, onResolvedEvent,
+}) => {
   const { t } = useI18n();
   const [events, setEvents] = useState<InterruptionRecord[]>([]);
   const [loading, setLoading] = useState(true);
@@ -142,7 +150,9 @@ export const InterruptionPanel: React.FC<Props> = ({ sessionId, conversationId, 
   // global and resolution is one-way, so retain acknowledged IDs until unmount.
   const resolvedIds = useRef(new Set<string>());
 
+  const latestRead = useRef(0);
   const load = useCallback(async () => {
+    const read = ++latestRead.current;
     setLoading(true);
     setError(null);
     try {
@@ -165,13 +175,20 @@ export const InterruptionPanel: React.FC<Props> = ({ sessionId, conversationId, 
       // The session/conversation endpoints return resolved rows too; this panel
       // shows and counts only what still needs attention, and a resolved event
       // must not be offered the Resolve action again.
-      setEvents(data.filter((event) => !event.resolved && !resolvedIds.current.has(event.interruption_id)));
+      if (read !== latestRead.current) return;
+      const target = agent && foldAgent(agent);
+      setEvents(data.filter(event =>
+        !event.resolved && !resolvedIds.current.has(event.interruption_id)
+        && (startNs === undefined || event.occurred_at_ns >= startNs)
+        && (endNs === undefined || event.occurred_at_ns <= endNs)
+        && (!target || foldAgent(event.agent_name ?? '') === target)
+      ));
     } catch (e: any) {
-      setError(e.message ?? t('comp.interrupt.failedToLoad'));
+      if (read === latestRead.current) setError(e.message ?? t('comp.interrupt.failedToLoad'));
     } finally {
-      setLoading(false);
+      if (read === latestRead.current) setLoading(false);
     }
-  }, [sessionId, conversationId, t]);
+  }, [sessionId, conversationId, startNs, endNs, agent, t]);
 
   useEffect(() => { void load(); }, [load]);
 
