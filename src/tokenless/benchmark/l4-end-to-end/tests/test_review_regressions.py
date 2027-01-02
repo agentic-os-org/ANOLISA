@@ -3111,3 +3111,59 @@ def test_solve_rate_marks_submitted_patch_missing_from_verdicts_as_unscored(
     assert doc["instances_failing_most_often"] == [
         {"instance_id": "timeout", "failed_cells": 1}
     ]
+
+
+@pytest.mark.parametrize("across_repeats", [False, True], ids=["arms", "repeats"])
+def test_comparison_requires_same_dataset_row(
+    tmp_path: Path, across_repeats: bool
+) -> None:
+    host = tmp_path / "host1"
+    _write_report_host(host)
+    first = host / "out/repeat-1"
+    if across_repeats:
+        for n in (2, 3):
+            repeat = host / f"out/repeat-{n}"
+            shutil.copytree(first, repeat)
+            summary = repeat / "sweep-summary.txt"
+            summary.write_text(summary.read_text().replace("repeat=1", f"repeat={n}"))
+        # The first repeat predates row hashes. It cannot vouch for the
+        # two later observations when they disagree with one another.
+        left = host / "out/repeat-2/arm-a"
+        right = host / "out/repeat-3/arm-a"
+        args = ["analyze_reproducibility.py", "--repeats", "1,2,3"]
+    else:
+        left, right = first / "arm-a", first / "arm-b"
+        args = ["analyze_runs.py"]
+
+    def set_row(arm: Path, revision: str) -> None:
+        path = arm / "run/results/case-host1.json"
+        row = json.loads(path.read_bytes())
+        row["row_sha256"] = hashlib.sha256(revision.encode()).hexdigest()
+        path.write_text(json.dumps(row), encoding="utf-8")
+
+    out = tmp_path / "report.json"
+    cmd = [sys.executable, str(SCRIPTS / args[0]), *args[1:], "--runs", str(tmp_path), "-o", str(out)]
+    set_row(left, "old")
+    set_row(right, "new")
+    out.write_bytes(b"previous")
+    failed = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    assert failed.returncode != 0
+    assert "case-host1" in failed.stderr and "row_sha256" in failed.stderr
+    assert out.read_bytes() == b"previous"
+
+    # An excluded observation does not participate in the comparison.
+    usage_file = right / "report.json"
+    original = usage_file.read_bytes()
+    usage = json.loads(original)
+    usage["instances"]["case-host1"]["aggregate_agrees"] = False
+    usage_file.write_text(json.dumps(usage), encoding="utf-8")
+    subprocess.run(cmd, check=True)
+    usage_file.write_bytes(original)
+
+    set_row(right, "old")
+    subprocess.run(cmd, check=True)
+    report = json.loads(out.read_bytes())
+    if across_repeats:
+        assert report["by_arm"]["a"]["instances_compared"] == 1
+    else:
+        assert report["paired_prompt_tokens"]["guard_clean_pool"]["b"]["n"] == 1

@@ -299,6 +299,15 @@ def paired(runs, hosts_map, clean, target, clean_only):
                 continue
             if not a.get("prompt_tokens"):
                 continue
+            # A case ID can survive a dataset revision. Only compare rows
+            # that would actually contribute to the paired sample.
+            baseline_row = ares[iid].get("row_sha256")
+            target_row = bres[iid].get("row_sha256")
+            if baseline_row and target_row and baseline_row != target_row:
+                raise SystemExit(
+                    f"{host} repeat {REPEAT}: {iid} has conflicting row_sha256 "
+                    f"in arms a and {target}. Use results from the same dataset revision."
+                )
             pt.append(b["prompt_tokens"] / a["prompt_tokens"])
             if a.get("requests"):
                 rq.append(b["requests"] / a["requests"])

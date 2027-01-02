@@ -480,6 +480,15 @@ instance set, so per-instance difficulty cancels. Interval estimates must use a
 paired method (e.g. McNemar for solve rate); a two-independent-proportions
 interval is both wrong and far too wide for this design.
 
+A case ID can stay the same when its base commit or problem statement
+changes. Before comparing eligible results, `analyze_runs.py` checks the
+baseline and target row hashes, and `analyze_reproducibility.py` checks
+all observed repeats for the same host, arm and case. If the recorded
+`row_sha256` values disagree, the command stops before replacing the report.
+Collect the affected runs from one dataset revision and retry. Older
+results without a hash still match by ID, but they cannot override a
+conflict between two recorded hashes.
+
 **Compression must be proven per run, not assumed.** An arm whose plugin failed
 to load still completes tasks and still reports tokens — it just silently becomes
 another baseline. Any arm claiming compression needs positive evidence from the

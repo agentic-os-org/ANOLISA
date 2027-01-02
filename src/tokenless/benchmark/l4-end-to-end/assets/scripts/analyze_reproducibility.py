@@ -159,6 +159,7 @@ def read_cell(runs, hdir, repeat, arm):
         if iid in excluded or not tok:
             continue
         out[iid] = {
+            "row_sha256": res.get("row_sha256"),
             "prompt_tokens": tok.get("prompt_tokens"),
             "requests": tok.get("requests"),
             "ok": bool(res.get("success")) and bool(res.get("patch_produced")),
@@ -285,6 +286,19 @@ def main():
             for iid in sorted(common):
                 obs = [cells[r][iid] for r in sorted(cells)]
                 if len(obs) >= 2:
+                    # The first repeat may be a legacy result without a hash.
+                    known = [
+                        (r, cells[r][iid]["row_sha256"])
+                        for r in sorted(cells)
+                        if cells[r][iid]["row_sha256"]
+                    ]
+                    for repeat, digest in known[1:]:
+                        if digest != known[0][1]:
+                            raise SystemExit(
+                                f"{host} arm {arm}: {iid} has conflicting row_sha256 "
+                                f"in repeats {known[0][0]} and {repeat}. "
+                                "Use results from the same dataset revision."
+                            )
                     series.append(obs)
                     temperatures.update(v["temperature"] for v in obs)
                     # Each series contributes one instance, regardless of its length.
