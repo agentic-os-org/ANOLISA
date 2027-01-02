@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 from collections.abc import Mapping
@@ -14,18 +15,27 @@ REDACTION_VERSION = "hybrid-redaction/v5"
 _REDACTED = "[REDACTED]"
 _MAX_ENCODED_DEPTH = 4
 _MAX_ENCODED_BYTES = 1024 * 1024
+_MAX_DEPTH = 128
 
 
 def _compile(pattern: str, flags: int = 0) -> re.Pattern[str]:
     return re.compile(pattern, flags)
 
 
+# Start only at a word segment, including camelCase and acronym boundaries.
+# Keep the boundary case-sensitive even though the credential words are not.
+_SENSITIVE_NAME = (
+    r"(?:(?<![A-Za-z0-9])|(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z]))"
+    r"(?i:(?:api|secret|access|private|signing|encryption)[_. -]*key|"
+    r"(?:api|access|refresh|session|auth|id)[_. -]*token|"
+    r"(?:client|signing|webhook)[_. -]*secret|auth[_. -]*header|"
+    r"(?:agentsecmodel|anthropic|openai)apikey|anthropicauthtoken|"
+    r"(?:proxy[_. -]*)?authorization|(?:set[_. -]*)?cookie|"
+    r"token|secret|password|passwd|passphrase|credentials?|bearer)"
+)
+_SENSITIVE_KEY = _compile(_SENSITIVE_NAME + r"\Z")
 _ASSIGNMENT_PREFIX = (
-    r"(?P<assignment>(?<![A-Za-z0-9_])[\"']?(?:agent_sec_model_api_key|anthropic_api_key|anthropic_auth_token|"
-    r"openai_api_key|api[_-]?(?:key|token)|"
-    r"access[_-]?token|refresh[_-]?token|session[_-]?token|client[_-]?secret|"
-    r"authorization|proxy[_-]?authorization|cookie|set[_-]?cookie|token|secret|"
-    r"password|passwd)[\"']?(?![A-Za-z0-9_])"
+    r"(?P<assignment>" + _SENSITIVE_NAME + r"""["']?"""
     r"[^\S\r\n\x1c-\x1e\x85\u2028\u2029]*+[:=]"
     r"[^\S\r\n\x1c-\x1e\x85\u2028\u2029]*+)"
 )
@@ -34,8 +44,9 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "private_key",
         _compile(
-            r"-----BEGIN(?: [A-Z0-9]+)? PRIVATE KEY-----.*?"
-            r"-----END(?: [A-Z0-9]+)? PRIVATE KEY-----",
+            # A truncated log consumes the rest once, without retrying every BEGIN.
+            r"-----BEGIN (?P<kind>PGP PRIVATE KEY BLOCK|[A-Z0-9 ]*PRIVATE KEY)-----"
+            r".*?(?:-----END (?P=kind)-----|\Z)",
             re.DOTALL,
         ),
     ),
@@ -49,7 +60,6 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             _ASSIGNMENT_PREFIX
             + r'(?:"(?P<dq_value>(?:[^"\\\r\n]|\\[^\r\n])*+(?:\\(?=\r|\n|$))?+)(?P<dq_close>"|(?=\r|\n|$))'
             + r"|'(?P<sq_value>(?:[^'\\\r\n]|\\[^\r\n])*+(?:\\(?=\r|\n|$))?+)(?P<sq_close>'|(?=\r|\n|$)))",
-            re.IGNORECASE,
         ),
     ),
     (
@@ -80,38 +90,26 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "credential_assignment",
-        _compile(_ASSIGNMENT_PREFIX + r"(?P<value>[^\s,;\"'}]{4,})", re.IGNORECASE),
+        _compile(_ASSIGNMENT_PREFIX + r"(?P<value>[^\s,;\"'}]{4,})"),
     ),
     (
         "url_credentials",
-        _compile(r"\bhttps?://[^\s/:@]+:[^\s/@]+@", re.IGNORECASE),
+        _compile(
+            # After a glued prefix, try only the final scheme segment. Retrying
+            # a full dotted scheme at every separator would be quadratic.
+            r"(?:(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*+|(?<=[+.-])[a-z][a-z0-9]*+)"
+            # A path, query or fragment after an IPv6 host or numeric port
+            # may contain an email. An empty username cannot be a hostname.
+            r"://(?!\[[^\s/@\]]++\](?::[0-9]++)?+[/?#])"
+            r"(?:[^\s/:@]++:(?![0-9]++[/?#])|:)"
+            # Allow raw /, ? and # in passwords but stop at the next ://
+            # so adjacent URLs without credentials are scanned only once.
+            r"(?!//)(?:[^\s:@]++|:(?!//))++@",
+            re.IGNORECASE,
+        ),
     ),
 )
 
-_SENSITIVE_KEY_NAMES = frozenset(
-    {
-        "authorization",
-        "proxyauthorization",
-        "cookie",
-        "setcookie",
-        "apikey",
-        "apitoken",
-        "agentsecmodelapikey",
-        "anthropicapikey",
-        "anthropicauthtoken",
-        "openaiapikey",
-        "token",
-        "accesstoken",
-        "refreshtoken",
-        "sessiontoken",
-        "password",
-        "passwd",
-        "secret",
-        "clientsecret",
-        "credential",
-        "credentials",
-    }
-)
 _SECRET_ENV_NAMES = (
     "AGENT_SEC_MODEL_API_KEY",
     "ANTHROPIC_API_KEY",
@@ -122,8 +120,12 @@ _SECRET_ENV_NAMES = (
 )
 
 
-def _canonical_key(key: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", key.lower())
+def _is_sensitive_key(key: str) -> bool:
+    # Preserve exact matches for fields with punctuation inside the name.
+    canonical = re.sub(r"[^a-z0-9]", "", key.lower())
+    return bool(
+        _SENSITIVE_KEY.search(key.strip()) or _SENSITIVE_KEY.fullmatch(canonical)
+    )
 
 
 def _quoted_assignment_parts(
@@ -208,36 +210,89 @@ def redact_text(text: str) -> str:
 def redact_value(value: Any) -> Any:
     """Return a redacted copy of JSON-like data and reject unsupported values."""
 
-    return _redact_value(value, 0)
+    return _process(value, check=False)
 
 
-def _redact_string(value: str, encoded_depth: int) -> str:
-    if value.lstrip().startswith(("{", "[", '"')):
+def assert_redacted(value: Any) -> None:
+    """Check actual fields and decoded strings, including short or non-text secrets."""
+
+    _process(value, check=True)
+
+
+def _process(value: Any, *, check: bool) -> Any:
+    try:
+        return _redact_value(value, 0, 0, check)
+    except RecursionError:
+        # The JSON decoder may reach its own limit before the tree walk starts.
+        raise ContractError("evidence exceeds redaction depth limit") from None
+
+
+def _process_text(text: str, check: bool) -> str:
+    if not check:
+        return redact_text(text)
+    markers = find_secret_markers(text)
+    if markers:
+        labels = ", ".join(markers)
+        raise ContractError(f"secret material remains after redaction: {labels}")
+    return text
+
+
+class _NonFiniteNumber(ContractError):
+    """A number in a serialized envelope has no finite JSON representation."""
+
+
+def _finite_number(token: str) -> float:
+    number = float(token)
+    if not math.isfinite(number):
+        raise _NonFiniteNumber("non-finite number in serialized evidence")
+    return number
+
+
+def _redact_string(value: str, encoded_depth: int, depth: int, check: bool) -> str:
+    raw = value.lstrip().removeprefix("\ufeff").lstrip()
+    if raw.startswith(("{", "[", '"')):
         if len(value.encode("utf-8")) > _MAX_ENCODED_BYTES:
+            if check:
+                raise ContractError("serialized JSON redaction size limit")
             return "[OMITTED: serialized JSON redaction size limit]"
         try:
-            decoded = json.loads(value)
-        except (ValueError, RecursionError):
+            decoded = json.loads(
+                raw, parse_constant=_finite_number, parse_float=_finite_number
+            )
+        except _NonFiniteNumber:
+            if check:
+                raise
+            # Do not fall back to matching escaped or short literals in malformed JSON.
+            return json.dumps(_REDACTED, allow_nan=False)
+        except ValueError:
             pass
         else:
             if encoded_depth >= _MAX_ENCODED_DEPTH:
+                if check:
+                    raise ContractError("serialized JSON redaction depth limit")
                 return "[OMITTED: serialized JSON redaction depth limit]"
             # Tool metadata can contain JSON encoded inside another JSON string.
             # Sanitize the decoded fields, never regex-rewrite serialized JSON.
-            return json.dumps(
-                _redact_value(decoded, encoded_depth + 1), ensure_ascii=False
+            cleaned = _redact_value(decoded, encoded_depth + 1, depth + 1, check)
+            return (
+                value
+                if check
+                else json.dumps(cleaned, ensure_ascii=False, allow_nan=False)
             )
-    return redact_text(value)
+    return _process_text(value, check)
 
 
-def _redact_value(value: Any, encoded_depth: int) -> Any:
-
+def _redact_value(value: Any, encoded_depth: int, depth: int, check: bool) -> Any:
+    if depth > _MAX_DEPTH:
+        raise ContractError("evidence exceeds redaction depth limit")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ContractError("non-finite number in evidence")
     if value is None or isinstance(value, (bool, int, float)):
         return value
     if isinstance(value, str):
-        return _redact_string(value, encoded_depth)
+        return _redact_string(value, encoded_depth, depth, check)
     if isinstance(value, list):
-        return [_redact_value(item, encoded_depth) for item in value]
+        return [_redact_value(item, encoded_depth, depth + 1, check) for item in value]
     if isinstance(value, Mapping):
         output: dict[str, Any] = {}
         next_suffix: dict[str, int] = {}
@@ -246,8 +301,12 @@ def _redact_value(value: Any, encoded_depth: int) -> Any:
         for key, item in value.items():
             if not isinstance(key, str):
                 raise ContractError("redaction only accepts string object keys")
-            is_sensitive = _canonical_key(key) in _SENSITIVE_KEY_NAMES
-            safe_key = redact_text(key)
+            is_sensitive = _is_sensitive_key(key)
+            if check and is_sensitive and item != _REDACTED:
+                raise ContractError(
+                    "secret material remains after redaction: credential_assignment"
+                )
+            safe_key = _process_text(key, check)
             if safe_key != key and (safe_key in original_keys or safe_key in output):
                 # Reserve original keys so later unchanged entries keep their names.
                 base = safe_key
@@ -258,22 +317,9 @@ def _redact_value(value: Any, encoded_depth: int) -> Any:
                     safe_key = f"{base}#{index}"
                 next_suffix[base] = index + 1
             output[safe_key] = (
-                _REDACTED if is_sensitive else _redact_value(item, encoded_depth)
+                _REDACTED
+                if is_sensitive
+                else _redact_value(item, encoded_depth, depth + 1, check)
             )
         return output
     raise ContractError("redaction only accepts JSON-like values")
-
-
-def assert_redacted(value: Any) -> None:
-    """Reject JSON-like data that still contains a recognizable secret shape."""
-
-    try:
-        serialized = (
-            value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
-        )
-    except (TypeError, ValueError) as exc:
-        raise ContractError("redaction validation requires JSON-like data") from exc
-    markers = find_secret_markers(serialized)
-    if markers:
-        labels = ", ".join(markers)
-        raise ContractError(f"secret material remains after redaction: {labels}")
