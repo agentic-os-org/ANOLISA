@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Exercise Qwen Code installation against an isolated CLI and profile."""
 
+import errno
 import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -542,6 +544,148 @@ esac
             timeout=10,
             check=False,
         )
+
+    def test_manual_cleanup_removes_only_tokenless_enablement(self) -> None:
+        path = self.home / ".qwen/extension-enablement.json"
+        path.write_text('{"tokenless": {}, "other": {"overrides": ["a"]}}', encoding="utf-8")
+        result = self.run_uninstall(dry_run=False, cli_available=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"other": {"overrides": ["a"]}})
+        before = path.stat().st_ino
+        result = self.run_uninstall(dry_run=False, cli_available=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(path.stat().st_ino, before)
+
+    def test_manual_cleanup_preserves_other_extension_data_and_permissions(self) -> None:
+        path = self.home / ".qwen/extension-enablement.json"
+        other = '{"overrides":{"k":1,"k":2},"weight":1.234567890123456789}'
+        for mode in (0o640, 0o644):
+            with self.subTest(mode=mode):
+                path.write_text('{"other":' + other + ',"tokenless":{}}', encoding="utf-8")
+                path.chmod(mode)
+                result = self.run_uninstall(dry_run=False, cli_available=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), mode)
+                self.assertEqual(path.read_bytes(), ('{"other":' + other + "}").encode())
+                self.assertIn(other, path.read_text(encoding="utf-8"))
+                self.assertIn(f"updated {path}", result.stdout)
+                retry = self.run_uninstall(dry_run=False, cli_available=False)
+                self.assertEqual(retry.returncode, 0, retry.stderr)
+                self.assertNotIn(f"updated {path}", retry.stdout)
+
+    def test_manual_cleanup_handles_escaped_names_and_nested_values(self) -> None:
+        path = self.home / ".qwen/extension-enablement.json"
+        path.write_text(
+            r' { "a:b" : [1, {"text":"},\""}], "token\u006cess" : {}, "z":true } ',
+            encoding="utf-8",
+        )
+        result = self.run_uninstall(dry_run=False, cli_available=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            json.loads(path.read_text(encoding="utf-8")),
+            {"a:b": [1, {"text": '},"'}], "z": True},
+        )
+
+    def test_manual_cleanup_preserves_layout_and_nested_tokenless(self) -> None:
+        path = self.home / ".qwen/extension-enablement.json"
+        other = '    "other": {\r\n        "tokenless": true\r\n    }'
+        original = '{\r\n' + other + ',\r\n    "tokenless": {}\r\n}\r\n'
+        path.write_bytes(original.encode())
+        result = self.run_uninstall(dry_run=False, cli_available=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(path.read_bytes(), ('{\r\n' + other + '\r\n}\r\n').encode())
+
+    def test_manual_cleanup_keeps_enablement_symlink_and_metadata(self) -> None:
+        path = self.home / ".qwen/extension-enablement.json"
+        real = self.home / "shared.json"
+        real.write_bytes(b'{"tokenless":{}, "other":true}\n')
+        real.chmod(0o640)
+        path.symlink_to("../shared.json")
+        # Still exercise symlink handling on filesystems without user xattrs.
+        check_xattr = False
+        if hasattr(os, "setxattr"):
+            try:
+                os.setxattr(real, "user.qwen-test", b"extension-metadata")
+                check_xattr = True
+            except OSError as error:
+                if error.errno not in (errno.ENOTSUP, errno.EPERM, errno.EACCES):
+                    raise
+        before = real.stat()
+        result = self.run_uninstall(dry_run=False, cli_available=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(path.is_symlink())
+        self.assertEqual(real.read_bytes(), b'{ "other":true}\n')
+        if check_xattr:
+            self.assertEqual(os.getxattr(real, "user.qwen-test"), b"extension-metadata")
+        after = real.stat()
+        self.assertEqual(after.st_mode, before.st_mode)
+        self.assertEqual((after.st_uid, after.st_gid), (before.st_uid, before.st_gid))
+
+    def test_manual_cleanup_rejects_hardlinked_enablement(self) -> None:
+        path = self.home / ".qwen/extension-enablement.json"
+        path.write_bytes(b'{"tokenless":{}}')
+        alias = self.home / "alias"
+        os.link(path, alias)
+        result = self.run_uninstall(dry_run=False, cli_available=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("multiple hard links", result.stderr)
+        self.assertTrue(path.samefile(alias))
+        self.assertEqual(path.read_bytes(), b'{"tokenless":{}}')
+
+    def test_manual_cleanup_retries_after_enablement_already_updated(self) -> None:
+        path = self.home / ".qwen/extension-enablement.json"
+        path.write_bytes(b'{"other":{}}')
+        extension = self.home / ".qwen/extensions/tokenless"
+        extension.mkdir(parents=True)
+        (extension / "qwen-extension.json").write_bytes(b'{"name":"tokenless"}')
+        result = self.run_uninstall(dry_run=False, cli_available=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"removed {extension}", result.stdout)
+        self.assertNotIn(f"updated {path}", result.stdout)
+        self.assertFalse(extension.exists())
+
+    def test_manual_cleanup_reports_partial_progress_and_retry(self) -> None:
+        path = self.home / ".qwen/extension-enablement.json"
+        path.write_text('{"tokenless":{}}', encoding="utf-8")
+        extension = self.home / ".qwen/extensions/tokenless"
+        extension.mkdir(parents=True)
+        (extension / "qwen-extension.json").write_text('{"name":"tokenless"}', encoding="utf-8")
+        extension.chmod(0o555)
+        try:
+            if os.access(extension, os.W_OK):
+                self.skipTest("requires a user without write access to read-only directories")
+            result = self.run_uninstall(dry_run=False, cli_available=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(f"updated {path}", result.stdout)
+            self.assertNotIn(f"removed {extension}", result.stdout)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {})
+        finally:
+            extension.chmod(0o755)
+        retry = self.run_uninstall(dry_run=False, cli_available=False)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertIn(f"removed {extension}", retry.stdout)
+        self.assertNotIn(f"updated {path}", retry.stdout)
+
+    def test_manual_cleanup_rejects_ambiguous_enablement_before_removal(self) -> None:
+        path = self.home / ".qwen/extension-enablement.json"
+        extension = self.home / ".qwen/extensions/tokenless"
+        extension.mkdir(parents=True)
+        manifest = extension / "qwen-extension.json"
+        manifest.write_text('{"name":"tokenless"}', encoding="utf-8")
+        for content in (
+            '{"other":1,"other":2}',
+            r'{"tokenless":{},"token\u006cess":{}}',
+            '{"other":NaN,"tokenless":{}}',
+            '[]',
+            '{',
+        ):
+            with self.subTest(content=content):
+                path.write_text(content, encoding="utf-8")
+                result = self.run_uninstall(dry_run=False, cli_available=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"Invalid enablement mapping at {path}", result.stderr)
+                self.assertTrue(manifest.is_file())
+                self.assertEqual(path.read_text(encoding="utf-8"), content)
 
     def test_dry_run_uninstall_preserves_extension_and_skips_cli(self) -> None:
         self.installed.write_text("original registration", encoding="utf-8")
