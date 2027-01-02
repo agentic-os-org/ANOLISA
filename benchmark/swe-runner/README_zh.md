@@ -344,6 +344,12 @@ prediction 和最大的单条记录。补丁中非 ASCII 字符较多时，转�
 一个实例的结果文件都会占用另一个实例需要的目录。runner 会在准备 agent 前
 报告冲突，使用 `--redo` 时也会检查。请为冲突的实例另选 `--output`。
 
+续跑批次在安排待执行任务前，会校验每条保留试验的必要字段，包括输入和输出
+Token 必须是非负整数。旧检查点缺少计数时仍保持兼容，分数、负数或非数字计数
+会在开始新任务或改写检查点前停止恢复。该校验延续了
+[`3d92de5`](https://github.com/agentic-os-org/ANOLISA/commit/3d92de54d8e14510271abdecdecfd201ec121672)
+引入的保留试验恢复逻辑。
+
 ### Docker registry
 
 如果需要从指定 registry 拉取 SWE-bench 镜像，可以使用
