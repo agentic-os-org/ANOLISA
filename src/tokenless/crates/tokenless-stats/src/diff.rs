@@ -441,6 +441,12 @@ fn format_chain(output: &mut String, chain: &DiffChain, color: bool) {
         output.push_str("Content diff:\n");
     }
     output.push_str("--- before\n+++ after\n");
+    if diff.hunks.is_empty() && matches!(diff.normalization, DiffNormalization::Json) {
+        output.push_str(
+            "No differences after JSON normalization (key order and whitespace are ignored).\n\
+             Use `tokenless stats show <id>` for the stored payload.\n",
+        );
+    }
     for hunk in &diff.hunks {
         let _ = writeln!(
             output,
@@ -635,11 +641,18 @@ fn build_content_diff(before: Option<&str>, after: Option<&str>, context: usize)
         serde_json::from_str::<serde_json::Value>(before),
         serde_json::from_str::<serde_json::Value>(after),
     ) {
-        (Ok(before_json), Ok(after_json)) => (
-            serde_json::to_string_pretty(&before_json).unwrap_or_else(|_| before.to_string()),
-            serde_json::to_string_pretty(&after_json).unwrap_or_else(|_| after.to_string()),
-            DiffNormalization::Json,
-        ),
+        (Ok(mut before_json), Ok(mut after_json)) => {
+            // The CLI enables serde_json's preserve_order through toon-format.
+            // Without it (e.g. a stats-only build), BTreeMap already sorts
+            // object keys, so both calls are no-ops and the output agrees.
+            before_json.sort_all_objects();
+            after_json.sort_all_objects();
+            (
+                serde_json::to_string_pretty(&before_json).unwrap_or_else(|_| before.to_string()),
+                serde_json::to_string_pretty(&after_json).unwrap_or_else(|_| after.to_string()),
+                DiffNormalization::Json,
+            )
+        }
         _ => (
             before.to_string(),
             after.to_string(),
