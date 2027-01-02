@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import sys
 from collections import deque
 from collections.abc import Iterable
 from itertools import pairwise
@@ -37,10 +38,14 @@ def _finite_mean(values: list[float]) -> float | None:
 def _validate_fraction(fraction: float) -> float:
     """Validate that a percentile fraction is finite and within [0, 1]."""
     if not _is_finite(fraction):
-        raise ValueError(f"percentile fraction must be finite and in [0, 1]: {fraction!r}")
+        raise ValueError(
+            f"percentile fraction must be finite and in [0, 1]: {fraction!r}"
+        )
     value = float(fraction)
     if not 0.0 <= value <= 1.0:
-        raise ValueError(f"percentile fraction must be finite and in [0, 1]: {fraction!r}")
+        raise ValueError(
+            f"percentile fraction must be finite and in [0, 1]: {fraction!r}"
+        )
     return value
 
 
@@ -58,9 +63,13 @@ def numeric(value: Any) -> float | None:
 def counter_increase(values: Iterable[float]) -> float:
     """Count increases after the first sample, including new counter epochs."""
     total = 0.0
-    for previous, current in pairwise(values):
+    readings = (value for value in values if _is_finite(value) and value >= 0)
+    for previous, current in pairwise(readings):
         # A smaller value starts a new epoch whose observed count is included.
         total += current if current < previous else current - previous
+        if not math.isfinite(total):
+            # The total can only grow. Keep it convertible to an integer.
+            return sys.float_info.max
     return total
 
 
@@ -133,19 +142,38 @@ def rolling_max_increase(
     samples: list[tuple[float, float]], window_seconds: float = 300
 ) -> float | None:
     """Return the largest increase between samples at most one window apart."""
-    if len(samples) < 2:
+    if (
+        not isinstance(window_seconds, (int, float))
+        or not _is_finite(window_seconds)
+        or window_seconds < 0
+    ):
+        raise ValueError("window_seconds must be finite and non-negative")
+
+    ordered = True
+    valid = []
+    for timestamp, value in samples:
+        if not _is_finite(timestamp):
+            continue
+        # Comparable readings can support subtraction without float conversion.
+        if isinstance(value, (int, float)) and not _is_finite(value):
+            continue
+        if valid and timestamp < valid[-1][0]:
+            ordered = False
+        valid.append((timestamp, value))
+    if len(valid) < 2:
         return None
-    largest: float | None = None
-    minimums: deque[int] = deque()
-    for right, (timestamp, value) in enumerate(samples):
-        while minimums and value < samples[minimums[-1]][1]:
-            minimums.pop()
-        minimums.append(right)
-        while (
-            len(minimums) > 1
-            and timestamp - samples[minimums[0]][0] > window_seconds
-        ):
+    if not ordered:
+        valid.sort(key=lambda item: item[0])
+
+    largest = 0.0
+    minimums: deque[tuple[float, float]] = deque()
+    for timestamp, value in valid:
+        while minimums and timestamp - minimums[0][0] > window_seconds:
             minimums.popleft()
-        increase = value - samples[minimums[0]][1]
-        largest = increase if largest is None else max(largest, increase)
+        while minimums and value < minimums[-1][1]:
+            minimums.pop()
+        minimums.append((timestamp, value))
+        increase = value - minimums[0][1]
+        if _is_finite(increase):
+            largest = max(largest, increase)
     return largest
