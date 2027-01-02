@@ -28,9 +28,14 @@ input unchanged; exit code 2 is reserved for blocking decisions. A missing
 Python interpreter or shared hook resource therefore disables optimization for
 that invocation without requiring another dispatcher.
 
-The Windows installer registers only `PostToolUse`.
+The Windows installer registers the recovery-only `PreToolUse` hook and
+`PostToolUse`, both rewritten to the PowerShell form. The `PreToolUse`
+rewrite keeps the source command's `--recovery-only` dispatch, and the
+registration appends `|PowerShell` to its matcher so PowerShell shell
+events reach the rewrite; a matcher without that coverage cannot claim
+the recovery bridge.
 
-The following RTK behavior applies to legacy PreTool registrations and direct
+The following RTK behavior applies to the registered PreTool rewrite and direct
 compatibility tests. RTK decides whether to rewrite each command.
 PowerShell calls run RTK through the native `tokenless.exe` and scope attribution
 variables to that invocation. PostTool classifies PowerShell output as command output,
