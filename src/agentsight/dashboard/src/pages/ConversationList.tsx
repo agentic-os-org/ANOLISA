@@ -478,10 +478,22 @@ const MODEL_COLORS = [
   '#ec4899', '#14b8a6', '#8b5cf6', '#f97316', '#06b6d4',
 ];
 
-/** Axis label: HH:MM for intra-day, MM-DD HH:MM for multi-day spans */
-function nsToLabel(ns: number, spanMs: number): string {
-  const d = new Date(ns / 1_000_000);
+/**
+ * Recharts positions each requested tick at the first matching category.
+ * Keep enough precision to distinguish adjacent buckets on short queries.
+ */
+function nsToLabel(ns: number, spanMs: number, bucketCount: number): string {
+  const bucketMs = spanMs / bucketCount;
+  // A millisecond range restored from the URL can have sub-millisecond buckets.
+  const micros = Math.round(ns / 1_000);
+  const d = new Date(Math.floor(micros / 1_000));
   const hm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  if (bucketMs < 60_000) {
+    const hms = `${hm}:${String(d.getSeconds()).padStart(2, '0')}`;
+    if (bucketMs >= 1_000) return hms;
+    const fraction = String(micros % 1_000_000).padStart(6, '0');
+    return `${hms}.${bucketMs < 1 ? fraction : fraction.slice(0, 3)}`;
+  }
   if (spanMs > 23 * 3600 * 1000) {
     return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${hm}`;
   }
@@ -517,7 +529,7 @@ const TokenTimeseriesChart: React.FC<TokenTimeseriesChartProps> = ({
   const spanMs = (endNs - startNs) / 1_000_000;
   const filled = fillTokenBuckets(data, startNs, endNs, bucketCount);
   const chartData: TokenChartData[] = filled.map((b) => ({
-    label: nsToLabel(b.bucket_start_ns, spanMs),
+    label: nsToLabel(b.bucket_start_ns, spanMs, bucketCount),
     input: b.input_tokens,
     output: b.output_tokens,
     total: b.total_tokens,
@@ -611,7 +623,7 @@ const ModelTimeseriesChart: React.FC<ModelTimeseriesChartProps> = ({
   }
   const chartData = Array.from(bucketMap.entries())
     .sort(([a], [b]) => a - b)
-    .map(([ns, tokens]) => ({ label: nsToLabel(ns, spanMs), tokens }));
+    .map(([ns, tokens]) => ({ label: nsToLabel(ns, spanMs, bucketCount), tokens }));
 
   // Track which model bars are hidden
   const [hidden, setHidden] = useState<Set<string>>(new Set());
