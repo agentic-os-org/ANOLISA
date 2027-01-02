@@ -283,6 +283,8 @@ def load_grading_result(
             elif grading is not None and kind in EXECUTION_EVENTS and uncovered is None:
                 uncovered = f"{kind} after grading_result at line {number}"
             if kind == "trace_end":
+                if trace_end is not None:
+                    raise InvalidTrialEvidence(f"second trace_end at line {number}")
                 # Native runs write trace_end even when the loop raises.
                 # Older archives can still contain a grade for that attempt.
                 if event.get("failure_modes"):
