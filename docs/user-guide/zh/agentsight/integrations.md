@@ -61,6 +61,8 @@ JSON 时间线包含公共执行对象、可用的原生关联和各审计链的
   需要使用包含新条目的重编译二进制。探针挂载前已发出的请求仍可能漏采。
   `CODEX_CA_CERTIFICATE` 或 `SSL_CERT_FILE` 等自定义 CA 设置可能切换到 rustls；
   这些 OpenSSL offset 不覆盖该路径或 WebSocket TLS。
+  采集本地会话时，轨迹采集器把 Codex 的网页搜索、打开页面和页内查找记录为 `web_search` 调用。
+  按 `tool_call` 筛选步骤即可找到这些调用，调用参数中保留了具体操作。托管搜索不一定有单独的工具结果。
 - **Cline** 轨迹会自动从各任务目录下的 `api_conversation_history.json` 采集，标准位置为 Linux 上的
   `~/.config/Code/User/globalStorage/saoudrizwan.claude-dev/tasks` 和 macOS 上的
   `~/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/tasks`。
