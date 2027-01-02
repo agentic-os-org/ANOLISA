@@ -52,8 +52,15 @@ def _validate_pipeline_file(value: object, *, label: str) -> Path:
 def copy_session_archive(session_file: str, trace_dir: str, stem: str) -> str:
     """Publish a complete session, leaving error handling to the caller."""
     sessions_dir = os.path.join(trace_dir, "sessions")
+    sessions_path = Path(sessions_dir)
+    if sessions_path.is_symlink() or (
+        hasattr(sessions_path, "is_junction") and sessions_path.is_junction()
+    ):
+        raise OSError(f"Refusing to archive session through linked directory: {sessions_dir}")
     os.makedirs(sessions_dir, exist_ok=True)
     dst = os.path.join(sessions_dir, f"{stem}.session.jsonl")
+    if Path(dst).is_symlink():
+        raise OSError(f"Refusing to overwrite symlinked session archive: {dst}")
     with tempfile.NamedTemporaryFile(
         prefix=f".{stem}.", suffix=".tmp", dir=sessions_dir, delete=False
     ) as tmp:
