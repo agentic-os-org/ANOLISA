@@ -80,11 +80,13 @@ export const ResourceAnomaliesPage: React.FC = () => {
   });
   const target = targets.find(p => p.pid + '-' + p.process_start_ticks === picked)
     ?? targets.find(p => p.pid === row?.pid && p.process_start_ticks === row.process_start_ticks) ?? targets[0];
-  const trendTarget = useMemo(() => target && ({
-    pid: target.pid,
-    process_start_ticks: target.process_start_ticks,
+  // A refresh also replaces the targets list. Keep one window for the same process.
+  const { pid, process_start_ticks } = target ?? {};
+  const trendTarget = useMemo(() => pid !== undefined && process_start_ticks !== undefined && ({
+    pid,
+    process_start_ticks,
     timestamp_ns: (Date.now() - 120000) * 1e6,
-  }), [target, refresh, showTrend]);
+  }), [pid, process_start_ticks, refresh, showTrend]);
   const control = 'bg-white text-sm text-gray-700 rounded-lg border border-gray-200 px-3 py-2';
   const primary = (r: Observation) => r.events.find(e => e.state === 'triggered') ?? r.events[0];
 
