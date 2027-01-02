@@ -313,14 +313,23 @@ it.each([1, 5])("evicts %i recall windows published after eviction during pendin
     await engine.bootstrap({ sessionId, messages });
     pending.push(engine.assemble({ sessionId, messages: messages.slice(4) }));
   }
-  expect(summarize).toHaveBeenCalled();
+  // The shared provider queue admits at most four sessions; the fifth
+  // request stays queued until a slot opens. Wait for admission explicitly
+  // rather than depending on bootstrap's microtask scheduling.
+  const admitted = Math.min(count, 4);
+  await vi.waitFor(() => expect(summarize).toHaveBeenCalledTimes(admitted));
   // Evict every pending session while its real registered engine is awaiting a summary.
   for (let index = 0; index < 10; index++) {
     await engine.ingest({ sessionId: `during-${index}`, message: { role: "user", content: "other session" } });
   }
   release();
   await Promise.all(pending);
-  expect(summarize).toHaveBeenCalledTimes(count);
+  // A queued request whose session was retired must not call the provider.
+  // Its assembly still publishes the recall aliases, as do active requests.
+  expect(summarize).toHaveBeenCalledTimes(admitted);
+  for (const [text] of summarize.mock.calls) {
+    expect(sessions.slice(0, admitted).some((sessionId) => text.includes(`${sessionId}:`))).toBe(true);
+  }
   const accepted = [];
   for (const sessionId of sessions) {
     const result = await recall(sessionId);
