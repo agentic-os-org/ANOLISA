@@ -780,6 +780,48 @@ fn test_audit_check_structured_shell_target_combined_with_arg_key() {
             "Deny",
             "shell-deny-git-stash-mutating",
         ),
+        (
+            &[
+                "audit",
+                "check",
+                "--subsystem",
+                "shell",
+                "--operation",
+                "grep",
+                "--arg-key=-f",
+                "--arg-value=/etc/passwd",
+            ],
+            "RequireApproval",
+            "shell-sensitive-system-files",
+        ),
+        (
+            &[
+                "audit",
+                "check",
+                "--subsystem",
+                "shell",
+                "--operation",
+                "grep",
+                "--arg-key=-f",
+                "--arg-value=//etc/./shadow",
+            ],
+            "RequireApproval",
+            "shell-sensitive-system-files",
+        ),
+        (
+            &[
+                "audit",
+                "check",
+                "--subsystem",
+                "shell",
+                "--operation",
+                "grep",
+                "--arg-key=-f",
+                "--arg-value=/etc/hosts",
+            ],
+            "Allow",
+            "shell-allow-readonly-singletons",
+        ),
     ];
 
     for (args, expected_outcome, expected_rule) in cases {

@@ -90,17 +90,31 @@ fn arg_match_finds(action: &Action, am: &ArgMatch) -> bool {
         return true;
     }
 
-    // Raw shell strings and `shell_action_from_argv` duplicate the first
-    // positional argument (`target`) into `args` as `(target, "")`, whereas
-    // structured shell actions (for example `cosh-cli audit check --subsystem
-    // shell --operation cat --target /etc/passwd`) carry it only in `target`.
-    // Evaluate `target` with the same `(target, "")` semantics so
-    // position-independent `arg` rules cannot be bypassed via structured input.
-    subsystem_eq(&ActionSubsystem::Shell, &action.subsystem)
+    if !subsystem_eq(&ActionSubsystem::Shell, &action.subsystem) {
+        return false;
+    }
+
+    // Raw shell strings and `shell_action_from_argv` represent each argv
+    // token as `(token, "")` (including the first positional `target`),
+    // whereas structured shell actions (for example `cosh-cli audit check
+    // --subsystem shell --operation grep --arg-key=-f --arg-value=/etc/passwd`)
+    // may place operands in `target` or in non-empty `arg` values. Evaluate
+    // `target` and non-empty `arg` values as standalone shell tokens for
+    // key-only (`value: None`) rules so structured input cannot bypass
+    // sensitive-file or flag guards.
+    if action
+        .target
+        .as_deref()
+        .is_some_and(|target| matches_pair(target, ""))
+    {
+        return true;
+    }
+
+    am.value.is_none()
         && action
-            .target
-            .as_deref()
-            .is_some_and(|target| matches_pair(target, ""))
+            .args
+            .iter()
+            .any(|(_, v)| !v.is_empty() && str_match_path_aware(&am.key, v))
 }
 
 fn subsystem_eq(a: &ActionSubsystem, b: &ActionSubsystem) -> bool {
@@ -1531,6 +1545,72 @@ mod tests {
         let d = evaluate(&with_val, &custom);
         assert_eq!(d.outcome, Outcome::Deny);
         assert_eq!(d.matched_rule.as_deref(), Some("deny-passwd-strict-value"));
+
+        // Structured flag/value pair must not satisfy an explicit `value` rule
+        // whose key only appears in the value slot.
+        let flipped_val = structured_shell_action("cat", None, &[("-f", "/etc/passwd")]);
+        assert_eq!(evaluate(&flipped_val, &custom).outcome, Outcome::Allow);
+    }
+
+    #[test]
+    fn structured_shell_arg_values_trigger_sensitive_path_guards() {
+        let balanced = builtin::balanced();
+        let strict = builtin::strict();
+        let cases = [
+            ("grep", "-f", "/etc/passwd", "shell-sensitive-system-files"),
+            ("grep", "-f", "/etc/shadow", "shell-sensitive-system-files"),
+            (
+                "grep",
+                "--file",
+                "//etc/./passwd",
+                "shell-sensitive-system-files",
+            ),
+            (
+                "grep",
+                "-f",
+                "/etc/../etc/sudoers",
+                "shell-sensitive-system-files",
+            ),
+            ("grep", "-f", "~/.ssh/id_rsa", "shell-sensitive-ssh-tilde"),
+            (
+                "grep",
+                "-f",
+                "/proc/self/environ",
+                "shell-sensitive-proc-self",
+            ),
+        ];
+
+        for (operation, flag, path, expected_rule) in cases {
+            let structured = structured_shell_action(operation, None, &[(flag, path)]);
+            let parsed = parse_action_string(&format!("{operation} {flag} {path}")).unwrap();
+
+            let d_bal = evaluate(&structured, &balanced);
+            let d_bal_raw = evaluate(&parsed, &balanced);
+            assert_eq!(
+                d_bal.outcome,
+                Outcome::RequireApproval,
+                "{operation} {flag} {path}"
+            );
+            assert_eq!(d_bal.matched_rule.as_deref(), Some(expected_rule));
+            assert_eq!(d_bal.outcome, d_bal_raw.outcome);
+            assert_eq!(d_bal.matched_rule, d_bal_raw.matched_rule);
+
+            let d_strict = evaluate(&structured, &strict);
+            let d_strict_raw = evaluate(&parsed, &strict);
+            assert_eq!(d_strict.outcome, Outcome::Deny, "{operation} {flag} {path}");
+            assert_eq!(d_strict.matched_rule.as_deref(), Some(expected_rule));
+            assert_eq!(d_strict.outcome, d_strict_raw.outcome);
+            assert_eq!(d_strict.matched_rule, d_strict_raw.matched_rule);
+        }
+
+        // Non-sensitive file in `--arg-value` stays auto-allowed.
+        let safe = structured_shell_action("grep", None, &[("-f", "/etc/hosts")]);
+        let d = evaluate(&safe, &balanced);
+        assert_eq!(d.outcome, Outcome::Allow);
+        assert_eq!(
+            d.matched_rule.as_deref(),
+            Some("shell-allow-readonly-singletons")
+        );
     }
 
     #[test]
