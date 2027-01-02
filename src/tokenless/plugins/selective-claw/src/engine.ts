@@ -16,7 +16,7 @@ import type { MessageRecord, RecallAlias } from "./store/message-store.js";
 import { Assembler } from "./assembler.js";
 import { TokenBudgetExceededError } from "./budget-error.js";
 import { estimateTokens } from "./estimate-tokens.js";
-import { normalizeMessageRole } from "./openclaw-bridge.js";
+import { normalizeMessageRole, transcriptSummary } from "./openclaw-bridge.js";
 
 const MAX_CACHED_SESSIONS = 10;
 const DEFAULT_TOKEN_BUDGET = 128_000;
@@ -308,7 +308,14 @@ export class SelectiveContextEngine implements ContextEngine {
         const rows = archived.get(alias?.archiveTurn ?? seq);
         if (!rows) continue;
         if (alias === undefined) {
-          turnMap.set(seq, rows.map(({ role, content }) => ({ role, content })));
+          turnMap.set(seq, rows.map((row) => {
+            if (row.role === "user") {
+              const message = this.restoreMessage(row);
+              const summary = transcriptSummary(message);
+              if (summary !== undefined) return { role: message.role, content: summary };
+            }
+            return { role: row.role, content: row.content };
+          }));
           continue;
         }
         const bounded = rows.filter(({ seq }) => seq <= alias.endSeq);
@@ -329,16 +336,13 @@ export class SelectiveContextEngine implements ContextEngine {
 
   private reconcileMessages(sessionId: string, messages: AgentMessage[]): MessageRecord[] {
     const records = this.store.getMessages(sessionId);
-    const stored = records.map((message) => ({
-      role: message.role,
-      content: message.content,
-      toolIdentity: toolIdentity(this.restoreMessage(message)),
-    }));
-    const incoming = messages.map((message) => ({
-      role: normalizeMessageRole(message.role),
+    const comparable = (message: AgentMessage): ReconcileMessage => ({
+      role: transcriptSummary(message) === undefined ? normalizeMessageRole(message.role) : message.role,
       content: this.extractContent(message),
       toolIdentity: toolIdentity(message),
-    }));
+    });
+    const stored = records.map((row) => comparable(this.restoreMessage(row)));
+    const incoming = messages.map(comparable);
 
     let matchLen = 0;
     const minLen = Math.min(stored.length, messages.length);
@@ -585,6 +589,8 @@ export class SelectiveContextEngine implements ContextEngine {
   }
 
   private extractContent(message: AgentMessage): string {
+    const summary = transcriptSummary(message);
+    if (summary !== undefined) return summary;
     if (typeof message.content === "string") return message.content;
     if (Array.isArray(message.content)) {
       return message.content

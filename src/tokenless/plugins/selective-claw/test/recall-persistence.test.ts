@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import type { DatabaseSync } from "node:sqlite";
 import activate from "../src/plugin/index.js";
 import * as connection from "../src/db/connection.js";
-import type { SelectiveContextEngine } from "../src/engine.js";
+import { SelectiveContextEngine } from "../src/engine.js";
 import { Assembler } from "../src/assembler.js";
 import type { AgentMessage } from "../src/openclaw-bridge.js";
 import type { RecallResult } from "../src/recall-tool.js";
@@ -140,6 +140,57 @@ it("recalls newly archived replacement-window turns by their live label", async 
 it("preserves legacy direct archive recall before any window is assembled", async () => {
   await engine.bootstrap({ sessionId: "s", messages: history });
   expect(reopenAndRecall().turns[0].messages[0].content).toBe("question-1");
+});
+
+it.each([
+  { role: "branchSummary", version: 0 },
+  { role: "compactionSummary", version: 1 },
+])("replays an unrepaired $role at user_version $version without adding turns", async ({ role, version }) => {
+  const checkpoint = { role, summary: "Keep the release decision" };
+  const question = { role: "user", content: "Continue" };
+  const messages = [checkpoint, question];
+  await engine.bootstrap({ sessionId: "s", messages });
+  // An older writer kept the checkpoint text only in raw_message.
+  db.exec("UPDATE messages SET content = '', token_count = 0 WHERE session_id = 's' AND seq = 1");
+  if (version === 0) db.exec("PRAGMA user_version = 0");
+
+  const writer = connection.createConnection(archivePath);
+  try {
+    db.exec("PRAGMA busy_timeout = 0");
+    if (version === 0) writer.exec("BEGIN IMMEDIATE");
+    engine = new SelectiveContextEngine(db, { enabled: true, dbPath: archivePath, freshTailTurns: 1 });
+  } finally {
+    connection.closeConnection(writer);
+  }
+  const store = engine.getStore();
+  expect(db.prepare("PRAGMA user_version").get()?.user_version).toBe(version);
+  expect(store.getMessages("s")[0].content).toBe("");
+  await engine.assemble({ sessionId: "s", messages });
+  expect(store.getMessageCount("s")).toBe(2);
+  await engine.afterTurn({ sessionId: "s", messages });
+  expect(store.getMessages("s").map(({ seq, turnSeq }) => [seq, turnSeq])).toEqual([[1, 1], [2, 2]]);
+  expect(engine.expandTurns("s", [1, 2, 3, 4])).toEqual({
+    found: 2,
+    turns: [
+      { turnSeq: 1, messages: [{ role, content: checkpoint.summary }] },
+      { turnSeq: 2, messages: [question] },
+    ],
+  });
+});
+
+it.each(["branchSummary", "compactionSummary"])("recalls a %s by its suffix-window label after restart", async (role) => {
+  const summary = "Keep the release decision";
+  const checkpoint = { role, summary };
+  const answer = { role: "assistant", content: "Decision recorded" };
+  const tail = { role: "user", content: "Continue" };
+  await engine.bootstrap({ sessionId: "s", messages: [
+    { role: "user", content: summary }, checkpoint, answer, tail,
+  ] });
+  await engine.assemble({ sessionId: "s", messages: [checkpoint, answer, tail] });
+
+  const expected = { found: 1, turns: [{ turnSeq: 1, messages: [{ role, content: summary }, answer] }] };
+  expect(await recall()).toEqual(expected);
+  expect(reopenAndRecall()).toEqual(expected);
 });
 
 it("keeps another session's archive numbering independent of suffix labels", async () => {
@@ -313,7 +364,7 @@ it.each([1, 5])("evicts %i recall windows published after eviction during pendin
     await engine.bootstrap({ sessionId, messages });
     pending.push(engine.assemble({ sessionId, messages: messages.slice(4) }));
   }
-  expect(summarize).toHaveBeenCalled();
+  await vi.waitFor(() => expect(summarize).toHaveBeenCalledTimes(count));
   // Evict every pending session while its real registered engine is awaiting a summary.
   for (let index = 0; index < 10; index++) {
     await engine.ingest({ sessionId: `during-${index}`, message: { role: "user", content: "other session" } });
