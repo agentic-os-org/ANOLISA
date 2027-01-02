@@ -196,3 +196,41 @@ def test_coordinator_publishes_failure_before_leaving_capture_barrier(
     assert saved["agents"][1]["tokens_per_second"] == 100
     assert all(child.stopped for child in children)
     assert not args.capture_marker.exists()
+
+
+@pytest.mark.parametrize(
+    ("intervals", "peer", "failed", "streams"),
+    [
+        ([(10, 12), (10, 12)], False, [0, 1], 1),
+        ([(11, 12), (10, 11.5)], True, [0], 2),
+        ([(10, 11), (11, 12)], True, [], 2),
+        ([(8, 10), (12, 13)], True, [0], 1),
+    ],
+)
+def test_concurrency_counts_each_worker_once(
+    tmp_path: Path,
+    intervals: list[tuple[float, float]],
+    peer: bool,
+    failed: list[int],
+    streams: int,
+) -> None:
+    args = fixture(tmp_path)
+    path = args.output_dir / "agent-0.jsonl"
+    record = json.loads(path.read_text())
+    path.write_text(
+        "".join(
+            json.dumps(dict(record, stream_start=start, stream_end=end, request_id=f"r-{start}"))
+            + "\n"
+            for start, end in intervals
+        )
+    )
+    if not peer:
+        (args.output_dir / "agent-1.jsonl").write_text("")
+
+    result = agents.summarize(args, {"start": 10, "end": 12})
+    assert result["passed"] is (not failed)
+    assert result["failed_agents"] == failed
+    assert result["peak_active_streams"] == streams
+    assert result["average_active_streams"] == streams
+    if peer:
+        assert "error" not in result["agents"][1]
