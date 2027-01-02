@@ -370,40 +370,43 @@ REMOTE
     done
 }
 
+collect_snapshot() (
+    local host=$1 dest=$2 incoming
+    local filters=(
+        --exclude='openclaw-profiles/'
+        --include='/out/***' --include='/eval/***' --include='/logs/***'
+        --include='/prompts.provenance' --include='/shard.provenance'
+        --include='/l4_instances.txt' --exclude='*'
+    )
+    mkdir -p "$WORKSPACE/runs" || return 1
+    incoming=$(mktemp -d "$WORKSPACE/runs/.collect.XXXXXX") || return 1
+    trap 'rm -rf -- "$incoming"' EXIT
+
+    # Reuse identical files in the previous collection without modifying them.
+    # Retries can rewrite same-length evidence within the same timestamp tick.
+    local previous=()
+    if [ -d "$dest" ]; then previous+=(--link-dest="$dest"); fi
+    ${SSH_PW[@]+"${SSH_PW[@]}"} rsync -azc --no-owner --no-group \
+        -e "ssh ${SSH_OPTS[*]}" "${filters[@]}" ${previous[@]+"${previous[@]}"} \
+        "$L4_SSH_USER@$host:$L4_REMOTE_WORK/" "$incoming/" \
+        || { say "collect FAILED on $host"; return 1; }
+    [ -d "$incoming/out" ] || { say "run results missing on $host"; return 1; }
+    [ -d "$incoming/logs" ] || { say "log collection FAILED on $host; provenance is incomplete"; return 1; }
+    [ -d "$incoming/eval" ] || say "no evaluation directory observed on $host; solve rate remains unverified"
+
+    # Publish only the paths owned by the collector. Excluded local files
+    # stay protected from deletion even when the remote no longer has a run.
+    rsync -ac --no-owner --no-group --delay-updates --delete-after \
+        --link-dest="$incoming" "${filters[@]}" "$incoming/" "$dest/"
+)
+
 phase_collect() {
     local i host dest
     for i in "${!HOSTS[@]}"; do
         host=${HOSTS[$i]}
         dest=$WORKSPACE/runs/host$((i + 1))-$host
-        mkdir -p "$dest"
         say "collect $host -> $dest"
-        # Excluded: the per-instance agent profiles. They are gigabytes of SQLite
-        # and sandbox trees per arm, and token-report.json has already reduced the
-        # part the analysis reads. The provenance files come along because the
-        # report has to be able to name what produced each number.
-        ${SSH_PW[@]+"${SSH_PW[@]}"} rsync -az --no-owner --no-group \
-            -e "ssh ${SSH_OPTS[*]}" \
-            --exclude 'openclaw-profiles/' \
-            "$L4_SSH_USER@$host:$L4_REMOTE_WORK/out/" "$dest/out/" \
-            || { say "collect FAILED on $host"; return 1; }
-        # 整个 eval 目录一起回收，不能丢掉与 predictions 绑定的点文件。
-        if rsh "$host" "test -d $L4_REMOTE_WORK/eval"; then
-            mkdir -p "$dest/eval"
-            ${SSH_PW[@]+"${SSH_PW[@]}"} rsync -az --no-owner --no-group \
-                -e "ssh ${SSH_OPTS[*]}" \
-                "$L4_SSH_USER@$host:$L4_REMOTE_WORK/eval/" "$dest/eval/" \
-                || { say "evaluation collect FAILED on $host"; return 1; }
-        else
-            say "no evaluation directory observed on $host; solve rate remains unverified"
-        fi
-        ${SSH_PW[@]+"${SSH_PW[@]}"} rsync -az --no-owner --no-group \
-            -e "ssh ${SSH_OPTS[*]}" \
-            "$L4_SSH_USER@$host:$L4_REMOTE_WORK/logs/" "$dest/logs/" \
-            || { say "log collection FAILED on $host; provenance is incomplete"; return 1; }
-        for f in prompts.provenance shard.provenance l4_instances.txt; do
-            ${SSH_PW[@]+"${SSH_PW[@]}"} scp "${SSH_OPTS[@]}" \
-                "$L4_SSH_USER@$host:$L4_REMOTE_WORK/$f" "$dest/$f" >/dev/null 2>&1 || true
-        done
+        collect_snapshot "$host" "$dest" || return 1
     done
 }
 
