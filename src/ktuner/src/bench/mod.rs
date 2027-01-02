@@ -24,8 +24,10 @@ fn is_tmpfs(dir: &Path) -> bool {
     unsafe {
         let mut buf: libc::statfs = std::mem::zeroed();
         if libc::statfs(c.as_ptr(), &mut buf) == 0 {
-            let t = buf.f_type & 0xffff_ffff;
-            return t == 0x0102_1994 /* TMPFS_MAGIC */ || t == 0x8584_58f6u32 as i64 /* RAMFS_MAGIC */;
+            // libc exposes f_type with different widths and signedness.
+            // Linux filesystem magic numbers occupy the low 32 bits.
+            let t = buf.f_type as u32;
+            return t == 0x0102_1994 /* TMPFS_MAGIC */ || t == 0x8584_58f6 /* RAMFS_MAGIC */;
         }
     }
     false
