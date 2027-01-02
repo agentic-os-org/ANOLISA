@@ -33,9 +33,6 @@ struct iov_iter___ubuf {
     u8 iter_type;
 };
 
-// ITER_UBUF = 5 in kernel 6.0+ (ITER_IOVEC=0, ITER_KVEC=1, ITER_BVEC=2, ...)
-#define ITER_UBUF_TYPE 5
-
 // Result of extracting user buffer from msghdr
 struct msg_buf_info {
     void *buf;   // user-space buffer pointer
@@ -56,7 +53,7 @@ static __always_inline struct msg_buf_info get_msg_buf_info(struct msghdr *msg)
     struct iov_iter___ubuf *ubuf_iter = (void *)iter;
     if (bpf_core_field_exists(ubuf_iter->ubuf)) {
         u8 type = BPF_CORE_READ(ubuf_iter, iter_type);
-        if (type == ITER_UBUF_TYPE) {
+        if (iov_iter_type_is_ubuf(type)) {
             info.buf = BPF_CORE_READ(ubuf_iter, ubuf);
             info.len = BPF_CORE_READ(iter, count);
             return info;
@@ -64,6 +61,8 @@ static __always_inline struct msg_buf_info get_msg_buf_info(struct msghdr *msg)
     }
 
     // Fall back to ITER_IOVEC (sendmsg/recvmsg/writev syscalls)
+    if (!iov_iter_may_be_iovec(iter))
+        return info;
     struct iov_iter___new *new_iter = (void *)iter;
     const struct iovec *iov;
     if (bpf_core_field_exists(new_iter->__iov)) {
@@ -319,7 +318,7 @@ int BPF_PROG(trace_tcp_sendmsg, struct sock *sk, struct msghdr *msg, size_t size
     struct iov_iter___ubuf *ubuf_iter = (void *)iter;
     if (bpf_core_field_exists(ubuf_iter->ubuf)) {
         u8 type = BPF_CORE_READ(ubuf_iter, iter_type);
-        if (type == ITER_UBUF_TYPE) {
+        if (iov_iter_type_is_ubuf(type)) {
             void *ubuf = BPF_CORE_READ(ubuf_iter, ubuf);
             u32 count = (u32)BPF_CORE_READ(iter, count);
             if (count > (u32)size)
@@ -334,6 +333,10 @@ int BPF_PROG(trace_tcp_sendmsg, struct sock *sk, struct msghdr *msg, size_t size
     // by the 6.6 verifier). iov[0] goes FIRST so it marks the connection HTTP
     // before iov[1] (a bare body) is gated; the downstream reassembles the
     // request per-connection (by ssl_ptr), as it already does for chunked recv.
+    // Skip ITER_BVEC/ITER_KVEC and other kernel-side iterators: their segment
+    // pointer is not a user iovec, and reading it would emit an empty record.
+    if (!iov_iter_may_be_iovec(iter))
+        return 0;
     const struct iovec *iov = get_iov_ptr(iter);
     if (!iov)
         return 0;
