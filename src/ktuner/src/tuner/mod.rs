@@ -1448,12 +1448,19 @@ where
         let matched = matching_record(&data.entries, &identity)
             .map(|(key, _entry, same_path)| (key.clone(), same_path));
         if let Some((key, same_path)) = matched {
+            let peer_depth =
+                queue_peer(&key, &data.entries).and_then(|(_, other)| other.previous.parse().ok());
             if let Some(entry) = data.entries.get_mut(&key) {
                 if !same_path {
                     // The recorded path is gone: re-point it at what the
                     // entry's own parameter resolves to now. `previous` stays
                     // the original.
                     entry.path = path.clone();
+                }
+                if entry.previous_nr_requests.is_none() {
+                    entry.previous_nr_requests = depths
+                        .original(&param, &entry.previous)
+                        .map(|depth| peer_depth.unwrap_or(depth));
                 }
                 entry.applied = applied;
                 entry.category = category;
@@ -9826,6 +9833,92 @@ mod tests {
         assert!(!scheduler_key("block/nvme0n1/nr_requests"));
         assert!(!scheduler_key("block/nvme0n1/sub/scheduler"));
         assert!(!scheduler_key("kernel/scheduler"));
+    }
+
+    #[test]
+    fn merge_entries_captures_queue_depth_when_existing_scheduler_record_first_switches() {
+        let key = "block/nvme0n1/scheduler";
+        let nr = "block/nvme0n1/nr_requests";
+
+        // 1. Existing no-op scheduler record (previous == applied, no depth yet)
+        //    later switches scheduler for the first time: capture pre-switch depth
+        //    and keep it across subsequent switches.
+        let initial = super::merge_entries(
+            RollbackData {
+                version: 1,
+                entries: BTreeMap::new(),
+            },
+            vec![(
+                key.to_string(),
+                "mq-deadline".into(),
+                "mq-deadline".into(),
+                None,
+            )],
+            QueueDepths::default(),
+        );
+        assert_eq!(initial.entries[key].previous_nr_requests, None);
+
+        let switched = super::merge_entries(
+            initial,
+            vec![(key.to_string(), "mq-deadline".into(), "none".into(), None)],
+            QueueDepths(vec![(key.into(), "mq-deadline".into(), 64)]),
+        );
+        assert_eq!(switched.entries[key].previous, "mq-deadline");
+        assert_eq!(switched.entries[key].applied, "none");
+        assert_eq!(switched.entries[key].previous_nr_requests, Some(64));
+
+        let retuned = super::merge_entries(
+            switched,
+            vec![(key.to_string(), "none".into(), "kyber".into(), None)],
+            QueueDepths(vec![(key.into(), "none".into(), 1023)]),
+        );
+        assert_eq!(retuned.entries[key].previous_nr_requests, Some(64));
+
+        // 2. When an explicit nr_requests peer was already recorded before the
+        //    scheduler switched, adopt the peer's pristine depth instead of the
+        //    tuned intermediate value.
+        let with_peer = super::merge_entries(
+            RollbackData {
+                version: 1,
+                entries: BTreeMap::new(),
+            },
+            vec![
+                (nr.to_string(), "32".into(), "192".into(), None),
+                (
+                    key.to_string(),
+                    "mq-deadline".into(),
+                    "mq-deadline".into(),
+                    None,
+                ),
+            ],
+            QueueDepths::default(),
+        );
+        let peer_switched = super::merge_entries(
+            with_peer,
+            vec![(key.to_string(), "mq-deadline".into(), "none".into(), None)],
+            QueueDepths(vec![(key.into(), "mq-deadline".into(), 192)]),
+        );
+        assert_eq!(peer_switched.entries[key].previous_nr_requests, Some(32));
+
+        // 3. A legacy ledger that already switched away from `previous` without
+        //    a recorded depth does not adopt a post-switch depth sample.
+        let legacy: RollbackData = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "entries": {
+                (key): {
+                    "previous": "mq-deadline",
+                    "applied": "none",
+                    "path": "/sys/block/nvme0n1/queue/scheduler"
+                }
+            }
+        }))
+        .unwrap();
+        let legacy_retuned = super::merge_entries(
+            legacy,
+            vec![(key.to_string(), "none".into(), "kyber".into(), None)],
+            QueueDepths(vec![(key.into(), "none".into(), 1023)]),
+        );
+        assert_eq!(legacy_retuned.entries[key].previous_nr_requests, None);
     }
 
     #[test]
