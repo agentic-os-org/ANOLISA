@@ -344,6 +344,10 @@ prediction 和最大的单条记录。补丁中非 ASCII 字符较多时，转�
 一个实例的结果文件都会占用另一个实例需要的目录。runner 会在准备 agent 前
 报告冲突，使用 `--redo` 时也会检查。请为冲突的实例另选 `--output`。
 
+在支持文件锁的文件系统上，不同进程会依次写入同一运行目录的 `run_metadata.json`。
+有进程可能仍在写入时，请勿移除 `.run_metadata.lock`。该锁不保护 prediction、
+单实例结果或 trace；独立运行应使用不同的输出目录。
+
 ### Docker registry
 
 如果需要从指定 registry 拉取 SWE-bench 镜像，可以使用

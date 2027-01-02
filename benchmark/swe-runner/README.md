@@ -385,6 +385,12 @@ If an earlier run saved `team/case`, a later run cannot use
 runner detects the file/directory conflict before preparing the agent,
 including with `--redo`. Choose another `--output` for the conflicting case.
 
+Writes to `run_metadata.json` in the same run directory are serialized across
+processes on filesystems that support file locking. Do not remove
+`.run_metadata.lock` while a writer may still be active. This lock does not
+cover predictions, per-instance results, or traces; use separate output
+directories for independent runs.
+
 ### Docker Registry
 
 Use `--docker-pull-registry` to pull SWE-bench images from a custom registry.

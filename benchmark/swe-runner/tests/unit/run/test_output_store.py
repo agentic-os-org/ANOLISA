@@ -18,17 +18,20 @@ from __future__ import annotations
 
 import json
 import logging
+import multiprocessing
 import os
 import stat
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from multiprocessing.synchronize import Event
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
 import pytest
+from filelock import FileLock
 
 from swe_runner.common.models import AgentResult, InstanceResult, Prediction, SWEInstance
 from swe_runner.run.io.output_store import RunOutputStore, RunResumeError, _write_json_atomic
@@ -337,6 +340,76 @@ def test_write_run_metadata_merges_existing_payload(tmp_path: Path) -> None:
     assert payload["session_ids"] == {"inst-2": "sess-2"}
 
 
+def _metadata_snapshot(name: str) -> RunMetadataSnapshot:
+    return RunMetadataSnapshot(
+        started_at_ns=10,
+        ended_at_ns=20,
+        agent_name="cosh",
+        workers=1,
+        instance_ids=[name],
+        succeeded=1,
+        metadata_mappings={"session_ids": {name: f"session-{name}"}},
+    )
+
+
+def _write_concurrent_metadata(
+    directory: Path, name: str, started: Event, read: Event, release: Event | None = None
+) -> None:
+    store = RunOutputStore(directory)
+    load = store._load_existing_run_metadata
+
+    def observed_load() -> dict[str, Any] | None:
+        payload = load()
+        read.set()
+        if release is not None and not release.wait(20):
+            raise TimeoutError("Timed out waiting to release the first metadata read")
+        return payload
+
+    with patch.object(store, "_load_existing_run_metadata", observed_load):
+        started.set()
+        store.write_run_metadata(_metadata_snapshot(name))
+
+
+@pytest.mark.parametrize("shared_directory", [True, False])
+def test_run_metadata_lock_is_scoped_between_processes(tmp_path: Path, shared_directory: bool) -> None:
+    store = RunOutputStore(tmp_path)
+    store.write_run_metadata(_metadata_snapshot("seed"))
+    ctx = multiprocessing.get_context("spawn")
+    first_started, first_read, release, second_started, second_read = (ctx.Event() for _ in range(5))
+    second_dir = tmp_path if shared_directory else tmp_path / "other"
+    first = ctx.Process(target=_write_concurrent_metadata, args=(tmp_path, "first", first_started, first_read, release))
+    second = ctx.Process(target=_write_concurrent_metadata, args=(second_dir, "second", second_started, second_read))
+    processes = []
+    try:
+        first.start()
+        processes.append(first)
+        assert first_read.wait(10)
+        second.start()
+        processes.append(second)
+        assert second_started.wait(10)
+        if shared_directory:
+            assert not second_read.wait(1), "second writer read stale metadata during the first transaction"
+        else:
+            assert second_read.wait(5), "an unrelated output directory was blocked"
+    finally:
+        release.set()
+        for process in processes:
+            process.join(10)
+            if process.is_alive():
+                process.terminate()
+                process.join(5)
+    assert all(process.exitcode == 0 for process in processes)
+    assert second_read.is_set()
+    payload = json.loads(store.run_metadata_path.read_text(encoding="utf-8"))
+    stored_names = ["seed", "first", "second"] if shared_directory else ["seed", "first"]
+    assert payload["instance_ids"] == stored_names
+    assert payload["run_count"] == payload["attempt_count"] == payload["succeeded"] == len(stored_names)
+    assert payload["session_ids"] == {name: f"session-{name}" for name in stored_names}
+    if not shared_directory:
+        other = json.loads(RunOutputStore(second_dir).run_metadata_path.read_text(encoding="utf-8"))
+        assert other["instance_ids"] == ["second"]
+
+
 def test_write_json_atomic_cleans_up_temp_file_on_replace_failure(tmp_path: Path) -> None:
     target = tmp_path / "data.json"
     target.write_text('{"version": 1}', encoding="utf-8")
@@ -520,7 +593,12 @@ def test_write_run_metadata_is_atomic_and_preserves_existing_on_replace_failure(
         )
 
     assert store.run_metadata_path.read_bytes() == original
-    assert [entry.name for entry in tmp_path.iterdir()] == ["run_metadata.json"]
+    assert {entry.name for entry in tmp_path.iterdir()} - {".run_metadata.lock"} == {"run_metadata.json"}
+    with FileLock(str(tmp_path / ".run_metadata.lock"), timeout=0):
+        assert store.run_metadata_path.read_bytes() == original
+    store.write_run_metadata(_metadata_snapshot("retry"))
+    payload = json.loads(store.run_metadata_path.read_text(encoding="utf-8"))
+    assert payload["instance_ids"] == ["inst-1", "retry"]
 
 
 def test_write_run_metadata_preserves_history_on_duplicate_session_keys(tmp_path: Path) -> None:
@@ -583,7 +661,7 @@ def test_write_run_metadata_concurrent_writers_do_not_lose_runs(tmp_path: Path) 
     assert payload["run_count"] == total_writers
     assert payload["attempt_count"] == total_writers
     assert sorted(payload["instance_ids"]) == [f"inst-{i}" for i in range(total_writers)]
-    assert [entry.name for entry in tmp_path.iterdir()] == ["run_metadata.json"]
+    assert {entry.name for entry in tmp_path.iterdir()} - {".run_metadata.lock"} == {"run_metadata.json"}
 
 
 def test_write_prediction_and_remove_prediction_clean_up_temp_files_on_replace_failure(tmp_path: Path) -> None:

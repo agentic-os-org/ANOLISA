@@ -29,6 +29,8 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, TextIO
 
+from filelock import FileLock
+
 from swe_runner.common.models import InstanceResult, Prediction, SWEInstance
 from swe_runner.common.path_validation import resolve_directory_path, resolve_file_path
 from swe_runner.run.io.input_manifest import dataset_row_digest, selected_manifest_paths
@@ -42,7 +44,6 @@ _PREDICTIONS_FILE = "preds.json"
 _RESULTS_DIR = "results"
 _RUN_METADATA_FILE = "run_metadata.json"
 _predictions_lock = threading.Lock()
-_run_metadata_lock = threading.Lock()
 
 
 class _DuplicateJSONField(_json.JSONDecodeError):
@@ -398,7 +399,8 @@ class RunOutputStore:
     def write_run_metadata(self, snapshot: RunMetadataSnapshot) -> Path:
         """Write batch-level run timing metadata for later trace export."""
         self.output_dir.mkdir(parents=True, exist_ok=True)
-        with _run_metadata_lock:
+        # Lock a sidecar because atomic replacement changes the metadata inode.
+        with FileLock(str(self.output_dir / ".run_metadata.lock")):
             payload = merge_run_metadata(self._load_existing_run_metadata(), snapshot.to_payload())
             _write_json_atomic(self.run_metadata_path, payload)
         logger.info(
