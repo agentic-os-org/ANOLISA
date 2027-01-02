@@ -16,21 +16,59 @@
 
 from __future__ import annotations
 
+import unicodedata
 from collections.abc import Mapping
+from pathlib import Path
 
 from swe_runner.agents.input_manifest import CollectedInputManifest
 from swe_runner.agents.lifecycle import PreparedAgentRun
 from swe_runner.agents.openclaw.artifacts import OpenClawArtifacts, resolve_optional_path
 from swe_runner.run.io.manifest_records import directory_tree_record, file_record, redacted_json_file
 
+_FORBIDDEN_CHAR_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
+
+
+def _has_forbidden_chars(value: str) -> bool:
+    """Return True when *value* contains control, format, line, or paragraph characters."""
+    for char in value:
+        if unicodedata.category(char) in _FORBIDDEN_CHAR_CATEGORIES:
+            return True
+    return False
+
 
 def _normalize_text(value: str | None) -> str | None:
-    if value is None:
+    if not isinstance(value, str) or _has_forbidden_chars(value):
         return None
     stripped = value.strip()
-    if not stripped or "\x00" in stripped:
+    if not stripped:
         return None
     return stripped
+
+
+def _normalize_path(value: str | None) -> Path | None:
+    if not isinstance(value, str) or _has_forbidden_chars(value):
+        return None
+    return resolve_optional_path(value)
+
+
+def _normalize_fields(
+    artifacts: OpenClawArtifacts,
+) -> tuple[str | None, str | None, Path | None, Path | None, Path | None, Path | None]:
+    return (
+        _normalize_text(artifacts.openclaw_profile),
+        _normalize_text(artifacts.openclaw_injection_mode),
+        _normalize_path(artifacts.openclaw_profile_dir),
+        _normalize_path(artifacts.openclaw_config_path),
+        _normalize_path(artifacts.openclaw_workspace_root),
+        _normalize_path(artifacts.openclaw_agents_path),
+    )
+
+
+def _has_openclaw_metadata(values: tuple[object, ...]) -> bool:
+    for value in values:
+        if value:
+            return True
+    return False
 
 
 def collect_openclaw_input_manifest(
@@ -39,14 +77,16 @@ def collect_openclaw_input_manifest(
 ) -> CollectedInputManifest:
     """Collect OpenClaw-specific files and sections for the input manifest."""
     artifacts = OpenClawArtifacts.from_metadata(metadata)
-    openclaw_profile = _normalize_text(artifacts.openclaw_profile)
-    openclaw_injection_mode = _normalize_text(artifacts.openclaw_injection_mode)
-    openclaw_profile_dir = resolve_optional_path(artifacts.openclaw_profile_dir)
-    openclaw_config_path = resolve_optional_path(artifacts.openclaw_config_path)
-    openclaw_workspace_root = resolve_optional_path(artifacts.openclaw_workspace_root)
-    openclaw_agents_path = resolve_optional_path(artifacts.openclaw_agents_path)
+    (
+        openclaw_profile,
+        openclaw_injection_mode,
+        openclaw_profile_dir,
+        openclaw_config_path,
+        openclaw_workspace_root,
+        openclaw_agents_path,
+    ) = _normalize_fields(artifacts)
 
-    has_openclaw_metadata = any(
+    has_openclaw_metadata = _has_openclaw_metadata(
         (
             openclaw_profile,
             openclaw_profile_dir,
