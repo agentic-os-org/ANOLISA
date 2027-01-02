@@ -4,6 +4,7 @@ use std::io::Write;
 
 use crate::runtime::prelude::*;
 use crate::tools::display::{ToolImpact, ToolPresentation, ToolPresentationKind};
+use crate::ui::wrap::sanitize_terminal_text;
 
 use super::runtime::{
     ActivityKind, ActivityPresentation, RuntimeActivityRow, ToolInvocationPhase,
@@ -386,7 +387,7 @@ pub(crate) fn render_provider_native_shell_transcript<W: Write>(
                     .control
                     .claim_provider_shell_transcript_command(run_id, tool_id)
                 {
-                    writeln!(output, "$ {command}")?;
+                    writeln!(output, "$ {}", sanitize_terminal_text(&command))?;
                 }
                 let text = state
                     .control
@@ -437,7 +438,7 @@ pub(crate) fn render_provider_native_shell_transcript<W: Write>(
                     .control
                     .claim_provider_shell_transcript_command(run_id, tool_id)
                 {
-                    writeln!(output, "$ {command}")?;
+                    writeln!(output, "$ {}", sanitize_terminal_text(&command))?;
                 }
                 if !matches!(
                     row.status.as_str(),
