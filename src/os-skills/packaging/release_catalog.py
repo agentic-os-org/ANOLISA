@@ -27,7 +27,8 @@ ADAPTER_VALUE = re.compile(
     r"[ \t]*(?:#.*)?"
 )
 ADAPTER_DETECT = re.compile(
-    r'detect[ \t]*=[ \t]*\{[ \t]*binary[ \t]*=[ \t]*"[\w.-]+"[ \t]*\}[ \t]*(?:#.*)?'
+    r'(?P<key>detect)[ \t]*=[ \t]*(?P<value>\{[ \t]*binary[ \t]*=[ \t]*"[\w.-]+"[ \t]*\})'
+    r"[ \t]*(?:#.*)?"
 )
 
 
@@ -81,15 +82,14 @@ def release_manifest(text: str, released: List[Path]) -> str:
         if ADAPTER_TABLE.fullmatch(header):
             values = {}
             for line in lines:
-                field = ADAPTER_VALUE.fullmatch(line)
-                if field:
-                    if field["key"] in values:
-                        raise ValueError(
-                            f"duplicate OS Skills adapter field: {field['key']}"
-                        )
-                    values[field["key"]] = field["value"]
-                elif not ADAPTER_DETECT.fullmatch(line):
+                field = ADAPTER_VALUE.fullmatch(line) or ADAPTER_DETECT.fullmatch(line)
+                if not field:
                     raise ValueError("unsupported field in OS Skills adapter table")
+                if field["key"] in values:
+                    raise ValueError(
+                        f"duplicate OS Skills adapter field: {field['key']}"
+                    )
+                values[field["key"]] = field["value"]
             framework = values.get("framework")
             if framework not in {"openclaw", "hermes"}:
                 raise ValueError(
