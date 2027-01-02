@@ -5379,3 +5379,47 @@ fn a_successful_recent_calls_lookup_returns_the_calls_oldest_first() {
     drop(store);
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn maintenance_and_reopen_survive_a_table_shadowing_the_probe_function() {
+    // Open-time migration, the candidate scan and the evaluation prune batch
+    // all probe columns; a user table named `pragma_table_info` used to shadow
+    // the function those probes called and fail every one of them.
+    for (label, evaluations) in [
+        (
+            "shadow-payload",
+            "CREATE TABLE evaluation_runs (
+                id INTEGER PRIMARY KEY, created_at TEXT, Result_Json TEXT);
+             INSERT INTO evaluation_runs VALUES (1, '2020-01-01 00:00:00', 'payload');",
+        ),
+        (
+            "shadow-legacy",
+            "CREATE TABLE evaluation_runs (id INTEGER PRIMARY KEY, created_at TEXT);
+             INSERT INTO evaluation_runs VALUES (1, '2020-01-01 00:00:00');",
+        ),
+    ] {
+        let path = unique_size_test_db(label);
+        let open = || GenAISqliteStore::new_with_path(&path, size_test_policy());
+        let store = open().unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(&format!(
+                "{evaluations} CREATE TABLE pragma_table_info (note TEXT);"
+            ))
+            .unwrap();
+
+        store.prune_candidate().expect(label);
+        assert_eq!(
+            store
+                .delete_maintenance_batch(super::schema::PruneTable::Evaluations, None, 1)
+                .expect(label),
+            1,
+            "{label}"
+        );
+        drop(store);
+        open().expect(label);
+        cleanup_size_test_db(&path);
+    }
+}

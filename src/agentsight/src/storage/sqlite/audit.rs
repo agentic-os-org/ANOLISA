@@ -12,6 +12,8 @@ use rusqlite::{Connection, params};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use super::table_has_column;
+
 /// SQLite-based audit event store
 pub struct AuditStore {
     conn: Connection,
@@ -516,15 +518,6 @@ fn row_to_record(row: &rusqlite::Row) -> Result<AuditRecord> {
     })
 }
 
-fn table_has_column(conn: &Connection, table_name: &str, column_name: &str) -> Result<bool> {
-    let exists: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE lower(name) = lower(?2))",
-        params![table_name, column_name],
-        |row| row.get(0),
-    )?;
-    Ok(exists)
-}
-
 /// Idempotent migration: ensure session correlation columns exist.
 ///
 /// Databases created before #1025 lack `session_id` and `conversation_id`
@@ -886,6 +879,27 @@ mod tests {
             table_name: "audit_events".to_string(),
             has_session_id: AtomicBool::new(true),
         }
+    }
+
+    #[test]
+    fn read_only_queries_survive_a_table_shadowing_the_probe_function() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("audit.db");
+        {
+            let rw = AuditStore::with_table(&db_path, "audit_events").unwrap();
+            let mut record = process_action_at(1_000);
+            record.session_id = Some("sess-1".to_string());
+            rw.insert(&record).unwrap();
+        }
+        Connection::open(&db_path)
+            .unwrap()
+            .execute_batch("CREATE TABLE pragma_table_info (note TEXT);")
+            .unwrap();
+
+        let ro = AuditStore::open_read_only_existing(&db_path, "audit_events").unwrap();
+        let records = ro.query_since(0, None).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].session_id.as_deref(), Some("sess-1"));
     }
 
     fn process_action_at(timestamp_ns: u64) -> AuditRecord {
