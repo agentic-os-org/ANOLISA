@@ -3,8 +3,11 @@
 
 import argparse
 from pathlib import Path
+import os
 import re
 import shutil
+import stat
+import subprocess
 from typing import List
 
 
@@ -128,23 +131,72 @@ def stage(source: Path, destination: Path, released: List[Path], layout: str) ->
         shutil.copytree(source / path, target)
 
 
+def _tracked_payload_paths(source: Path):
+    try:
+        listed = subprocess.run(
+            ["git", "ls-files", "-z", "--", "."],
+            cwd=str(source),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+    except OSError:
+        return None
+    if listed.returncode != 0:
+        return None
+    return {entry for entry in listed.stdout.split(b"\0") if entry}
+
+
+def _check_payload_tree(source: Path, folder: Path, tracked) -> None:
+    source_bytes = os.fsencode(str(source))
+    folder_parts = folder.as_posix().encode("utf-8").split(b"/")
+    folder_bytes = os.path.join(source_bytes, *folder_parts)
+    if os.path.islink(folder_bytes):
+        raise ValueError(
+            f"released Skill payload contains a symlink: {folder.as_posix()}"
+        )
+    stack = [folder_bytes]
+    while stack:
+        current = stack.pop()
+        with os.scandir(current) as entries:
+            for entry in entries:
+                child = entry.path
+                relative = os.path.relpath(child, source_bytes)
+                if os.sep != "/":
+                    relative = relative.replace(os.fsencode(os.sep), b"/")
+                display = relative.decode("utf-8", "replace")
+                if entry.is_symlink():
+                    raise ValueError(
+                        f"released Skill payload contains a symlink: {display}"
+                    )
+                parts = relative.split(b"/")
+                relative_parts = parts[len(folder_parts) :]
+                for index, part in enumerate(relative_parts):
+                    if part == b"SKILL.md" and index > 0:
+                        nested = b"/".join(parts[: len(folder_parts) + index + 1])
+                        if tracked is None or nested in tracked or any(
+                            name.startswith(nested + b"/") for name in tracked
+                        ):
+                            raise ValueError(
+                                "released Skill payload contains another Skill: "
+                                f"{nested.decode('utf-8', 'replace')}"
+                            )
+                        break
+                mode = entry.stat(follow_symlinks=False).st_mode
+                if stat.S_ISDIR(mode):
+                    stack.append(child)
+                elif not stat.S_ISREG(mode):
+                    raise ValueError(
+                        "released Skill payload is not a regular file or directory: "
+                        f"{display}"
+                    )
+
+
 def check_payload(source: Path, released: List[Path]) -> None:
     """Do not let a released directory pull in unlisted Skill roots or links."""
+    tracked = _tracked_payload_paths(source)
     for path in released:
-        folder = source / path
-        for child in folder.rglob("*"):
-            if child.is_symlink():
-                raise ValueError(
-                    f"released Skill payload contains a symlink: {child.relative_to(source)}"
-                )
-            if child.name == "SKILL.md" and child.parent != folder:
-                raise ValueError(
-                    f"released Skill payload contains another Skill: {child.relative_to(source)}"
-                )
-            if not (child.is_file() or child.is_dir()):
-                raise ValueError(
-                    f"released Skill payload is not a regular file or directory: {child.relative_to(source)}"
-                )
+        _check_payload_tree(source, path, tracked)
 
 
 def main() -> None:
