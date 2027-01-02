@@ -326,6 +326,39 @@ fn windows_go_diagnostics_stay_build_log() {
 }
 
 #[test]
+fn posix_compiler_and_go_diagnostics_stay_build_log() {
+    let compiler_log = concat!(
+        "src/a.c:12:5: warning: unused variable 'x' [-Wunused-variable]\n",
+        "src/b.c:30:9: fatal error: missing.h: No such file or directory\n",
+        "src/c.c:45: note: declared here\n",
+        "/repo/long_directory_name/src/remarks.c:2:25: remark: 'add1' inlined into 'foo' [-Rpass=inline]\n",
+        "src/d.cpp:50:1: error: expected ';' before '}' token",
+    );
+    assert_eq!(detect(compiler_log), ContentType::BuildLog);
+
+    let go_log = concat!(
+        "pkg/long_directory_name/main.go:1:2: undefined: value\n",
+        "pkg/long_directory_name/main.go:2:2: undefined: value\n",
+        "pkg/long_directory_name/main.go:3:2: undefined: value",
+    );
+    assert_eq!(detect(go_log), ContentType::BuildLog);
+
+    let posix_c_grep = concat!(
+        "src/app.c:12:5:int needle = 1;\n",
+        "src/app.c:13:error: not a diagnostic\n",
+        "src/app.c:14:  remark: indented yaml or comment",
+    );
+    assert_eq!(detect(posix_c_grep), ContentType::SearchResults);
+
+    let posix_go_grep = concat!(
+        "pkg/main.go:3:5:var needle01 = 1\n",
+        "pkg/main.go:4:1:\tvar needle02 = 2\n",
+        "pkg/main.go:5:1:  var needle03 = 3",
+    );
+    assert_eq!(detect(posix_go_grep), ContentType::SearchResults);
+}
+
+#[test]
 fn error_prefixed_search_matches_stay_search_results() {
     let posix_unindented = concat!(
         "src/configuration/production_services/long_directory_name/nested/errors.yaml:1:error: disabled\n",

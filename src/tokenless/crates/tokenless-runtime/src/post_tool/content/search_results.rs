@@ -3,8 +3,8 @@ use super::non_empty_lines;
 /// `path:line[:col]:text` listings: at least 3 non-empty lines, and at least
 /// 80% of the inspected ones carry a path-like prefix and a line number.
 /// A leading `C:\` or `C:/` drive prefix is skipped before locating `:line:`,
-/// and Windows C/C++ or Go compiler diagnostic lines are excluded so
-/// `build_log` retains ownership without affecting ordinary search matches.
+/// and C/C++ or Go compiler diagnostic lines are excluded so `build_log`
+/// retains ownership without affecting ordinary search matches.
 pub(super) fn is_search_results(scan: &str) -> bool {
     let mut total = 0usize;
     let mut hits = 0usize;
@@ -41,10 +41,10 @@ fn line_is_search_hit(line: &str) -> bool {
     if digits == 0 || rest.as_bytes().get(digits) != Some(&b':') {
         return false;
     }
-    !has_drive_prefix || !is_windows_compiler_diagnostic(path, &rest[digits + 1..])
+    !is_compiler_diagnostic(path, &rest[digits + 1..])
 }
 
-fn is_windows_compiler_diagnostic(path: &str, after_line_colon: &str) -> bool {
+fn is_compiler_diagnostic(path: &str, after_line_colon: &str) -> bool {
     let col_digits = after_line_colon
         .bytes()
         .take_while(u8::is_ascii_digit)

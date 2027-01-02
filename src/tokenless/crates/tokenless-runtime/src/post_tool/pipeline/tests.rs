@@ -144,6 +144,35 @@ fn windows_go_diagnostics_keep_build_log_route_on_error() {
     assert!(run.response.output.len() < input.len());
 }
 
+#[test]
+fn posix_go_diagnostics_keep_build_log_route_on_error() {
+    let mut input = String::new();
+    for line in 1..=50 {
+        input.push_str(&format!(
+            "pkg/long_directory_name/main.go:{line}:2: undefined: value\n"
+        ));
+    }
+    for idx in 0..50 {
+        input.push_str(&format!("ok  \tgithub.com/acme/pkg{idx:02}\t0.010s\n"));
+    }
+    input.push_str("FAIL\tgithub.com/acme/pkg\t0.100s\n");
+
+    let mut req = request(&input);
+    req.command = Some("go test ./...".into());
+    req.status = ToolResultStatus::Error;
+    req.exit_code = Some(1);
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+    let run = PostToolPipeline::run(&req, &build_log_config(), Some(&store));
+    assert_eq!(run.response.disposition, Disposition::Applied);
+    assert_eq!(run.response.content_type, Some(ContentType::BuildLog));
+    assert_eq!(
+        run.response.applied_operations,
+        [AppliedOperation::BuildLogReduction]
+    );
+    assert!(run.response.output.len() < input.len());
+}
+
 fn restore_search_path_sharing(view: &str) -> String {
     let mut lines = view.split_inclusive('\n');
     assert_eq!(
