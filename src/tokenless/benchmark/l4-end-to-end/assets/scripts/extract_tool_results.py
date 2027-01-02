@@ -18,6 +18,11 @@ Only results the side actually changed are kept, deduplicated (a conversation
 resends earlier tool results on every turn) and thinned evenly to `--max-rows`.
 The output feeds `llm-eval`'s L4 loader: rows of {instance, arm, call_id,
 tool_name, original, compressed, retrieval}.
+Proxy tool names are trimmed. The label is null if no declaration exists,
+any declaration lacks a usable name, or names disagree for that call ID
+across the captured requests in the proxy log. For duplicate rows within the
+same instance and session with the same call ID and text pair, sampling
+prefers a known name.
 
 Instance attribution: a stats row names its OpenClaw session, whose id embeds
 the instance id; a proxy row is matched through its tool call id against the
@@ -301,6 +306,7 @@ def from_proxy_log(
 ) -> tuple[list[dict], int]:
     out = []
     unpaired = 0
+    names: dict[str, str | None] = {}
     for line in path.read_text(errors="replace").splitlines():
         entry = _decode_proxy_entry(line)
         if entry is None:
@@ -312,13 +318,19 @@ def from_proxy_log(
         after = entry.get("compressed_messages") or []
         if not isinstance(before, list) or not isinstance(after, list):
             continue
-        names = {}
         for message in before:
             for call in (
                 (message.get("tool_calls") or []) if isinstance(message, dict) else []
             ):
                 if isinstance(call, dict) and isinstance(call_id := call.get("id"), str):
-                    names[call_id] = (call.get("function") or {}).get("name")
+                    function = call.get("function")
+                    name = function.get("name") if isinstance(function, dict) else None
+                    name = (name.strip() or None) if isinstance(name, str) else None
+                    # Once declarations disagree, later repeats cannot resolve the ID.
+                    if call_id not in names:
+                        names[call_id] = name
+                    elif names[call_id] != name:
+                        names[call_id] = None
         pairs, skipped = pair_tool_results(before, after)
         unpaired += skipped
         for call_id, original, compressed in pairs:
@@ -328,7 +340,7 @@ def from_proxy_log(
                     "arm": arm,
                     "call_id": call_id
                     or hashlib.sha256(original.encode()).hexdigest()[:16],
-                    "tool_name": names.get(call_id),
+                    "tool_name": None,
                     "original": original,
                     "compressed": compressed,
                     "transforms_applied": entry.get("transforms_applied"),
@@ -336,11 +348,14 @@ def from_proxy_log(
                     "recovery_observation": "unobservable",
                 }
             )
+    # Later requests can invalidate a label on an earlier result.
+    for row in out:
+        row["tool_name"] = names.get(row["call_id"])
     return out, unpaired
 
 
 def thin(rows: list[dict], maximum: int, min_chars: int) -> list[dict]:
-    unique, seen = [], set()
+    unique, seen = [], {}
     for row in rows:
         if row["original"] == row["compressed"] or len(row["original"]) < min_chars:
             continue
@@ -351,13 +366,18 @@ def thin(rows: list[dict], maximum: int, min_chars: int) -> list[dict]:
             row["original"],
             row["compressed"],
         )
-        if key not in seen:
-            seen.add(key)
-            unique.append(
-                {k: v for k, v in row.items() if k != "_session_id"}
-                if "_session_id" in row
-                else row
-            )
+        index = seen.get(key)
+        if index is not None and (
+            not row.get("tool_name") or unique[index].get("tool_name")
+        ):
+            continue
+        if "_session_id" in row:
+            row = {k: v for k, v in row.items() if k != "_session_id"}
+        if index is None:
+            seen[key] = len(unique)
+            unique.append(row)
+        else:
+            unique[index] = {**unique[index], "tool_name": row["tool_name"]}
     if len(unique) <= maximum:
         return unique
     if maximum == 1:

@@ -1221,6 +1221,162 @@ def test_proxy_capture_pairs_tool_results_by_call_id(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
+    "functions, expected",
+    [
+        ([{"name": "read"}], "read"),
+        ([{"name": " read "}], "read"),
+        ([{"name": "read"}, {"name": "read"}], "read"),
+        ([{"name": "read"}, {"name": "read "}], "read"),
+        ([{"name": "read"}, {"name": "list"}], None),
+        ([{"name": "list"}, {"name": "read"}], None),
+        ([{"name": "read"}, {"name": "list"}, {"name": "read"}], None),
+        ([...], None),
+        ([{}, {"name": "read"}], None),
+        ([{"name": "read"}, {}], None),
+        (["read"], None),
+        ([None], None),
+        ([{"name": 42}], None),
+        ([{"name": "  "}], None),
+        ([], None),
+    ],
+)
+def test_proxy_tool_names_require_agreement(
+    tmp_path: Path, functions: list, expected: str | None
+) -> None:
+    calls = [{"id": "a"} if f is ... else {"id": "a", "function": f} for f in functions]
+    calls.append({"id": "b", "function": {"name": "exec"}})
+    messages = [
+        {"role": "tool", "tool_call_id": key, "content": key} for key in ("a", "b")
+    ]
+    entry = {
+        "timestamp": "2027-01-01T00:00:00Z",
+        "request_messages": [
+            {"role": "assistant", "tool_calls": calls},
+            *(dict(msg, content="before-" + msg["content"]) for msg in messages),
+        ],
+        "compressed_messages": messages,
+    }
+    log, output = tmp_path / "proxy.jsonl", tmp_path / "results.json"
+    log.write_text(json.dumps(entry))
+    result = run_capture(
+        "--arm",
+        "c",
+        "--since",
+        entry["timestamp"],
+        "--output",
+        str(output),
+        "--proxy-log",
+        str(log),
+        "--min-chars",
+        "0",
+    )
+    assert result.returncode == 0, result.stderr
+    data = json.loads(output.read_text())
+    assert data["changed_results"] == 2
+    assert data["unpaired_tool_results"] == 0
+    rows = {row["call_id"]: row for row in data["rows"]}
+    for key, name in [("a", expected), ("b", "exec")]:
+        assert rows[key]["tool_name"] == name
+        assert rows[key]["original"] == "before-" + key
+        assert rows[key]["compressed"] == key
+
+
+def test_proxy_capture_clears_a_label_when_later_requests_disagree(
+    tmp_path: Path,
+) -> None:
+    message = {"role": "tool", "tool_call_id": "a", "content": "before"}
+    timestamp = "2027-01-01T00:00:00Z"
+    entries = [
+        {
+            "timestamp": timestamp,
+            "request_messages": [
+                {
+                    "role": "assistant",
+                    "tool_calls": [{"id": "a", "function": {"name": name}}],
+                },
+                message,
+            ],
+            "compressed_messages": [dict(message, content="after")],
+        }
+        for name in ("read", "list", "read")
+    ]
+    log, output = tmp_path / "proxy.jsonl", tmp_path / "results.json"
+    log.write_text("\n".join(json.dumps(entry) for entry in entries) + "\n")
+    result = run_capture(
+        "--arm",
+        "c",
+        "--since",
+        timestamp,
+        "--output",
+        str(output),
+        "--proxy-log",
+        str(log),
+        "--min-chars",
+        "0",
+    )
+    assert result.returncode == 0, result.stderr
+    data = json.loads(output.read_text())
+    assert data["changed_results"] == 3
+    assert data["unpaired_tool_results"] == 0
+    (row,) = data["rows"]
+    assert (row["call_id"], row["tool_name"]) == ("a", None)
+    assert (row["original"], row["compressed"]) == ("before", "after")
+
+
+def test_thin_prefers_named_duplicate() -> None:
+    capture = load_analysis("extract_tool_results")
+    unknown = {
+        "instance": "example",
+        "_session_id": "session",
+        "call_id": "a",
+        "original": "before",
+        "compressed": "after",
+        "tool_name": None,
+    }
+    known = dict(unknown, tool_name="read")
+    expected = {key: value for key, value in known.items() if key != "_session_id"}
+    for rows in ([unknown, known], [known, unknown]):
+        assert capture.thin(rows, 1, 0) == [expected]
+
+
+def test_thin_upgrades_a_nonfinal_duplicate_before_stride_sampling() -> None:
+    capture = load_analysis("extract_tool_results")
+    rows = [
+        {"call_id": call_id, "original": "before", "compressed": "after"}
+        for call_id in ("a", "b", "c", "d", "e")
+    ]
+    upgrade = dict(rows[2], tool_name="read")
+    assert capture.thin([*rows, upgrade], 3, 0) == [rows[0], upgrade, rows[4]]
+
+
+def test_thin_keeps_first_label_when_both_duplicates_are_named() -> None:
+    capture = load_analysis("extract_tool_results")
+    read = {
+        "call_id": "a",
+        "original": "before",
+        "compressed": "after",
+        "tool_name": "read",
+    }
+    list_files = dict(read, tool_name="list")
+    assert capture.thin([read, list_files], 400, 0) == [read]
+    assert capture.thin([list_files, read], 400, 0) == [list_files]
+
+
+def test_thin_preserves_first_row_metadata_when_upgrading_a_label() -> None:
+    capture = load_analysis("extract_tool_results")
+    first = {
+        "call_id": "a",
+        "original": "before",
+        "compressed": "after",
+        "tool_name": None,
+        "transforms_applied": ["smart_crusher"],
+    }
+    later = dict(first, tool_name="read", transforms_applied=None)
+    assert capture.thin([first, later], 400, 0) == [dict(first, tool_name="read")]
+    assert first["tool_name"] is None
+
+
+@pytest.mark.parametrize(
     ("before", "after", "expected", "unpaired"),
     [
         (
@@ -1307,6 +1463,11 @@ def test_proxy_capture_requires_unambiguous_tool_result_pairs(
     captured = json.loads(output.read_text(encoding="utf-8"))
     pairs = [(row["original"], row["compressed"]) for row in captured["rows"]]
     assert pairs == expected
+    if all(call_id in (None, "") for call_id, _ in before + after):
+        for row in captured["rows"]:
+            digest = hashlib.sha256(row["original"].encode()).hexdigest()
+            assert row["call_id"] == digest[:16]
+            assert row["tool_name"] is None
     assert captured["changed_results"] == len(expected)
     assert captured["unpaired_tool_results"] == unpaired
     assert f"{unpaired} original tool results unpaired" in result.stdout
