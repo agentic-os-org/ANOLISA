@@ -90,16 +90,14 @@ pub fn parse_skill_content(
 
     let mut frontmatter_lines: Vec<&str> = Vec::new();
     let mut body_rest: Option<&str> = None;
+    let mut consumed = 0usize;
 
-    for (i, line) in after_open.lines().enumerate() {
+    for raw_line in after_open.split_inclusive('\n') {
+        consumed += raw_line.len();
+        let line = raw_line.trim_end_matches(['\r', '\n']);
         if line.trim() == "---" {
             // Everything after this line is the body.
-            let consumed: usize = after_open
-                .lines()
-                .take(i + 1)
-                .map(|l| l.len() + 1) // +1 for '\n'
-                .sum();
-            body_rest = Some(&after_open[consumed.min(after_open.len())..]);
+            body_rest = Some(&after_open[consumed..]);
             break;
         }
         frontmatter_lines.push(line);
@@ -370,5 +368,40 @@ mod tests {
         std::fs::write(&path, "---   \t\nname: spaced\ndescription: ok\n---\nBody.").unwrap();
         let skill = parse_skill_file(&path, SkillLevel::User, dir.path()).unwrap();
         assert_eq!(skill.name, "spaced");
+    }
+
+    #[test]
+    fn parse_skill_content_handles_double_cr_crlf_without_body_bleed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("SKILL.md");
+
+        // Surviving \r\n lines after single-pass CRLF normalization must not
+        // undercount consumed bytes and leak the closing fence into the body.
+        let ascii_raw = "---\nname: demo\r\r\ndescription: hi\r\r\n---\r\r\nBody.\n";
+        let skill = parse_skill_content(ascii_raw, &path, SkillLevel::Project, dir.path()).unwrap();
+        assert_eq!(skill.name, "demo");
+        assert_eq!(skill.description, "hi");
+        assert_eq!(skill.body, "Body.\n");
+
+        // Closing fence at EOF without trailing newline should yield an empty body.
+        let eof_raw = "---\nname: eof\r\r\n---";
+        let eof_skill =
+            parse_skill_content(eof_raw, &path, SkillLevel::Project, dir.path()).unwrap();
+        assert_eq!(eof_skill.name, "eof");
+        assert_eq!(eof_skill.body, "");
+    }
+
+    #[test]
+    fn parse_skill_content_handles_double_cr_crlf_utf8_without_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("SKILL.md");
+
+        // Undercounted byte offset previously landed inside multi-byte '中' and panicked.
+        let utf8_raw =
+            "---\na: 1\r\r\nb: 2\r\r\nc: 3\r\r\nd: 4\r\r\ne: 5\r\r\nf: 6\r\r\nname: 中\r\r\n---\nBody.\n";
+        let utf8_skill =
+            parse_skill_content(utf8_raw, &path, SkillLevel::Project, dir.path()).unwrap();
+        assert_eq!(utf8_skill.name, "中");
+        assert_eq!(utf8_skill.body, "Body.\n");
     }
 }
