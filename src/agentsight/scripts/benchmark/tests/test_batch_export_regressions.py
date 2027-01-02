@@ -54,6 +54,25 @@ class BatchExportTests(unittest.TestCase):
             *arguments
         )
 
+    def test_nonfinite_tool_arguments_do_not_corrupt_export(self) -> None:
+        def reject(token: str) -> None:
+            self.fail(f"non-JSON number in exported ATIF: {token}")
+
+        with self.source.open("a", encoding="utf-8") as stream:
+            for token in ("NaN", "Infinity", "-Infinity", "1e400", "-1e400", "1.25"):
+                block = {"type": "tool_use", "id": token, "name": "measure",
+                         "input": {"samples": ["VALUE", "NaN"]}}
+                row = {"type": "assistant", "message": {"content": [block]}}
+                stream.write(json.dumps(row).replace('"VALUE"', token) + "\n")
+
+        result = self.export()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        artifact = Path(json.loads(result.stdout)["_atif_file"])
+        document = json.loads(artifact.read_text(encoding="utf-8"), parse_constant=reject)
+        self.assertEqual(len(document["steps"]), 2)
+        call = document["steps"][-1]["tool_calls"][0]
+        self.assertEqual(call["arguments"]["samples"], [1.25, "NaN"])
+
     def test_real_cli_exports_utf8_without_credentials_or_analyzer(self) -> None:
         original = self.source.read_bytes()
         result = self.export()
