@@ -189,7 +189,7 @@ pub(super) fn expand_file_paths(
 }
 
 fn is_glob(text: &str) -> bool {
-    text.chars().any(is_glob_char) || has_brace_alternation(text)
+    first_glob_byte(text).is_some()
 }
 
 fn is_glob_char(character: char) -> bool {
@@ -198,29 +198,59 @@ fn is_glob_char(character: char) -> bool {
 
 /// `{a,b}`. Braces without a comma stay literal, as they do in a shell.
 fn has_brace_alternation(text: &str) -> bool {
-    text.split('{').skip(1).any(|rest| {
-        rest.split_once('}')
-            .is_some_and(|(group, _)| group.contains(','))
-    })
+    first_brace_alternation_byte(text).is_some()
+}
+
+/// Returns the byte offset of the earliest balanced `{...,...}` alternation.
+fn first_brace_alternation_byte(text: &str) -> Option<usize> {
+    let mut stack: Vec<(usize, bool)> = Vec::new();
+    let mut earliest: Option<usize> = None;
+
+    for (index, byte) in text.bytes().enumerate() {
+        match byte {
+            b'{' => stack.push((index, false)),
+            b',' => {
+                if let Some((_, has_comma)) = stack.last_mut() {
+                    *has_comma = true;
+                }
+            }
+            b'}' => {
+                if let Some((start, true)) = stack.pop() {
+                    earliest = Some(earliest.map_or(start, |current| current.min(start)));
+                    if let Some((_, parent_has_comma)) = stack.last_mut() {
+                        *parent_has_comma = true;
+                    } else {
+                        return earliest;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    earliest
+}
+
+fn first_glob_byte(pattern: &str) -> Option<usize> {
+    let char_offset = pattern.find(is_glob_char);
+    let brace_offset = first_brace_alternation_byte(pattern);
+    match (char_offset, brace_offset) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 /// Splits a pattern into its literal base and glob suffix.
 fn split_path_pattern(pattern: &str) -> (&str, String) {
     let separator = std::path::MAIN_SEPARATOR;
     let separator_len = separator.len_utf8();
-    let Some(glob_index) = pattern.split(separator).position(is_glob) else {
+    let Some(glob_byte) = first_glob_byte(pattern) else {
         return (pattern, String::new());
     };
-    if glob_index == 0 {
+    let Some(base_end) = pattern[..glob_byte].rfind(separator) else {
         return ("", pattern.to_string());
-    }
-
-    let suffix_start = pattern
-        .split(separator)
-        .take(glob_index)
-        .map(|segment| segment.len() + separator_len)
-        .sum::<usize>();
-    let base_end = suffix_start.saturating_sub(separator_len);
+    };
+    let suffix_start = base_end + separator_len;
     let base = if base_end == 0 && pattern.starts_with(separator) {
         std::path::MAIN_SEPARATOR_STR
     } else {
@@ -484,5 +514,66 @@ mod tests {
             let files = expand(&patterns, root, root, 10).unwrap();
             assert_eq!(files.files.len(), expected, "read_many_files {pattern}");
         }
+    }
+
+    #[test]
+    fn expands_brace_alternation_across_path_separators() {
+        assert_eq!(
+            split_path_pattern("{src/a.rs,docs/b.md}"),
+            ("", "{src/a.rs,docs/b.md}".to_string())
+        );
+        assert_eq!(
+            split_path_pattern("src/{nested/b,a}.rs"),
+            ("src", "{nested/b,a}.rs".to_string())
+        );
+        assert_eq!(
+            split_path_pattern("{src/nested,docs}/*.{rs,md}"),
+            ("", "{src/nested,docs}/*.{rs,md}".to_string())
+        );
+        assert_eq!(
+            split_path_pattern("/{src/a.rs,docs/b.md}"),
+            ("/", "{src/a.rs,docs/b.md}".to_string())
+        );
+        assert_eq!(
+            split_path_pattern("{{name}}/{d,e}.py"),
+            ("{{name}}", "{d,e}.py".to_string())
+        );
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        for name in [
+            "src/a.rs",
+            "src/nested/b.rs",
+            "src/nested/c.md",
+            "docs/b.md",
+            "docs/c.txt",
+            "{{name}}/d.py",
+        ] {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "x").unwrap();
+        }
+        let workspace = WorkspaceFs::new(root).unwrap();
+
+        for (pattern, expected) in [
+            ("{src/a.rs,docs/b.md}", 2),
+            ("src/{nested/b,a}.rs", 2),
+            ("{src/nested,docs}/*.{rs,md}", 3),
+            ("src/{a.rs,nested/b.rs,nested/c.md}", 3),
+        ] {
+            let patterns = [pattern.to_string()];
+            let paths = expand_file_paths(&patterns, root, &workspace, 10).unwrap();
+            assert_eq!(paths.paths.len(), expected, "glob {pattern}");
+            let files = expand(&patterns, root, root, 10).unwrap();
+            assert_eq!(files.files.len(), expected, "read_many_files {pattern}");
+        }
+
+        // Nested alternate groups are split at the outer brace and rejected by
+        // globset instead of silently returning zero matches as a missing base.
+        let nested = ["src/{a.rs,nested/{b.rs,c.md}}".to_string()];
+        let err = expand_file_paths(&nested, root, &workspace, 10)
+            .err()
+            .unwrap();
+        assert!(err.contains("invalid glob pattern"), "{err}");
     }
 }
