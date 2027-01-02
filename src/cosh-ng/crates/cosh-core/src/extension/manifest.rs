@@ -327,6 +327,38 @@ mod tests {
         assert_eq!(parsed.capabilities, ["example.ops/hook/guard"]);
     }
 
+    #[test]
+    fn v1_hook_timeout_seconds_converted_to_milliseconds() {
+        let root = package_root();
+        fs::create_dir_all(root.path().join("hooks")).unwrap();
+
+        let with_timeout =
+            parse_manifest(&v1_hook_manifest(r#","timeout":5"#), root.path()).unwrap();
+        let hook = &with_timeout.config.hooks.pre_tool_use[0].hooks[0];
+        assert_eq!(hook.timeout, Some(5_000));
+        assert_eq!(
+            with_timeout.config.hooks.pre_tool_use[0].flatten()[0].timeout,
+            Some(5_000)
+        );
+
+        let without_timeout = parse_manifest(&v1_hook_manifest(""), root.path()).unwrap();
+        assert_eq!(
+            without_timeout.config.hooks.pre_tool_use[0].hooks[0].timeout,
+            None
+        );
+        assert_ne!(
+            with_timeout.capability_fingerprint,
+            without_timeout.capability_fingerprint
+        );
+
+        let max_timeout =
+            parse_manifest(&v1_hook_manifest(r#","timeout":300"#), root.path()).unwrap();
+        assert_eq!(
+            max_timeout.config.hooks.pre_tool_use[0].hooks[0].timeout,
+            Some(300_000)
+        );
+    }
+
     fn v1_hook_manifest(env: &str) -> String {
         format!(
             r#"{{
