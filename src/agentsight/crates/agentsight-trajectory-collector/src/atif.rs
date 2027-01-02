@@ -43,7 +43,12 @@ pub fn convert_qoder_events(
     let mut total_cached_tokens: u64 = 0;
 
     let superseded_usage = if agent_name == "claude-code" {
-        superseded_claude_usage(events)
+        let mut owners: HashMap<(&str, Option<&str>), usize> = HashMap::new();
+        events
+            .iter()
+            .enumerate()
+            .filter_map(|(index, event)| superseded_claude_usage(&mut owners, event, index))
+            .collect()
     } else {
         HashSet::new()
     };
@@ -360,29 +365,27 @@ pub fn convert_qoder_events(
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Claude streams cumulative snapshots, and a tool result can split one
-/// inference across steps. In reverse order the first valid snapshot wins.
-fn superseded_claude_usage(events: &[serde_json::Value]) -> HashSet<usize> {
-    let mut seen = HashSet::new();
-    let mut superseded = HashSet::new();
-    for (index, event) in events.iter().enumerate().rev() {
-        if event["type"] != "assistant" {
-            continue;
-        }
-        let message = &event["message"];
-        let Some(id) = message["id"].as_str().filter(|id| !id.is_empty()) else {
-            continue;
-        };
-        let usage = &message["usage"];
-        if usage["input_tokens"].as_u64().is_none() && usage["output_tokens"].as_u64().is_none() {
-            continue;
-        }
-        let request = event["requestId"].as_str().filter(|id| !id.is_empty());
-        if !seen.insert((id, request)) {
-            superseded.insert(index);
-        }
+/// Record a valid Claude snapshot and return the index it replaces.
+/// The batch collector borrows IDs, while the streaming reader owns them.
+pub fn superseded_claude_usage<'a, S>(
+    owners: &mut HashMap<(S, Option<S>), usize>,
+    event: &'a serde_json::Value,
+    index: usize,
+) -> Option<usize>
+where
+    S: From<&'a str> + Eq + std::hash::Hash,
+{
+    if event["type"] != "assistant" {
+        return None;
     }
-    superseded
+    let message = &event["message"];
+    let id = message["id"].as_str().filter(|id| !id.is_empty())?;
+    let usage = &message["usage"];
+    if usage["input_tokens"].as_u64().is_none() && usage["output_tokens"].as_u64().is_none() {
+        return None;
+    }
+    let request = event["requestId"].as_str().filter(|id| !id.is_empty());
+    owners.insert((id.into(), request.map(S::from)), index)
 }
 
 /// Extract `(session_id, model_name, version)` from the raw events.
