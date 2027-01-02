@@ -43,6 +43,9 @@ credential, while the token-less local viewer returns `403 cross_origin_forbidde
 loopback endpoint itself, so a DNS-rebound domain or a reverse-proxy public name in front of a
 loopback server does not inherit the loopback shortcut.
 
+This Host check also applies when the browser or CLI omits `Origin`. For local access, use `localhost`, a valid loopback IPv4 address, or the bracketed IPv6 loopback address.
+Health and metrics checks also need a loopback Host when connecting locally.
+
 ![Dashboard login screen](../../../images/agentsight/en/dashboard-login.png)
 
 The token is generated on the first `serve` start (64 hex characters) and stored next to the
