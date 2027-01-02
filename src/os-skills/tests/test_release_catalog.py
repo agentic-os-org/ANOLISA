@@ -67,6 +67,25 @@ class ReleaseCatalogCliTest(unittest.TestCase):
                 list(destination.rglob("SKILL.md")), [destination / manifest]
             )
 
+    def test_utf8_bom_catalog_and_component_manifest_are_accepted(self) -> None:
+        # Editors on Windows commonly save these packaging inputs with a BOM;
+        # it must not turn the first catalog entry or TOML table invalid.
+        for path in (
+            self.source / "packaging/released-skills.txt",
+            self.source / "component.toml",
+        ):
+            path.write_bytes(b"\xef\xbb\xbf" + path.read_bytes())
+
+        result = self.run_catalog("paths", str(self.source))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "./devops/released/SKILL.md\n")
+
+        output = self.source / "filtered.toml"
+        result = self.run_catalog("manifest", str(self.source), str(output))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("\ufeff", output.read_text(encoding="utf-8"))
+        self.assertIn('name = "released"', output.read_text(encoding="utf-8"))
+
     def test_missing_action_reports_usage(self) -> None:
         result = self.run_catalog()
         self.assertEqual(result.returncode, 2)

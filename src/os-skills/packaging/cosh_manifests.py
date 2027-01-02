@@ -23,7 +23,7 @@ def sync_manifests(source: Path, *, write: bool) -> List[Path]:
     changed = []
     for directory, skills in expected.items():
         path = source / directory / "cosh-extension.json"
-        manifest = json.loads(path.read_text(encoding="utf-8"))
+        manifest = json.loads(path.read_text(encoding="utf-8-sig"))
         if manifest.get("skills") != skills:
             changed.append(path)
             if write:

@@ -43,7 +43,7 @@ def package(source: Path, output: Path, version: str, arch: str, epoch: int) -> 
     released = read_catalog(source)
     check_payload(source, released)
     source_contract = release_manifest(
-        (source / "component.toml").read_text(encoding="utf-8"), released
+        (source / "component.toml").read_text(encoding="utf-8-sig"), released
     )
     manifest = tomllib.loads(source_contract)
     if manifest["component"]["name"] != "os-skills" or manifest["component"]["version"] != version:
@@ -65,7 +65,7 @@ def package(source: Path, output: Path, version: str, arch: str, epoch: int) -> 
     contract = contract.replace('modes = ["system"]', 'modes = ["user", "system"]')
     for framework in ("openclaw", "hermes"):
         contract = contract.replace(old_adapter, new_adapter.replace("{framework}", framework), 1)
-    contract += "\n" + (Path(__file__).with_name("layout.toml")).read_text(encoding="utf-8")
+    contract += "\n" + (Path(__file__).with_name("layout.toml")).read_text(encoding="utf-8-sig")
     raw_manifest = tomllib.loads(contract)
     platform = raw_manifest["component"]["platform"]
     if "linux" not in platform["os"] or arch not in platform["arch"]:
