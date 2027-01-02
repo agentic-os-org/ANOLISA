@@ -55,6 +55,9 @@ def validate(arguments: argparse.Namespace) -> None:
     matches = []
     for value in arguments.glob:
         pattern = Path(value)
+        reject_symlinks(pattern.parent)
+        if not pattern.parent.is_dir():
+            raise ValueError(f"missing prebuilt input directory: {pattern.parent}; run make build first")
         found = list(pattern.parent.glob(pattern.name))
         if not found:
             raise ValueError(f"missing prebuilt inputs: {value}; run make build first")
@@ -71,6 +74,9 @@ def validate(arguments: argparse.Namespace) -> None:
             validate_target(arguments.destdir, value, directory)
     for source_value, target_value in arguments.tree:
         source = Path(source_value)
+        reject_symlinks(source, recursive=True)
+        if not source.is_dir():
+            raise ValueError(f"missing built resource tree: {source}")
         for current, directories, files in os.walk(source, followlinks=False):
             relative = Path(current).relative_to(source)
             destination = Path(target_value) / relative
@@ -83,6 +89,8 @@ def validate_target(destdir: str, value: str, directory: bool) -> None:
     """Check a written path without inspecting existing sibling resources."""
     if not Path(value).is_absolute():
         raise ValueError(f"installation target must be absolute: {value}")
+    if any(part in (".", "..") for part in value.split("/")):
+        raise ValueError(f"installation target must not contain . or .. path components: {value}")
     target = Path(destdir + value)
     if directory and target == Path("/"):
         raise ValueError("refusing installation into filesystem root")

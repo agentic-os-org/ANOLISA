@@ -1,8 +1,43 @@
 """Render service assets for the selected installation paths."""
 
 import argparse
+from contextlib import suppress
+import os
 import shlex
+import sys
+import tempfile
 from pathlib import Path
+
+
+def _reject_control_chars(value: str, flag: str, parser: argparse.ArgumentParser) -> None:
+    if any(ch in value for ch in ("\n", "\r", "\x00")):
+        parser.error(f"{flag} must not contain newline or NUL characters")
+
+
+def _write_text_atomic(destination: Path, text: str, mode: int) -> None:
+    """Publish rendered asset atomically with explicit UTF-8 and target permissions."""
+    if destination.is_symlink():
+        raise ValueError(f"refusing to write through symlink: {destination}")
+    if destination.exists() and destination.is_dir():
+        raise ValueError(f"destination path is a directory: {destination}")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=destination.parent,
+        prefix=f".{destination.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, destination)
+    except BaseException:
+        with suppress(OSError):
+            tmp_path.unlink()
+        raise
 
 
 def main() -> None:
@@ -21,6 +56,13 @@ def main() -> None:
         "--config", help="Explicit worker configuration file for source installation"
     )
     arguments = parser.parse_args()
+    _reject_control_chars(arguments.bindir, "--bindir", parser)
+    if arguments.binary is not None:
+        _reject_control_chars(arguments.binary, "--binary", parser)
+        if not arguments.sibling_binary and not arguments.binary.strip():
+            parser.error("--binary must not be empty")
+    if arguments.config is not None:
+        _reject_control_chars(arguments.config, "--config", parser)
     bindir = arguments.bindir.rstrip("/")
     if not arguments.bindir.startswith("/") and bindir != "{bindir}":
         parser.error("--bindir must be an absolute directory or the literal {bindir}")
@@ -50,14 +92,15 @@ def main() -> None:
     )
     rendered = []
     for name, destination, mode in outputs:
-        text = (templates / name).read_text()
+        text = (templates / name).read_text(encoding="utf-8")
         for placeholder, value in replacements.items():
             text = text.replace(placeholder, value)
         rendered.append((destination, mode, text))
-    for destination, mode, text in rendered:
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_text(text)
-        destination.chmod(mode)
+    try:
+        for destination, mode, text in rendered:
+            _write_text_atomic(destination, text, mode)
+    except (OSError, ValueError) as error:
+        sys.exit(f"ERROR: cannot render systemd assets: {error}")
 
 
 if __name__ == "__main__":

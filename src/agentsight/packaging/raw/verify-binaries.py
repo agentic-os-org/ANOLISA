@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import re
 import struct
 import tomllib
 from pathlib import Path
@@ -18,6 +19,7 @@ MACHO_CPUS = {
     "x86_64": 0x01000007,
     "aarch64": 0x0100000C,
 }
+SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 def verify_build_metadata(
@@ -28,6 +30,8 @@ def verify_build_metadata(
     binaries: list[Path],
 ) -> None:
     """Verify build identity and bind it to the supplied binary bytes."""
+    if path.is_symlink():
+        raise ValueError(f"refusing to read symlinked build metadata: {path}")
     try:
         with path.open("rb") as stream:
             metadata = tomllib.load(stream)
@@ -47,16 +51,23 @@ def verify_build_metadata(
     hashes = metadata.get("binaries")
     if not isinstance(hashes, dict):
         raise ValueError("missing [binaries] SHA-256 table")
-    expected_names = {binary.name for binary in binaries}
+    expected_names: set[str] = set()
+    for binary in binaries:
+        if binary.name in expected_names:
+            raise ValueError(f"duplicate binary name: {binary.name}")
+        expected_names.add(binary.name)
     unexpected = sorted(set(hashes) - expected_names)
     if unexpected:
         raise ValueError(f"unexpected binaries in metadata: {', '.join(unexpected)}")
     for binary in binaries:
+        if binary.is_symlink():
+            raise ValueError(f"refusing to verify symlinked binary: {binary}")
         expected_hash = hashes.get(binary.name)
-        if not isinstance(expected_hash, str):
-            raise ValueError(f"missing SHA-256 for {binary.name}")
+        if not isinstance(expected_hash, str) or SHA256_RE.fullmatch(expected_hash) is None:
+            raise ValueError(f"invalid or missing SHA-256 for {binary.name}")
         try:
-            actual_hash = hashlib.sha256(binary.read_bytes()).hexdigest()
+            with binary.open("rb") as stream:
+                actual_hash = hashlib.file_digest(stream, "sha256").hexdigest()
         except OSError as error:
             raise ValueError(f"cannot hash {binary.name}: {error}") from error
         if expected_hash.lower() != actual_hash:
@@ -65,6 +76,8 @@ def verify_build_metadata(
 
 def verify_elf(path: Path, arch: str) -> None:
     """Verify one 64-bit little-endian ELF binary's architecture."""
+    if arch not in ELF_MACHINES:
+        raise ValueError(f"unsupported ELF architecture: {arch}")
     with path.open("rb") as stream:
         header = stream.read(64)
     if len(header) < 20 or header[:4] != b"\x7fELF":
@@ -80,6 +93,8 @@ def verify_elf(path: Path, arch: str) -> None:
 
 def verify_macho(path: Path, arch: str) -> None:
     """Verify one thin 64-bit Mach-O binary's architecture."""
+    if arch not in MACHO_CPUS:
+        raise ValueError(f"unsupported Mach-O architecture: {arch}")
     with path.open("rb") as stream:
         header = stream.read(32)
     if len(header) < 8:
@@ -114,6 +129,8 @@ def main() -> int:
     args = parse_args()
     verifier = verify_elf if args.os == "linux" else verify_macho
     for path in args.binaries:
+        if path.is_symlink():
+            raise SystemExit(f"ERROR: refusing to verify symlinked binary: {path}")
         if not path.is_file():
             raise SystemExit(f"ERROR: missing binary: {path}")
         try:
