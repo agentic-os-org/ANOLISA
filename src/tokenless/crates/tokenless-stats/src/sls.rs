@@ -90,14 +90,42 @@ fn canonicalize_or_reconstruct(path: &std::path::Path) -> PathBuf {
     })
 }
 
-/// Validate an SLS output path: reject `..` traversal and paths outside
-/// allowed prefixes. Returns the canonicalized path if acceptable, or `None`.
+/// Canonicalize only the parent directory of `path`, preserving the final
+/// path component verbatim so a final-component symlink is never resolved away
+/// before validation and `O_NOFOLLOW` enforcement.
+fn canonicalize_parent_preserve_leaf(path: &std::path::Path) -> PathBuf {
+    let Some(file_name) = path.file_name() else {
+        return canonicalize_or_reconstruct(path);
+    };
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            let mut resolved = canonicalize_or_reconstruct(parent);
+            resolved.push(file_name);
+            resolved
+        }
+        _ => path.to_path_buf(),
+    }
+}
+
+/// Returns true when `path` currently exists as a symlink itself (without
+/// following it).
+fn is_symlink(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// Validate an SLS output path: reject `..` traversal, final-component
+/// symlinks, and paths outside allowed prefixes. Returns the canonicalized
+/// path if acceptable, or `None`.
 ///
-/// Canonicalizes the path to resolve symlinks before the prefix check,
-/// so a symlinked `/var/log` → `/` cannot be used to escape the allowed
-/// directories. A path is accepted when the resolved path matches an
-/// allowed prefix, OR the original (pre-canonicalize) path matches a
-/// root-owned trusted prefix (see `TRUSTED_SLS_PREFIXES`).
+/// Canonicalizes only the parent directory to resolve ancestor symlinks before
+/// the prefix check, so a symlinked `/var/log` → `/` cannot be used to escape
+/// the allowed directories, while refusing any final-component symlink (even
+/// when its target lies inside an allowed root) so `O_NOFOLLOW` guarantees are
+/// not bypassed at construction time. A path is accepted when the resolved
+/// path matches an allowed prefix, OR the original (pre-canonicalize) path
+/// matches a root-owned trusted prefix (see `TRUSTED_SLS_PREFIXES`).
 ///
 /// The trusted-prefix fallback covers systems where `/var/log` is itself
 /// symlinked to another filesystem: canonicalization resolves it to the
@@ -119,7 +147,10 @@ fn validate_sls_path(path: &std::path::Path) -> Option<PathBuf> {
         return None;
     }
 
-    let resolved = canonicalize_or_reconstruct(path);
+    let resolved = canonicalize_parent_preserve_leaf(path);
+    if is_symlink(path) || is_symlink(&resolved) {
+        return None;
+    }
     let resolved_str = resolved.to_str().unwrap_or("");
     let original_str = path.to_str().unwrap_or("");
     let resolved_ok = ALLOWED_SLS_PREFIXES
