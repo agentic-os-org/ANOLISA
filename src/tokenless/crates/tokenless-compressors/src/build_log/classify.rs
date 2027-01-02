@@ -465,10 +465,8 @@ fn is_pytest_progress(line: &str) -> bool {
     let outcomes = progress
         .rsplit_once(char::is_whitespace)
         .map_or(progress, |(_, outcomes)| outcomes);
-    !outcomes.is_empty()
-        && outcomes
-            .chars()
-            .all(|character| matches!(character, '.' | 's' | 'S'))
+    // A skip marker can be the only link between a skipped test and its file.
+    !outcomes.is_empty() && outcomes.bytes().all(|byte| byte == b'.')
 }
 
 fn is_compiler_command(line: &str) -> bool {
