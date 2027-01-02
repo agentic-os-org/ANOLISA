@@ -21,6 +21,7 @@ from hook_utils import (
     _TOKENLESS_LOCAL_LIB,
     _TOKENLESS_LOCAL_SHARE,
     build_before_model_request,
+    load_hook_stdin,
     resolve_binary,
     run_compress,
     secure_write_text,
@@ -180,9 +181,8 @@ def before_model(adapter: ModuleType, agent_id: str) -> None:
         skip()
 
     # 2. Read stdin JSON
-    try:
-        input_data = json.load(sys.stdin)
-    except (json.JSONDecodeError, EOFError, ValueError):
+    ok, input_data = load_hook_stdin()
+    if not ok:
         warn("failed to read BeforeModel payload. Passing through unchanged.")
         skip()
     if not isinstance(input_data, dict):

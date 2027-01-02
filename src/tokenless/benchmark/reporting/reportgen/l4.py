@@ -57,7 +57,7 @@ def read_predictions(path):
         # .eval-complete 绑定评分器收到的原始预测文件，独立于采集窗口的去重规则。
         raw = path.read_bytes()
         doc = json.loads(raw)
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, RecursionError) as error:
         raise ReportError("L4 predictions 无法读取或解析") from error
     if not isinstance(doc, (dict, list)):
         raise ReportError("L4 predictions 必须是对象或数组")

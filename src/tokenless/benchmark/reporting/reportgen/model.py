@@ -23,7 +23,7 @@ def json_input_bytes(path: Path) -> bytes:
 def read_json(path):
     try:
         return json.loads(json_input_bytes(Path(path)).decode("utf-8"))
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, RecursionError) as error:
         # 文件可能含身份信息，错误只报告类型，不展示内容或绝对路径。
         raise ReportError(f"输入文件不可读取：{type(error).__name__}") from error
 
