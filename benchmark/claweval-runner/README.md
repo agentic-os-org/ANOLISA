@@ -297,6 +297,13 @@ and requested run count, using the same selectors as a normal batch. This mode
 needs no model/judge credentials or running gateway and creates no trace outputs.
 Selection errors still fail; runtime preflight and fixture checks run during evaluation.
 
+For machine-readable task inventories, `python scripts/list_tasks.py --format json`
+and `--format names` validate every selected directory name as UTF-8 before writing
+any output. An unrepresentable name reports the diagnostic and exits with status 2
+without emitting a partial inventory, so a batch cannot silently select a different
+set of tasks. This user-visible behavior is covered by the verified fix in commit
+[`d421cda`](https://github.com/gracelei1001-beep/ANOLISA/commit/d421cda75c7ae0a89d47af7f7f68317c9c4f4f0b5).
+
 ### Task Types
 
 ce-runner supports three task prefixes with different execution modes:
