@@ -355,9 +355,12 @@ def test_callback_token_and_http_errors_fail_validation(
     assert report["token_accuracy"] == 0
 
 
-@pytest.mark.parametrize("incomplete", [True, "true", False, "false", None])
+@pytest.mark.parametrize(
+    ("incomplete", "expected"),
+    [(True, 0), ("true", 0), ("True", 0), (1, 0), (False, 1), ("false", 1), (None, 1)],
+)
 def test_v2_completion_respects_incomplete_metadata_even_with_correct_tokens(
-    tmp_path: Path, incomplete: bool | str | None
+    tmp_path: Path, incomplete: bool | str | int | None, expected: int
 ) -> None:
     request_id = "bench-run-0-0"
     metadata = {"status_code": "200"}
@@ -372,18 +375,25 @@ def test_v2_completion_respects_incomplete_metadata_even_with_correct_tokens(
     path.write_text("J\t" + json.dumps(call) + "\n")
     captured, _ = validate_results.load_ffi_captured(path)
     report = validate_results.make_report({request_id}, {request_id}, captured, 1012)
-    expected = 0 if incomplete in (True, "true") else 1
+    status = validate_results.capture_status_from_event("complete", call)
+    generic = validate_results.make_report(
+        {request_id}, {request_id}, {request_id: [(status, 1012)]}, 1012
+    )
+    for result in (generic, report):
+        assert result["token_accuracy"] == expected
+        assert validate_results._validation_passed(result, 1.0) == bool(expected)
     assert report["matched"] == 1
     assert report["complete"] == expected
     assert report["token_correct"] == expected
     assert report["completeness_ratio"] == expected
 
 
-def test_v2_complete_receipt_can_follow_an_incomplete_receipt(tmp_path: Path) -> None:
+@pytest.mark.parametrize("flag", ["true", "True"])
+def test_v2_complete_receipt_can_follow_an_incomplete_receipt(tmp_path: Path, flag: str) -> None:
     request_id = "bench-run-0-0"
     call = {
         "request": {"messages": [{"content": f"[agentsight-benchmark:{request_id}] hello"}]},
-        "metadata": {"status_code": "200", "incomplete": "true"},
+        "metadata": {"status_code": "200", "incomplete": flag},
         "token_usage": {"total_tokens": 1012},
     }
     path = tmp_path / "ffi-events.log"
@@ -398,6 +408,7 @@ def test_v2_complete_receipt_can_follow_an_incomplete_receipt(tmp_path: Path) ->
     validate_results.merge_captured(captured, later)
     report = validate_results.make_report({request_id}, {request_id}, captured, 1012)
     assert report["matched"] == report["complete"] == report["token_correct"] == 1
+    assert validate_results._validation_passed(report, 1.0)
 
 
 @pytest.mark.parametrize("request_id", ["bench-run-0-0", "preflight-run-churn-1-0"])

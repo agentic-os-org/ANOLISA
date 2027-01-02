@@ -198,7 +198,7 @@ def load_ffi_captured(
                 status = int(metadata.get("status_code", 0))
                 complete = (
                     not call.get("error")
-                    and metadata.get("incomplete") not in (True, "true")
+                    and incomplete_reason(call) is None
                     and 200 <= status < 400
                 )
                 receipt_status = "complete" if complete else "error"
