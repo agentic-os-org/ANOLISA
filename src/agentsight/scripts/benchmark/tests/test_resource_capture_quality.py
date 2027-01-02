@@ -10,6 +10,14 @@ from test_resource_report import artifacts, resource_report
 @pytest.mark.parametrize(
     "field,value",
     [
+        ("complete", 0),
+        ("token_correct", 0),
+        ("matched", 0),
+        ("matched", 2),
+        ("complete", True),
+        ("token_correct", 1.0),
+        ("matched", "1"),
+        ("complete", -1),
         ("sent", True),
         ("sent", "1"),
         ("sent", 1.5),
@@ -69,6 +77,8 @@ def test_valid_quality_boundaries_still_authorize_comparison(
             json.dumps(
                 {
                     "sent": 1000,
+                    **({"matched": 1000, "complete": 999, "token_correct": 999}
+                       if quality == 0.999 else {}),
                     "completeness_ratio": quality,
                     "token_accuracy": quality,
                     "conflicts": 0,

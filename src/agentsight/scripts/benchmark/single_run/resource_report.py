@@ -159,6 +159,34 @@ def drops_require_failure(probe_drop_phases: dict[str, dict[str, float]]) -> boo
     )
 
 
+def _counts_agree(capture: dict[str, Any], sent: int) -> bool:
+    if type(sent) is not int or sent <= 0:
+        return False
+    # make_report uses len(expected) or 1, which equals sent for positive loads.
+    previous = sent
+    for field, ratio in (
+        ("matched", "match_ratio"),
+        ("complete", "completeness_ratio"),
+        ("token_correct", "token_accuracy"),
+    ):
+        value = capture.get(ratio)
+        check_ratio = ratio != "match_ratio" or (field in capture and ratio in capture)
+        if check_ratio and type(value) not in (int, float):
+            return False
+        if field in capture:
+            count = capture[field]
+            if type(count) is not int or not 0 <= count <= previous:
+                return False
+            # make_report uses the same division and Python JSON preserves the float.
+            if check_ratio and value != count / sent:
+                return False
+            previous = count
+        # Older artifacts can carry ratios without the corresponding counts.
+        elif check_ratio and not 0 <= value <= previous / sent:
+            return False
+    return True
+
+
 def summarize(directory: Path, source: dict[str, Any]) -> dict[str, Any]:
     """Gate load-window resources on both capture correctness and usable CPU samples."""
     source = source if isinstance(source, dict) else {}
@@ -254,6 +282,7 @@ def summarize(directory: Path, source: dict[str, Any]) -> dict[str, Any]:
         and type(conflicts) is int
         and conflicts == 0
         and all(value is not None and 0.999 <= value <= 1 for value in quality.values())
+        and _counts_agree(capture, sent)
         and not events_dropped
         and not invalid_counters.intersection(drop_samples)
     )
