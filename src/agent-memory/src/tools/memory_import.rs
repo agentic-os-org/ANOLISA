@@ -190,6 +190,7 @@ pub fn memory_import(
                     mem,
                     &mut prepass_seen,
                     strategy == ImportStrategy::Overwrite,
+                    strategy,
                 )
                 .is_err()
             })
@@ -353,6 +354,7 @@ fn check_and_record_entry_path(
     mem: &ExportedMemory,
     seen: &mut std::collections::HashSet<String>,
     clearing: bool,
+    strategy: ImportStrategy,
 ) -> Result<PathBuf> {
     if mem.path.is_empty() {
         return Err(MemoryError::InvalidArgument(
@@ -388,6 +390,16 @@ fn check_and_record_entry_path(
         probe.push(component);
         match crate::safe_fs::metadata(svc.mount.root_fd.as_fd(), &probe) {
             Ok(metadata) => {
+                // The clear only removes regular Markdown files. A directory or
+                // special file at the destination would still block the write.
+                if strategy != ImportStrategy::SkipExisting
+                    && !metadata.is_file()
+                    && probe == Path::new(&mem.path)
+                {
+                    return Err(MemoryError::InvalidArgument(
+                        "import destination is not a regular file".into(),
+                    ));
+                }
                 // A regular Markdown ancestor will become available as a directory
                 // after the wipe. Match its .git* exclusion, including .github.
                 if clearing
@@ -413,7 +425,8 @@ fn import_single(
     clear_planned: bool,
     seen: &mut std::collections::HashSet<String>,
 ) -> Result<ImportAction> {
-    let target_path = check_and_record_entry_path(svc, mem, seen, dry_run && clear_planned)?;
+    let target_path =
+        check_and_record_entry_path(svc, mem, seen, dry_run && clear_planned, strategy)?;
 
     let exists = target_path.exists();
 
