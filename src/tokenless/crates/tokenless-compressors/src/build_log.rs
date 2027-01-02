@@ -3,6 +3,7 @@
 //! Preserve diagnostics and unknown content while compacting recognized layout and retrievable progress.
 
 mod build_steps;
+mod cargo_jsonl;
 mod classify;
 mod ctest;
 mod gradle;
@@ -20,7 +21,7 @@ use std::ops::Range;
 use tokenless_ccr::{RecoveryMethod, StashStore, StashWrite, compute_key, recovery_instruction};
 use tokenless_protocol::estimate_tokens;
 
-use crate::terminal_cleanup::clean_terminal;
+use crate::terminal_cleanup;
 use classify::{
     BuildLogFormat, Evidence, LineRole, RoutineFamily, classify, format_evidence,
     is_failure_mode_anchor,
@@ -105,6 +106,12 @@ pub struct BuildLogOutcome {
 pub struct BuildLogCompressor;
 
 impl BuildLogCompressor {
+    /// Recognizes Cargo's native artifact stream before generic JSON dispatch.
+    #[must_use]
+    pub fn detect_cargo_jsonl(input: &str) -> bool {
+        cargo_jsonl::detect(input)
+    }
+
     /// Detects a supported build/test log using a bounded head-and-tail sample.
     ///
     /// Note that detection is mode-unaware (evaluates as `BuildLogMode::Success`);
@@ -263,6 +270,25 @@ impl BuildLogCompressor {
     }
 }
 
+// A Cargo dictionary expands to the original byte stream, including
+// interleaved stderr. Stripping SGR can also turn a non-JSON prefix into
+// valid events after the host has already decided which formats it accepts.
+fn clean_terminal(input: &str) -> String {
+    let cleaned = terminal_cleanup::clean_terminal(input);
+    if cleaned != input
+        && (cargo_jsonl::detect(input)
+            || cargo_jsonl::detect(&cleaned)
+            || (input.contains(cargo_jsonl::HEADER)
+                && scope::is_compacted(
+                    &input.split_inclusive('\n').collect::<Vec<_>>(),
+                    cargo_jsonl::HEADER,
+                )))
+    {
+        return input.to_owned();
+    }
+    cleaned
+}
+
 struct OmissionPlan {
     start: usize,
     end: usize,
@@ -415,6 +441,7 @@ fn render_marker(
 #[derive(Debug, Clone, Copy)]
 enum Stage1Selection {
     Pnpm,
+    CargoJsonl,
     Maven,
     Gradle,
     Ctest,
@@ -457,6 +484,7 @@ fn has_scoped_compacted_header(lines: &[&str]) -> bool {
     scope::is_any_compacted(
         lines,
         &[
+            cargo_jsonl::HEADER,
             gradle::HEADER,
             ctest::HEADER,
             build_steps::CMAKE_HEADER,
@@ -476,6 +504,10 @@ fn plan_stage1(
     mode: BuildLogMode,
 ) -> Stage1Plan {
     match route {
+        DetectedRoute::Stage1(Stage1Selection::CargoJsonl) => Stage1Plan {
+            layouts: cargo_jsonl::plan(lines, diagnostic_mask),
+            residual: ResidualPolicy::KeepResidual,
+        },
         DetectedRoute::Stage1(Stage1Selection::Pnpm) => {
             let plan = pnpm::plan(lines);
             let mut layouts = plan.layouts;
@@ -700,6 +732,14 @@ fn detect_log(input: &str) -> DetectedLog {
 }
 
 fn detect_log_with_mode(input: &str, mode: BuildLogMode) -> DetectedLog {
+    // An artifact stream has its own record boundaries. Incidental progress
+    // on stderr must not select a different dialect or permit omissions.
+    if cargo_jsonl::detect(input) {
+        return DetectedLog {
+            route: Some(DetectedRoute::Stage1(Stage1Selection::CargoJsonl)),
+            sample: Vec::new(),
+        };
+    }
     let mut sample = sample_lines(input);
     let maven = maven::detect(&sample);
     let gradle = gradle::detect(&sample);
@@ -829,7 +869,7 @@ fn sample_lines(input: &str) -> Vec<String> {
         head_bytes += line.len();
         head_end = line.as_ptr() as usize - input.as_ptr() as usize + line.len();
         seen.insert((line.as_ptr() as usize, line.len()));
-        sampled.push(clean_terminal(line));
+        sampled.push(terminal_cleanup::clean_terminal(line));
     }
 
     let mut tail = Vec::new();
@@ -846,7 +886,7 @@ fn sample_lines(input: &str) -> Vec<String> {
         tail_bytes += line.len();
         if !seen.contains(&(line.as_ptr() as usize, line.len())) {
             tail_start = Some(line.as_ptr() as usize - input.as_ptr() as usize);
-            tail.push(clean_terminal(line));
+            tail.push(terminal_cleanup::clean_terminal(line));
         }
     }
     tail.reverse();
