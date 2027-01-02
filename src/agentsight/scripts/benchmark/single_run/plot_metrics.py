@@ -20,7 +20,7 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
-from benchmark_stats import counter_increase, percentile
+from benchmark_stats import counter_increase, stats as sample_stats
 from check_resource_limits import LIMITS
 
 MIB = 1024.0 * 1024.0
@@ -274,10 +274,6 @@ def first_value(values: Sequence[float | None] | None) -> float | None:
     return next((value for value in values if value is not None), None)
 
 
-def last_value(values: Sequence[float | None]) -> float | None:
-    return next((value for value in reversed(values) if value is not None), None)
-
-
 def slope_per_hour(times: Sequence[float | None], values: Sequence[float | None]) -> float | None:
     points = [
         (time, value)
@@ -296,18 +292,10 @@ def slope_per_hour(times: Sequence[float | None], values: Sequence[float | None]
 
 
 def stats(times: Sequence[float | None], values: Sequence[float | None]) -> dict[str, float | None]:
-    present = sorted(value for value in values if value is not None)
-    return {
-        "first": first_value(values),
-        "last": last_value(values),
-        "min": present[0] if present else None,
-        "max": present[-1] if present else None,
-        "avg": sum(present) / len(present) if present else None,
-        "p50": percentile(present, 0.50) if present else None,
-        "p95": percentile(present, 0.95) if present else None,
-        "p99": percentile(present, 0.99) if present else None,
-        "slope": slope_per_hour(times, values),
-    }
+    summary = sample_stats([value for value in values if value is not None])
+    # Keep gaps aligned with their timestamps when fitting the trend.
+    summary["slope"] = slope_per_hour(times, values)
+    return summary
 
 
 def derive_rate(

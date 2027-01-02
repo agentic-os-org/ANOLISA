@@ -14,6 +14,29 @@ if str(SINGLE_RUN) not in sys.path:
 import benchmark_stats
 
 
+def test_plot_stats_selects_all_ranks_without_resorting() -> None:
+    from plot_metrics import stats
+
+    comparisons = 0
+
+    class Sample(float):
+        def __lt__(self, other: float) -> bool:
+            nonlocal comparisons
+            comparisons += 1
+            return super().__lt__(other)
+
+    # One descending run. Each redundant sort costs another n - 1 comparisons.
+    values = [Sample(i) for i in range(100, 0, -1)]
+    times = [float(i) for i in range(100)]
+    times.insert(50, 49.5)
+    result = stats(times, [*values[:50], None, *values[50:]])
+    assert (result["first"], result["last"]) == (100, 1)
+    assert (result["p50"], result["p95"], result["p99"]) == (50, 95, 99)
+    assert result["avg"] == 50.5
+    assert result["slope"] == pytest.approx(-3600)
+    assert comparisons < 2 * len(values)
+
+
 @pytest.mark.parametrize(
     ("samples", "expected"),
     [
