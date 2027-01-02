@@ -26,6 +26,7 @@ from result_utils import (
     ToolResult,
     content_origin,
     extract_exit_code,
+    is_process_envelope,
     process_result,
     result_status,
     select_text_field,
@@ -320,37 +321,42 @@ def _is_unset_or_false(value: object) -> bool:
     return value is None or value is False
 
 
-def _replaceable_shell_slot(envelope: dict, status: str) -> tuple[str, str] | None:
-    """Return the replaceable shell text slot when replacement keeps execution facts."""
+def _is_replaceable_shell_envelope(envelope: dict, status: str) -> bool:
+    """Return True when a shell envelope can be replaced without losing execution facts."""
     if status not in ("success", "error"):
-        return None
+        return False
     if envelope.get("kind") not in (None, "completed", "shell"):
-        return None
+        return False
     if not _is_unset_or_false(envelope.get("interrupted")):
-        return None
+        return False
     if envelope.get("signal") is not None:
-        return None
+        return False
     if not _is_unset_or_false(envelope.get("isImage")):
-        return None
+        return False
     if envelope.get("error") is not None or not _is_unset_or_false(
         envelope.get("isError")
     ):
-        return None
+        return False
     if _contains_multimodal_blocks(envelope):
-        return None
+        return False
     for stream_key in ("stdout", "stderr"):
         stream_val = envelope.get(stream_key)
         if stream_val is not None and not isinstance(stream_val, str):
-            return None
+            return False
     codes = set()
     for key in _EXIT_CODE_KEYS:
         raw_code = envelope.get(key)
         if raw_code is not None:
             if _valid_exit_code(raw_code) is None:
-                return None
+                return False
             codes.add(raw_code)
     # The replacement text can represent only one exit code.
-    if len(codes) > 1:
+    return len(codes) <= 1
+
+
+def _replaceable_shell_slot(envelope: dict, status: str) -> tuple[str, str] | None:
+    """Return the replaceable shell text slot when replacement keeps execution facts."""
+    if not _is_replaceable_shell_envelope(envelope, status):
         return None
     stdout = envelope.get("stdout")
     if isinstance(stdout, str) and stdout.startswith("diff --git "):
@@ -483,6 +489,7 @@ def response(data: dict) -> ToolResult:
     envelope = value
     is_shell = tool in SHELL_TOOLS
     process = process_result(value) if is_shell else None
+    shell_envelope = process if is_process_envelope(process) else None
     if not is_shell:
         exit_code = None
     elif isinstance(envelope, dict):
@@ -495,6 +502,7 @@ def response(data: dict) -> ToolResult:
         data.get("status", ""),
         data.get("is_error") is True
         or (isinstance(raw, dict) and raw.get("isError") is True)
+        or (shell_envelope is not None and shell_envelope.get("isError") is True)
         or (exit_code is not None and exit_code != 0),
         process,
     )
@@ -516,7 +524,12 @@ def response(data: dict) -> ToolResult:
             # stream and compose any sibling stream / non-zero exit code below.
             field = _replaceable_shell_slot(envelope, status)
             can_replace = field is not None
-        elif not isinstance(envelope, str):
+        elif isinstance(envelope, str):
+            if shell_envelope is not None and not _is_replaceable_shell_envelope(
+                shell_envelope, status
+            ):
+                can_replace = False
+        else:
             can_replace = False
     elif _contains_multimodal_blocks(value):
         can_replace = False
