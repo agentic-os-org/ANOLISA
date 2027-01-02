@@ -308,6 +308,7 @@ async fn run_task(
         engine.compaction.enable_task_results();
     }
     engine.extra_params = extra_params;
+    engine.set_task_deadline(deadline);
     let mut reader = BufReader::new(&b""[..]).lines();
     let mut protocol_sink = std::io::sink();
     let task = async {

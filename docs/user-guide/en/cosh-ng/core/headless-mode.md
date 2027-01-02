@@ -206,6 +206,7 @@ outcome. `--output json` remains available when you need one final answer.
 | `assistant_delta` | `text` contains a fragment of visible model output. Join fragments in arrival order for the live transcript, which can include narration before a tool call. |
 | `tool_started` | `call_id` identifies the invocation within the task. `name` is the registered tool name. MCP calls also carry `mcp_server`, the configured server name. |
 | `tool_finished` | The same `call_id`, `name`, and optional `mcp_server`, plus `is_error`. An interrupted or timed-out call can end with a `result` before a `tool_finished` event. |
+| `provider_retry` | Records a retry wait: the provider answered HTTP 429, 502, 503, or 504 with no reply content and the task is about to wait `delay_ms` before attempt `attempt`; the first attempt is 1. One record per wait, never for the final failure, which ends the task with `provider_error`. The record describes the announced upcoming attempt, not a guarantee: cancelling the task or reaching `--timeout` during the wait ends the task with `result` before that attempt starts. |
 | `result` | `status` is `completed` or `failed`. `error_code` is `null` on success and a stable code on failure. This record carries no answer or diagnostic text. |
 
 The stream exposes visible model text and tool metadata. Raw prompts, tool

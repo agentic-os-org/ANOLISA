@@ -122,6 +122,8 @@ model = "qwen3.7-plus"
 
 推理请求的建连超时为 3 秒，读取空闲超时为 120 秒；成功读取会重置空闲计时，持续正常输出的流没有总时长限制。
 
+请求在任何回复内容到达之前以 HTTP 429、502、503 或 504 失败时，最多重试两次，即每次 Provider 请求最多发起三次尝试；包含多次请求的任务（每轮一次，压缩摘要另算）对每次请求分别适用。每次重试前，按响应中 `Retry-After` 的延迟秒数等待，上限 30 秒；没有可用值时依次等待 1 秒、2 秒。错误码字段为 `insufficient_quota` 或 `QuotaExhausted` 的 429、401 或 403 等其他状态码，以及已经开始输出的流中出现的错误，都不会重试。若等待无法在任务 `--timeout` 之前结束，请求立即以原始错误失败；等待期间取消任务不会等到延迟结束。使用 `--output jsonl` 时，每次等待会在下一次请求开始前输出一条 `provider_retry` 记录（见[Headless 模式](headless-mode.md)）。所有请求都失败时，任务以与单次请求相同的 Provider 错误失败（`--output jsonl` 中为 `provider_error`）。
+
 | `type` | 用途 |
 |---|---|
 | `dashscope` | 支持 Qwen reasoning 的 DashScope OpenAI-compatible endpoint |

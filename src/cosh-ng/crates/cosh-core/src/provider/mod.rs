@@ -8,9 +8,13 @@ pub mod profile;
 pub mod sysom;
 pub mod token_limits;
 
+use std::fmt;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::future::BoxFuture;
 use futures::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -213,6 +217,56 @@ impl Default for GenerateConfig {
             extra_params: None,
         }
     }
+}
+
+/// A transient provider failure that `generate` is about to retry after
+/// waiting for `delay`; `attempt` is the number of the upcoming attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProviderRetry {
+    pub attempt: u32,
+    pub delay: Duration,
+}
+
+/// Notified before a provider waits to retry a transient failure.
+///
+/// The notification is async so a sink that serialises writes behind a lock
+/// can hold that lock across the write; awaiting the notification keeps the
+/// wait record ordered before anything the retried attempt produces.
+#[derive(Clone)]
+pub struct RetryNotifier(Arc<dyn Fn(ProviderRetry) -> BoxFuture<'static, ()> + Send + Sync>);
+
+impl RetryNotifier {
+    pub fn new(
+        notify: impl Fn(ProviderRetry) -> BoxFuture<'static, ()> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(notify))
+    }
+
+    pub(crate) async fn notify(&self, retry: ProviderRetry) {
+        (self.0)(retry).await;
+    }
+}
+
+impl fmt::Debug for RetryNotifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad("RetryNotifier")
+    }
+}
+
+/// Task-level context for retrying transient provider failures.
+///
+/// Kept out of [`GenerateConfig`] so that construction of that struct keeps
+/// its original shape for every caller.
+#[derive(Debug, Clone, Default)]
+pub struct RetryContext {
+    /// Absolute deadline of the task this request belongs to, when the caller
+    /// bounds one. A retry wait that cannot finish before it fails the request
+    /// at once with the original provider error instead of sleeping into the
+    /// deadline and reporting a timeout.
+    pub deadline: Option<tokio::time::Instant>,
+    /// Receives each wait before a transient failure is retried. Absent for
+    /// callers that have no progress channel to report to.
+    pub retry_notifier: Option<RetryNotifier>,
 }
 
 /// Request fields an OpenAI-compatible backend may honor as the output cap.
@@ -433,6 +487,24 @@ pub trait ContentGenerator: Send + Sync {
         tools: &[ToolDeclaration],
         config: &GenerateConfig,
     ) -> Result<GenerateStream, String>;
+
+    /// Produce a stream for one LLM turn under the task's retry context.
+    ///
+    /// A provider that retries transient failures uses `retry` to bound each
+    /// wait to the task deadline and to report it; [`generate`](Self::generate)
+    /// is the same request without that context. The default ignores `retry`,
+    /// so a provider that wraps another one must override this method and
+    /// forward the context, or the wrapped provider retries without a deadline
+    /// or wait records.
+    async fn generate_with_retry(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDeclaration],
+        config: &GenerateConfig,
+        _retry: &RetryContext,
+    ) -> Result<GenerateStream, String> {
+        self.generate(messages, tools, config).await
+    }
 
     fn cancel(&self);
 

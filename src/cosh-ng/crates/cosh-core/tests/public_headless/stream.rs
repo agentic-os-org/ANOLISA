@@ -83,6 +83,117 @@ fn public_jsonl_flushes_text_before_provider_finishes() {
 }
 
 #[test]
+fn public_jsonl_reports_each_provider_retry_wait() {
+    let events = provider_retry_events(&[
+        reply(
+            "429 Too Many Requests",
+            "Retry-After: 1\r\n",
+            "{\"error\":\"rate limit\"}",
+        ),
+        reply(
+            "200 OK",
+            "",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"recovered\"}}]}\n\n\
+             data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
+             data: [DONE]\n\n",
+        ),
+    ]);
+    assert_eq!(
+        events,
+        [
+            serde_json::json!({"schema_version":1,"type":"provider_retry","attempt":2,"delay_ms":1000}),
+            serde_json::json!({"schema_version":1,"type":"assistant_delta","text":"recovered"}),
+            serde_json::json!({"schema_version":1,"type":"result","status":"completed","error_code":null}),
+        ]
+    );
+}
+
+#[test]
+fn public_jsonl_fails_with_provider_error_after_persistent_overload() {
+    let overloaded = reply(
+        "503 Service Unavailable",
+        "Retry-After: 0\r\n",
+        "overloaded",
+    );
+    let (exit_code, events) =
+        provider_retry_run(&[overloaded.clone(), overloaded.clone(), overloaded]);
+    assert_eq!(exit_code, Some(1));
+    assert_eq!(
+        events,
+        [
+            serde_json::json!({"schema_version":1,"type":"provider_retry","attempt":2,"delay_ms":0}),
+            serde_json::json!({"schema_version":1,"type":"provider_retry","attempt":3,"delay_ms":0}),
+            serde_json::json!({"schema_version":1,"type":"result","status":"failed","error_code":"provider_error"}),
+        ]
+    );
+}
+
+fn reply(status: &str, headers: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{headers}\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn provider_retry_events(replies: &[String]) -> Vec<serde_json::Value> {
+    let (exit_code, events) = provider_retry_run(replies);
+    assert_eq!(exit_code, Some(0), "{events:?}");
+    events
+}
+
+/// Run public headless against a local provider that answers each connection
+/// with the next entry of `replies`; returns the exit code and stdout events.
+fn provider_retry_run(replies: &[String]) -> (Option<i32>, Vec<serde_json::Value>) {
+    let home = tempfile::tempdir().expect("home");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("provider listener");
+    listener
+        .set_nonblocking(true)
+        .expect("bounded fixture accept");
+    let address = listener.local_addr().expect("provider address");
+    std::fs::create_dir_all(home.path().join(".copilot-shell")).expect("config directory");
+    std::fs::write(home.path().join(".copilot-shell/config.toml"), format!(
+        "[ai]\nactive_provider='fixture'\n[ai.providers.fixture]\ntype='deepseek'\nbase_url='http://{address}/v1'\napi_key='fixture'\nmodel='fixture'\n"
+    )).expect("provider config");
+    let replies = replies.to_vec();
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        for reply in replies {
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("provider connection: {error}"),
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(4)))
+                .expect("bounded fixture read");
+            let mut buffer = [0; 8192];
+            assert_ne!(stream.read(&mut buffer).expect("provider request"), 0);
+            stream.write_all(reply.as_bytes()).expect("provider reply");
+        }
+    });
+    let output = run(
+        home.path(),
+        &["--output=jsonl", "--timeout=10s", "PRIVATE-PROMPT"],
+        None,
+    );
+    server.join().expect("fixture exit");
+    let stdout = String::from_utf8(output.stdout).expect("UTF-8");
+    let events = stdout
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("JSONL"))
+        .collect();
+    (output.status.code(), events)
+}
+
+#[test]
 fn public_jsonl_reports_sanitized_failures_separately_from_text() {
     let home = tempfile::tempdir().expect("home");
     configure_model(home.path(), "mock-partial-error");

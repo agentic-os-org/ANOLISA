@@ -3,8 +3,10 @@ use std::sync::Arc;
 
 use cosh_platform::audit::{evaluate, LoadedPolicy, PolicySource};
 use cosh_types::audit::{Action, ActionSubsystem, Decision, Outcome};
+use tokio::sync::Mutex;
 
 use crate::headless::public::stream::{Event as PublicEvent, Progress};
+use crate::provider::{ProviderRetry, RetryNotifier};
 
 use super::{tool_execution::IN_BAND_MARKER, CoshCore};
 use crate::provider::IncompleteReason;
@@ -49,7 +51,9 @@ pub(crate) struct PublicHeadlessRuntime {
     pub(super) cleanup_failure: Arc<AtomicBool>,
     pub(super) mcp_enabled: bool,
     pub(super) retain_command_output: bool,
-    pub(super) progress: Option<Progress>,
+    /// Shared with the provider retry hook, which reports a wait from inside
+    /// `generate` while this runtime is not on the stack.
+    pub(super) progress: Option<Arc<Mutex<Progress>>>,
     skill_context: String,
     policies: Vec<LoadedPolicy>,
 }
@@ -70,7 +74,25 @@ impl PublicHeadlessRuntime {
     }
 
     pub(super) fn terminal_code(&self) -> Option<&'static str> {
-        self.terminal.map(PublicTerminalReason::code)
+        self.terminal
+            .map(PublicTerminalReason::code)
+            .or_else(|| self.progress_failure())
+    }
+
+    /// Code of a progress record that could not be written. Covers the retry
+    /// hook, which writes without access to `terminal`.
+    ///
+    /// `try_lock` is sufficient by timing: this is read once the provider call
+    /// has returned, so the retry hook (the only writer of `failure`) is no
+    /// longer on the stack, and the runtime's own emit paths hold the lock only
+    /// across a single record write and report their result through `terminal`
+    /// instead. A contested lock therefore means a write in progress whose
+    /// outcome is recorded by that path, not a lost failure code.
+    fn progress_failure(&self) -> Option<&'static str> {
+        self.progress
+            .as_ref()
+            .and_then(|progress| progress.try_lock().ok())
+            .and_then(|progress| progress.failure())
     }
 
     pub(super) fn cleanup_failed(&self) -> bool {
@@ -86,8 +108,27 @@ impl PublicHeadlessRuntime {
     }
 
     pub(crate) fn with_progress(mut self, progress: Progress) -> Self {
-        self.progress = Some(progress);
+        self.progress = Some(Arc::new(Mutex::new(progress)));
         self
+    }
+
+    /// Hook reporting each provider retry wait as a `provider_retry` record,
+    /// present only when the public JSONL stream is enabled.
+    pub(super) fn retry_notifier(public: &Self) -> Option<RetryNotifier> {
+        let progress = Arc::clone(public.progress.as_ref()?);
+        Some(RetryNotifier::new(move |retry: ProviderRetry| {
+            let progress = Arc::clone(&progress);
+            Box::pin(async move {
+                let mut progress = progress.lock().await;
+                let event = PublicEvent::ProviderRetry {
+                    attempt: retry.attempt,
+                    delay_ms: retry.delay.as_millis() as u64,
+                };
+                // A failed write is kept on the sink and becomes the task's
+                // failure code through `terminal_code`.
+                let _ = progress.emit(event).await;
+            })
+        }))
     }
 
     pub(crate) fn with_skill_context(mut self, context: String) -> Self {
@@ -185,7 +226,7 @@ impl CoshCore {
         self.public
             .as_ref()
             .and_then(|public| public.progress.as_ref())
-            .is_none_or(Progress::writable)
+            .is_none_or(|progress| progress.try_lock().is_ok_and(|guard| guard.writable()))
     }
 
     pub(super) async fn emit_public_text(
@@ -198,9 +239,10 @@ impl CoshCore {
         let Some(public) = &mut self.public else {
             return Ok(());
         };
-        let Some(progress) = &mut public.progress else {
+        let Some(progress) = &public.progress else {
             return Ok(());
         };
+        let mut progress = progress.lock().await;
         let pending = &text[*emitted..];
         let end = if may_be_question {
             pending.find(IN_BAND_MARKER).unwrap_or_else(|| {
@@ -219,6 +261,7 @@ impl CoshCore {
         };
         let result = progress.text(&pending[..end]).await;
         *emitted += end;
+        drop(progress);
         Self::record_public_output_error(public, result)
     }
 
@@ -230,7 +273,7 @@ impl CoshCore {
         let Some(public) = &mut self.public else {
             return Ok(());
         };
-        let Some(progress) = &mut public.progress else {
+        let Some(progress) = &public.progress else {
             return Ok(());
         };
         let (name, mcp_server) = match self.tools.get(name) {
@@ -256,7 +299,7 @@ impl CoshCore {
                 mcp_server,
             },
         };
-        let result = progress.emit(event).await;
+        let result = progress.lock().await.emit(event).await;
         Self::record_public_output_error(public, result)
     }
 

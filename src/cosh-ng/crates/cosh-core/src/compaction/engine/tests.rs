@@ -1,6 +1,6 @@
 use super::*;
 use crate::provider::mock::MockProvider;
-use crate::provider::Message;
+use crate::provider::{Message, RetryContext};
 
 fn store(temp: &tempfile::TempDir) -> SessionStore {
     SessionStore::for_test_workspace(temp.path().join("sessions").to_str().unwrap(), temp.path())
@@ -392,6 +392,7 @@ async fn compact(
         None,
         CompactionTrigger::Manual,
         None,
+        &RetryContext::default(),
     )
     .await
 }
@@ -859,6 +860,7 @@ async fn generation_conflict_discards_candidate() {
         None,
         CompactionTrigger::Auto,
         None,
+        &RetryContext::default(),
     )
     .await
     .expect_err("generation conflict");
@@ -901,6 +903,7 @@ async fn compact_expecting(
         None,
         CompactionTrigger::Auto,
         Some(expected),
+        &RetryContext::default(),
     )
     .await
 }
@@ -997,6 +1000,7 @@ async fn compact_in_memory_reduces_and_respects_disabled_policy() {
         &config,
         0,
         PreservationPolicy::RecentRuns(config.session.compaction.preserve_recent_runs),
+        &RetryContext::default(),
     )
     .await
     .expect("in-memory candidate");
@@ -1015,6 +1019,7 @@ async fn compact_in_memory_reduces_and_respects_disabled_policy() {
         &disabled,
         0,
         PreservationPolicy::RecentRuns(2),
+        &RetryContext::default(),
     )
     .await
     .expect_err("disabled policy");
@@ -1420,6 +1425,7 @@ async fn emergency_compaction_continues_from_the_saved_revision_floor() {
         &config,
         0,
         PreservationPolicy::RecentRuns(2),
+        &RetryContext::default(),
     )
     .await
     .expect("in-memory candidate");
@@ -1436,6 +1442,7 @@ async fn emergency_compaction_continues_from_the_saved_revision_floor() {
         &config,
         0,
         PreservationPolicy::RecentRuns(2),
+        &RetryContext::default(),
     )
     .await
     .expect_err("exhausted revision clock");
@@ -1537,6 +1544,7 @@ async fn normal_auto_trigger_still_protects_two_recent_runs() {
         None,
         CompactionTrigger::Auto,
         None,
+        &RetryContext::default(),
     )
     .await
     .expect_err("both runs are protected");

@@ -10,8 +10,10 @@ use serde_json::Value;
 use super::profile::{self, ProviderProfile};
 use super::{
     ContentGenerator, GenerateConfig, GenerateEvent, GenerateStream, IncompleteReason, Message,
-    ToolDeclaration,
+    ProviderRetry, RetryContext, ToolDeclaration,
 };
+
+mod retry;
 
 pub struct OpenAICompatProvider {
     pub base_url: String,
@@ -273,6 +275,17 @@ impl ContentGenerator for OpenAICompatProvider {
         tools: &[ToolDeclaration],
         config: &GenerateConfig,
     ) -> Result<GenerateStream, String> {
+        self.generate_with_retry(messages, tools, config, &RetryContext::default())
+            .await
+    }
+
+    async fn generate_with_retry(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDeclaration],
+        config: &GenerateConfig,
+        retry: &RetryContext,
+    ) -> Result<GenerateStream, String> {
         self.cancelled.store(false, Ordering::SeqCst);
         let body = self.build_request_body(messages, tools, config)?;
         let url = format!("{}/chat/completions", self.base_url);
@@ -280,53 +293,90 @@ impl ContentGenerator for OpenAICompatProvider {
         let read_timeout = self.timeout_bounds().1;
         let client = self.http_client()?;
         let auth_value = self.profile.auth_header_value(&self.api_key);
-        let mut request = client
-            .post(&url)
-            .header("Authorization", auth_value)
-            .header("Content-Type", "application/json");
 
-        if self.cache_control_enabled() {
-            request = request.header("X-DashScope-CacheControl", "enable");
-        }
-
-        // Report the request before it is encrypted: rustls leaves nothing on the
-        // wire an out-of-process observer can read (see `provider::observe`).
-        // Serialising twice is acceptable here — this runs once per LLM call, not
-        // per chunk — and reusing reqwest's own body would mean building the
-        // request in two steps just to peek at it.
-        if let Ok(serialised) = serde_json::to_vec(&body) {
-            super::observe::tap_request("POST", &url, &serialised);
-        }
-
-        let response = request.json(&body).send().await.map_err(|e| {
-            if e.is_timeout() {
-                format!("HTTP request timed out: {e}")
-            } else {
-                format!("HTTP request failed: {e}")
+        // One iteration per network attempt. The response body is only turned
+        // into a stream after a success status, so a retry happens strictly
+        // before any reply content exists and cannot repeat output.
+        let mut retry_index = 0;
+        let response = loop {
+            // Report the request before it is encrypted: rustls leaves nothing on the
+            // wire an out-of-process observer can read (see `provider::observe`).
+            // Serialising twice is acceptable here — this runs once per LLM call, not
+            // per chunk — and reusing reqwest's own body would mean building the
+            // request in two steps just to peek at it.
+            if let Ok(serialised) = serde_json::to_vec(&body) {
+                super::observe::tap_request("POST", &url, &serialised);
             }
-        })?;
 
-        // Announce the response before the status check: an error response
-        // (401/429/5xx) must still be reported, otherwise the observer is left
-        // with a pending request that never completes. The body below is
-        // reported through the same chunk tap as a success stream.
-        let content_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("text/event-stream")
-            .to_string();
-        super::observe::tap_response_head(response.status().as_u16(), &content_type);
+            let mut request = client
+                .post(&url)
+                .header("Authorization", &auth_value)
+                .header("Content-Type", "application/json");
 
-        if !response.status().is_success() {
+            if self.cache_control_enabled() {
+                request = request.header("X-DashScope-CacheControl", "enable");
+            }
+
+            let response = request.json(&body).send().await.map_err(|e| {
+                if e.is_timeout() {
+                    format!("HTTP request timed out: {e}")
+                } else {
+                    format!("HTTP request failed: {e}")
+                }
+            })?;
+
+            // Announce the response before the status check: an error response
+            // (401/429/5xx) must still be reported, otherwise the observer is left
+            // with a pending request that never completes. The body below is
+            // reported through the same chunk tap as a success stream.
+            let content_type = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("text/event-stream")
+                .to_string();
+            super::observe::tap_response_head(response.status().as_u16(), &content_type);
+
+            if response.status().is_success() {
+                break response;
+            }
+
             let status = response.status();
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
             let text = response
                 .text()
                 .await
                 .unwrap_or_else(|_| "unknown".to_string());
             super::observe::tap_response_chunk(text.as_bytes());
-            return Err(format!("API error {status}: {text}"));
-        }
+            let error = format!("API error {status}: {text}");
+
+            let Some(delay) =
+                retry::retry_delay(retry_index, status.as_u16(), retry_after.as_deref(), &text)
+            else {
+                return Err(error);
+            };
+            if !retry::fits_before(retry.deadline, delay) {
+                return Err(error);
+            }
+            if let Some(notifier) = &retry.retry_notifier {
+                notifier
+                    .notify(ProviderRetry {
+                        attempt: retry_index as u32 + 2,
+                        delay,
+                    })
+                    .await;
+            }
+            if retry::wait_or_cancel(delay, &self.cancelled).await {
+                return Ok(Box::pin(futures::stream::once(async move {
+                    GenerateEvent::Cancelled
+                })));
+            }
+            retry_index += 1;
+        };
 
         let cancelled = Arc::clone(&self.cancelled);
         let thinking_field: Option<String> = self.profile.thinking_field().map(|s| s.to_string());

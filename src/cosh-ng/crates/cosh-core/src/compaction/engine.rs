@@ -12,7 +12,9 @@ use serde::Serialize;
 use crate::cli::CliArgs;
 use crate::config::CoreConfig;
 use crate::context::ContextBuilder;
-use crate::provider::{ContentGenerator, DispatchState, ProviderFailure, ProviderFailureKind};
+use crate::provider::{
+    ContentGenerator, DispatchState, ProviderFailure, ProviderFailureKind, RetryContext,
+};
 use crate::session::{PersistedSession, ProviderSessionId, SessionError, SessionStore};
 
 use super::boundary::{
@@ -234,6 +236,7 @@ pub struct CompactionReport {
 ///
 /// Returns a [`CompactionError`] describing why the candidate was not
 /// committed.
+#[allow(clippy::too_many_arguments)]
 pub async fn compact_session(
     store: &SessionStore,
     session_id: &ProviderSessionId,
@@ -243,6 +246,7 @@ pub async fn compact_session(
     provider_reported_history: Option<u64>,
     trigger: CompactionTrigger,
     expected: Option<ExpectedRevision>,
+    retry: &RetryContext,
 ) -> Result<(CompactionReport, PersistedSession), CompactionError> {
     let policy = &config.session.compaction;
     if !policy.enabled {
@@ -370,7 +374,7 @@ pub async fn compact_session(
         config,
     )
     .map_err(auth_failure)?;
-    let summary = generate_summary(provider, &model, &input).await?;
+    let summary = generate_summary(provider, &model, &input, retry).await?;
 
     // 5. Validate the candidate before touching persistence.
     let candidate = CompactionState {
@@ -455,6 +459,7 @@ pub async fn compact_session(
 /// distinguish "this policy protects every remaining run"
 /// ([`CompactionError::NothingToCompact`]) from a summarizer failure. The
 /// caller keeps its previous projection in every error case.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn compact_in_memory(
     messages: &[crate::provider::Message],
     previous: Option<&CompactionState>,
@@ -464,6 +469,7 @@ pub(crate) async fn compact_in_memory(
     config: &CoreConfig,
     target_tokens: u64,
     preservation: PreservationPolicy,
+    retry: &RetryContext,
 ) -> Result<CompactionState, CompactionError> {
     let policy = &config.session.compaction;
     if !policy.enabled {
@@ -499,7 +505,7 @@ pub(crate) async fn compact_in_memory(
         config,
     )
     .map_err(auth_failure)?;
-    let summary = generate_summary(provider, model, &input).await?;
+    let summary = generate_summary(provider, model, &input, retry).await?;
     crate::auth::oauth::history_admission(
         provider.auth_generation(),
         provider.auth_domain(),
@@ -744,6 +750,7 @@ async fn compact_cli_inner(
         None,
         trigger,
         expected,
+        &RetryContext::default(),
     )
     .await?;
     Ok(report)

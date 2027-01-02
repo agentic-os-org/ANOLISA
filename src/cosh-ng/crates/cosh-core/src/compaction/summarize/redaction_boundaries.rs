@@ -5,9 +5,14 @@ use crate::provider::mock::MockProvider;
 async fn redaction_boundaries_generated_summary() {
     let input = "## Objective\n--password 'canary multi words'\nSECRET_KEY=canary-secret-material\nprivate_key=canary-private-material\naccess_key=canary-access-material\ntrace Cookie: sid=canary-cookie-material; mode=canary-cookie-tail\nregion=ordinary-value";
     let provider = MockProvider::text_only(input);
-    let summary = generate_summary(&provider, "mock-model", "ordinary input")
-        .await
-        .expect("summary generated");
+    let summary = generate_summary(
+        &provider,
+        "mock-model",
+        "ordinary input",
+        &RetryContext::default(),
+    )
+    .await
+    .expect("summary generated");
     let leaked = [
         "canary multi",
         "words",

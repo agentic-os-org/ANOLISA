@@ -165,6 +165,22 @@ Inference allows 3 seconds for connection setup and 120 seconds of read
 inactivity. Successful reads reset the inactivity timer; healthy streaming
 responses have no total-duration deadline.
 
+A request that fails with HTTP 429, 502, 503, or 504 before any reply content
+arrives is retried up to twice, so each provider request makes at most three
+attempts; a task that makes several requests (one per turn, plus a compaction
+summary) applies this to each of them. Before a retry the request waits for the
+`Retry-After` delay-seconds value in the response, capped at 30 seconds; without
+a usable value it waits 1 second, then 2. A 429 whose error `code` field is
+`insufficient_quota` or `QuotaExhausted`, any other status such as 401 or 403,
+and a failure inside an already-started stream are never retried; the same words
+appearing only in the error message do not stop a retry. A wait that could not finish before the task's `--timeout` ends
+the request at once with the original error, and cancelling the task during a
+wait does not wait for the delay to elapse. With `--output jsonl`, each wait is
+reported as a `provider_retry` record before the next attempt starts (see
+[Headless mode](headless-mode.md)). When every attempt fails, the task fails
+with the same provider error as a single attempt (`provider_error` in
+`--output jsonl`).
+
 | `type` | Use |
 |---|---|
 | `dashscope` | DashScope OpenAI-compatible endpoint with Qwen reasoning support |

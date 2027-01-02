@@ -1,6 +1,8 @@
 //! Structured summary generation over a bounded, untrusted transcript prefix.
 
-use crate::provider::{ContentGenerator, GenerateConfig, GenerateEvent, Message, ProviderFailure};
+use crate::provider::{
+    ContentGenerator, GenerateConfig, GenerateEvent, Message, ProviderFailure, RetryContext,
+};
 
 use super::budget::{estimate_text_tokens, ModelCapability};
 use super::projection::{CompactionState, MAX_SUMMARY_BYTES};
@@ -169,6 +171,7 @@ pub(super) async fn generate_summary(
     provider: &dyn ContentGenerator,
     model: &str,
     input: &str,
+    retry: &RetryContext,
 ) -> Result<String, SummaryError> {
     let messages = vec![Message::system(SUMMARY_SYSTEM_PROMPT), Message::user(input)];
     let config = GenerateConfig {
@@ -179,7 +182,7 @@ pub(super) async fn generate_summary(
         extra_params: None,
     };
     let mut stream = provider
-        .generate(&messages, &[], &config)
+        .generate_with_retry(&messages, &[], &config, retry)
         .await
         .map_err(SummaryError::Provider)?;
 
@@ -241,11 +244,203 @@ fn truncate_utf8(value: &str, max_bytes: usize) -> String {
 mod tests {
     use super::*;
     use crate::provider::mock::MockProvider;
+    use crate::provider::{
+        ContentGenerator, GenerateConfig, GenerateStream, Message, RetryContext, RetryNotifier,
+        ToolDeclaration,
+    };
+    use async_trait::async_trait;
+    use std::sync::Arc;
+
+    /// Records whether the request reached the provider with the task's
+    /// deadline and retry notifier, then answers with `inner`.
+    struct ContextProbe {
+        inner: MockProvider,
+        seen: Arc<std::sync::Mutex<Vec<(bool, bool)>>>,
+    }
+
+    #[async_trait]
+    impl ContentGenerator for ContextProbe {
+        async fn generate(
+            &self,
+            messages: &[Message],
+            tools: &[ToolDeclaration],
+            config: &GenerateConfig,
+        ) -> Result<GenerateStream, String> {
+            self.generate_with_retry(messages, tools, config, &RetryContext::default())
+                .await
+        }
+
+        async fn generate_with_retry(
+            &self,
+            messages: &[Message],
+            tools: &[ToolDeclaration],
+            config: &GenerateConfig,
+            retry: &RetryContext,
+        ) -> Result<GenerateStream, String> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push((retry.deadline.is_some(), retry.retry_notifier.is_some()));
+            self.inner.generate(messages, tools, config).await
+        }
+
+        fn cancel(&self) {}
+    }
+
+    #[tokio::test]
+    async fn summary_requests_carry_the_task_retry_context() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = ContextProbe {
+            inner: MockProvider::text_only("## Objective\n- keep the deadline"),
+            seen: Arc::clone(&seen),
+        };
+        let retry = RetryContext {
+            deadline: Some(tokio::time::Instant::now()),
+            retry_notifier: Some(RetryNotifier::new(|_| Box::pin(async {}))),
+        };
+
+        let summary = generate_summary(&provider, "m", "input", &retry)
+            .await
+            .expect("summary generated");
+        assert!(summary.contains("## Objective"));
+        assert_eq!(*seen.lock().unwrap(), vec![(true, true)]);
+    }
+
+    // Real `OpenAICompatProvider` against a local server, one reply per
+    // connection, so the attempt count and the wait are observed as a task
+    // would see them.
+
+    use crate::provider::openai_compat::OpenAICompatProvider;
+    use crate::provider::profile::GenericProfile;
+    use crate::provider::ProviderRetry;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn rate_limited(retry_after: &'static str) -> (&'static str, u16, String) {
+        (
+            retry_after,
+            429,
+            r#"{"error":{"code":"rate_limit"}}"#.to_string(),
+        )
+    }
+
+    fn recovered() -> (&'static str, u16, String) {
+        (
+            "",
+            200,
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"## Objective\\n- recovered\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .to_string(),
+        )
+    }
+
+    /// Serve `replies` (Retry-After value, status, body) in order, one per
+    /// connection, and report the number of requests received.
+    async fn serve(
+        replies: Vec<(&'static str, u16, String)>,
+    ) -> (String, Arc<std::sync::Mutex<usize>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let requests = Arc::new(std::sync::Mutex::new(0usize));
+        let seen = Arc::clone(&requests);
+        tokio::spawn(async move {
+            for (retry_after, status, body) in replies {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut chunk = [0; 4096];
+                let mut bytes = Vec::new();
+                while let Ok(read) = socket.read(&mut chunk).await {
+                    if read == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&chunk[..read]);
+                    // Headers complete: stop once the declared body has arrived.
+                    if let Some(header_end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+                        let length = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .map_or(0, |value| value.trim().parse::<usize>().unwrap());
+                        if bytes.len() >= header_end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                *seen.lock().unwrap() += 1;
+                let response = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: text/event-stream\r\n{retry_after}Content-Length: {}\r\n\
+                     Connection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        (address, requests)
+    }
+
+    fn provider_for(address: &str) -> OpenAICompatProvider {
+        OpenAICompatProvider::new(
+            &format!("http://{address}/v1"),
+            "test",
+            Box::new(GenericProfile),
+            false,
+        )
+    }
+
+    #[tokio::test]
+    async fn summary_fails_at_once_when_the_retry_wait_would_pass_the_deadline() {
+        let (address, requests) = serve(vec![rate_limited("Retry-After: 30\r\n")]).await;
+        let retry = RetryContext {
+            deadline: Some(tokio::time::Instant::now()),
+            retry_notifier: None,
+        };
+
+        let started = tokio::time::Instant::now();
+        let error = generate_summary(&provider_for(&address), "test", "input", &retry)
+            .await
+            .expect_err("the deadline does not admit the retry");
+        assert!(matches!(error, SummaryError::Provider(_)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(*requests.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn summary_reports_each_retry_wait_before_the_next_attempt() {
+        let (address, requests) =
+            serve(vec![rate_limited("Retry-After: 0\r\n"), recovered()]).await;
+        let waits = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let notifier = RetryNotifier::new({
+            let waits = Arc::clone(&waits);
+            move |retry: ProviderRetry| {
+                let waits = Arc::clone(&waits);
+                Box::pin(async move {
+                    waits.lock().unwrap().push(retry);
+                })
+            }
+        });
+        let retry = RetryContext {
+            deadline: None,
+            retry_notifier: Some(notifier),
+        };
+
+        let summary = generate_summary(&provider_for(&address), "test", "input", &retry)
+            .await
+            .expect("the second attempt succeeds");
+        assert!(summary.contains("recovered"));
+        let waits = waits.lock().unwrap();
+        assert_eq!(waits.len(), 1);
+        assert_eq!(waits[0].attempt, 2);
+        assert_eq!(*requests.lock().unwrap(), 2);
+    }
 
     #[tokio::test]
     async fn summary_collects_text_and_redacts() {
         let provider = MockProvider::text_only("## Objective\n- api_key=sk-secret-value-123456");
-        let summary = generate_summary(&provider, "m", "input")
+        let summary = generate_summary(&provider, "m", "input", &RetryContext::default())
             .await
             .expect("summary generated");
         assert!(summary.contains("## Objective"));
@@ -256,7 +451,7 @@ mod tests {
     async fn empty_summary_is_rejected() {
         let provider = MockProvider::text_only("   ");
         assert_eq!(
-            generate_summary(&provider, "m", "input").await,
+            generate_summary(&provider, "m", "input", &RetryContext::default()).await,
             Err(SummaryError::Empty)
         );
     }
@@ -265,7 +460,7 @@ mod tests {
     async fn provider_error_is_propagated() {
         let provider = MockProvider::partial_error();
         assert!(matches!(
-            generate_summary(&provider, "m", "input").await,
+            generate_summary(&provider, "m", "input", &RetryContext::default()).await,
             Err(SummaryError::Provider(_))
         ));
     }
@@ -296,7 +491,7 @@ mod tests {
                 GenerateEvent::MessageEnd,
             ]]);
             assert_eq!(
-                generate_summary(&provider, "m", "input").await,
+                generate_summary(&provider, "m", "input", &RetryContext::default()).await,
                 Err(SummaryError::Access(failure))
             );
         }
@@ -310,7 +505,7 @@ mod tests {
             GenerateEvent::MessageEnd,
         ]]);
         assert_eq!(
-            generate_summary(&provider, "m", "input").await,
+            generate_summary(&provider, "m", "input", &RetryContext::default()).await,
             Err(SummaryError::Cancelled)
         );
     }
@@ -326,7 +521,7 @@ mod tests {
             crate::provider::GenerateEvent::MessageEnd,
         ]]);
         assert!(matches!(
-            generate_summary(&provider, "m", "input").await,
+            generate_summary(&provider, "m", "input", &RetryContext::default()).await,
             Err(SummaryError::Provider(_))
         ));
     }

@@ -10,7 +10,7 @@ use crate::core::{provider_access, CoshCore};
 use crate::protocol::{ecs_trial::TrialIntent, EcsTrialContext};
 use crate::provider::{
     ContentGenerator, DispatchState, GenerateConfig, GenerateEvent, GenerateStream, Message,
-    ProviderFailure, ProviderFailureKind, ToolDeclaration,
+    ProviderFailure, ProviderFailureKind, RetryContext, ToolDeclaration,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -306,7 +306,32 @@ impl ContentGenerator for IdentifiedProvider {
                 GenerateEvent::ProviderFailure(failure),
             ])));
         }
-        self.inner.generate(messages, tools, config).await
+        self.inner
+            .generate_with_retry(messages, tools, config, &RetryContext::default())
+            .await
+    }
+
+    async fn generate_with_retry(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDeclaration],
+        config: &GenerateConfig,
+        retry: &RetryContext,
+    ) -> Result<GenerateStream, String> {
+        let identity = self
+            .identified
+            .get_or_try_init(|| async {
+                classify_identity_probe(crate::provider::sysom::detect_ecs_auth_challenge().await)
+            })
+            .await;
+        if let Err(failure) = identity {
+            return Ok(Box::pin(futures::stream::iter(vec![
+                GenerateEvent::ProviderFailure(failure),
+            ])));
+        }
+        self.inner
+            .generate_with_retry(messages, tools, config, retry)
+            .await
     }
 
     fn cancel(&self) {
@@ -354,6 +379,7 @@ mod tests {
                 &core.model,
                 &core.config,
                 4_713,
+                &crate::provider::RetryContext::default(),
                 &mut Vec::new(),
             )
             .await

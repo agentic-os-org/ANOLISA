@@ -3215,6 +3215,7 @@ async fn assert_compaction_crosses_cancelled_run(core: &mut CoshCore) {
         None,
         CompactionTrigger::Manual,
         None,
+        &crate::provider::RetryContext::default(),
     )
     .await;
     let reloaded = store.load(&session.session_id).unwrap();
@@ -3226,6 +3227,7 @@ async fn assert_compaction_crosses_cancelled_run(core: &mut CoshCore) {
         model,
         &config,
         1_000,
+        &crate::provider::RetryContext::default(),
         &mut Vec::new(),
     )
     .await;
