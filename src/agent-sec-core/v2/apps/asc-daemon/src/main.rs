@@ -12,6 +12,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod external_proposal;
 mod sinks;
 
 use asc_action_runtime::Finalizer;
@@ -209,13 +210,14 @@ async fn run(
     let pap = PapService::new(repository.clone());
     let authorization = asc_daemon::authorization::PapAuthorizationPolicy::new(pap.clone());
     report_startup("skillsec", startup_started);
-    let (skill_sec, skillfs_config) = match skill_sec::start(cli.skillsec_config.as_deref()) {
-        Ok(service) => service,
-        Err(error) => {
-            report_error(telemetry, &error);
-            return (ExitCode::FAILURE, None);
-        }
-    };
+    let (skill_sec, skillfs_config, proposal_socket) =
+        match skill_sec::start(cli.skillsec_config.as_deref()) {
+            Ok(service) => service,
+            Err(error) => {
+                report_error(telemetry, &error);
+                return (ExitCode::FAILURE, None);
+            }
+        };
     report_startup("pii_rules", startup_started);
     let pii_rules = match load_pii_rules(cli.pii_rules.as_deref(), telemetry) {
         Ok(rules) => Arc::new(rules),
@@ -248,9 +250,21 @@ async fn run(
     };
     report_startup("skill_worker", startup_started);
     let mut executor = asc_capability_skill_sec::executor::SkillSecExecutor::new(skill_sec.clone());
-    if let Some(bridge) = &skillfs {
-        executor = executor.with_environment(bridge.environment());
+    let mut environment: Arc<dyn asc_capability_skill_sec::executor::SkillEnvironment> =
+        skillfs.as_ref().map_or_else(
+            || {
+                Arc::new(asc_capability_skill_sec::executor::DirectSkillEnvironment)
+                    as Arc<dyn asc_capability_skill_sec::executor::SkillEnvironment>
+            },
+            |bridge| bridge.environment(),
+        );
+    if let Some(socket) = proposal_socket {
+        environment = Arc::new(external_proposal::Environment {
+            socket,
+            inner: environment,
+        });
     }
+    executor = executor.with_environment(environment);
     let actions = asc_daemon::skill_application(finalizer, pii_rules, executor.clone());
     if let Err(error) = start_skills(&actions, &skill_worker, executor) {
         report_error(telemetry, &error);

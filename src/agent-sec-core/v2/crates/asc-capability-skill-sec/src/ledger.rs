@@ -12,6 +12,7 @@ use std::time::Instant;
 use storage::{Directory, MAX_RECORD_BYTES, missing, nonce};
 
 pub(crate) struct Ledger {
+    pub external: bool,
     pub meta: Directory,
     pub versions: Directory,
 }
@@ -32,7 +33,11 @@ impl Ledger {
             }
             Err(e) => return Err(e),
         };
-        Ok(Some(Self { meta, versions }))
+        Ok(Some(Self {
+            external: false,
+            meta,
+            versions,
+        }))
     }
 
     pub fn ids(&self, deadline: Instant) -> Result<BTreeSet<String>, SkillSecError> {
@@ -81,6 +86,9 @@ impl Ledger {
         let directory = self
             .versions
             .child(&format!("{}.snapshot", manifest.version_id), false)?;
+        if self.external {
+            crate::external::validate_snapshot(&directory, deadline)?;
+        }
         let content = Content::capture(&directory, true, deadline)?;
         if content.hashes() != manifest.file_hashes {
             return Err(SkillSecError::Integrity(

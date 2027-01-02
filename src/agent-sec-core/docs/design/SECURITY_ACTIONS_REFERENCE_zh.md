@@ -822,3 +822,15 @@ managedSkillDirs。普通目录已被模式覆盖时不重复添加；SkillFS �
 SAR-001/002/003/005/006/007/010 的本模块证据位于 capability 的 executor、administration 测试、
 `v2/apps/asc-cli/tests/skill_sec.rs` 和 `v2/fixtures/skillsec/consumer.json`；前四批冻结的
 V1 Scanner/Ledger/Activation fixtures 继续约束完整业务语义。未声明真实 Agent Hook 接入成功。
+
+
+### [TARGET V2][LOCAL IMPLEMENTATION] 外置激活的 action 副作用
+
+显式配置的只读插件沿用 action.skill_sec 的已有授权、审计及执行框架；外置来源绑定在
+executor 准备阶段注入，并保留直接来源的 owner 检查。scan/certify/decide/activate 只向
+独立外置账本和快照写入，rollback 生成所选可信快照的新签名版本，不恢复写来源。
+发布后的 reload port 在 Skill 锁外运行，只有消费者确认且发布代次未变化才清除 pending。
+默认 port 因 SkillFS 尚无对应契约而返回 Unsupported；不把签名业务提交回滚为失败，也不
+把本地发布误报为全链路生效。已有审计白名单仍不复制状态路径、源码或人工理由。
+普通来源的文件/xattr 发布路径不变。真实调用与模拟 port 的证据及边界见
+[外置激活实现](EXTERNAL_SKILL_ACTIVATION_zh.md)。

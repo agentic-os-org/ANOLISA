@@ -278,6 +278,46 @@ V1 history, encrypted keys and keyrings are not imported. New manifests bind the
 absolute Skill identity. Moving a Skill to another identity requires establishing trust there.
 Different Skills with the same directory name retain separate identities.
 
+### Development build: read-only package activation (#13000)
+
+The local #13000 implementation adds an opt-in daemon setting for exact, physical
+package Skill directories. This is not a released SkillFS package-activation mode.
+Provision a service-owned state root without group/other write access, outside
+all source trees and mounts, then add this object to the active root-owned config:
+
+```json
+{
+  "externalActivation": {
+    "stateRoot": "/var/lib/agent-sec/external-skills",
+    "skillDirs": ["/srv/plugins/reports/skills/demo"]
+  }
+}
+```
+
+Create the state root before starting the daemon. These exact paths are added to
+the effective authorized discovery scope. They must be disjoint and cannot overlap
+configured SkillFS canonical/live roots. Restart to apply bindings; the daemon
+pins source device/inode and refuses replacement. The existing `skillsec scan`,
+`certify`, `decide --action allow|block|rollback`, `show`, and `activate` commands
+use external state for these roots. Rollback requires `--version vNNNNNN` and
+selects a signed snapshot without changing the package. Source-local metadata and
+xattrs are ignored and preserved. Other sources retain their original behavior.
+
+`show` adds `externalActivation` with the state directory and verified selection.
+`activate` retries publication and refresh through the integration port. The
+current SkillFS control contract has no agreed external reload operation, so the
+default adapter reports `refreshPending: true` and a `refreshError` naming #13001;
+it never acknowledges a mapping it has not installed. Startup scans/publication
+also retain this pending state. No unsupported control method is sent.
+
+`agent-sec-cli skillsec resolve <dir> --json` is a read-only adapter through the
+existing Show RPC. For ordinary sources it emits provider schema 1 with a trusted
+`relative_to_skill_dir` fallback, otherwise hidden. External snapshots remain
+hidden in this v1 adapter: the consumer does not yet accept `relative_to_state_dir`.
+The optional provider pre-step `scan <dir> --json` is accepted. This does not enable
+SkillFS plugin mounts or validate their two views. For source-build acceptance,
+see [the implementation boundary](../../../../src/agent-sec-core/docs/design/EXTERNAL_SKILL_ACTIVATION.md).
+
 ## Core workflow
 
 Run these commands as the ordinary user whose Skill is being managed. `init --no-baseline`
@@ -444,3 +484,5 @@ Use copies for migration evaluation. To return to V1, stop V2 and restore the ma
 keys, configuration and metadata before starting V1/SkillFS. Do not point V1 at V2 manifests or
 mix restored old metadata with modified source content. Keeping a binary alone is not a state
 rollback, and starting both daemons is not an upgrade strategy.
+
+This development build also provides an isolated local sender/provider proposal for contract testing; it does not enable SkillFS package activation. See [the protocol proposal](../../../../src/agent-sec-core/docs/design/EXTERNAL_SKILL_ACTIVATION.md#isolated-local-protocol-proposal). Ordinary deployments should omit `externalRefreshProposalSocket` and `--external-protocol-proposal`.

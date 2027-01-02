@@ -3,7 +3,9 @@
 mod defaults;
 
 use asc_capability_skill_sec::scanner::{ScannerConfig, ScannerRegistry};
-use asc_capability_skill_sec::{ManagedSkillDir, SkillSecConfig, SkillSecError, SkillSecService};
+use asc_capability_skill_sec::{
+    ManagedSkillDir, SkillIdentity, SkillSecConfig, SkillSecError, SkillSecService,
+};
 use asc_daemon::skillfs::SkillFsConfig;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -31,6 +33,17 @@ struct Settings {
     /// isolation requirement.
     #[serde(default)]
     ownership_isolation: bool,
+    #[serde(default)]
+    external_activation: Option<ExternalActivation>,
+    #[serde(default)]
+    external_refresh_proposal_socket: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExternalActivation {
+    state_root: PathBuf,
+    skill_dirs: Vec<SkillIdentity>,
 }
 
 fn default_state() -> PathBuf {
@@ -41,9 +54,9 @@ fn defaults_enabled() -> bool {
     true
 }
 
-pub(super) fn start(
-    config: Option<&Path>,
-) -> Result<(Arc<SkillSecService>, Option<SkillFsConfig>), StartupError> {
+type StartedSkillSec = (Arc<SkillSecService>, Option<SkillFsConfig>, Option<PathBuf>);
+
+pub(super) fn start(config: Option<&Path>) -> Result<StartedSkillSec, StartupError> {
     if rustix::process::geteuid().as_raw() != 0 {
         return Err(StartupError::RootRequired);
     }
@@ -64,6 +77,8 @@ pub(super) fn start(
                     parsers: BTreeMap::new(),
                     skillfs: None,
                     ownership_isolation: false,
+                    external_activation: None,
+                    external_refresh_proposal_socket: None,
                 }
             }
             Err(error) => return Err(error),
@@ -82,23 +97,51 @@ pub(super) fn start(
     } else {
         Vec::new()
     };
-    let service = Arc::new(
-        SkillSecService::new(
-            SkillSecConfig {
-                state_dir: settings.state_dir,
-                managed_skill_dirs: settings.managed_skill_dirs,
-                default_skill_dirs,
-                ownership_isolation: settings.ownership_isolation,
-            },
-            ScannerRegistry::new(settings.scanners, settings.parsers)?,
-        )?
-        .with_config_path(
-            config
-                .unwrap_or_else(|| Path::new("/etc/agent-sec/skillsec.json"))
-                .to_path_buf(),
-        )?,
-    );
-    Ok((service, settings.skillfs))
+    let mut service = SkillSecService::new(
+        SkillSecConfig {
+            state_dir: settings.state_dir,
+            managed_skill_dirs: settings.managed_skill_dirs,
+            default_skill_dirs,
+            ownership_isolation: settings.ownership_isolation,
+        },
+        ScannerRegistry::new(settings.scanners, settings.parsers)?,
+    )?
+    .with_config_path(
+        config
+            .unwrap_or_else(|| Path::new("/etc/agent-sec/skillsec.json"))
+            .to_path_buf(),
+    )?;
+    if let Some(external) = settings.external_activation {
+        // A configured direct source must not accidentally refer to a mounted visible view.
+        if settings.skillfs.as_ref().is_some_and(|fs| {
+            fs.mounts.iter().any(|mount| {
+                [&mount.canonical_root, &mount.live_root]
+                    .iter()
+                    .any(|root| {
+                        external.state_root.starts_with(root)
+                            || root.starts_with(&external.state_root)
+                            || external.skill_dirs.iter().any(|skill| {
+                                skill.path().starts_with(root) || root.starts_with(skill.path())
+                            })
+                    })
+            })
+        }) {
+            return Err(StartupError::UnsafePath);
+        }
+        service = service.with_external_activation(&external.state_root, &external.skill_dirs)?;
+    }
+    if settings
+        .external_refresh_proposal_socket
+        .as_ref()
+        .is_some_and(|path| !path.is_absolute())
+    {
+        return Err(StartupError::UnsafePath);
+    }
+    Ok((
+        Arc::new(service),
+        settings.skillfs,
+        settings.external_refresh_proposal_socket,
+    ))
 }
 
 fn read_settings(path: &Path) -> Result<Settings, StartupError> {
@@ -150,6 +193,32 @@ mod tests {
         parsers: BTreeMap<String, String>,
         #[serde(default)]
         skillfs: Option<SkillFsConfig>,
+    }
+
+    #[test]
+    fn external_activation_is_explicit_strict_and_uses_exact_identities() {
+        assert!(
+            serde_json::from_str::<Settings>("{}")
+                .unwrap()
+                .external_activation
+                .is_none()
+        );
+        let configured = r#"{"externalActivation":{"stateRoot":"/state/external","skillDirs":["/srv/plugin/skills/demo"]}}"#;
+        let settings = serde_json::from_str::<Settings>(configured).unwrap();
+        let external = settings.external_activation.unwrap();
+        assert_eq!(external.state_root, Path::new("/state/external"));
+        assert_eq!(
+            external.skill_dirs[0].path(),
+            Path::new("/srv/plugin/skills/demo")
+        );
+        assert!(serde_json::from_str::<PreIsolationSettings>(configured).is_err());
+        assert!(
+            serde_json::from_str::<Settings>(
+                r#"{"externalActivation":{"stateRoot":"/state","skillDirs":["relative"]}}"#
+            )
+            .is_err()
+        );
+        assert!(serde_json::from_str::<Settings>(r#"{"externalActivation":{"stateRoot":"/state","skillDirs":[],"physicalDir":"/untrusted"}}"#).is_err());
     }
 
     #[test]

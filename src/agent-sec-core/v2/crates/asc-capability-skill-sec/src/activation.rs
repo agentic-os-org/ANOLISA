@@ -157,6 +157,11 @@ pub(crate) fn summary(
         .as_ref()
         .map(|id| format!(".skill-meta/versions/{id}.snapshot"))
         .or_else(|| (decision.is_none() && message.is_some()).then(|| PENDING_TARGET.into()));
+    let target = if root.external_state.is_some() && target.as_deref() == Some(PENDING_TARGET) {
+        None
+    } else {
+        target
+    };
     let state = if active.is_some() {
         ExposureState::Active
     } else if target.is_some() {
@@ -242,7 +247,11 @@ fn publish_with(
     result["schemaVersion"] = json!(1);
     result["status"] = summary["latestStatus"].clone();
     result["policy"] = json!("pass_warn_only");
-    result["activationPath"] = json!(root.identity.path().join(".skill-meta/activation.json"));
+    result["activationPath"] = if root.external_state.is_some() {
+        json!(ledger.meta.path.join("activation.json"))
+    } else {
+        json!(root.identity.path().join(".skill-meta/activation.json"))
+    };
     result["contractWritten"] = json!(false);
     result["activationXattr"] =
         json!({"name":ACTIVATION_XATTR,"written":false,"available":true,"skipped":true});
@@ -253,11 +262,20 @@ fn publish_with(
             write_pending(ledger, root, deadline)?;
         }
         let bytes = serde_json::to_vec(&contract)?;
+        if root.external_state.is_some() {
+            ledger.meta.write_atomic(
+                "refresh-pending.json",
+                &serde_json::to_vec(&nonce("reload-")?)?,
+                true,
+            )?;
+        }
         ledger.meta.write_atomic("activation.json", &bytes, true)?;
         result["contractWritten"] = json!(true);
-        result["activationXattr"]["skipped"] = json!(false);
-        set_xattr(&bytes)?;
-        result["activationXattr"]["written"] = json!(true);
+        if root.external_state.is_none() {
+            result["activationXattr"]["skipped"] = json!(false);
+            set_xattr(&bytes)?;
+            result["activationXattr"]["written"] = json!(true);
+        }
         if contract.target.as_deref() != Some(PENDING_TARGET) {
             ledger.versions.remove_child(PENDING_NAME, deadline)?;
         }
@@ -272,7 +290,10 @@ fn publish_with(
             root.identity.path().to_string_lossy().as_ref()
         ));
     } else {
-        result["activationPending"] = json!(false);
+        result["activationPending"] = json!(root.external_state.is_some());
+        if root.external_state.is_some() {
+            result["refreshPending"] = json!(true);
+        }
     }
     result
 }

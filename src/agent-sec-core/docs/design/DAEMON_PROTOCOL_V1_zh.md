@@ -1548,3 +1548,20 @@ Shell 回执由 daemon 在内存中保留并重试，daemon 重启后不再保�
 fixture：`asc-daemon-handler/src/authorization.rs`、`asc-daemon-core/src/authorization.rs`、
 `tests/e2e/linux-sandbox/authorized_cli.py`。部署和后端边界见
 [Sandbox 主设计](LINUX_SANDBOX_PEP_DESIGN_zh.md)。
+
+
+### [TARGET V2][LOCAL IMPLEMENTATION] 外置来源沿用 action.skill_sec
+
+#13000 的本地接入复用现有 scan/certify/decide/show/activate 命令与 success/exitCode/data
+响应，不新增跨组件 wire method。root-owned 配置选择外置来源；RPC 的未知 stateRoot 字段
+仍拒绝。外置 show 增加 `externalActivation: {stateDirectory, decision}` 业务输出，其中
+selection 仅供 sec-core 检查，不能作为已协商的 SkillFS provider wire 版本。
+外置发布输出 `refreshPending`、`activationPending`、`refreshError`；当前默认刷新明确为
+Unsupported 并保留持久代次，activate 或启动发布可重试，不伪造 consumer acknowledgement。
+读 show/resolve 不发布，也不递归刷新。
+
+新增 Rust CLI resolve 只是现有 show 的 provider v1 投影：普通可信快照为
+relative_to_skill_dir fallback，外置来源始终 hidden 且 target/targetKind 均为 null。
+`scan --json` 接受现有 provider invocation contract；外置 relative_to_state_dir 的消费、
+canonical identity 请求及 reload acknowledgement 仍须 #13001 协商，不发送猜测性接口。
+可执行证据为 CLI provider 投影测试、executor reload port 测试及真实入口验收脚本。

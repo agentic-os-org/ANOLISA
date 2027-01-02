@@ -93,7 +93,8 @@ fn readonly_system_skip(
     use rustix::fs::{Access, AtFlags, accessat};
     use std::path::Path;
 
-    if !root.host_backed
+    if root.external_state.is_some()
+        || !root.host_backed
         || !root.identity.path().parent().is_some_and(|parent| {
             [
                 "/usr/share/anolisa/skills",

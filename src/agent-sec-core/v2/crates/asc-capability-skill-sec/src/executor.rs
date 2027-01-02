@@ -83,6 +83,20 @@ pub trait SkillEnvironment: Send + Sync {
         None
     }
 
+    /// Requests installation of the latest external mapping, without a target path.
+    /// Consumer adapters require an agreed contract; explicit local proposals must stay
+    /// isolated from the default protocol.
+    ///
+    /// # Errors
+    /// The current `SkillFS` control protocol has no external reload operation.
+    fn reload_external(
+        &self,
+        _identity: &crate::SkillIdentity,
+        _deadline: Instant,
+    ) -> Result<bool, SkillSecError> {
+        Err(SkillSecError::Unsupported("SkillFS external reload is not available in the current control contract; integration requires #13001".into()))
+    }
+
     /// Optional integration health, independent of the last business result.
     fn status(&self) -> Option<Value> {
         None
@@ -287,6 +301,7 @@ impl SkillSecExecutor {
                     continue;
                 }
             };
+            root = self.service.bind_external(root)?;
             // Classify Analyze roots during preparation and keep the result terminal: an
             // invalid root exempted from access checks must never become a scan target.
             let analyze_result =
@@ -375,7 +390,7 @@ impl SkillSecExecutor {
         let roots = prepared.roots.as_slice();
         let root = || required_root(roots);
         let service = &self.service;
-        match &request.command {
+        let result = match &request.command {
             SkillSecCommand::Init {
                 baseline,
                 force_keys,
@@ -465,7 +480,15 @@ impl SkillSecExecutor {
                 };
                 Ok((with_key(value, &key), 0))
             }
-            SkillSecCommand::Show { .. } => Ok((service.show(root()?, deadline)?, 0)),
+            SkillSecCommand::Show { .. } => {
+                let root = root()?;
+                let mut shown = service.show(root, deadline)?;
+                if let Some(state) = root.external_state_directory() {
+                    let selection = service.external_decision(root, deadline)?;
+                    shown["externalActivation"] = json!({"stateDirectory":state,"refreshPending":selection["refreshPending"],"decision":selection});
+                }
+                Ok((shown, 0))
+            }
             SkillSecCommand::Export {
                 version, output, ..
             } => Ok((
@@ -478,6 +501,49 @@ impl SkillSecExecutor {
             SkillSecCommand::RotateKeys {} => Err(SkillSecError::Unsupported(
                 "key rotation is not supported".into(),
             )),
+        }?;
+        Ok(result)
+    }
+
+    fn refresh_prepared(&self, roots: &[SkillRoot], output: &mut Value, deadline: Instant) {
+        for root in roots {
+            if root.external_state_directory().is_none() {
+                continue;
+            }
+            if let Some(items) = output.get_mut("results").and_then(Value::as_array_mut) {
+                for item in items {
+                    if item["canonicalSkillDir"] == json!(root.identity) {
+                        self.refresh_published(root, item, deadline);
+                    }
+                }
+            } else {
+                self.refresh_published(root, output, deadline);
+            }
+        }
+    }
+
+    fn refresh_published(&self, root: &SkillRoot, value: &mut Value, deadline: Instant) {
+        let activation = if value["activation"].is_object() {
+            &mut value["activation"]
+        } else {
+            value
+        };
+        if activation["contractWritten"] != true {
+            return;
+        }
+        match self.service.refresh_external(root, deadline, |identity| {
+            self.environment.reload_external(identity, deadline)
+        }) {
+            Ok(refresh) => {
+                for field in ["refreshPending", "activationPending", "refreshError"] {
+                    activation[field] = refresh[field].clone();
+                }
+            }
+            Err(error) => {
+                activation["refreshPending"] = json!(true);
+                activation["activationPending"] = json!(true);
+                activation["refreshError"] = json!(error.to_string());
+            }
         }
     }
     fn list_scanners(&self) -> (Value, i64) {
@@ -593,7 +659,7 @@ impl CapabilityExecutor for SkillSecExecutor {
         {
             return error_outcome(&SkillSecError::Busy);
         }
-        let _admission = Admission(counter);
+        let mut admission = Some(Admission(counter));
         let mut skill_count = 0;
         let result = if control.cancelled {
             Err(SkillSecError::Timeout)
@@ -611,6 +677,16 @@ impl CapabilityExecutor for SkillSecExecutor {
                     } else {
                         self.run(request, &prepared, control.deadline)?
                     };
+                    if prepared
+                        .roots
+                        .iter()
+                        .any(|root| root.external_state_directory().is_some())
+                    {
+                        // Publication is complete. The consumer's provider RPC needs admission
+                        // even when another worker is active; network waits are not Skill work.
+                        drop(admission.take());
+                        self.refresh_prepared(&prepared.roots, &mut data, control.deadline);
+                    }
                     if !prepared.errors.is_empty() {
                         data["discoveryErrors"] = json!(prepared.errors);
                         if matches!(request.command, SkillSecCommand::Status { .. }) {
@@ -858,6 +934,172 @@ mod tests {
                 "unavailable authenticated mapping".into(),
             ))
         }
+    }
+
+    #[test]
+    fn configured_external_sources_keep_owner_checks_and_reject_directory_replacement() {
+        let (temporary, service, root) = uninitialized_fixture();
+        let state = temporary.path().join("external");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut service = Arc::try_unwrap(service).ok().unwrap();
+        service.config.get_mut().unwrap().ownership_isolation = true;
+        let service = Arc::new(
+            service
+                .with_external_activation(&state, std::slice::from_ref(&root.identity))
+                .unwrap(),
+        );
+        let executor = SkillSecExecutor::new(service.clone());
+        let control = ExecutionControl {
+            deadline: deadline(),
+            cancelled: false,
+        };
+        let denied = executor.execute(
+            &control,
+            &SkillSecRequest {
+                command: SkillSecCommand::Certify {
+                    skill_dir: root.identity.clone(),
+                    scanner: "fixture".into(),
+                    scanner_version: None,
+                    findings: json!([]),
+                },
+                caller_uid: 424_242,
+                caller_gid: 424_242,
+            },
+        );
+        assert_eq!(denied.error_type, "PermissionDenied");
+        assert!(
+            !service
+                .config()
+                .unwrap()
+                .state_dir
+                .join("signing-key.pk8")
+                .exists()
+        );
+        std::fs::rename(&root.io_dir, temporary.path().join("old-source")).unwrap();
+        std::fs::create_dir(&root.io_dir).unwrap();
+        std::fs::write(root.io_dir.join("SKILL.md"), "replacement").unwrap();
+        let replaced = executor.execute(
+            &control,
+            &SkillSecRequest {
+                command: SkillSecCommand::Show {
+                    skill_dir: root.identity,
+                },
+                caller_uid: 0,
+                caller_gid: 0,
+            },
+        );
+        assert_eq!(replaced.error_type, "IntegrityError");
+        assert!(!root.io_dir.join(".skill-meta").exists());
+    }
+
+    struct RefreshConsumer {
+        service: Arc<SkillSecService>,
+        calls: AtomicUsize,
+    }
+    impl SkillEnvironment for RefreshConsumer {
+        fn resolve(
+            &self,
+            identity: &crate::SkillIdentity,
+            _: Instant,
+        ) -> Result<SkillRoot, SkillSecError> {
+            SkillRoot::direct(identity.path())
+        }
+        fn reload_external(
+            &self,
+            identity: &crate::SkillIdentity,
+            deadline: Instant,
+        ) -> Result<bool, SkillSecError> {
+            let root = self
+                .service
+                .bind_external(SkillRoot::direct(identity.path())?)?;
+            // A provider query must not recurse into another refresh or deadlock.
+            assert_eq!(
+                self.service.external_decision(&root, deadline)?["decision"],
+                "fallback"
+            );
+            // Model another admitted worker while the consumer queries through the executor.
+            self.service.active_requests.fetch_add(1, Ordering::SeqCst);
+            let queried = SkillSecExecutor::new(self.service.clone()).execute(
+                &ExecutionControl {
+                    deadline,
+                    cancelled: false,
+                },
+                &SkillSecRequest {
+                    command: SkillSecCommand::Show {
+                        skill_dir: identity.clone(),
+                    },
+                    caller_uid: 0,
+                    caller_gid: 0,
+                },
+            );
+            self.service.active_requests.fetch_sub(1, Ordering::SeqCst);
+            assert!(queried.success, "provider admission: {queried:?}");
+            Ok(self.calls.fetch_add(1, Ordering::SeqCst) > 0)
+        }
+    }
+
+    #[test]
+    fn configured_external_entry_retries_refresh_after_releasing_the_skill_lock() {
+        let (temporary, service, root) = uninitialized_fixture();
+        let state = temporary.path().join("external");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let service = Arc::new(
+            Arc::try_unwrap(service)
+                .ok()
+                .unwrap()
+                .with_external_activation(&state, std::slice::from_ref(&root.identity))
+                .unwrap(),
+        );
+        let consumer = Arc::new(RefreshConsumer {
+            service: service.clone(),
+            calls: AtomicUsize::new(0),
+        });
+        let executor = SkillSecExecutor::new(service.clone()).with_environment(consumer.clone());
+        let run = |command| {
+            executor.execute(
+                &ExecutionControl {
+                    deadline: deadline(),
+                    cancelled: false,
+                },
+                &SkillSecRequest {
+                    command,
+                    caller_uid: 0,
+                    caller_gid: 0,
+                },
+            )
+        };
+        let certified = run(SkillSecCommand::Certify {
+            skill_dir: root.identity.clone(),
+            scanner: "fixture".into(),
+            scanner_version: None,
+            findings: json!([]),
+        });
+        assert!(certified.success, "{certified:?}");
+        assert_eq!(
+            certified.data["output"]["activation"]["refreshPending"],
+            true
+        );
+        let shown = run(SkillSecCommand::Show {
+            skill_dir: root.identity.clone(),
+        });
+        assert!(shown.success);
+        assert_eq!(consumer.calls.load(Ordering::SeqCst), 1);
+        let retried = run(SkillSecCommand::Activate {
+            skill_dir: root.identity.clone(),
+        });
+        assert!(retried.success);
+        assert_eq!(retried.data["output"]["refreshPending"], false);
+        let bound = service.bind_external(root).unwrap();
+        assert!(
+            !bound
+                .external_state_directory()
+                .unwrap()
+                .join(".skill-meta/refresh-pending.json")
+                .exists()
+        );
+        assert_eq!(consumer.calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]

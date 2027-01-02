@@ -34,7 +34,8 @@ pub struct SkillRoot {
     pub identity: SkillIdentity,
     /// Physical directory supplied by the verified resolver or equal to the direct source path.
     pub io_dir: PathBuf,
-    file_identity: Option<(u64, u64)>,
+    pub(crate) external_state: Option<PathBuf>,
+    pub(crate) file_identity: Option<(u64, u64)>,
     resolution_error: Option<String>,
     host_backed: bool,
     access: Option<RootAccess>,
@@ -50,6 +51,7 @@ impl SkillRoot {
         Ok(Self {
             io_dir: identity.path().into(),
             identity,
+            external_state: None,
             file_identity: None,
             resolution_error: None,
             host_backed: true,
@@ -66,6 +68,7 @@ impl SkillRoot {
         Ok(Self {
             identity,
             io_dir,
+            external_state: None,
             file_identity: None,
             resolution_error: None,
             host_backed: false,
@@ -77,6 +80,7 @@ impl SkillRoot {
         Self {
             io_dir: identity.path().into(),
             identity,
+            external_state: None,
             file_identity: None,
             resolution_error: Some(message),
             host_backed: false,
@@ -212,6 +216,7 @@ pub struct ScanOptions {
 pub struct SkillSecService {
     pub(crate) config: Mutex<SkillSecConfig>,
     config_path: Option<PathBuf>,
+    pub(crate) external_roots: BTreeMap<SkillIdentity, SkillRoot>,
     pub(crate) registry: ScannerRegistry,
     key_initialization: Mutex<()>,
     pub(crate) active_requests: std::sync::atomic::AtomicUsize,
@@ -233,6 +238,7 @@ impl SkillSecService {
         Ok(Self {
             config: Mutex::new(config),
             config_path: None,
+            external_roots: BTreeMap::new(),
             registry,
             key_initialization: Mutex::new(()),
             active_requests: std::sync::atomic::AtomicUsize::new(0),
@@ -312,7 +318,7 @@ impl SkillSecService {
         self.with_locked_root(root, deadline, |directory, key| {
             self.recover_rollback(root, directory, key, deadline)?;
             validate_skill(directory)?;
-            let ledger = required_ledger(directory)?;
+            let ledger = root.required_ledger(directory)?;
             // Preserve a complete signed commit interrupted before latest.json publication.
             ledger.repair_latest(key, &root.identity, deadline)?;
             let content = Content::capture(directory, false, deadline)?;
@@ -384,7 +390,7 @@ impl SkillSecService {
         let result = self.with_locked_root(root, deadline, |directory, key| {
             self.recover_rollback(root, directory, key, deadline)?;
             validate_skill(directory)?;
-            let ledger = required_ledger(directory)?;
+            let ledger = root.required_ledger(directory)?;
             let content = Content::capture(directory, false, deadline)?;
             let original = ScanTree::open(&root.io_dir, deadline)?;
             let (mut manifest, state, new_version) =
@@ -420,10 +426,12 @@ impl SkillSecService {
     pub fn check(&self, root: &SkillRoot, deadline: Instant) -> Result<Value, SkillSecError> {
         self.with_locked_directory(root, deadline, |directory| {
             validate_skill(directory)?;
-            let empty = Ledger::open(directory, false).and_then(|ledger| match ledger {
-                Some(ledger) => ledger_has_history(&ledger, deadline).map(|present| !present),
-                None => Ok(true),
-            });
+            let empty = root
+                .open_ledger(directory, false)
+                .and_then(|ledger| match ledger {
+                    Some(ledger) => ledger_has_history(&ledger, deadline).map(|present| !present),
+                    None => Ok(true),
+                });
             match empty {
                 Ok(true) => {
                     let mut result = safe_metadata(root);
@@ -450,7 +458,7 @@ impl SkillSecService {
     ) -> Result<Value, SkillSecError> {
         self.with_locked_directory(root, deadline, |directory| {
             validate_skill(directory)?;
-            match Ledger::open(directory, false)? {
+            match root.open_ledger(directory, false)? {
                 Some(ledger) if ledger_has_history(&ledger, deadline)? => {
                     let key = KeyStore::open(&self.config()?.state_dir)?.load()?;
                     ledger.audit(&key, &root.identity, verify_snapshots, deadline)
@@ -495,7 +503,7 @@ impl SkillSecService {
             ));
         }
         self.with_skill(root, deadline, |directory, key| {
-            let ledger = Ledger::open(directory, false)?.ok_or_else(|| SkillSecError::Integrity("Skill has no versions".into()))?;
+            let ledger = root.open_ledger(directory, false)?.ok_or_else(|| SkillSecError::Integrity("Skill has no versions".into()))?;
             let selected;
             let selector = if selector == "active" {
                 let status = check_locked(directory, key, root, deadline)?;
@@ -567,7 +575,7 @@ impl SkillSecService {
         })
     }
 
-    fn with_locked_root<T>(
+    pub(crate) fn with_locked_root<T>(
         &self,
         root: &SkillRoot,
         deadline: Instant,
@@ -590,6 +598,7 @@ impl SkillSecService {
         check_deadline(deadline)?;
         let directory = root.open_verified()?;
         root.revalidate(&directory, deadline)?;
+        root.verify_external_aliases(&directory, deadline)?;
         operation(&directory)
     }
 
@@ -654,10 +663,7 @@ impl SkillSecService {
     }
 }
 
-pub(crate) fn timed_lock<T>(
-    lock: &Mutex<T>,
-    deadline: Instant,
-) -> Result<MutexGuard<'_, T>, SkillSecError> {
+fn timed_lock<T>(lock: &Mutex<T>, deadline: Instant) -> Result<MutexGuard<'_, T>, SkillSecError> {
     loop {
         check_deadline(deadline)?;
         match lock.try_lock() {
@@ -687,6 +693,7 @@ fn validate_skill(directory: &Directory) -> Result<(), SkillSecError> {
     Ok(())
 }
 
+#[cfg(test)]
 fn required_ledger(directory: &Directory) -> Result<Ledger, SkillSecError> {
     Ledger::open(directory, true)?
         .ok_or_else(|| SkillSecError::Integrity("failed to create ledger directories".into()))
@@ -725,16 +732,19 @@ fn prepare(
     let mut manifest = Manifest::initial(root.identity.clone(), hashes);
     manifest.version_id = ledger.next_id(previous.as_ref(), deadline)?;
     if let Some(previous) = previous {
-        let inherit_always_allow = state == "drifted"
+        let inherit_decision = state == "drifted"
             && ids
                 .last()
                 .is_some_and(|highest| highest == &previous.version_id);
         manifest.previous_version_id = Some(previous.version_id);
         manifest.previous_manifest_signature = previous.signature.map(|s| s.value);
-        if inherit_always_allow {
-            manifest.user_decision = previous
-                .user_decision
-                .filter(|d| d.action == DecisionAction::AlwaysAllow);
+        if inherit_decision {
+            // External rollback deliberately differs from live bytes. A later scan must retain
+            // a manual block until the operator explicitly allows or clears it.
+            manifest.user_decision = previous.user_decision.filter(|d| {
+                d.action == DecisionAction::AlwaysAllow
+                    || (root.external_state.is_some() && d.action == DecisionAction::Block)
+            });
         }
     }
     Ok((manifest, state, true))
@@ -848,17 +858,19 @@ fn canonicalize(value: &mut Value, physical: &str, canonical: &str) {
 #[cfg(test)]
 pub(crate) mod tests;
 
-fn check_locked(
+pub(crate) fn check_locked(
     directory: &Directory,
     key: &SigningIdentity,
     root: &SkillRoot,
     deadline: Instant,
 ) -> Result<Value, SkillSecError> {
     let mut result = safe_metadata(root);
-    let loaded = Ledger::open(directory, false).and_then(|ledger| match ledger {
-        Some(ledger) => ledger.latest(key, &root.identity, false, deadline),
-        None => Ok(None),
-    });
+    let loaded = root
+        .open_ledger(directory, false)
+        .and_then(|ledger| match ledger {
+            Some(ledger) => ledger.latest(key, &root.identity, false, deadline),
+            None => Ok(None),
+        });
     let manifest = match loaded {
         Ok(Some(manifest)) => manifest,
         Ok(None) => {
@@ -892,7 +904,7 @@ fn check_locked(
     Ok(result)
 }
 
-mod activation;
+pub(crate) mod activation;
 mod administration;
 mod commands;
 mod display;
