@@ -238,6 +238,34 @@ def unscored_cells(evals, runs, seen_runs):
         }
 
 
+def check_host_archives(root: str) -> None:
+    """Catch inaccessible collections and numbered hosts before glob skips them."""
+    try:
+        # Opening dir/. requires search as well as read permission on Unix.
+        with os.scandir(os.path.join(root, os.curdir)) as entries:
+            for entry in entries:
+                slot = os.path.normcase(entry.name.split("-", 1)[0])
+                if not re.fullmatch(r"host[0-9]+", slot):
+                    continue
+                path = os.path.join(root, entry.name)
+                if os.path.isdir(path):
+                    with os.scandir(os.path.join(path, os.curdir)) as children:
+                        # An archive can fail after returning the first entry.
+                        for _ in children:
+                            pass
+                elif os.path.islink(path) or (
+                    os.path.lexists(path) and not os.path.exists(path)
+                ):
+                    raise SystemExit(
+                        f"broken host symlink or junction {path!r}: restore its target directory"
+                    )
+    except OSError as exc:
+        # A run can have pending selections before its eval tree exists.
+        if isinstance(exc, FileNotFoundError) and not os.path.lexists(root):
+            return
+        raise SystemExit(f"cannot scan host archives under {root!r}: {exc}") from None
+
+
 def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False):
     """Read every per-arm SWE-bench report under a collected eval tree.
 
@@ -253,6 +281,9 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
     - ``"no_predictions"``: finished attempt with zero submitted predictions.
     """
     out = []
+    for root in sorted({evals, runs or evals}):
+        check_host_archives(root)
+
     seen_runs = set()
     for path in sorted(
         glob.glob(
@@ -388,7 +419,7 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
     machines = collections.defaultdict(set)
     for cell in out:
         name = cell["host"]
-        slot = name.split("-", 1)[0]
+        slot = os.path.normcase(name.split("-", 1)[0])
         # Keep numbered slots in sync with analyze_runs and analyze_reproducibility.
         if re.fullmatch(r"host[0-9]+", slot):
             machines[slot].add(name)

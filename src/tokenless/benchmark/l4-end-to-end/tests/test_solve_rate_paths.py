@@ -1,12 +1,15 @@
 # Copyright 2026 Alibaba Cloud
 # Licensed under the Apache License, Version 2.0.
 
+import errno
 import hashlib
 import json
+import os
 import runpy
 import shutil
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -154,6 +157,111 @@ def assert_target_cells(cells: dict[str, dict[str, object]]) -> None:
     assert pending["selected"] == 1
     assert pending["unscored_ids"] == ["target-pending"]
     assert pending["solve_rate_pct"] is None
+
+
+@pytest.mark.parametrize("denied", ["evals", "runs", "host12-west"])
+def test_unreadable_archive_preserves_solve_rate(tmp_path, monkeypatch, denied):
+    evals, runs = tmp_path / "evals", tmp_path / "runs"
+    seed_run_tree(evals, runs, "current")
+    host = runs / "host12-west"
+    write_json(
+        host / "out/repeat-1/arm-a/selection.json",
+        {"instance_ids": ["pending"]},
+    )
+    report = tmp_path / "solve.json"
+    report.write_bytes(b"previous report")
+    blocked = host if denied == host.name else tmp_path / denied
+    scan = os.scandir
+
+    def deny_scan(path):
+        if isinstance(path, (str, os.PathLike)) and Path(path) == blocked:
+            raise PermissionError(13, "permission denied", str(blocked))
+        return scan(path)
+
+    monkeypatch.setattr(os, "scandir", deny_scan)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [str(SOLVE_RATE), "--evals", str(evals), "--runs", str(runs), "--out", str(report)],
+    )
+    with pytest.raises(SystemExit, match="cannot scan.*" + denied):
+        runpy.run_path(str(SOLVE_RATE), run_name="__main__")
+    assert report.read_bytes() == b"previous report"
+
+
+def test_partial_host_scan_preserves_solve_rate(tmp_path, monkeypatch):
+    evals, runs = tmp_path / "evals", tmp_path / "runs"
+    seed_run_tree(evals, runs, "current")
+    host = evals / "host1"
+    (host / "notes").mkdir()
+    report = tmp_path / "solve.json"
+    args = [str(SOLVE_RATE), "--evals", str(evals), "--runs", str(runs)]
+    monkeypatch.setattr(sys, "argv", [*args, "--out", str(report)])
+    runpy.run_path(str(SOLVE_RATE), run_name="__main__")
+    previous = report.read_bytes()
+    assert json.loads(previous)["per_repeat_arm"]["repeat1-arma"]["hosts_scored"] == 1
+    scan = os.scandir
+
+    def partial():
+        with scan(host) as entries:
+            yield next(entry for entry in entries if entry.name == "notes")
+            raise OSError(errno.EIO, "incomplete directory listing", str(host))
+
+    def interrupted_scan(path):
+        if isinstance(path, (str, os.PathLike)) and Path(path) == host:
+            return closing(partial())
+        return scan(path)
+
+    monkeypatch.setattr(os, "scandir", interrupted_scan)
+    with pytest.raises(SystemExit, match="cannot scan.*host1"):
+        runpy.run_path(str(SOLVE_RATE), run_name="__main__")
+    assert report.read_bytes() == previous
+
+
+@pytest.mark.parametrize("layout", ["collected", "runs", "evals"])
+@pytest.mark.parametrize("replacement", ["missing", "file"])
+def test_missing_host_archive_preserves_solve_rate(
+    replacement: str,
+    tmp_path: Path, layout: str, link_host_archive
+) -> None:
+    evals = tmp_path / "evals [ab]"
+    runs = evals if layout == "collected" else tmp_path / "runs [ab]"
+    seed_run_tree(evals, runs, "current")
+    pending = runs / "host12-west"
+    write_json(
+        pending / "out/repeat-1/arm-a/selection.json",
+        {"instance_ids": ["pending"]},
+    )
+    link = evals / "host1" if layout == "evals" else pending
+    archive = link.rename(tmp_path / "archive")
+    link_host_archive(link, archive)
+    # A stale backup link is not a numbered fleet slot.
+    backup = tmp_path / "backup"
+    backup.mkdir()
+    link_host_archive(runs / "host2backup", backup)
+    backup.rmdir()
+
+    report = tmp_path / "solve.json"
+    command = [sys.executable, str(SOLVE_RATE), "--evals", str(evals), "--out", str(report)]
+    if runs != evals:
+        command.extend(("--runs", str(runs)))
+    result = subprocess.run(command, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr
+    original = report.read_bytes()
+    arm = json.loads(original)["per_repeat_arm"]["repeat1-arma"]
+    assert (arm["hosts_attempted"], arm["hosts_scored"]) == (2, 1)
+    assert arm["unscored_ids"] == ["pending"]
+    assert arm["solve_rate_pct"] is None
+
+    # Losing the pending host must not turn a partial run into a scored one.
+    archive.rename(tmp_path / "offline")
+    if replacement == "file":
+        archive.write_text("archive moved", encoding="utf-8")
+    result = subprocess.run(command, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 1, result.stderr
+    assert link.name in result.stderr and "symlink" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert report.read_bytes() == original
 
 
 @pytest.mark.parametrize(
