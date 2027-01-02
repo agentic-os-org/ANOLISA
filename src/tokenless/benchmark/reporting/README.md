@@ -144,6 +144,10 @@ email and credential material. `--forbid <identifier>` adds operator-specific
 names or identifiers to the output denylist; these values are not logged.
 Pattern checks cannot recognize every possible person's name: the conservative
 field selection and anonymized labels are required, not replaced by regexes.
+When a measurement file or L4 `preds.json` exceeds the JSON decoder's
+nesting or integer digit limit, the command identifies the affected layer
+and exits with status 2 before writing either report.
+
 Raw input files stay private and retain their original bytes for reproducibility.
 `--verbose` sends tracebacks to private stderr for debugging; they may contain
 input paths and must not be shared publicly. Normal validation errors identify
