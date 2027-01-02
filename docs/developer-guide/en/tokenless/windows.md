@@ -80,9 +80,10 @@ validated. Security-workspace/VM sessions and Windows ARM64 are unsupported.
 
 Build this component from native PowerShell with Git, Rust's
 `x86_64-pc-windows-msvc` toolchain, and Visual Studio C++ Build Tools (including
-the Windows SDK). Packaging requires Node.js/npm and Python 3.10+; the
-QwenWork adapter also uses Python. No Git Bash, WSL, or `make` is required. Windows ARM64 is not
-supported. The Linux CI entry point is described below.
+the Windows SDK). Packaging requires Node.js/npm, Python 3.10+, and `tar` for
+final archive inspection; the QwenWork adapter also uses Python. No Git Bash,
+WSL, or `make` is required. Windows ARM64 is not supported. The Linux CI entry
+point is described below.
 
 ```powershell
 cd src/tokenless
@@ -95,6 +96,8 @@ npm install -g $packages.FullName
 The build script fetches and patches the pinned RTK revision, links it into
 `tokenless.exe`, and writes that executable to `target/npm-prebuilt/win32-x64`. Add `-Debug` for a development
 build. The npm packages are local artifacts; this command does not publish them.
+Windows hosts cannot set POSIX execute bits, so the packer warns and skips the
+executable-mode gate there. Verify and publish the tarballs from a POSIX host.
 
 For a combined release, transfer the complete `target/npm-prebuilt/win32-x64`
 directory from the Windows build host to the same location under `src/tokenless`
