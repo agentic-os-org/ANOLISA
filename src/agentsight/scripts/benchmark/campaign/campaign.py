@@ -626,7 +626,8 @@ def capacity(
         "confirmed_lower_bound_qps": confirmed_lower_bound,
         "first_failed_qps": adjacent_failure,
         "located_first_failed_qps": first_fail,
-        "safety_limit_reached": first_fail is None,
+        # Formal confirmation can move the boundary in either direction.
+        "safety_limit_reached": confirmed_lower_bound == safety_max,
         "boundary_confirmed": boundary_confirmed,
         "probes": probes,
         "confirmation": confirmation,

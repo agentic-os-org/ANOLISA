@@ -54,6 +54,7 @@ def test_capacity_unaligned_qps_start_converges_without_repeating_probes(
     assert result["maximum_sustainable_qps"] == 56
     assert result["first_failed_qps"] == 60
     assert result["boundary_confirmed"] is True
+    assert result["safety_limit_reached"] is False
     assert all(int(level) % 4 == 0 for level in result["probes"])
     assert all(int(level) % 4 == 0 for level in result["confirmation"])
     assert len(calls) == len(set(calls))
@@ -112,6 +113,48 @@ def test_capacity_unaligned_qps_safety_max_converges_on_grid(
     assert result["boundary_confirmed"] is True
     assert all(int(level) % 4 == 0 and int(level) <= 60 for level in result["probes"])
     assert all(int(level) % 4 == 0 and int(level) <= 60 for level in result["confirmation"])
+
+
+@pytest.mark.parametrize(
+    ("probe_max", "confirm_max", "located_failure", "at_limit"),
+    [
+        (550, 500, None, False),
+        (500, 550, 550, True),
+        (550, 0, None, False),
+    ],
+)
+def test_capacity_limit_follows_formal_confirmation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    probe_max: int,
+    confirm_max: int,
+    located_failure: int | None,
+    at_limit: bool,
+) -> None:
+    evidence = complete_formal_evidence(3)
+    data, _, capacities, *_ = evidence
+    data["capacity"] = campaign_data(tmp_path)["capacity"]
+    # The highest measurable level is 550 QPS.
+    data["capacity"].update(qps_start=100, qps_resolution=50, qps_safety_max=575)
+
+    def fake_once(*args: object, **kwargs: object) -> dict[str, Any]:
+        limit = confirm_max if str(args[4]).startswith("confirm-") else probe_max
+        return {"evaluation": {"verdict": "PASS" if int(args[5]) <= limit else "FAIL"}}
+
+    monkeypatch.setattr(campaign, "run_once", fake_once)
+    result = campaign.capacity(data, tmp_path, "baseline", None)
+
+    assert result["located_first_failed_qps"] == located_failure
+    assert result["safety_limit_reached"] is at_limit
+    assert result["confirmed_lower_bound_qps"] == (confirm_max or None)
+    if confirm_max == 500:
+        assert result["maximum_sustainable_qps"] == 500
+        assert result["first_failed_qps"] == 550
+        capacities["baseline"] = result
+        assert campaign_evidence.audit_campaign(*evidence) == []
+    else:
+        assert result["maximum_sustainable_qps"] is None
+        assert result["boundary_confirmed"] is False
 
 
 def test_resolved_qps_preserves_minimum_resolution_for_soak(tmp_path: Path) -> None:
