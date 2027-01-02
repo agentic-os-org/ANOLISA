@@ -19,6 +19,10 @@ allow-lists, and Hooks still decide whether a call runs.
 `--enable-shell-evidence-tool`. Connected MCP tools use names such as
 `mcp__<server>__<tool>`; Extensions may add their own external names.
 
+`read_file` returns at most 1,000 lines or 25,000 bytes per call. When lines are
+left, the result ends with the total and the `offset` to continue from. An
+`offset` past the end of the file is an error.
+
 `edit` requires an exact match for `old_string`, including whitespace. By
 default the match must be unique: `aba` occurs twice in `ababa`, so `edit`
 leaves the file unchanged. Include more surrounding text to identify one
