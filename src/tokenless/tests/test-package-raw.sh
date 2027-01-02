@@ -232,6 +232,28 @@ run_pack macos x86_64 "$MACOS_X64" "$TMP/out-macos-x64-repeat"
 cmp "$TMP/out-macos-x64/tokenless-$VERSION-macos-x86_64.tar.gz" \
     "$TMP/out-macos-x64-repeat/tokenless-$VERSION-macos-x86_64.tar.gz"
 
+for fixture in linux:20 linux:63 macos:3 macos:8 macos:31; do
+    os="${fixture%:*}"
+    length="${fixture#*:}"
+    case "$os" in
+        linux) binaries="$LINUX_X64" ;;
+        macos) binaries="$MACOS_X64" ;;
+    esac
+    mkdir -p "$TMP/truncated"
+    head -c "$length" "$binaries/tokenless" > "$TMP/truncated/tokenless"
+    chmod 0755 "$TMP/truncated/tokenless"
+    if run_pack "$os" x64 "$TMP/truncated" "$TMP/out-truncated" 2>"$TMP/truncated.err"; then
+        echo "ERROR: raw packer accepted a $length-byte $os binary header" >&2
+        exit 1
+    fi
+    case "$fixture" in
+        macos:3) diagnostic='not a thin 64-bit Mach-O binary' ;;
+        *) diagnostic='header is truncated' ;;
+    esac
+    grep -Fq "$diagnostic" "$TMP/truncated.err"
+    test ! -e "$TMP/out-truncated"
+done
+
 if run_pack macos x64 "$LINUX_X64" "$TMP/wrong-format" 2>/dev/null; then
     echo "ERROR: Linux binaries unexpectedly passed as macOS x86_64" >&2
     exit 1
