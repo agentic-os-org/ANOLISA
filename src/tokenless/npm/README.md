@@ -36,7 +36,7 @@ via the `toon-format` library — see `tokenless compress-toon` /
 | Linux (glibc) | aarch64 | `@anolisa/tokenless-linux-arm64` |
 | macOS | x86_64 (Intel) | `@anolisa/tokenless-darwin-x64` |
 | macOS | aarch64 (Apple Silicon) | `@anolisa/tokenless-darwin-arm64` |
-| Windows | x86_64 (MSVC; not yet published) | `@anolisa/tokenless-win32-x64` |
+| Windows | x86_64 (MSVC) | `@anolisa/tokenless-win32-x64` |
 
 The correct platform-specific binaries are automatically installed via `optionalDependencies`.
 

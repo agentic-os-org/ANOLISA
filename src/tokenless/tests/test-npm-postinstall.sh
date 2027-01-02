@@ -17,6 +17,12 @@
 #      installer's own family (npm or the standalone curl installer) is refreshed
 #   6. a tree with no marker at all is preserved: absence of a marker is not
 #      proof of ownership, and an older release or a manual copy leaves none
+#   7. failed adapter copies preserve the existing tree
+#   8. stale staging trees do not affect a new copy
+#   9. rebuilding repairs dangling native launchers
+#  10. non-regular payloads fail and stale launchers are removed
+#  11. hoisted platform packages must match the pinned version
+#  12. unpublished targets fail while Windows x64 installs its native launcher
 #
 # Skipped when node is unavailable: the assertions need the real script.
 
@@ -71,6 +77,7 @@ trap 'rm -rf "$TEST_DIR"' EXIT
 TEST_DIR="$(CDPATH='' cd "$TEST_DIR" && pwd -P)"
 
 FAKE_VERSION="9.9.9"
+FAKE_HOMEPAGE="https://example.invalid/tokenless"
 PKG="$TEST_DIR/pkg"
 
 pass() { printf 'ok   %s\n' "$1"; }
@@ -86,6 +93,7 @@ fail() {
 }
 assert_file() { [ -e "$2" ] || fail "$1: expected file $2"; pass "$1"; }
 assert_no_file() { [ ! -e "$2" ] && [ ! -L "$2" ] || fail "$1: unexpected file $2"; pass "$1"; }
+assert_same_file() { cmp -s "$2" "$3" || fail "$1: $2 differs from $3"; pass "$1"; }
 assert_eq() { [ "$2" = "$3" ] || fail "$1: expected '$3', got '$2'"; pass "$1"; }
 assert_contains() {
   case "$2" in
@@ -118,8 +126,18 @@ PLATFORM_PKG="@anolisa/tokenless-${PLATFORM_KEY}"
 mkdir -p "$PKG/scripts" "$PKG/adapters/tokenless/claude-code/scripts" \
          "$PKG/node_modules/$PLATFORM_PKG/bin"
 cp "$POSTINSTALL" "$PKG/scripts/postinstall.js"
-printf '{"name":"anolisa-tokenless","version":"%s","type":"module","optionalDependencies":{"%s":"%s"}}\n' \
-  "$FAKE_VERSION" "$PLATFORM_PKG" "$FAKE_VERSION" > "$PKG/package.json"
+cat > "$PKG/package.json" <<JSON
+{
+  "name": "anolisa-tokenless",
+  "version": "$FAKE_VERSION",
+  "type": "module",
+  "homepage": "$FAKE_HOMEPAGE",
+  "optionalDependencies": {
+    "$PLATFORM_PKG": "$FAKE_VERSION",
+    "@anolisa/tokenless-win32-x64": "$FAKE_VERSION"
+  }
+}
+JSON
 printf '{"component":"tokenless","version":"%s"}\n' "$FAKE_VERSION" \
   > "$PKG/adapters/tokenless/manifest.json"
 printf '#!/usr/bin/env bash\n' > "$PKG/adapters/tokenless/claude-code/scripts/install.sh"
@@ -455,6 +473,9 @@ for missing in platform-package native-binary; do
   mv "$missing_path.saved" "$missing_path"
   assert_eq "a missing $missing still fails installation" "$STATUS" "1"
   assert_contains "a missing $missing has a diagnostic" "$OUT" "not found"
+  if [ "$missing" = platform-package ]; then
+    assert_contains "source instructions use the package homepage" "$OUT" "$FAKE_HOMEPAGE"
+  fi
   assert_no_file "a missing $missing never installs adapters" "$(adapters_of "missing-$missing")"
 done
 
@@ -552,5 +573,47 @@ mv "$HOISTED/package.json.saved" "$HOISTED/package.json"
 run_postinstall matching-version
 assert_eq "accepts a matching hoisted release" "$STATUS" "0"
 assert_file "installs adapters for the matching release" "$(adapters_of matching-version)/manifest.json"
+
+# =============================================================================
+# 12. Unpublished OS/CPU pairs fail, and Windows x64 installs
+# =============================================================================
+PLATFORM_PRELOAD="$TEST_DIR/platform.cjs"
+cat > "$PLATFORM_PRELOAD" <<'JS'
+const os = require('node:os');
+const { syncBuiltinESMExports } = require('node:module');
+os.platform = () => process.env.TOKENLESS_TEST_OS || 'win32';
+os.arch = () => process.env.TOKENLESS_TEST_ARCH;
+syncBuiltinESMExports();
+JS
+run_postinstall windows-arm64 "NODE_OPTIONS=--require=\"$PLATFORM_PRELOAD\"" "TOKENLESS_TEST_ARCH=arm64"
+assert_eq "Windows ARM64 fails installation" "$STATUS" "1"
+assert_contains "reports the unsupported target" "$OUT" "win32-arm64"
+assert_contains "reports a supported installation option" "$OUT" "WSL2"
+assert_no_file "Windows ARM64 does not install adapters" "$(adapters_of windows-arm64)"
+assert_no_file "Windows ARM64 does not install a native launcher" "$PKG/bin/tokenless.exe"
+
+run_postinstall linux-s390x "NODE_OPTIONS=--require=\"$PLATFORM_PRELOAD\"" \
+  "TOKENLESS_TEST_OS=linux" "TOKENLESS_TEST_ARCH=s390x"
+assert_eq "Linux s390x fails installation" "$STATUS" "1"
+assert_contains "reports the unsupported target" "$OUT" "linux-s390x"
+assert_contains "reports the manifest's source build link" "$OUT" "Build from source: $FAKE_HOMEPAGE"
+assert_no_file "Linux s390x does not install adapters" "$(adapters_of linux-s390x)"
+
+# The Windows run writes a CJS shim and an exe. Give it its own bin directory.
+POSIX_PKG="$PKG"
+PKG="$TEST_DIR/windows-pkg"
+mkdir -p "$PKG"
+cp -R "$POSIX_PKG/package.json" "$POSIX_PKG/scripts" "$POSIX_PKG/adapters" "$PKG/"
+WINDOWS_PKG="$PKG/node_modules/@anolisa/tokenless-win32-x64"
+mkdir -p "$WINDOWS_PKG/bin"
+printf '{"name":"@anolisa/tokenless-win32-x64","version":"%s"}\n' "$FAKE_VERSION" > "$WINDOWS_PKG/package.json"
+printf 'fixture executable\n' > "$WINDOWS_PKG/bin/tokenless.exe"
+run_postinstall windows-x64 "NODE_OPTIONS=--require=\"$PLATFORM_PRELOAD\"" "TOKENLESS_TEST_ARCH=x64"
+assert_eq "Windows x64 still installs" "$STATUS" "0"
+assert_same_file "Windows copies the platform executable" \
+  "$WINDOWS_PKG/bin/tokenless.exe" "$PKG/bin/tokenless.exe"
+assert_file "Windows x64 installs adapters" "$(adapters_of windows-x64)/manifest.json"
+PKG="$POSIX_PKG"
+assert_eq "the shared POSIX launcher still executes" "$("$PKG/bin/tokenless")" "tokenless"
 
 echo "npm-postinstall test passed"
