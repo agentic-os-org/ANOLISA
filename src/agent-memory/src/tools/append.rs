@@ -16,25 +16,6 @@ fn audit_error(svc: &MemoryService, path: &str, err: MemoryError) -> MemoryError
 
 /// Append `content` to a file. Creates the file (and parents) if missing.
 pub fn append(svc: &MemoryService, path: &str, content: &str) -> Result<u64> {
-    // Per-call payload cap (analogous to max_write_bytes). Total file
-    // size is not bounded by this — append is meant for log-style writes
-    // where the file may grow large over many calls; the cap just
-    // prevents a single call from doing it in one shot.
-    let cap = svc.config.memory.max_append_bytes;
-    if content.len() as u64 > cap {
-        let err = MemoryError::InvalidArgument(format!(
-            "mem_append content {} bytes exceeds limit {} bytes",
-            content.len(),
-            cap
-        ));
-        svc.audit_log(
-            AuditEntry::new(TOOL)
-                .path(path.to_string())
-                .error(err.to_string()),
-        );
-        return Err(err);
-    }
-
     let resolved = match resolve_for_create(&svc.mount, path) {
         Ok(p) => p,
         Err(e) => {
@@ -49,6 +30,20 @@ pub fn append(svc: &MemoryService, path: &str, content: &str) -> Result<u64> {
 
     let rel = relative_to_mount(&svc.mount, &resolved);
     let rel_path = Path::new(&rel);
+
+    // Per-call payload cap (analogous to max_write_bytes). Total file
+    // size is not bounded by this — append is meant for log-style writes
+    // where the file may grow large over many calls; the cap just
+    // prevents a single call from doing it in one shot.
+    let cap = svc.config.memory.max_append_bytes;
+    if content.len() as u64 > cap {
+        let err = MemoryError::InvalidArgument(format!(
+            "file '{rel}' exceeds write limit: {} > {cap} bytes",
+            content.len()
+        ));
+        svc.audit_log(AuditEntry::new(TOOL).path(rel).error(err.to_string()));
+        return Err(err);
+    }
 
     match safe_fs::metadata(svc.mount.root_fd.as_fd(), rel_path) {
         Ok(meta) if meta.is_dir() => {
