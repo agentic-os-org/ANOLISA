@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -181,6 +182,73 @@ after(() => {
   else process.env.PATH = originalPath;
   rmSync(sandbox, { recursive: true, force: true });
 });
+
+const fileAndShell = ["file_content", "command_output"];
+for (const [label, files, shells, expectedTools, origins, error] of [
+  [
+    "invalid file entry",
+    ["Fetch", null],
+    ["RunIt"],
+    ["Read", "PowerShell"],
+    fileAndShell,
+    "layer_1_skip.tools[1]",
+  ],
+  [
+    "invalid shell entry",
+    ["Fetch"],
+    ["RunIt", 42],
+    ["Read", "exec"],
+    fileAndShell,
+    "layer_2_shell.tools[1]",
+  ],
+  [
+    "missing layer",
+    ["Fetch"],
+    undefined,
+    ["Read", "powershell"],
+    fileAndShell,
+    "missing layer_2_shell",
+  ],
+  ["custom names", ["Fetch"], ["RunIt"], ["fetch", "runit"], fileAndShell],
+  ["empty lists", [], [], ["Read", "exec"], ["api_response", "api_response"]],
+]) {
+  test(`tool categories: ${label}`, async (t) => {
+    const dir = mkdtempSync(join(sandbox, "categories-"));
+    const entry = join(dir, "index.mjs");
+    copyFileSync(pluginPath, entry);
+    const path = join(dir, "tool_categories.json");
+    writeFileSync(
+      path,
+      JSON.stringify({
+        layer_1_skip: { tools: files },
+        layer_2_shell: shells === undefined ? undefined : { tools: shells },
+      }),
+    );
+    const { default: isolated } = await import(pathToFileURL(entry).href);
+    const warn = t.mock.method(console, "warn", () => {});
+    let middleware;
+    isolated.register({
+      on() {},
+      registerAgentToolResultMiddleware(handler) {
+        middleware = handler;
+      },
+    });
+    assert.equal(warn.mock.callCount(), error ? 1 : 0);
+    if (error) {
+      const [message] = warn.mock.calls[0].arguments;
+      assert.ok(message.includes(path), message);
+      assert.ok(message.includes(error), message);
+    }
+    for (const toolName of expectedTools) {
+      const result = { content: [{ type: "text", text: "output" }] };
+      middleware({ toolName, toolCallId: toolName, result, args: {} }, {});
+    }
+    assert.deepEqual(
+      requests().map(({ request }) => request.input.content_origin),
+      origins,
+    );
+  });
+}
 
 test("plugin manifest exposes only lifecycle policy switches", () => {
   const manifest = JSON.parse(
