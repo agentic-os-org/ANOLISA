@@ -645,11 +645,10 @@ fn parse_session_file(path: &Path, source: &SessionSource, project: &str) -> Opt
                     .payload
                     .as_ref()
                     .and_then(|payload| {
-                        payload
-                            .session_id
-                            .as_deref()
-                            .filter(|id| !id.is_empty())
-                            .or_else(|| payload.id.as_deref().filter(|id| !id.is_empty()))
+                        agentsight_trajectory_collector::codex::session_meta_id(
+                            payload.session_id.as_deref(),
+                            payload.id.as_deref(),
+                        )
                     })
                     .map(str::to_owned),
                 _ => None,
