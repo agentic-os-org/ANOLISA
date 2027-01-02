@@ -35,7 +35,7 @@ clawhub search <关键词>
 clawhub search <关键词> --dir ~/.copilot-shell/skills --registry https://cn.clawhub-mirror.com
 ```
 
-也可以使用包装脚本自动补齐缺失的 `--dir` 和 `--registry` 参数（识别前置 `--no-input`、`--workdir`、`--site`、`--dir`、`--registry` 等全局选项，跳过认证/版本/`--help` 命令，并在 `--` 之前插入默认参数；`--dir`、`--registry`、`--workdir`、`--site` 缺少或为空的值时会以退出码 2 报错，不会把下一个选项当作值；第一个位置参数（子命令）为空字符串时会打印用法并以退出码 2 退出，子命令之后的空参数仍原样传给 clawhub；`--opt=value` 写法与分开写法一样拒绝空值、以 `-` 开头的值和包含控制字符的值，控制字符包括 C0 控制符、DEL、Unicode C1 控制符（U+0080-U+009F）、原始 0x80-0x9F 字节和无效 UTF-8（合法的多字节 UTF-8 路径仍原样传递），环境变量 `CLAWHUB_DIR`/`CLAWHUB_REGISTRY` 仅在作为默认值时校验控制字符（显式 `--dir`/`--registry` 会覆盖并跳过环境变量校验）；环境变量 `CLAWHUB_BIN` 为空或未设置时使用默认 `clawhub`，为空白或包含控制字符时以退出码 2 报错；`HOME` 未设置或为空白时，`--help`/`-V`/`login` 等不需要默认目录的命令仍可运行，需要补齐默认 `--dir` 的命令会报错并以退出码 2 退出（可设置 `HOME`、`CLAWHUB_DIR`，或显式传入 `--dir`）：
+也可以使用包装脚本自动补齐缺失的 `--dir` 和 `--registry` 参数（识别前置 `--no-input`、`--workdir`、`--site`、`--dir`、`--registry` 等全局选项，跳过认证/版本/`--help` 命令，并在 `--` 之前插入默认参数；`--dir`、`--registry`、`--workdir`、`--site` 缺少、为空或仅包含空白字符的值时会以退出码 2 报错，不会把下一个选项当作值；第一个位置参数（子命令）为空或仅包含空白字符时会打印用法并以退出码 2 退出，子命令之后的空参数或空白参数仍原样传给 clawhub；`--opt=value` 写法与分开写法一样拒绝空值、纯空白值、以 `-` 开头的值和包含控制字符的值，控制字符包括 C0 控制符、DEL、Unicode C1 控制符（U+0080-U+009F）、原始 0x80-0x9F 字节和无效 UTF-8（合法的多字节 UTF-8 路径和含空格的普通路径仍原样传递），环境变量 `CLAWHUB_DIR`/`CLAWHUB_REGISTRY` 仅在作为默认值时校验纯空白与控制字符（显式 `--dir`/`--registry` 会覆盖并跳过环境变量校验）；环境变量 `CLAWHUB_BIN` 为空或未设置时使用默认 `clawhub`，为空白或包含控制字符时以退出码 2 报错；`HOME` 未设置或为空白时，`--help`/`-V`/`login` 等不需要默认目录的命令仍可运行，需要补齐默认 `--dir` 的命令会报错并以退出码 2 退出（可设置 `HOME`、`CLAWHUB_DIR`，或显式传入 `--dir`）：
 
 ```bash
 ./scripts/clawhub.sh search <关键词>
