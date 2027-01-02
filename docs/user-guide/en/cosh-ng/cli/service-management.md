@@ -25,7 +25,7 @@ cosh-cli svc list --state running
 cosh-cli svc list --state failed
 ```
 
-`status` and `list` return fields such as active/enabled state, PID, uptime, memory, description, and recent logs when the system provides them. See [Output format](../output-format.md) for the response envelope.
+`status` and `list` return fields such as active/enabled state, PID, uptime, memory, description, and recent logs when the system provides them. For an active service, `status` reports `uptime_secs` in whole seconds since activation, sampled before reading the journal. Other states and unavailable activation times return `null`. See [Output format](../output-format.md) for the response envelope.
 
 Service lists omit systemd's decorative bullet markers so failed or masked
 entries retain their service names, states, and descriptions.
