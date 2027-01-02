@@ -406,6 +406,51 @@ fn gemini_passthrough_preserves_payload_order_usage_and_escaped_termination() {
 }
 
 #[test]
+fn native_incremental_tool_call_arguments_are_recorded_whole() {
+    let frame = |calls: Value, finish: &str| {
+        record(json!({"request_id":"native-tools","output":{"choices":[{
+            "message":{"role":"assistant","content":"","tool_calls":calls},
+            "finish_reason":finish}]},"usage":{"input_tokens":20,"output_tokens":9}}))
+    };
+    let call = |index: u64, id: &str, name: &str, arguments: &str| {
+        json!([{"index":index,"id":id,"type":"function",
+            "function":{"name":name,"arguments":arguments}}])
+    };
+    for raw in [false, true] {
+        let (recorded, _) = run_sse(
+            raw,
+            "/api/v1/services/aigc/text-generation/generation",
+            json!({"model":"qwen-plus",
+                "input":{"messages":[{"role":"user","content":"weather and time?"}]},
+                "parameters":{"result_format":"message","incremental_output":true}}),
+            &[
+                frame(call(0, "call_1", "get_weather", "{\"city\":"), "null"),
+                frame(call(0, "", "", " \"Paris\"}"), "null"),
+                frame(call(1, "call_2", "get_time", "{\"tz\":"), "null"),
+                frame(call(1, "", "", " \"UTC\"}"), "null"),
+                frame(json!([]), "tool_calls"),
+            ],
+        );
+        let value = serde_json::to_value(&recorded).unwrap();
+        let calls: Vec<Value> = value["response"]["messages"][0]["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|part| part["type"] == "tool_call")
+            .map(|part| json!([part["name"], part["arguments"]]))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                json!(["get_weather", {"city":"Paris"}]),
+                json!(["get_time", {"tz":"UTC"}])
+            ],
+            "raw={raw}"
+        );
+    }
+}
+
+#[test]
 fn unknown_native_mode_remains_exact_when_cumulative_and_incremental_chunks_alternate() {
     let (call, _) = run_sse(
         false,

@@ -492,10 +492,6 @@ pub fn extract_response_content(
         let mut native_content = String::new();
         let mut native_reasoning = String::new();
         let mut native_calls: Vec<String> = Vec::new();
-        // Native tool calls arrive whole and repeat on every chunk, so the
-        // last value per slot wins rather than being concatenated.
-        let mut call_slots: std::collections::BTreeMap<u64, (String, String)> =
-            std::collections::BTreeMap::new();
         let native_text = |content: &Value| -> String {
             if let Some(text) = content.as_str() {
                 return text.to_string();
@@ -529,35 +525,12 @@ pub fn extract_response_content(
             if let Some(reasoning) = message.get("reasoning_content").and_then(|r| r.as_str()) {
                 accumulate_native_text(&mut native_reasoning, reasoning);
             }
-            for (call_pos, call) in message
-                .get("tool_calls")
-                .and_then(|t| t.as_array())
-                .map(|t| t.as_slice())
-                .unwrap_or_default()
-                .iter()
-                .enumerate()
-            {
-                let function = call.get("function");
-                let name = function
-                    .and_then(|f| f.get("name"))
-                    .and_then(|n| n.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let arguments = function
-                    .and_then(|f| f.get("arguments"))
-                    .and_then(|a| a.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let slot = call
-                    .get("index")
-                    .and_then(|i| i.as_u64())
-                    .unwrap_or(call_pos as u64);
-                if name.is_empty() && arguments.is_empty() {
-                    continue;
-                }
-                call_slots.insert(slot, (name, arguments));
-            }
         }
+        // This is one chunk's share of the calls. An incremental stream splits
+        // the arguments, so `merge_response_output_text` folds native calls
+        // across chunks itself instead of using these.
+        let mut call_slots = std::collections::BTreeMap::new();
+        collect_native_call_slots(resp, &mut call_slots);
         for (name, arguments) in call_slots.into_values() {
             if !name.is_empty() {
                 native_calls.push(format!("{name}: {arguments}"));
@@ -649,7 +622,11 @@ pub(crate) fn merge_response_output_text(chunks: &[Value]) -> (String, String, V
     // and repeat what deltas delivered, so they are kept aside and used only
     // when no delta fragment carried any.
     let mut snapshot_tool_calls: Vec<String> = Vec::new();
+    // Native calls may be split across chunks (`incremental_output=true`), so
+    // the last chunk alone does not hold them.
+    let mut native_calls = std::collections::BTreeMap::new();
     for chunk in chunks {
+        collect_native_call_slots(chunk, &mut native_calls);
         match chunk.get("type").and_then(Value::as_str) {
             Some(
                 "response.output_text.delta"
@@ -784,7 +761,14 @@ pub(crate) fn merge_response_output_text(chunks: &[Value]) -> (String, String, V
         tool_calls.push(format!("{name}: {arguments}"));
     }
     if tool_calls.is_empty() {
-        tool_calls = snapshot_tool_calls;
+        tool_calls = if native_calls.is_empty() {
+            snapshot_tool_calls
+        } else {
+            native_calls
+                .into_values()
+                .map(|(name, arguments)| format!("{name}: {arguments}"))
+                .collect()
+        };
     }
 
     (content, reasoning, tool_calls)
@@ -951,13 +935,11 @@ pub(crate) fn merge_response_tool_calls(chunks: &[Value]) -> Vec<String> {
     let mut current: BTreeMap<u64, u64> = BTreeMap::new();
     let mut responses = ResponsesToolCalls::default();
     let mut compatible: Vec<String> = Vec::new();
-    // The DashScope/Bailian native envelope streams its whole value on every
-    // chunk (`incremental_output=false`), tool calls included, and its calls
-    // are only reachable through the fragment contract below. Keyed by slot,
-    // the last value per call wins, the same fold `extract_dashscope_native_parts`
-    // applies inside one chunk; without it a stream described its call once per
-    // chunk and the counters read the repeated arguments as separate calls.
-    let mut native: BTreeMap<u64, String> = BTreeMap::new();
+    // The DashScope/Bailian native envelope either repeats its whole value on
+    // every chunk (`incremental_output=false`) or sends fragments (`true`), tool
+    // calls included. Folding by slot, as `extract_dashscope_native_parts` does,
+    // counts each call once with its complete arguments in both modes.
+    let mut native: BTreeMap<u64, (String, String)> = BTreeMap::new();
     let mut gemini_calls = crate::analyzer::message::gemini::GeminiFunctionCallCollector::default();
     for chunk in chunks {
         responses.observe(chunk);
@@ -1051,9 +1033,8 @@ pub(crate) fn merge_response_tool_calls(chunks: &[Value]) -> Vec<String> {
         if chunk.get("output").is_some_and(Value::is_array) {
             continue;
         }
-        // The native envelope repeats its answer per chunk, so its calls are
-        // folded by slot instead of appended: an appended copy per chunk
-        // counted one call several times.
+        // Native calls are folded by slot instead of appended: an appended copy
+        // per chunk counted one call several times.
         if chunk.get("output").is_some_and(Value::is_object) {
             collect_native_call_slots(chunk, &mut native);
             continue;
@@ -1088,7 +1069,11 @@ pub(crate) fn merge_response_tool_calls(chunks: &[Value]) -> Vec<String> {
                 .map(|(_, name, arguments)| format!("{name}: {arguments}")),
         )
         .chain(compatible)
-        .chain(native.into_values().filter(|call| !call.is_empty()))
+        .chain(
+            native
+                .into_values()
+                .map(|(name, arguments)| format!("{name}: {arguments}")),
+        )
         .chain(
             gemini_calls
                 .into_calls()
@@ -1105,11 +1090,13 @@ pub(crate) fn merge_response_tool_calls(chunks: &[Value]) -> Vec<String> {
 /// Record the tool calls of one native DashScope/Bailian envelope chunk into
 /// `slots`, keyed by the call's `index`.
 ///
-/// The envelope streams by repeating its whole value on every chunk
-/// (`incremental_output=false`), so the same call arrives again in each
-/// chunk. Keeping the last value per slot folds those repeats, which is what
-/// the single-chunk reader does within one payload.
-fn collect_native_call_slots(chunk: &Value, slots: &mut std::collections::BTreeMap<u64, String>) {
+/// With `incremental_output=false` every chunk repeats the call so far; with
+/// `true` it carries only the next fragment of the arguments. Accumulating per
+/// slot handles both.
+fn collect_native_call_slots(
+    chunk: &Value,
+    slots: &mut std::collections::BTreeMap<u64, (String, String)>,
+) {
     let Some(output) = chunk.get("output").filter(|output| output.is_object()) else {
         return;
     };
@@ -1152,7 +1139,11 @@ fn collect_native_call_slots(chunk: &Value, slots: &mut std::collections::BTreeM
                 .and_then(Value::as_u64)
                 .unwrap_or(call_pos as u64)
                 .saturating_add((choice_pos as u64) << 32);
-            slots.insert(slot, format!("{name}: {arguments}"));
+            let entry = slots.entry(slot).or_default();
+            if !name.is_empty() {
+                entry.0 = name.to_string();
+            }
+            accumulate_text(&mut entry.1, arguments);
         }
     }
 }
@@ -2263,9 +2254,8 @@ mod tests {
         assert_eq!(merge_response_output_text(&reasoning).1, "weighing");
     }
 
-    /// Native tool calls arrive whole on every chunk, so the last value per
-    /// slot wins; pushing each chunk's copy counted the same call once per
-    /// chunk.
+    /// By default a native stream repeats the whole call on every chunk;
+    /// pushing each chunk's copy counted the same call once per chunk.
     #[test]
     fn test_native_stream_repeated_tool_calls_are_not_duplicated() {
         let call = |name: &str, args: &str| {
@@ -2320,6 +2310,46 @@ mod tests {
             merge_response_tool_calls(&chunks),
             vec!["read_file: {\"p\":\"a\"}".to_string()]
         );
+    }
+
+    /// With `incremental_output=true` the arguments arrive in fragments, and
+    /// only the first one names the call.
+    #[test]
+    fn test_native_stream_incremental_tool_call_arguments_are_joined() {
+        let chunk = |name: &str, arguments: &str| {
+            serde_json::json!({"output": {"choices": [{"message": {"tool_calls": [
+                {"index": 0, "function": {"name": name, "arguments": arguments}}
+            ]}}]}})
+        };
+        let chunks = [chunk("read_file", "{\"p\":"), chunk("", " \"a\"}")];
+        assert_eq!(
+            merge_response_tool_calls(&chunks),
+            vec!["read_file: {\"p\": \"a\"}".to_string()]
+        );
+    }
+
+    /// The output-token fallback for a stream that ended before its usage
+    /// chunk reads the calls through `merge_response_output_text`. It kept the
+    /// last chunk's calls only, which dropped the first call here.
+    #[test]
+    fn test_native_stream_incremental_tool_calls_reach_the_output_merge() {
+        let chunk = |index: u64, name: &str, arguments: &str| {
+            serde_json::json!({"output": {"choices": [{"message": {"tool_calls": [
+                {"index": index, "function": {"name": name, "arguments": arguments}}
+            ]}}]}})
+        };
+        let chunks = [
+            chunk(0, "get_weather", "{\"city\":"),
+            chunk(0, "", " \"Paris\"}"),
+            chunk(1, "get_time", "{\"tz\":"),
+            chunk(1, "", " \"CET\"}"),
+        ];
+        let expected = vec![
+            "get_weather: {\"city\": \"Paris\"}".to_string(),
+            "get_time: {\"tz\": \"CET\"}".to_string(),
+        ];
+        assert_eq!(merge_response_output_text(&chunks).2, expected);
+        assert_eq!(merge_response_tool_calls(&chunks), expected);
     }
 
     /// A native chunk that carries only its terminal state (`finish_reason`,

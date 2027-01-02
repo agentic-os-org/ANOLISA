@@ -364,7 +364,11 @@ fn merge(
         {
             0
         }
-        (previous, incoming @ Value::Array(_)) if native && field == "tool_calls" => {
+        // Only an explicit `incremental_output=false` guarantees that each list
+        // repeats every call in full; otherwise calls merge by index below.
+        (previous, incoming @ Value::Array(_))
+            if native && field == "tool_calls" && native_incremental == Some(false) =>
+        {
             let delta = json_bytes(&incoming) as isize - json_bytes(previous) as isize;
             *previous = incoming;
             delta
@@ -374,11 +378,24 @@ fn merge(
         {
             let capacity = previous.capacity();
             let mut delta = 0;
-            for value in incoming {
-                let index = value.get("index").and_then(Value::as_u64).unwrap_or(0);
-                if let Some(old) = previous
+            // Native calls without an index are identified by their position.
+            let index_of = |value: &Value, position: usize| {
+                let fallback = if native && field == "tool_calls" {
+                    position as u64
+                } else {
+                    0
+                };
+                value
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(fallback)
+            };
+            for (position, value) in incoming.into_iter().enumerate() {
+                let index = index_of(&value, position);
+                if let Some((_, old)) = previous
                     .iter_mut()
-                    .find(|old| old.get("index").and_then(Value::as_u64).unwrap_or(0) == index)
+                    .enumerate()
+                    .find(|(position, old)| index_of(old, *position) == index)
                 {
                     delta += merge(old, value, "", mode, native_incremental);
                 } else {
@@ -403,7 +420,10 @@ fn merge(
         {
             let capacity = previous.capacity();
             if native
-                && matches!(field, "content" | "text" | "reasoning_content")
+                && matches!(
+                    field,
+                    "content" | "text" | "reasoning_content" | "arguments"
+                )
                 && !incoming.is_empty()
                 && match native_incremental {
                     Some(incremental) => !incremental,
@@ -522,6 +542,66 @@ mod tests {
             let events = reducer.into_events();
             assert_eq!(events[0].json_body().unwrap()["output"]["text"], expected);
             assert!(events[0].source_event().buf.is_empty());
+        }
+    }
+
+    #[test]
+    fn native_tool_call_arguments_follow_the_request_mode() {
+        let frame = |index: u64, id: &str, name: &str, arguments: &str| {
+            json!({"output":{"choices":[{"finish_reason":"null","message":{
+                "role":"assistant","content":"","tool_calls":[{
+                    "index":index,"id":id,"type":"function",
+                    "function":{"name":name,"arguments":arguments}}]}}]}})
+        };
+        let reduce = |mode: Option<bool>, frames: Vec<Value>| {
+            let mut reducer = SseReducer {
+                native_incremental: mode,
+                ..Default::default()
+            };
+            for frame in frames {
+                push(&mut reducer, frame);
+            }
+            let events = reducer.into_events();
+            assert_eq!(events.len(), 1);
+            events[0].json_body().unwrap()["output"]["choices"][0]["message"]["tool_calls"].clone()
+        };
+
+        for mode in [None, Some(true)] {
+            let calls = reduce(
+                mode,
+                vec![
+                    frame(0, "call_1", "get_weather", "{\"city\":"),
+                    frame(0, "", "", " \"Paris\"}"),
+                    frame(1, "call_2", "get_time", "{\"tz\":"),
+                    frame(1, "", "", " \"UTC\"}"),
+                ],
+            );
+            assert_eq!(calls.as_array().unwrap().len(), 2, "{mode:?}");
+            assert_eq!(calls[0]["id"], "call_1", "{mode:?}");
+            assert_eq!(
+                calls[0]["function"]["arguments"], "{\"city\": \"Paris\"}",
+                "{mode:?}"
+            );
+            assert_eq!(calls[1]["function"]["name"], "get_time", "{mode:?}");
+            assert_eq!(
+                calls[1]["function"]["arguments"], "{\"tz\": \"UTC\"}",
+                "{mode:?}"
+            );
+        }
+
+        for mode in [None, Some(false)] {
+            let calls = reduce(
+                mode,
+                vec![
+                    frame(0, "call_1", "get_weather", "{\"city\":"),
+                    frame(0, "call_1", "get_weather", "{\"city\": \"Paris\"}"),
+                ],
+            );
+            assert_eq!(calls.as_array().unwrap().len(), 1, "{mode:?}");
+            assert_eq!(
+                calls[0]["function"]["arguments"], "{\"city\": \"Paris\"}",
+                "{mode:?}"
+            );
         }
     }
 

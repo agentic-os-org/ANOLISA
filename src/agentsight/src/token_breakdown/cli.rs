@@ -363,10 +363,8 @@ impl AnalyzeChatmlCommand {
         // `output.choices[].message`), so neither the `choices[].delta` walk
         // below nor the typed event shapes above sees it. Native streaming
         // defaults to `incremental_output=false` and repeats the *cumulative*
-        // text on every chunk, so text and reasoning accumulate
-        // replace-or-append; native tool calls repeat complete on every chunk,
-        // so the last value per index wins instead of the arguments being
-        // concatenated. Both rules match the shared native merger.
+        // text on every chunk, so text, reasoning and tool-call arguments
+        // accumulate replace-or-append, like the shared native merger.
         let mut native_content = String::new();
         let mut native_reasoning = String::new();
         let mut native_calls: std::collections::BTreeMap<u64, (String, String)> =
@@ -1015,9 +1013,7 @@ impl AnalyzeChatmlCommand {
                                 if !name.is_empty() {
                                     entry.0 = name.to_string();
                                 }
-                                if !arguments.is_empty() {
-                                    entry.1 = arguments.to_string();
-                                }
+                                accumulate(&mut entry.1, arguments);
                             }
                         }
                     }
@@ -1086,8 +1082,7 @@ impl AnalyzeChatmlCommand {
             tool_calls.push(format!("{name}: {arguments}"));
         }
 
-        // Native calls in wire-index order; every chunk repeated the complete
-        // call, so only the last value per index survives.
+        // Native calls in wire-index order.
         for (_, (name, arguments)) in native_calls {
             if !name.is_empty() || !arguments.is_empty() {
                 tool_calls.push(format!("{name}: {arguments}"));
@@ -2096,9 +2091,8 @@ mod tests {
         assert_eq!(resp.content, vec!["这张照片".to_string()]);
     }
 
-    /// Native tool calls arrive complete on every chunk, so the last value per
-    /// index wins where the OpenAI shape streams argument fragments that must
-    /// be concatenated.
+    /// By default a native stream repeats the arguments so far on every chunk,
+    /// so the longer value replaces the shorter one.
     #[test]
     fn sse_dashscope_native_tool_calls_are_extracted() {
         let events = vec![
@@ -2113,6 +2107,25 @@ mod tests {
         assert_eq!(
             resp.tool_calls,
             vec![r#"get_weather: {"city":"Beijing"}"#.to_string()]
+        );
+    }
+
+    /// With `incremental_output=true` each chunk carries the next fragment of
+    /// the arguments, and only the first one names the call.
+    #[test]
+    fn sse_dashscope_native_incremental_tool_calls_are_joined() {
+        let events = vec![
+            sse(
+                r#"{"output":{"choices":[{"message":{"content":"","tool_calls":[{"index":0,"function":{"name":"get_weather","arguments":"{\"city\":"}}]},"finish_reason":"null"}]},"request_id":"r5"}"#,
+            ),
+            sse(
+                r#"{"output":{"choices":[{"message":{"content":"","tool_calls":[{"index":0,"function":{"name":"","arguments":" \"Beijing\"}"}}]},"finish_reason":"tool_calls"}]},"request_id":"r5"}"#,
+            ),
+        ];
+        let resp = AnalyzeChatmlCommand::extract_response_from_sse(&events);
+        assert_eq!(
+            resp.tool_calls,
+            vec![r#"get_weather: {"city": "Beijing"}"#.to_string()]
         );
     }
 

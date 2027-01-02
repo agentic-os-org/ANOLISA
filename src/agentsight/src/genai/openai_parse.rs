@@ -1557,15 +1557,14 @@ impl GenAIBuilder {
     /// - `output.text` (`result_format: text`, the protocol default)
     /// - `output.choices[].message.content` (`result_format: message`), where
     ///   `content` is either a string or multimodal blocks `[{"text": …}]`
-    /// - `output.choices[].message.tool_calls` (arguments arrive whole, not
-    ///   fragmented, and repeat on every chunk)
+    /// - `output.choices[].message.tool_calls`
     ///
     /// Streaming defaults to `incremental_output=false`, i.e. every chunk
-    /// repeats the **cumulative** text; with `incremental_output=true` each
-    /// chunk carries only the delta. Both are supported by replacing the buffer
-    /// when the new value extends it and appending otherwise — AgentSight is a
-    /// passive observer and cannot see the request's `incremental_output` flag
-    /// on the response path.
+    /// repeats the **cumulative** text and tool-call arguments; with
+    /// `incremental_output=true` each chunk carries only the delta. Both are
+    /// supported by replacing the buffer when the new value extends it and
+    /// appending otherwise — AgentSight is a passive observer and cannot see
+    /// the request's `incremental_output` flag on the response path.
     pub(super) fn extract_dashscope_native_parts(
         chunks: &[serde_json::Value],
     ) -> Option<(Vec<MessagePart>, Option<String>)> {
@@ -1590,8 +1589,7 @@ impl GenAIBuilder {
         let mut content_buf = String::new();
         let mut reasoning_buf = String::new();
         let mut finish_reason: Option<String> = None;
-        // Native tool calls repeat in full on every chunk, so the last value
-        // per index wins rather than being concatenated.
+        // Per index: the last non-empty id and name win, arguments accumulate.
         let mut tool_calls: Vec<(String, String, String)> = Vec::new();
         let mut saw_native_envelope = false;
 
@@ -1669,9 +1667,7 @@ impl GenAIBuilder {
                     if !name.is_empty() {
                         entry.1 = name.to_string();
                     }
-                    if !args.is_empty() {
-                        entry.2 = args.to_string();
-                    }
+                    accumulate_text(&mut entry.2, args);
                 }
             }
         }
@@ -3640,8 +3636,8 @@ mod tests {
         assert_eq!(finish, Some("stop".to_string()));
     }
 
-    /// Native tool calls arrive whole (arguments are not fragmented) under
-    /// `output.choices[].message.tool_calls`, and repeat cumulatively.
+    /// Native tool calls ride `output.choices[].message.tool_calls`. By default
+    /// every chunk repeats the arguments so far.
     #[test]
     fn test_extract_parts_from_sse_body_dashscope_native_tool_calls() {
         let body = r#"[
