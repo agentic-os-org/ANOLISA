@@ -14,6 +14,7 @@ import sqlite3
 import time
 from collections.abc import Iterable
 from contextlib import closing
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -42,10 +43,11 @@ def _capacity_rejected_series(path: Path | None) -> dict[tuple[tuple[str, str], 
         if labels.get("reason") != "capacity_rejected":
             continue
         try:
-            value = float(match.group(2))
-        except ValueError:
+            value = Decimal(match.group(2))
+        except InvalidOperation:
             return None
-        if not value.is_integer() or value < 0:
+        # Bound the exponent before expanding a decimal into an integer.
+        if not value.is_finite() or value.adjusted() > 308 or value < 0 or value != value.to_integral_value():
             return None
         key = tuple(sorted(labels.items()))
         series[key] = series.get(key, 0) + int(value)
