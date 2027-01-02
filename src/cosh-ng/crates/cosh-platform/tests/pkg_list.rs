@@ -90,7 +90,7 @@ fn package_list_preserves_backend_failures_and_successful_empty_results() {
             Distro::Debian {
                 version: "fixture".to_string(),
             },
-            "fixture\t1.2.3\tii \n",
+            "fixture\t1.2.3\thi \nremoved\t1.0\trc \n",
         ),
         (
             "zypper",
