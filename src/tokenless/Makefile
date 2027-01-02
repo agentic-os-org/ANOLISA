@@ -340,6 +340,7 @@ test-headroom-pipeline-worker:
 L3_TEST_PYTHON ?= python3
 test-benchmark-l3-worker:
 	$(L3_TEST_PYTHON) benchmark/l3-scenario/tests/test_headroom_ccr_evidence.py
+	$(L3_TEST_PYTHON) benchmark/l3-scenario/tests/test_gen_scenarios.py
 
 test-integration: test-benchmark-l3-worker
 
@@ -363,6 +364,7 @@ test-qwenwork-install:
 L1_TEST_PYTHON ?= python3
 test-benchmark-l1-worker:
 	$(L1_TEST_PYTHON) benchmark/l1-compressor/tests/test_headroom_components.py
+	$(L1_TEST_PYTHON) benchmark/l1-compressor/tests/test_gen_fixtures.py
 
 test-integration: test-benchmark-l1-worker
 
