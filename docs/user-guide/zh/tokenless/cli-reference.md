@@ -181,13 +181,12 @@ Linux 和 macOS 上改写在一个子 `tokenless` 进程中进行，该进程自
 当已识别的调用出现在 Pipeline 或复合命令中时，整条命令跳过改写。这避免了 RTK 将
 `head` 改写为 `read --max-lines` 后进行结构截断，遗漏请求行范围内的函数体。
 显式 `rtk` 命令仍按显式调用处理。此 PreTool 规则不禁用适用的 PostTool 压缩，文件读取策略不变。
-已识别的 `grep`、`rg` 所有模式保持原生执行，PostTool 只使用搜索压缩器。关闭搜索压缩、
-格式不支持或无收益时保留原文，设置 `force_json` 也不改变此行为。
-
-此保护同样覆盖包含已识别搜索的复合命令的完整输出，包括 `grep -q needle Cargo.toml && cargo build`。
-由于缺少各子命令的输出边界，目前混合的构建/测试日志保持原样，结果可能比之前的日志压缩通路更大。
-Tokenless 不截断这些结果，仅宿主自身的输出限制生效。`git grep`、`xargs grep` 和自定义 Wrapper
-前缀不在这里描述的原生 grep/rg 识别范围。
+已识别的 `grep`、`rg` 所有模式保持原生执行，PostTool 保留全部搜索命中。
+默认只对组合输出进行无损搜索路径共享。同时开启 `TOKENLESS_MIXED_CONTENT_ENABLED=1`
+和搜索路径共享时，`grep -q needle Cargo.toml && cargo build` 还可压缩构建日志。
+对 `grep -n TODO src/a.py && cargo build`，PostTool 须先确认完整的带行号命中前缀。
+管道、边界不明的输出和设置了 `force_json` 的请求沿用默认搜索保护。宿主自身的输出限制仍然生效。
+`git grep`、`xargs grep` 和自定义 Wrapper 前缀不在这里描述的原生 grep/rg 识别范围。
 
 Agent-facing
 `retrieve` 在读取 Stash 前根据 `visible_markers` 授权
