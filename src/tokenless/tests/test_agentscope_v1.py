@@ -684,6 +684,21 @@ class AgentScopeV1Test(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "ToolContract"):
             self.toolkit.register_tool_function(unknown)
 
+    def test_v2_builtin_names_remain_custom_in_v1(self) -> None:
+        for name in (
+            "PowerShell",
+            "AskUser",
+            "reset_tools",
+            "Skill",
+            "TaskCreate",
+            "TaskGet",
+            "TaskList",
+            "TaskUpdate",
+        ):
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(ValueError, "ToolContract"):
+                    self.integration.contract_for(name)
+
     async def test_builtin_agentscope_tools_register_without_explicit_contracts(self) -> None:
         integration = api.TokenlessAgentScope(api.TokenlessConfig(rtk_enabled=False))
         toolkit = integration.create_toolkit()

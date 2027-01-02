@@ -18,6 +18,7 @@ GUIDE_FRAGMENTS=(
     'TokenlessConfig'
     'ToolContract'
     'ContentOrigin'
+    '`reset_tools`'
     'integration.create_toolkit()'
     'integration.install(agent, session_id="conversation-id")'
     'Toolkit(tools=[*application_tools, *integration.tools])'

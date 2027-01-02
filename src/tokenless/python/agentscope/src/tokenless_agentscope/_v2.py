@@ -178,7 +178,7 @@ class TokenlessMiddleware(MiddlewareBase):
         self.config = config
         self.data_dir = config.data_dir
         self.retrieve_tool_name = config.retrieve_tool_name
-        self._tool_contracts = build_tool_contracts(tool_contracts)
+        self._tool_contracts = build_tool_contracts(tool_contracts, include_v2=True)
         self.sdk = TokenlessSdk(config)
         self._post_tool_failures = 0
         self._session_markers: dict[str, frozenset[str]] = {}
