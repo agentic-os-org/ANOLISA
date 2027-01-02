@@ -100,6 +100,13 @@ def _provenance(module) -> tuple[str | None, bool | None, int | None]:
         return None, None, None
 
 
+def _decode_request_line(line: str):
+    try:
+        return json.loads(line), None
+    except (ValueError, RecursionError) as exc:
+        return None, f"bad request: {type(exc).__name__}: {exc}"
+
+
 def main() -> int:
     try:
         import headroom
@@ -128,10 +135,9 @@ def main() -> int:
         line = line.strip()
         if not line:
             continue
-        try:
-            req = json.loads(line)
-        except ValueError as exc:
-            _emit({"id": None, "error": f"bad request: {exc}"})
+        req, error = _decode_request_line(line)
+        if error is not None:
+            _emit({"id": None, "error": error})
             continue
         if not isinstance(req, dict):
             _emit({"id": None, "error": "bad request: not a JSON object"})

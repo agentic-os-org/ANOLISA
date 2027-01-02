@@ -186,16 +186,20 @@ def rust_lines(text: str) -> list[str]:
 DIGITS = re.compile(r"[0-9]+")
 
 
+def _decode_search_header(text: str):
+    try:
+        return json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+
+
 def normalized_search_records(text: str) -> str:
     """L2's path/line/body binding for grep facts, including shared-path headers."""
     out = []
     header = None
     for line in rust_lines(text):
         if line.startswith("File="):
-            try:
-                header = json.loads(line[len("File="):])
-            except ValueError:
-                header = None
+            header = _decode_search_header(line[len("File="):])
             continue
         parts = line.split(":", 2)
         if len(parts) == 3 and DIGITS.fullmatch(parts[1]) and ("/" in parts[0] or "." in parts[0]):

@@ -291,6 +291,13 @@ def _build_pipelines() -> dict[str, Any]:
     }
 
 
+
+def _decode_request_line(line: str):
+    try:
+        return json.loads(line), None
+    except (ValueError, RecursionError) as exc:
+        return None, f"bad request json: {type(exc).__name__}: {exc}"
+
 def main() -> int:
     try:
         import headroom
@@ -321,10 +328,9 @@ def main() -> int:
             line = line.strip()
             if not line:
                 continue
-            try:
-                request = json.loads(line)
-            except json.JSONDecodeError as exc:
-                _emit({"ok": False, "error": f"bad request json: {exc}"})
+            request, error = _decode_request_line(line)
+            if error is not None:
+                _emit({"ok": False, "error": error})
                 continue
             if not isinstance(request, dict):
                 _emit({"ok": False, "error": "bad request: not a JSON object"})

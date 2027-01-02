@@ -103,6 +103,21 @@ def test_unparseable_request_gets_error_response_and_worker_survives(worker):
     assert "error" not in resp
 
 
+def test_deep_and_huge_request_lines_get_errors_and_worker_survives(worker):
+    _read(worker)  # handshake
+
+    worker.stdin.write("[" * 20000 + "]" * 20000 + "\n")
+    worker.stdin.write("[" + "9" * 5000 + "]" + "\n")
+    worker.stdin.flush()
+    assert _read(worker).get("error")
+    assert _read(worker).get("error")
+
+    _send(worker, {"id": "ok-deep", "content": "x", "context": ""})
+    resp = _read(worker)
+    assert resp["id"] == "ok-deep"
+    assert "error" not in resp
+
+
 def test_non_object_request_gets_error_response_and_worker_survives(worker):
     _read(worker)  # handshake
 
