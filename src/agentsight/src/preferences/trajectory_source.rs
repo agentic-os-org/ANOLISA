@@ -284,10 +284,12 @@ mod tests {
         );
         assert_eq!(rows[1].user_text.as_deref(), Some("older turn"));
 
-        // Both consumers documented to require newest-first input now answer
-        // the newest turn for a limit of one.
-        let turns = crate::preferences::api::select_unique_turns(rows.iter(), Some(1));
-        assert_eq!(turns, vec!["newer turn"]);
+        #[cfg(feature = "server")]
+        {
+            // Server consumers use newest-first input for a limit of one.
+            let turns = crate::preferences::api::select_unique_turns(rows.iter(), Some(1));
+            assert_eq!(turns, vec!["newer turn"]);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
