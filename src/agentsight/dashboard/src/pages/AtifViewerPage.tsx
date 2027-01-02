@@ -727,6 +727,20 @@ async function loadSessionDoc(
 
 // ─── Main Page ────────────────────────────────────────────────────────────────
 
+type SnapshotResult = SnapshotBatch | 'failed' | null;
+
+function snapshotNotice(result: SnapshotResult) {
+  if (result === 'failed') return 'snapshot.listFailed';
+  if (!result) return null;
+  if (result.scope) {
+    if (Object.values(result.step_snapshots).some(rows => rows.length > 0)) return null;
+    return result.completeness?.complete === false ? 'snapshot.listFailed' : 'snapshot.noMatches';
+  }
+  if (result.reason === 'workspace_unresolved') return 'snapshot.unresolved';
+  if (result.reason === 'ws_ckpt_incompatible') return 'snapshot.incompatible';
+  return null;
+}
+
 export const AtifViewerPage: React.FC = () => {
   const { t } = useI18n();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -831,7 +845,7 @@ export const AtifViewerPage: React.FC = () => {
     snapshotRequestRef.current?.abort();
     snapshotRequestRef.current = null;
   }, []);
-  const [snapshotBatch, setSnapshotBatch] = useState<SnapshotBatch | null>(null);
+  const [snapshotResult, setSnapshotResult] = useState<SnapshotResult>(null);
   type SnapshotDialogSelection = SnapshotSelection & { key: number };
   const [snapshotSelection, setSnapshotSelection] = useState<SnapshotDialogSelection | null>(null);
   const [restoreAttention, setRestoreAttention] = useState<{
@@ -840,8 +854,10 @@ export const AtifViewerPage: React.FC = () => {
   } | null>(null);
   const pendingRestore = restoreAttention?.selection ?? null;
   const nextSnapshotKey = useRef(0);
-  const activeSnapshots = activeDoc === doc ? snapshotBatch : null;
-  const hasSnapshots = activeSnapshots?.scope && Object.values(activeSnapshots.step_snapshots).some(rows => rows.length > 0);
+  const rootResult = activeDoc === doc ? snapshotResult : null;
+  const activeSnapshots = rootResult === 'failed' ? null : rootResult;
+  const notice = snapshotNotice(rootResult);
+  const workspace = notice === 'snapshot.listFailed' ? null : activeSnapshots?.scope;
   const openSnapshot = (snapshot: WorkspaceSnapshot) => {
     const scope = activeSnapshots?.scope;
     if (!scope) return;
@@ -900,7 +916,7 @@ export const AtifViewerPage: React.FC = () => {
     // re-requested for a document that names a session: a trajectory without
     // one would otherwise keep showing the previous trajectory's numbers.
     setSavingsDetail(null);
-    setSnapshotBatch(null);
+    setSnapshotResult(null);
 
     try {
       let data: AtifDocument;
@@ -917,9 +933,15 @@ export const AtifViewerPage: React.FC = () => {
       const snapshots = new AbortController();
       snapshotRequestRef.current = snapshots;
       fetchWorkspaceSnapshots(qt, i.trim(), snapshots.signal).then(batch => {
-        if (requestId === loadRequestIdRef.current && snapshotsMatchDocument(batch, data)) setSnapshotBatch(batch);
+        if (requestId === loadRequestIdRef.current && snapshotsMatchDocument(batch, data)) setSnapshotResult(batch);
       }).catch(async error => {
-        if (requestId !== loadRequestIdRef.current || !(error instanceof ApiRequestError) || error.status !== 401) return;
+        if (requestId !== loadRequestIdRef.current || snapshots.signal.aborted) return;
+        // An older server can lack this optional endpoint. Keep its viewer quiet.
+        if (error instanceof ApiRequestError && (error.status === 404 || error.status === 403)) return;
+        if (!(error instanceof ApiRequestError) || error.status !== 401) {
+          setSnapshotResult('failed');
+          return;
+        }
         if (await canUnlockWorkspaceSnapshots(qt, i.trim(), snapshots.signal) && requestId === loadRequestIdRef.current) {
           const loginParams = new URLSearchParams({ atif: new URLSearchParams(nextParams).toString() });
           window.location.replace(`#/login?${loginParams}`);
@@ -986,7 +1008,7 @@ export const AtifViewerPage: React.FC = () => {
       ++loadRequestIdRef.current;
       snapshotRequestRef.current?.abort();
       snapshotRequestRef.current = null;
-      setSnapshotBatch(null);
+      setSnapshotResult(null);
       setDoc(null);
       setLoadedQuery(null);
       setSavingsDetail(null);
@@ -1008,7 +1030,7 @@ export const AtifViewerPage: React.FC = () => {
     snapshotRequestRef.current = null;
     setLoading(true);
     setError(null);
-    setSnapshotBatch(null);
+    setSnapshotResult(null);
     const reader = new FileReader();
     reader.onload = (ev) => {
       if (requestId !== loadRequestIdRef.current) return;
@@ -1329,13 +1351,19 @@ export const AtifViewerPage: React.FC = () => {
                   <span className="text-indigo-600">{selectedNode.label} · </span>
                 )}
                 {t('atif.interactionTrajectory')}
-                {hasSnapshots && <span className="ml-3 inline-block max-w-full truncate align-middle rounded-md bg-green-50 px-2 py-1 font-mono text-xs font-normal text-green-700" title={activeSnapshots!.scope!.path}>
-                  {t('snapshot.workspace', { path: activeSnapshots!.scope!.path })}
+                {workspace && <span className="ml-3 inline-block max-w-full truncate align-middle rounded-md bg-green-50 px-2 py-1 font-mono text-xs font-normal text-green-700" title={workspace.path}>
+                  {t('snapshot.workspace', { path: workspace.path })}
                 </span>}
                 <span className="ml-2 text-sm font-normal text-gray-400">
                   {t('atif.roundsSteps', { rounds: rounds.length, steps: steps.length })}
                 </span>
               </h2>
+
+              {notice && (
+                <p role="status" className={`-mt-2 mb-4 text-sm ${notice === 'snapshot.listFailed' ? 'text-amber-800' : 'text-gray-600'}`}>
+                  {t(notice)}
+                </p>
+              )}
 
               {steps.length === 0 ? (
                 <div className="bg-white rounded-xl border border-gray-200 p-8 text-center">
