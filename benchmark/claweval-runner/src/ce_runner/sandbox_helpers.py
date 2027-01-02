@@ -331,12 +331,58 @@ def _exec_probe_succeeded(body: object) -> bool:
     )
 
 
+_PROBE_RETRYABLE_ERRORS = (
+    httpx.HTTPError,
+    httpx.InvalidURL,
+    OSError,
+    ValueError,
+    RuntimeError,
+)
+
+
+def _is_retryable_probe_error(error: BaseException) -> bool:
+    """Return True when *error* counts as a failed probe attempt.
+
+    ``RuntimeError`` covers ``RecursionError`` from deeply nested JSON replies
+    alongside transport, URL, decoding, and filesystem read failures.
+    """
+    if isinstance(error, _PROBE_RETRYABLE_ERRORS):
+        return True
+    return isinstance(error, RecursionError)
+
+
+def _probe_reply_succeeded(response: Any) -> bool:
+    """Return True only for a 200 /exec reply whose body reports echo ok."""
+    if response.status_code != 200:
+        return False
+    return _exec_probe_succeeded(response.json())
+
+
+def _probe_attempt(endpoint: str, payload: dict[str, Any]) -> bool:
+    """Run one /exec probe request and treat unreadable replies as failures."""
+    try:
+        response = httpx.post(endpoint, json=payload, timeout=10, trust_env=False)
+        return _probe_reply_succeeded(response)
+    except Exception as error:
+        if _is_retryable_probe_error(error):
+            return False
+        raise
+
+
+def _probe_retry_delay(attempt: int, backoff: tuple[int, ...]) -> int:
+    """Return the backoff delay after a failed probe attempt."""
+    if not backoff:
+        return 0
+    return backoff[min(attempt, len(backoff) - 1)]
+
+
 def _probe_exec(sandbox_url: str, max_attempts: int = 5) -> None:
     """Verify the container can actually execute commands (not just serve HTTP).
 
     After /health returns 2xx/3xx the HTTP listener is up, but internal processes
     (e.g. the shell executor) may still be initializing. Send a trivial Bash
-    command and retry with exponential backoff until it succeeds.
+    command and retry with exponential backoff until it succeeds. Unreadable
+    replies and invalid URLs count as failed attempts.
     """
     if max_attempts < 1:
         raise ValueError(f"max_attempts must be >= 1, got {max_attempts}")
@@ -345,14 +391,10 @@ def _probe_exec(sandbox_url: str, max_attempts: int = 5) -> None:
     backoff = (1, 2, 4, 4, 4)  # seconds between retries
 
     for attempt in range(max_attempts):
-        try:
-            r = httpx.post(endpoint, json=payload, timeout=10, trust_env=False)
-            if r.status_code == 200 and _exec_probe_succeeded(r.json()):
-                return
-        except (httpx.HTTPError, ValueError):
-            pass
+        if _probe_attempt(endpoint, payload):
+            return
         if attempt < max_attempts - 1:
-            wait = backoff[min(attempt, len(backoff) - 1)]
+            wait = _probe_retry_delay(attempt, backoff)
             log(
                 f"  [sandbox] probe /exec attempt {attempt + 1}/{max_attempts} "
                 f"failed, retrying in {wait}s"
