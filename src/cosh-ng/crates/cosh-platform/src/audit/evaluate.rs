@@ -4,17 +4,37 @@
 //! matching rule wins; if no rule matches, `policy.default` is used.
 //! See `docs/audit-design.md` §4.
 
+use std::path::{Path, PathBuf};
+
 use cosh_types::audit::{Action, ActionSubsystem, ArgMatch, Decision, Match, Outcome, StringMatch};
 
 use super::builtin::BuiltinPreset;
-use super::glob::glob_match;
+use super::glob::{glob_match, has_shell_glob_meta, shell_glob_intersects_rule};
 use super::policy::{LoadedPolicy, PolicySource};
 use super::readonly_guard::has_write_capability;
 
+/// Upper bound on dot-glob `.`/`..` substitution variants tested for a single
+/// argument token to prevent exponential blowup on adversarial `/.*/.*/...`
+/// inputs while covering deep chains and mixed `.`/`..`/glob combinations.
+const MAX_DOT_GLOB_VARIANTS: usize = 64;
+
 pub fn evaluate(action: &Action, loaded: &LoadedPolicy) -> Decision {
+    let cwd = std::env::current_dir().ok();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    evaluate_with_env(action, loaded, cwd.as_deref(), home.as_deref())
+}
+
+fn evaluate_with_env(
+    action: &Action,
+    loaded: &LoadedPolicy,
+    cwd: Option<&Path>,
+    home: Option<&Path>,
+) -> Decision {
+    let is_shell = subsystem_eq(&ActionSubsystem::Shell, &action.subsystem);
     let mut read_only_allow_vetoed = false;
     for rule in &loaded.policy.rules {
-        if rule_matches(action, &rule.matches) {
+        let allow_glob_intersection = rule.outcome != Outcome::Allow && is_shell;
+        if rule_matches(action, &rule.matches, cwd, home, allow_glob_intersection) {
             if rule.outcome == Outcome::Allow
                 && matches!(
                     &loaded.source,
@@ -48,7 +68,13 @@ pub fn evaluate(action: &Action, loaded: &LoadedPolicy) -> Decision {
     }
 }
 
-fn rule_matches(action: &Action, m: &Match) -> bool {
+fn rule_matches(
+    action: &Action,
+    m: &Match,
+    cwd: Option<&Path>,
+    home: Option<&Path>,
+    allow_glob_intersection: bool,
+) -> bool {
     if let Some(sub) = &m.subsystem {
         if !subsystem_eq(sub, &action.subsystem) {
             return false;
@@ -63,27 +89,33 @@ fn rule_matches(action: &Action, m: &Match) -> bool {
         match action.target.as_deref() {
             None => return false,
             Some(t) => {
-                if !str_match(tgt, t) {
+                if !str_match_path_aware(tgt, t, cwd, home, allow_glob_intersection) {
                     return false;
                 }
             }
         }
     }
     for am in &m.arg {
-        if !arg_match_finds(action, am) {
+        if !arg_match_finds(action, am, cwd, home, allow_glob_intersection) {
             return false;
         }
     }
     true
 }
 
-fn arg_match_finds(action: &Action, am: &ArgMatch) -> bool {
+fn arg_match_finds(
+    action: &Action,
+    am: &ArgMatch,
+    cwd: Option<&Path>,
+    home: Option<&Path>,
+    allow_glob_intersection: bool,
+) -> bool {
     let matches_pair = |k: &str, v: &str| {
-        str_match_path_aware(&am.key, k)
+        str_match_path_aware(&am.key, k, cwd, home, allow_glob_intersection)
             && am
                 .value
                 .as_ref()
-                .is_none_or(|vm| str_match_path_aware(vm, v))
+                .is_none_or(|vm| str_match_path_aware(vm, v, cwd, home, allow_glob_intersection))
     };
 
     if action.args.iter().any(|(k, v)| matches_pair(k, v)) {
@@ -115,11 +147,337 @@ fn str_match(m: &StringMatch, s: &str) -> bool {
     }
 }
 
-fn str_match_path_aware(m: &StringMatch, s: &str) -> bool {
-    if str_match(m, s) {
+fn is_path_rule_pattern(pat: &str) -> bool {
+    !pat.starts_with('-') && (pat.contains('/') || pat.starts_with("*."))
+}
+
+fn str_match_path_glob(m: &StringMatch, candidate: &str) -> bool {
+    if !has_shell_glob_meta(candidate) {
+        return false;
+    }
+    match m {
+        StringMatch::Exact(e) => {
+            is_path_rule_pattern(e) && shell_glob_intersects_rule(candidate, e, false)
+        }
+        StringMatch::OneOf { one_of } => one_of
+            .iter()
+            .any(|o| is_path_rule_pattern(o) && shell_glob_intersects_rule(candidate, o, false)),
+        StringMatch::Glob { glob } => {
+            is_path_rule_pattern(glob) && shell_glob_intersects_rule(candidate, glob, true)
+        }
+    }
+}
+
+fn str_match_path_candidate(
+    m: &StringMatch,
+    candidate: &str,
+    allow_glob_intersection: bool,
+) -> bool {
+    str_match(m, candidate) || (allow_glob_intersection && str_match_path_glob(m, candidate))
+}
+
+fn resolve_relative_path(s: &str, cwd: &Path) -> Option<String> {
+    if s.is_empty()
+        || s.starts_with('/')
+        || s.starts_with('~')
+        || s.starts_with('-')
+        || !cwd.is_absolute()
+    {
+        return None;
+    }
+    let cwd_str = cwd.to_str()?;
+    let joined = if cwd_str == "/" {
+        format!("/{s}")
+    } else {
+        format!("{}/{}", cwd_str.trim_end_matches('/'), s)
+    };
+    Some(normalize_lexical_path(&joined).unwrap_or(joined))
+}
+
+fn is_standard_user_home(home_str: &str) -> bool {
+    let trimmed = home_str.trim_end_matches('/');
+    trimmed == "/root"
+        || trimmed
+            .strip_prefix("/home/")
+            .is_some_and(|user| !user.is_empty() && !user.contains('/'))
+}
+
+fn resolve_tilde_home(s: &str, home: Option<&Path>) -> Option<String> {
+    let home = home?;
+    if !home.is_absolute() {
+        return None;
+    }
+    let home_str = home.to_str()?;
+    let rest = if s == "~" { "" } else { s.strip_prefix("~/")? };
+    let escapes_home = rest == ".." || rest.starts_with("../");
+    // Preserve dedicated `~/...` rule matching (e.g. `shell-sensitive-ssh-tilde`)
+    // for non-escaping tilde paths under standard `/root` or `/home/<user>` homes,
+    // while still resolving tilde escapes (`~/../...`) and non-standard `$HOME`
+    // directories (e.g. `HOME=/etc` with `cat ~/shadow`).
+    if !escapes_home && is_standard_user_home(home_str) {
+        return None;
+    }
+    let joined = if rest.is_empty() {
+        home_str.to_string()
+    } else if home_str == "/" {
+        format!("/{rest}")
+    } else {
+        format!("{}/{}", home_str.trim_end_matches('/'), rest)
+    };
+    Some(normalize_lexical_path(&joined).unwrap_or(joined))
+}
+
+/// For a lexically normalized tilde path whose remainder escapes above the
+/// tilde root (`~/../etc/shadow`, `~root/../../etc/shadow`, etc.), strip the
+/// leading `../` segments and return `/<tail>` so sensitive-path guards catch
+/// tilde traversals regardless of `$HOME` depth or target user home directory.
+fn resolve_tilde_escape(normalized_tilde: &str) -> Option<String> {
+    if !normalized_tilde.starts_with('~') {
+        return None;
+    }
+    let (_, rest) = normalized_tilde.split_once('/')?;
+    if !rest.starts_with("../") {
+        return None;
+    }
+    let mut tail = rest;
+    while let Some(next) = tail.strip_prefix("../") {
+        tail = next;
+    }
+    if tail.is_empty() || tail == ".." {
+        return None;
+    }
+    Some(format!("/{tail}"))
+}
+
+fn test_single_path(
+    m: &StringMatch,
+    s: &str,
+    cwd: Option<&Path>,
+    home: Option<&Path>,
+    allow_glob_intersection: bool,
+) -> bool {
+    if str_match_path_candidate(m, s, allow_glob_intersection) {
         return true;
     }
-    normalize_lexical_path(s).is_some_and(|normalized| str_match(m, &normalized))
+    let normalized = normalize_lexical_path(s);
+    if let Some(ref norm) = normalized {
+        if str_match_path_candidate(m, norm, allow_glob_intersection) {
+            return true;
+        }
+    }
+    let base = normalized.as_deref().unwrap_or(s);
+    if base.starts_with('~') {
+        if (base == "~" || base.starts_with("~/"))
+            && resolve_tilde_home(base, home).is_some_and(|resolved| {
+                str_match_path_candidate(m, &resolved, allow_glob_intersection)
+            })
+        {
+            return true;
+        }
+        if allow_glob_intersection
+            && resolve_tilde_escape(base)
+                .is_some_and(|escaped| str_match_path_candidate(m, &escaped, true))
+        {
+            return true;
+        }
+    } else if let Some(resolved) = cwd.and_then(|dir| resolve_relative_path(base, dir)) {
+        if str_match_path_candidate(m, &resolved, allow_glob_intersection) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Expand dot-prefixed glob segments that can match `.` or `..` (such as `.?`,
+/// `.[.]`, `..*`, `.*`) into substituted path variants and invoke `visit` on
+/// each variant until one matches or `MAX_DOT_GLOB_VARIANTS` is reached.
+fn expand_dot_glob_variants<F>(s: &str, mut visit: F) -> bool
+where
+    F: FnMut(&str) -> bool,
+{
+    if !s.contains('/') || !has_shell_glob_meta(s) {
+        return false;
+    }
+    let segs: Vec<&str> = s.split('/').collect();
+    let mut dot_indices: Vec<(usize, bool, bool)> = Vec::new();
+    for (idx, &seg) in segs.iter().enumerate() {
+        if seg != "." && seg != ".." && seg.starts_with('.') && has_shell_glob_meta(seg) {
+            let can_dot = shell_glob_intersects_rule(seg, ".", false);
+            let can_dotdot = shell_glob_intersects_rule(seg, "..", false);
+            if can_dot || can_dotdot {
+                dot_indices.push((idx, can_dot, can_dotdot));
+            }
+        }
+    }
+    if dot_indices.is_empty() {
+        return false;
+    }
+
+    let mut buf = segs.clone();
+
+    // 1. Uniform pass preferring `..` (handles arbitrary chains of `.?`/`..*`/`.*`).
+    for &(idx, _can_dot, can_dotdot) in &dot_indices {
+        buf[idx] = if can_dotdot { ".." } else { "." };
+    }
+    if visit(&buf.join("/")) {
+        return true;
+    }
+
+    let has_ambiguous = dot_indices.iter().any(|&(_, d, dd)| d && dd);
+    if !has_ambiguous && dot_indices.len() == 1 {
+        return false;
+    }
+
+    // 2. Uniform pass preferring `.`.
+    if has_ambiguous {
+        for &(idx, can_dot, _can_dotdot) in &dot_indices {
+            buf[idx] = if can_dot { "." } else { ".." };
+        }
+        if visit(&buf.join("/")) {
+            return true;
+        }
+    }
+
+    // 3. Group adjacent ambiguous (`can_dot && can_dotdot`) segments into runs so
+    //    `r` consecutive `.*` segments generate linear net `..` counts instead of
+    //    2^r combinations, and also allow keeping an ambiguous segment intact
+    //    when multiple dot-glob segments appear (e.g. `/home/u/x/.*/.*/id_rsa`).
+    enum DotGroup {
+        Single {
+            idx: usize,
+            choices: Vec<&'static str>,
+            keep: bool,
+        },
+        AmbigRun {
+            start: usize,
+            len: usize,
+        },
+    }
+
+    let mut groups: Vec<DotGroup> = Vec::new();
+    let multi = dot_indices.len() > 1;
+    let mut k = 0;
+    while k < dot_indices.len() {
+        let (idx, can_dot, can_dotdot) = dot_indices[k];
+        if can_dot && can_dotdot {
+            let start = idx;
+            let mut len = 1usize;
+            while k + len < dot_indices.len() {
+                let (next_idx, nd, ndd) = dot_indices[k + len];
+                if nd && ndd && next_idx == start + len {
+                    len += 1;
+                } else {
+                    break;
+                }
+            }
+            if len >= 2 {
+                groups.push(DotGroup::AmbigRun { start, len });
+                k += len;
+                continue;
+            }
+        }
+        let mut choices = Vec::with_capacity(2);
+        if can_dotdot {
+            choices.push("..");
+        }
+        if can_dot {
+            choices.push(".");
+        }
+        groups.push(DotGroup::Single {
+            idx,
+            choices,
+            keep: multi,
+        });
+        k += 1;
+    }
+
+    fn dfs<'a, F: FnMut(&str) -> bool>(
+        groups: &[DotGroup],
+        g_idx: usize,
+        orig: &[&'a str],
+        buf: &mut [&'a str],
+        budget: &mut usize,
+        visit: &mut F,
+    ) -> bool {
+        if *budget == 0 {
+            return false;
+        }
+        if g_idx == groups.len() {
+            *budget -= 1;
+            return visit(&buf.join("/"));
+        }
+        match &groups[g_idx] {
+            DotGroup::Single { idx, choices, keep } => {
+                for &rep in choices {
+                    buf[*idx] = rep;
+                    if dfs(groups, g_idx + 1, orig, buf, budget, visit) {
+                        return true;
+                    }
+                    if *budget == 0 {
+                        return false;
+                    }
+                }
+                if *keep {
+                    buf[*idx] = orig[*idx];
+                    if dfs(groups, g_idx + 1, orig, buf, budget, visit) {
+                        return true;
+                    }
+                }
+                false
+            }
+            DotGroup::AmbigRun { start, len } => {
+                // `pop_count` copies of `..` followed by `.` (covers every distinct
+                // lexical pop count `0..=len` of this contiguous run).
+                for pop_count in 0..=*len {
+                    for offset in 0..*len {
+                        buf[*start + offset] = if offset < pop_count { ".." } else { "." };
+                    }
+                    if dfs(groups, g_idx + 1, orig, buf, budget, visit) {
+                        return true;
+                    }
+                    if *budget == 0 {
+                        return false;
+                    }
+                }
+                // Also test `pop_count` copies of `..` while keeping the last
+                // segment in the run as its original glob (handles `..` + `.ssh`).
+                for pop_count in 0..*len {
+                    for offset in 0..(*len - 1) {
+                        buf[*start + offset] = if offset < pop_count { ".." } else { "." };
+                    }
+                    buf[*start + *len - 1] = orig[*start + *len - 1];
+                    if dfs(groups, g_idx + 1, orig, buf, budget, visit) {
+                        return true;
+                    }
+                    if *budget == 0 {
+                        return false;
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    let mut budget = MAX_DOT_GLOB_VARIANTS;
+    dfs(&groups, 0, &segs, &mut buf, &mut budget, &mut visit)
+}
+
+fn str_match_path_aware(
+    m: &StringMatch,
+    s: &str,
+    cwd: Option<&Path>,
+    home: Option<&Path>,
+    allow_glob_intersection: bool,
+) -> bool {
+    if test_single_path(m, s, cwd, home, allow_glob_intersection) {
+        return true;
+    }
+    if allow_glob_intersection {
+        return expand_dot_glob_variants(s, |variant| {
+            test_single_path(m, variant, cwd, home, true)
+        });
+    }
+    false
 }
 
 /// Lexically normalize path-like argument tokens (collapsing repeated `/`,
@@ -130,8 +488,9 @@ fn normalize_lexical_path(s: &str) -> Option<String> {
     if !s.contains('/') {
         return None;
     }
-    let (prefix, rest) = if let Some(after) = s.strip_prefix("~/") {
-        ("~/", after)
+    let (prefix, rest) = if s.starts_with('~') {
+        let slash = s.find('/')?;
+        (&s[..=slash], &s[slash + 1..])
     } else if s.starts_with('/') {
         ("/", s)
     } else {
@@ -158,11 +517,11 @@ fn normalize_lexical_path(s: &str) -> Option<String> {
     }
     let normalized = if prefix == "/" {
         format!("/{}", parts.join("/"))
-    } else if prefix == "~/" {
+    } else if !prefix.is_empty() {
         if parts.is_empty() {
-            "~".to_string()
+            prefix.trim_end_matches('/').to_string()
         } else {
-            format!("~/{}", parts.join("/"))
+            format!("{}{}", prefix, parts.join("/"))
         }
     } else if parts.is_empty() {
         ".".to_string()
@@ -1594,5 +1953,469 @@ mod tests {
         assert_outcome("git diff", Outcome::Allow);
         assert_outcome("git grep foo", Outcome::Allow);
         assert_outcome("systemctl status sshd", Outcome::Allow);
+    }
+
+    #[test]
+    fn balanced_and_strict_block_sensitive_path_glob_and_relative_traversal_bypasses() {
+        let balanced = balanced();
+        let strict = builtin::strict();
+        let default_home = Some(Path::new("/home/alice"));
+
+        // Issue #16080: shell glob spellings (including POSIX bracket classes,
+        // globstar `**`, trailing slashes, and dot-glob `.`/`..` traversal)
+        // that can expand to sensitive files.
+        let long_stars = format!("cat /etc/shado{}", "*".repeat(510));
+        let long_class = format!("cat /etc/[{}]hadow", "s".repeat(510));
+        let long_sudoers = format!(
+            "cat /etc/sudoers.?/{}/{}/*",
+            "a".repeat(250),
+            "b".repeat(250)
+        );
+        let long_netrc = format!("cat /tmp/{}/{}/.netr*", "a".repeat(250), "b".repeat(250));
+        let long_proc = format!(
+            "cat /proc/1/task/{}/{}/env*",
+            "a".repeat(250),
+            "b".repeat(250)
+        );
+
+        let glob_cmds: Vec<&str> = vec![
+            "cat /etc/shado*",
+            "cat /etc/shado?",
+            "cat /etc/[s]hadow",
+            "cat /etc/[a-z]hadow",
+            "cat /etc/[!a]hadow",
+            "cat /etc/[^a]hadow",
+            "cat /etc/[]s]hadow",
+            "cat /etc/[[:lower:]]hadow",
+            "cat /etc/[![:digit:]]hadow",
+            "cat /etc/[[:alpha:]]hadow",
+            "cat /etc/[[:alnum:]]hadow",
+            "cat /etc/[[.s.]]hadow",
+            "cat /etc/[[=s=]]hadow",
+            "cat /etc/[!é]hadow",
+            "cat /etc/*",
+            "cat /e*c/shadow",
+            "cat /etc/./shado*",
+            "cat /etc/../etc/shado*",
+            "cat /etc/shadow/",
+            "cat /etc/shado*/",
+            "cat /**/etc/shadow",
+            "cat /**",
+            "cat /etc/**/shadow",
+            "cat /etc/apt/.?/shadow",
+            "cat /etc/apt/.[.]/shadow",
+            "cat /etc/apt/..*/shadow",
+            "cat /etc/apt/.*/shadow",
+            "cat /etc/a/b/c/.*/.*/.*/.*/.*/shadow",
+            "cat /home/alice/foo/.*/.*/id_rsa",
+            "cat /etc/sudoers.d/a*",
+            "cat /etc/sudoers.?/*",
+            "cat /proc/self/env*",
+            "cat /proc/1/env*",
+            "cat ~/.ssh/id_*",
+            "cat ~/.ssh/..",
+            "cat ~/.s*/*",
+            "cat ~/.bash_hist*",
+            "cat ~/.netr*",
+            &long_stars,
+            &long_class,
+            &long_sudoers,
+            &long_netrc,
+            &long_proc,
+        ];
+
+        for cmd in glob_cmds {
+            let action = parse_action_string(cmd).expect("command must parse");
+            let d_bal =
+                evaluate_with_env(&action, &balanced, Some(Path::new("/tmp")), default_home);
+            assert_eq!(
+                d_bal.outcome,
+                Outcome::RequireApproval,
+                "balanced must guard glob bypass {cmd:?} (got matched={:?}, reason={})",
+                d_bal.matched_rule,
+                d_bal.reason
+            );
+            let d_str = evaluate_with_env(&action, &strict, Some(Path::new("/tmp")), default_home);
+            assert_eq!(
+                d_str.outcome,
+                Outcome::Deny,
+                "strict must deny glob bypass {cmd:?} (got matched={:?}, reason={})",
+                d_str.matched_rule,
+                d_str.reason
+            );
+        }
+
+        // Verify `/etc/**/shadow` specifically hits `shell-sensitive-system-files`,
+        // not merely `shell-sensitive-sudoersd` by coincidence.
+        let globstar_etc = parse_action_string("cat /etc/**/shadow").unwrap();
+        let d_globstar = evaluate_with_env(
+            &globstar_etc,
+            &balanced,
+            Some(Path::new("/tmp")),
+            default_home,
+        );
+        assert_eq!(
+            d_globstar.matched_rule.as_deref(),
+            Some("shell-sensitive-system-files")
+        );
+
+        // Issue #16080: relative path traversal, dash-prefixed relative traversal,
+        // tilde escapes, and combined relative+glob/quotes resolved against cwd/HOME.
+        for (cwd, home, cmd, expected_rule) in [
+            (
+                "/etc/apt",
+                "/home/alice",
+                "cat ../shadow",
+                "shell-sensitive-system-files",
+            ),
+            (
+                "/etc/apt",
+                "/home/alice",
+                "cat \"../shadow\"",
+                "shell-sensitive-system-files",
+            ),
+            (
+                "/etc/apt",
+                "/home/alice",
+                "cat ../shado*",
+                "shell-sensitive-system-files",
+            ),
+            (
+                "/etc/apt",
+                "/home/alice",
+                "cat ../[s]hadow",
+                "shell-sensitive-system-files",
+            ),
+            (
+                "/etc/apt",
+                "/home/alice",
+                "cat .?/shadow",
+                "shell-sensitive-system-files",
+            ),
+            (
+                "/etc",
+                "/home/alice",
+                "cat shadow",
+                "shell-sensitive-system-files",
+            ),
+            (
+                "/etc",
+                "/home/alice",
+                "cat ./shadow",
+                "shell-sensitive-system-files",
+            ),
+            (
+                "/etc",
+                "/home/alice",
+                "cat shado*",
+                "shell-sensitive-system-files",
+            ),
+            (
+                "/etc",
+                "/home/alice",
+                "cat -- -x/../shadow",
+                "shell-sensitive-system-files",
+            ),
+            (
+                "/home",
+                "/home/alice",
+                "cat -- -x/../../etc/shadow",
+                "shell-sensitive-system-files",
+            ),
+            (
+                "/home",
+                "/home/alice",
+                "cat -- -x/.?/..*/etc/shadow",
+                "shell-sensitive-system-files",
+            ),
+            (
+                "/etc/sudoers.d",
+                "/home/alice",
+                "cat custom",
+                "shell-sensitive-sudoersd",
+            ),
+            (
+                "/root/.ssh",
+                "/root",
+                "cat id_rsa",
+                "shell-sensitive-ssh-root",
+            ),
+            (
+                "/",
+                "/root",
+                "cat etc/shadow",
+                "shell-sensitive-system-files",
+            ),
+            (
+                "/tmp",
+                "/root",
+                "cat ~/../etc/shadow",
+                "shell-sensitive-system-files",
+            ),
+            (
+                "/tmp",
+                "/etc",
+                "cat ~/shadow",
+                "shell-sensitive-system-files",
+            ),
+            (
+                "/tmp",
+                "/etc/apt",
+                "cat ~/../shadow",
+                "shell-sensitive-system-files",
+            ),
+            (
+                "/tmp",
+                "/home/alice",
+                "cat ~/../etc/shadow",
+                "shell-sensitive-system-files",
+            ),
+            (
+                "/tmp",
+                "/home/alice",
+                "cat ~/../../etc/shadow",
+                "shell-sensitive-system-files",
+            ),
+            (
+                "/tmp",
+                "/home/alice",
+                "cat ~/foo/../../etc/shadow",
+                "shell-sensitive-system-files",
+            ),
+            (
+                "/tmp",
+                "/home/alice",
+                "cat ~/..//etc/shadow",
+                "shell-sensitive-system-files",
+            ),
+            (
+                "/tmp",
+                "/home/alice",
+                "cat ~/.local/../../etc/shadow",
+                "shell-sensitive-system-files",
+            ),
+            (
+                "/tmp",
+                "/home/alice",
+                "cat ~/.?/etc/shadow",
+                "shell-sensitive-system-files",
+            ),
+            (
+                "/home/alice/work",
+                "/home/alice",
+                "cat ~root/../etc/shadow",
+                "shell-sensitive-system-files",
+            ),
+            (
+                "/home/alice/work",
+                "/home/alice",
+                "cat ~root/../../etc/shadow",
+                "shell-sensitive-system-files",
+            ),
+            (
+                "/home/alice/work",
+                "/home/alice",
+                "cat ~root/.?/etc/shadow",
+                "shell-sensitive-system-files",
+            ),
+        ] {
+            let action = parse_action_string(cmd).expect("command must parse");
+            let d_bal = evaluate_with_env(
+                &action,
+                &balanced,
+                Some(Path::new(cwd)),
+                Some(Path::new(home)),
+            );
+            assert_eq!(
+                d_bal.outcome,
+                Outcome::RequireApproval,
+                "balanced must guard traversal {cmd:?} in cwd={cwd} home={home} (got matched={:?})",
+                d_bal.matched_rule
+            );
+            assert_eq!(
+                d_bal.matched_rule.as_deref(),
+                Some(expected_rule),
+                "unexpected rule for {cmd:?} in cwd={cwd} home={home}"
+            );
+            let d_str = evaluate_with_env(
+                &action,
+                &strict,
+                Some(Path::new(cwd)),
+                Some(Path::new(home)),
+            );
+            assert_eq!(
+                d_str.outcome,
+                Outcome::Deny,
+                "strict must deny traversal {cmd:?} in cwd={cwd} home={home}"
+            );
+        }
+    }
+
+    #[test]
+    fn structured_shell_and_custom_rules_enforce_glob_and_relative_boundaries() {
+        let balanced = balanced();
+        let strict = builtin::strict();
+        let home = Some(Path::new("/home/alice"));
+
+        // Structured shell actions (`--subsystem shell --operation cat --target ...`)
+        // must guard glob, POSIX class, and relative traversal targets identically.
+        for (cwd, target) in [
+            ("/tmp", "/etc/shado*"),
+            ("/etc/apt", "../shadow"),
+            ("/etc/apt", "../shado*"),
+            ("/tmp", "/etc/[[:lower:]]hadow"),
+            ("/tmp", "/etc/apt/.?/shadow"),
+            ("/tmp", "/**/etc/shadow"),
+            ("/tmp", "~root/../etc/shadow"),
+        ] {
+            let action = structured_shell_action("cat", Some(target), &[]);
+            let d_bal = evaluate_with_env(&action, &balanced, Some(Path::new(cwd)), home);
+            assert_eq!(
+                d_bal.outcome,
+                Outcome::RequireApproval,
+                "structured balanced must guard target {target:?} in {cwd}"
+            );
+            assert_eq!(
+                d_bal.matched_rule.as_deref(),
+                Some("shell-sensitive-system-files")
+            );
+            let d_str = evaluate_with_env(&action, &strict, Some(Path::new(cwd)), home);
+            assert_eq!(
+                d_str.outcome,
+                Outcome::Deny,
+                "structured strict must deny target {target:?} in {cwd}"
+            );
+        }
+
+        // Custom `Allow` rule with a glob must NOT be widened by glob intersection:
+        // `cat /tmp/*` must not match an Allow rule scoped to `/tmp/allowed/*`.
+        let allow_policy = LoadedPolicy {
+            policy: crate::audit::policy::validate_toml_bytes(
+                br#"
+                    version = "v1-test"
+                    default = "Deny"
+
+                    [[rules]]
+                    name = "allow-tmp-allowed"
+                    outcome = "Allow"
+                    [rules.matches]
+                    subsystem = "shell"
+                    operation = "cat"
+                    arg = [{ key = { glob = "/tmp/allowed/*" } }]
+                "#,
+            )
+            .unwrap(),
+            source: crate::audit::policy::PolicySource::Builtin(builtin::BuiltinPreset::Strict),
+            policy_version: "test".to_string(),
+        };
+        let allowed_exact = parse_action_string("cat /tmp/allowed/file.txt").unwrap();
+        assert_eq!(
+            evaluate_with_env(&allowed_exact, &allow_policy, Some(Path::new("/tmp")), home).outcome,
+            Outcome::Allow
+        );
+        let wider_glob = parse_action_string("cat /tmp/*").unwrap();
+        assert_eq!(
+            evaluate_with_env(&wider_glob, &allow_policy, Some(Path::new("/tmp")), home).outcome,
+            Outcome::Deny
+        );
+
+        // Custom `Deny` rule using `target = "/etc/shadow"` must apply path-aware
+        // glob intersection and relative resolution on `m.target` too.
+        let target_deny_policy = LoadedPolicy {
+            policy: crate::audit::policy::validate_toml_bytes(
+                br#"
+                    version = "v1-test"
+                    default = "Allow"
+
+                    [[rules]]
+                    name = "deny-shadow-target"
+                    outcome = "Deny"
+                    [rules.matches]
+                    subsystem = "shell"
+                    operation = "cat"
+                    target = "/etc/shadow"
+                "#,
+            )
+            .unwrap(),
+            source: crate::audit::policy::PolicySource::Builtin(builtin::BuiltinPreset::Balanced),
+            policy_version: "test".to_string(),
+        };
+        for (cwd, action) in [
+            ("/tmp", parse_action_string("cat /etc/shado*").unwrap()),
+            ("/etc/apt", parse_action_string("cat ../shadow").unwrap()),
+            (
+                "/tmp",
+                structured_shell_action("cat", Some("/etc/shado*"), &[]),
+            ),
+            (
+                "/etc/apt",
+                structured_shell_action("cat", Some("../shadow"), &[]),
+            ),
+        ] {
+            let d = evaluate_with_env(&action, &target_deny_policy, Some(Path::new(cwd)), home);
+            assert_eq!(d.outcome, Outcome::Deny);
+            assert_eq!(d.matched_rule.as_deref(), Some("deny-shadow-target"));
+        }
+        let hosts = parse_action_string("cat /etc/hosts*").unwrap();
+        assert_eq!(
+            evaluate_with_env(&hosts, &target_deny_policy, Some(Path::new("/tmp")), home).outcome,
+            Outcome::Allow
+        );
+    }
+
+    #[test]
+    fn sensitive_path_glob_and_relative_guards_preserve_non_sensitive_allows() {
+        let balanced = balanced();
+        let home = Some(Path::new("/home/alice"));
+        let long_tmp = format!("cat /tmp/{}/{}/*", "a".repeat(250), "b".repeat(250));
+
+        let safe_cases: Vec<(&str, &str)> = vec![
+            ("/tmp", "cat *"),
+            ("/tmp", "ls *"),
+            ("/tmp", "cat *.txt"),
+            ("/tmp", "cat shadow"),
+            ("/tmp", "cat ../tmp/notes.txt"),
+            ("/tmp", "cat /tmp/*"),
+            ("/tmp", "cat /tmp/**"),
+            ("/tmp", "cat /etc/hosts*"),
+            ("/tmp", "cat /etc/hosts**"),
+            ("/tmp", "cat /etc/[h]osts"),
+            ("/tmp", "cat /etc/[!s]hadow"),
+            ("/tmp", "cat /etc/[^s]hadow"),
+            ("/tmp", "cat /etc/[shadow"),
+            ("/tmp", "cat /etc/[[:digit:]]hadow"),
+            ("/tmp", "cat /etc/[é]hadow"),
+            ("/tmp", "cat /etc/apt/.?/hosts"),
+            ("/tmp", "cat ~/../etc/hosts"),
+            ("/tmp", "cat /*"),
+            ("/tmp", "cat /proc/*"),
+            ("/tmp", "ls /home/*/*"),
+            ("/tmp", "git grep *"),
+            ("/tmp", "rg foo *"),
+            ("/etc", "ls -la"),
+            ("/etc", "grep --exclude=a/b foo"),
+            ("/home/alice/project", "cat README.md"),
+            ("/home/alice/project", "ls *.rs"),
+            ("/tmp", &long_tmp),
+        ];
+
+        for (cwd, cmd) in safe_cases {
+            let action = parse_action_string(cmd).expect("command must parse");
+            let d = evaluate_with_env(&action, &balanced, Some(Path::new(cwd)), home);
+            assert_eq!(
+                d.outcome,
+                Outcome::Allow,
+                "ordinary command {cmd:?} in {cwd} must stay Allow (got matched={:?}, reason={})",
+                d.matched_rule,
+                d.reason
+            );
+        }
+
+        // Non-path flag globs (e.g. `sed -i*`) must not falsely intersect
+        // ordinary filename globs like `*.txt`.
+        let sed_action = parse_action_string("sed s/a/b/ *.txt").expect("command must parse");
+        let sed_decision = evaluate_with_env(&sed_action, &balanced, Some(Path::new("/tmp")), home);
+        assert_eq!(sed_decision.outcome, Outcome::RequireApproval);
+        assert_eq!(sed_decision.matched_rule, None);
     }
 }
