@@ -103,7 +103,13 @@ def arguments(component: Path) -> argparse.Namespace:
                 if name in ("startup_delay", "validation_wait_seconds", "cpu_budget_percent")
                 else 1e-12
             )
-            if not math.isfinite(value) or value < minimum:
+            try:
+                finite = math.isfinite(value)
+            except OverflowError:
+                # Integer options accept arbitrary-precision values that
+                # cannot convert to float; reject them as usage errors.
+                finite = False
+            if not finite or value < minimum:
                 parser.error(f"--{name.replace('_', '-')} must be finite and >= {minimum}")
     if args.rate_tolerance >= 1 or args.port > 65535:
         parser.error("rate-tolerance must be < 1 and port must be <= 65535")
