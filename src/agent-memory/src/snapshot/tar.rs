@@ -3,13 +3,14 @@
 //! Layout: `<mount>/.anolisa/snapshots/<id>.tar.gz`, with a parallel
 //! `<id>.json` sidecar holding metadata (name, created_at, ...).
 //!
-//! - Create: walks the mount root EXCLUDING `.anolisa/`, writes a gzipped
-//!   tarball, then atomically renames into place.
+//! - Create: walks the mount root EXCLUDING `.anolisa/` and the root `.git/`,
+//!   writes a gzipped tarball, then atomically renames into place.
 //! - List: scans for sidecars backed by regular archive files and returns
 //!   them oldest → newest, without a full integrity check.
 //! - Restore: extracts into a sibling staging dir, then atomically swaps
-//!   the user-visible content (everything except `.anolisa/`) so a crash
-//!   mid-restore can never leave a half-extracted tree.
+//!   the user-visible content (everything except `.anolisa/` and the live
+//!   root `.git/`) so a crash mid-restore can never leave a half-extracted
+//!   tree.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -60,8 +61,10 @@ pub(crate) fn restore_lock(mount: &MountPoint) -> Result<Option<Flock<File>>> {
 }
 
 /// Archive-intrinsic entry gate shared by `restore_tarball` and the
-/// reclaim validator. `restore_tarball` refuses an entry, for reasons
-/// intrinsic to the archive, in exactly these cases:
+/// reclaim validator. Root `.git` metadata entries are ignored rather than
+/// refused: legacy snapshots may carry them, and restore skips them without
+/// touching the live repository. `restore_tarball` refuses other entries,
+/// for reasons intrinsic to the archive, in exactly these cases:
 ///
 /// 1. entry type outside {Regular, Directory} ("forbidden entry type");
 /// 2. the name has a `ParentDir` component — the only shape `unpack_in`
@@ -109,6 +112,13 @@ impl EntryGate {
     /// refuse it. `Err` names the refusal; runtime failures (I/O, ENOSPC)
     /// are not visible here and are not claimed.
     pub(crate) fn admit(&mut self, ty: ::tar::EntryType, path: &std::path::Path) -> Result<()> {
+        // Root `.git` metadata is live repository state, not snapshot
+        // content. Legacy archives may carry it; restore skips these entries
+        // and the validator must accept the same shapes without tracking
+        // them in the extraction sets.
+        if is_git_metadata_entry(path) {
+            return Ok(());
+        }
         // 1. entry type — restore's "forbidden entry type" rejection.
         if !matches!(ty, ::tar::EntryType::Regular | ::tar::EntryType::Directory) {
             return Err(MemoryError::InvalidArgument(format!(
@@ -268,7 +278,7 @@ pub fn create_tarball(mount: &MountPoint, id: &str, name: &str) -> Result<Snapsh
     let archive_path = dir.join(format!("{id}.tar.gz"));
     let tmp_path = dir.join(format!("{id}.tar.gz.partial"));
 
-    // 1. Stream mount tree → tmp tarball, skipping .anolisa/.
+    // 1. Stream mount tree → tmp tarball, skipping .anolisa/ and root .git/.
     let archived = (|| -> Result<()> {
         let f = File::create(&tmp_path)?;
         let gz = GzEncoder::new(f, Compression::default());
@@ -283,11 +293,12 @@ pub fn create_tarball(mount: &MountPoint, id: &str, name: &str) -> Result<Snapsh
         tar.follow_symlinks(false);
 
         let meta_dir = mount.meta_dir.clone();
+        let git_dir = mount.root.join(".git");
         for entry in WalkDir::new(&mount.root)
             .min_depth(1)
             .follow_links(false)
             .into_iter()
-            .filter_entry(|e| !e.path().starts_with(&meta_dir))
+            .filter_entry(|e| !e.path().starts_with(&meta_dir) && e.path() != git_dir)
         {
             let entry = entry.map_err(|e| MemoryError::Other(format!("walk: {e}")))?;
             let path = entry.path();
@@ -470,6 +481,13 @@ pub fn restore_tarball(mount: &MountPoint, id: &str) -> Result<()> {
             let ty = entry.header().entry_type();
             let entry_path = entry.path()?.to_path_buf();
             gate.admit(ty, &entry_path)?;
+            // `.git` is live metadata, not snapshot content. Archives written
+            // before create excluded it may still carry it; ignore those
+            // entries so restore never rewinds history or removes the live
+            // repository after the swap step preserves it.
+            if is_git_metadata_entry(&entry_path) {
+                continue;
+            }
             match ty {
                 ::tar::EntryType::Directory => directories.push(entry),
                 ::tar::EntryType::Regular => {
@@ -588,7 +606,7 @@ pub fn restore_tarball(mount: &MountPoint, id: &str) -> Result<()> {
         for entry in std::fs::read_dir(&mount.root)? {
             let entry = entry?;
             let name = entry.file_name();
-            if name == mount.meta_dir_name() {
+            if name == mount.meta_dir_name() || name == ".git" {
                 continue;
             }
             // Skip any leftover rollback / staging artefacts from a crashed
@@ -608,6 +626,9 @@ pub fn restore_tarball(mount: &MountPoint, id: &str) -> Result<()> {
         // 2b. Move staging entries into the mount root.
         for entry in std::fs::read_dir(&staging)? {
             let entry = entry?;
+            if entry.file_name() == ".git" {
+                continue;
+            }
             let from = entry.path();
             if keep_ignore && entry.file_name() == ".gitignore" {
                 continue;
@@ -812,6 +833,22 @@ fn write_sidecar(path: &Path, info: &SnapshotInfo) -> Result<()> {
     Ok(())
 }
 
+/// Whether an archive entry belongs to the mount root's live git metadata.
+/// Older snapshots may contain `.git`; restore must ignore it rather than
+/// rewinding the repository or overwriting the current history.
+fn is_git_metadata_entry(path: &Path) -> bool {
+    path.components()
+        .find(|component| {
+            !matches!(
+                component,
+                std::path::Component::CurDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+        .is_some_and(|component| component.as_os_str() == ".git")
+}
+
 /// Stable string representation of a tar entry type — avoids Debug
 /// formatting whose output may change across tar crate versions.
 fn entry_type_name(ty: ::tar::EntryType) -> &'static str {
@@ -925,5 +962,15 @@ mod tests {
         assert!(validate_snapshot_id("/abs").is_err());
         // 128-byte limit is enforced.
         assert!(validate_snapshot_id(&"a".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn git_metadata_predicate_only_matches_root_git() {
+        for path in [".git", ".git/HEAD", "./.git/objects/x", "/.git/config"] {
+            assert!(is_git_metadata_entry(Path::new(path)), "{path}");
+        }
+        for path in [".gitignore", ".github/x", "notes/.git/x", "../.git/x"] {
+            assert!(!is_git_metadata_entry(Path::new(path)), "{path}");
+        }
     }
 }

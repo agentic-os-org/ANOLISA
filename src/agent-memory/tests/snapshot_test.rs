@@ -76,6 +76,250 @@ fn snapshot_restore_round_trips_files() {
 }
 
 #[test]
+fn snapshot_excludes_git_metadata_and_restore_preserves_live_history() {
+    let (_tmp, svc) = setup();
+    let git = svc.mount.root.join(".git");
+    std::fs::create_dir_all(git.join("objects")).unwrap();
+    std::fs::write(git.join("HEAD"), "snapshot-head").unwrap();
+    std::fs::write(git.join("objects/base"), "base-commit").unwrap();
+    svc.write("doc.md", "v1 contents", false).unwrap();
+
+    let snap = svc.mem_snapshot(None).unwrap();
+    let archive_path = svc
+        .mount
+        .meta_dir
+        .join("snapshots")
+        .join(format!("{}.tar.gz", snap.id));
+    let gz = flate2::read::GzDecoder::new(std::fs::File::open(&archive_path).unwrap());
+    let mut archive = tar::Archive::new(gz);
+    let archived_paths: Vec<_> = archive
+        .entries()
+        .unwrap()
+        .map(|entry| entry.unwrap().path().unwrap().into_owned())
+        .collect();
+    assert!(
+        archived_paths.iter().all(|path| path
+            .components()
+            .next()
+            .map(|c| c.as_os_str() != std::ffi::OsStr::new(".git"))
+            .unwrap_or(true)),
+        "snapshot archive must exclude .git: {archived_paths:?}"
+    );
+
+    // Post-snapshot live history must survive restore untouched.
+    std::fs::write(git.join("HEAD"), "live-head").unwrap();
+    std::fs::write(git.join("objects/post"), "post-commit").unwrap();
+    svc.write("doc.md", "v2 contents", true).unwrap();
+
+    svc.mem_snapshot_restore(&snap.id).unwrap();
+    assert_eq!(svc.read("doc.md").unwrap(), "v1 contents");
+    assert_eq!(
+        std::fs::read_to_string(git.join("HEAD")).unwrap(),
+        "live-head"
+    );
+    assert_eq!(
+        std::fs::read_to_string(git.join("objects/post")).unwrap(),
+        "post-commit"
+    );
+    assert_eq!(
+        std::fs::read_to_string(git.join("objects/base")).unwrap(),
+        "base-commit"
+    );
+}
+
+#[test]
+fn legacy_git_entries_are_ignored_by_restore_and_reclaim() {
+    let cases: [(&str, Vec<(tar::EntryType, &str)>); 3] = [
+        (
+            "duplicate .git entries",
+            vec![
+                (tar::EntryType::Regular, "notes.md"),
+                (tar::EntryType::Directory, ".git"),
+                (tar::EntryType::Regular, ".git/HEAD"),
+                (tar::EntryType::Regular, ".git/HEAD"),
+            ],
+        ),
+        (
+            "symlink inside .git",
+            vec![
+                (tar::EntryType::Regular, "notes.md"),
+                (tar::EntryType::Symlink, ".git/hooks/pre-commit"),
+            ],
+        ),
+        (
+            "regular .git ancestor",
+            vec![
+                (tar::EntryType::Regular, "notes.md"),
+                (tar::EntryType::Regular, ".git"),
+                (tar::EntryType::Regular, ".git/HEAD"),
+            ],
+        ),
+    ];
+    for (label, entries) in cases {
+        let (_tmp, svc) = setup();
+        let git = svc.mount.root.join(".git");
+        std::fs::create_dir_all(git.join("objects")).unwrap();
+        std::fs::write(git.join("HEAD"), "live-head").unwrap();
+        std::fs::write(git.join("objects/live"), "live-object").unwrap();
+        let dir = svc.mount.meta_dir.join("snapshots");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_archive_with_entries(&dir, "snap_LEG", &entries);
+        std::fs::write(dir.join("snap_LEG.json"), b"{\"id\": \"snap_L").unwrap();
+        age_file(&dir.join("snap_LEG.tar.gz"), 2 * 24 * 3600);
+        age_file(&dir.join("snap_LEG.json"), 2 * 24 * 3600);
+
+        let report = agent_memory::snapshot::reclaim::reclaim_artifacts(
+            &svc.mount,
+            std::time::Duration::from_secs(24 * 3600),
+        );
+        assert_eq!(
+            report.sidecars_repaired, 1,
+            "{label}: legacy .git shape must count as restorable"
+        );
+        assert_eq!(
+            report.archives_removed, 0,
+            "{label}: restorable legacy archive must survive reclaim"
+        );
+        assert_eq!(
+            svc.mem_snapshot_list().unwrap().len(),
+            1,
+            "{label}: repaired sidecar is listed"
+        );
+
+        svc.write("notes.md", "edited after snapshot", false)
+            .unwrap();
+        svc.mem_snapshot_restore("snap_LEG").unwrap();
+        assert_eq!(
+            svc.read("notes.md").unwrap(),
+            "",
+            "{label}: regular archive member is restored"
+        );
+        assert_eq!(
+            std::fs::read_to_string(git.join("HEAD")).unwrap(),
+            "live-head",
+            "{label}: live git HEAD must remain untouched"
+        );
+        assert_eq!(
+            std::fs::read_to_string(git.join("objects/live")).unwrap(),
+            "live-object",
+            "{label}: live git objects must remain untouched"
+        );
+    }
+}
+
+#[test]
+fn git_file_mount_keeps_versioning_and_exclude() {
+    let tmp = tempdir().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.global.user_id = "snap-tester".into();
+    cfg.memory.paths.base_dir = tmp.path().to_string_lossy().into();
+    cfg.memory.session.base_dir = tmp.path().join("__sessions__").to_string_lossy().into();
+    cfg.memory.mount.strategy = agent_memory::mount::MountStrategyKind::Userland;
+    cfg.memory.git.enabled = false;
+    let svc = MemoryService::new(cfg.clone()).unwrap();
+    let mount_root = svc.mount.root.clone();
+    svc.write("doc.md", "v1", false).unwrap();
+    let snap = svc.mem_snapshot(None).unwrap();
+    drop(svc);
+
+    let linked = tmp.path().join("linked-gitdir");
+    let repo = git2::Repository::init(&linked).unwrap();
+    let gitdir = repo.path().to_path_buf();
+    drop(repo);
+    let dotgit = mount_root.join(".git");
+    if dotgit.exists() {
+        if dotgit.is_dir() {
+            std::fs::remove_dir_all(&dotgit).unwrap();
+        } else {
+            std::fs::remove_file(&dotgit).unwrap();
+        }
+    }
+    std::fs::write(&dotgit, format!("gitdir: {}\n", gitdir.display())).unwrap();
+
+    cfg.memory.git.enabled = true;
+    cfg.memory.git.auto_commit = true;
+    let svc = MemoryService::new(cfg).unwrap();
+    svc.mem_snapshot_restore(&snap.id).unwrap();
+    assert!(
+        dotgit.is_file(),
+        ".git file must be preserved across restore"
+    );
+    let exclude = std::fs::read_to_string(gitdir.join("info/exclude")).unwrap();
+    assert!(
+        exclude.lines().any(|line| line.trim() == ".anolisa/"),
+        "resolved gitdir's info/exclude must keep .anolisa/ ignored: {exclude:?}"
+    );
+    let repo = git2::Repository::open(&mount_root).unwrap();
+    let tree = repo.head().unwrap().peel_to_tree().unwrap();
+    assert!(
+        tree.get_name(".anolisa").is_none(),
+        "git-file mount must keep versioning enabled and must not track .anolisa/"
+    );
+}
+
+#[test]
+fn restore_without_gitignore_keeps_anolisa_untracked() {
+    let tmp = tempdir().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.global.user_id = "snap-tester".into();
+    cfg.memory.paths.base_dir = tmp.path().to_string_lossy().into();
+    cfg.memory.session.base_dir = tmp.path().join("__sessions__").to_string_lossy().into();
+    cfg.memory.mount.strategy = agent_memory::mount::MountStrategyKind::Userland;
+    cfg.memory.git.enabled = false;
+    let svc = MemoryService::new(cfg.clone()).unwrap();
+    svc.write("doc.md", "v1", false).unwrap();
+    let snap = svc.mem_snapshot(None).unwrap();
+    drop(svc);
+
+    cfg.memory.git.enabled = true;
+    cfg.memory.git.auto_commit = true;
+    let svc = MemoryService::new(cfg).unwrap();
+    svc.mem_snapshot_restore(&snap.id).unwrap();
+
+    assert!(
+        !svc.mount.root.join(".gitignore").exists(),
+        "the snapshot carried no .gitignore, so restore removes the live one"
+    );
+    let repo = git2::Repository::open(&svc.mount.root).unwrap();
+    let tree = repo.head().unwrap().peel_to_tree().unwrap();
+    assert!(
+        tree.get_name(".anolisa").is_none(),
+        "restore auto-commit must not track .anolisa/ metadata"
+    );
+    let exclude = std::fs::read_to_string(svc.mount.root.join(".git/info/exclude")).unwrap();
+    assert!(
+        exclude.lines().any(|line| line.trim() == ".anolisa/"),
+        ".git/info/exclude must keep .anolisa/ ignored across restores: {exclude:?}"
+    );
+}
+
+#[test]
+fn legacy_git_parent_traversal_is_skipped_without_escape() {
+    let (tmp, svc) = setup();
+    let dir = svc.mount.meta_dir.join("snapshots");
+    std::fs::create_dir_all(&dir).unwrap();
+    write_archive_with_entries(
+        &dir,
+        "snap_ESC",
+        &[
+            (tar::EntryType::Regular, "notes.md"),
+            (tar::EntryType::Directory, ".git"),
+            (tar::EntryType::Regular, ".git/../../escaped.md"),
+        ],
+    );
+    std::fs::write(dir.join("snap_ESC.json"), b"{\"id\": \"snap_ESC").unwrap();
+    svc.mem_snapshot_restore("snap_ESC").unwrap();
+    assert!(
+        !tmp.path().join("escaped.md").exists(),
+        "root .git-prefixed traversal entry must not write outside the mount"
+    );
+    assert!(
+        !svc.mount.root.join("escaped.md").exists(),
+        "root .git-prefixed traversal entry must be skipped entirely"
+    );
+}
+
+#[test]
 fn restore_unknown_id_returns_not_found() {
     let (_tmp, svc) = setup();
     let err = svc.mem_snapshot_restore("snap_does_not_exist").unwrap_err();

@@ -53,12 +53,21 @@ const AUTHOR_EMAIL: &str = "anolisa@local";
 /// install a `.gitignore` that hides `.anolisa/`. Idempotent.
 pub fn init(root: &Path) -> Result<()> {
     if root.join(".git").exists() {
-        // Existing repo — only refresh .gitignore so .anolisa/ is hidden.
+        // Existing repo — refresh both ignore locations so .anolisa/ stays
+        // hidden even if a snapshot restore replaces .gitignore. A mount
+        // whose .git is a file (linked worktree / submodule) is a supported
+        // repo shape; resolving the gitdir must never disable versioning.
         ensure_gitignore(root)?;
+        if let Err(e) = ensure_git_exclude(root) {
+            tracing::warn!("could not update git info/exclude: {e}");
+        }
         return Ok(());
     }
     Repository::init(root).map_err(|e| MemoryError::Other(format!("git init: {e}")))?;
     ensure_gitignore(root)?;
+    if let Err(e) = ensure_git_exclude(root) {
+        tracing::warn!("could not update git info/exclude: {e}");
+    }
     // Create an initial commit so subsequent commits have a parent.
     commit_all(root, "initial commit")?;
     Ok(())
@@ -81,6 +90,49 @@ fn ensure_gitignore(root: &Path) -> Result<()> {
             joined.push_str(".anolisa/\n");
             std::fs::write(&p, joined)?;
         }
+    }
+    Ok(())
+}
+
+/// Keep `.anolisa/` ignored through `.git/info/exclude`, which lives inside
+/// the preserved `.git` directory and therefore survives snapshot restores.
+/// A restore may replace or remove the tracked `.gitignore`, but the meta
+/// directory must never enter auto-commit history.
+fn ensure_git_exclude(root: &Path) -> Result<()> {
+    let repo = Repository::open(root).map_err(|e| MemoryError::Other(format!("git open: {e}")))?;
+    let git_dir = repo.path();
+    let common_dir_file = git_dir.join("commondir");
+    let common_dir = if common_dir_file.is_file() {
+        let raw = std::fs::read_to_string(&common_dir_file)?;
+        let raw = raw.trim();
+        let path = Path::new(raw);
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            git_dir.join(path)
+        }
+    } else {
+        git_dir.to_path_buf()
+    };
+    let p = common_dir.join("info").join("exclude");
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if !p.exists() {
+        std::fs::write(&p, GITIGNORE_BODY)?;
+        return Ok(());
+    }
+    let body = std::fs::read_to_string(&p)?;
+    if !body
+        .lines()
+        .any(|l| l.trim() == ".anolisa/" || l.trim() == ".anolisa")
+    {
+        let mut joined = body;
+        if !joined.is_empty() && !joined.ends_with('\n') {
+            joined.push('\n');
+        }
+        joined.push_str(GITIGNORE_BODY);
+        std::fs::write(&p, joined)?;
     }
     Ok(())
 }

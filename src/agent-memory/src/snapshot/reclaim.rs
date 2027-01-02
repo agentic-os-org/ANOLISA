@@ -205,7 +205,10 @@ fn reclaim_meta_write_tempfiles(
 /// (headers, CRC, length) whose entries all pass the shared
 /// `EntryGate` — the archive-intrinsic refusals `restore_tarball` applies
 /// before extraction (entry type, `..` traversal, duplicate names,
-/// file/dir prefix collisions). Filesystem read errors are propagated so
+/// file/dir prefix collisions). Root `.git`-prefixed entries are admitted by
+/// that shared gate and then skipped by restore, so "valid" here means
+/// "restore will not refuse this archive", not that every entry is
+/// extractable. Filesystem read errors are propagated so
 /// a temporarily unreadable backup is retained. Runtime restore failures
 /// (ENOSPC, staging permissions) are outside this check. Sharing the gate
 /// with restore keeps both checks aligned. A zero-entry archive is valid:
