@@ -556,7 +556,11 @@ pub async fn run_judgements(
     };
 
     let mut report = JudgeReport::default();
-    for session_id in candidates.into_iter().take(limit as usize) {
+    let mut attempted = 0usize;
+    for session_id in candidates {
+        if attempted >= limit as usize {
+            break;
+        }
         report.examined += 1;
         let Ok(Some(atif_json)) = trajectories.get_atif_json(&session_id) else {
             report.skipped += 1;
@@ -574,6 +578,7 @@ pub async fn run_judgements(
             report.skipped += 1;
             continue;
         }
+        attempted += 1;
         match super::judge::judge_last_round(client, &doc).await {
             Ok(verdict) => {
                 // Collection can replace the document during the network wait.
