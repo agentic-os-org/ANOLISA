@@ -4,13 +4,24 @@ set -euo pipefail
 
 AGENT="${ANOLISA_TARGET:-hermes}"
 COMPONENT="${ANOLISA_COMPONENT:-tokenless}"
-ADAPTER_DIR="${ANOLISA_ADAPTER_DIR:-$(cd "$(dirname "$0")/../.." && pwd)}"
+SCRIPT_ROOT="$(CDPATH='' cd -L -- "$(dirname -- "$0")/../.." && pwd -L)"
+if [ ! -f "$SCRIPT_ROOT/common/lifecycle-paths.sh" ]; then
+    echo "[${COMPONENT}] ERROR: missing shared path helper: $SCRIPT_ROOT/common/lifecycle-paths.sh" >&2
+    exit 1
+fi
+# shellcheck disable=SC1091
+source "$SCRIPT_ROOT/common/lifecycle-paths.sh"
 HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
 HERMES_BIN="${HERMES_BIN:-}"
 DRY_RUN="${ANOLISA_DRY_RUN:-0}"
 export PATH="$HOME/.local/bin:${HERMES_HOME%/}/bin:/usr/local/bin:$PATH"
 
-PLUGIN_SRC="$ADAPTER_DIR/hermes"
+RAW_PLUGIN_SRC="${ANOLISA_ADAPTER_DIR:-$SCRIPT_ROOT}/hermes"
+if ! PLUGIN_SRC="$(tokenless_absolute_path "$RAW_PLUGIN_SRC")"; then
+    echo "[${COMPONENT}] ERROR: cannot verify plugin source from relative ANOLISA_ADAPTER_DIR: $RAW_PLUGIN_SRC" >&2
+    echo "[${COMPONENT}] Use the original working directory or an absolute ANOLISA_ADAPTER_DIR." >&2
+    exit 1
+fi
 PLUGIN_DST="${HERMES_HOME%/}/plugins/tokenless"
 
 echo "[${COMPONENT}] Installing ${AGENT} plugin..."

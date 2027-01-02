@@ -4,8 +4,14 @@ set -euo pipefail
 
 AGENT="${ANOLISA_TARGET:-opencode}"
 COMPONENT="${ANOLISA_COMPONENT:-tokenless}"
-ADAPTER_DIR="${ANOLISA_ADAPTER_DIR:-$(cd "$(dirname "$0")/../.." && pwd)}"
-PLUGIN_SOURCE="$ADAPTER_DIR/opencode/plugin.js"
+SCRIPT_ROOT="$(CDPATH='' cd -L -- "$(dirname -- "$0")/../.." && pwd -L)"
+if [ ! -f "$SCRIPT_ROOT/common/lifecycle-paths.sh" ]; then
+    echo "[${COMPONENT}] ERROR: missing shared path helper: $SCRIPT_ROOT/common/lifecycle-paths.sh" >&2
+    exit 2
+fi
+# shellcheck disable=SC1091
+source "$SCRIPT_ROOT/common/lifecycle-paths.sh"
+RAW_PLUGIN_SOURCE="${ANOLISA_ADAPTER_DIR:-$SCRIPT_ROOT}/opencode/plugin.js"
 
 OPENCODE_BIN="${OPENCODE_BIN:-}"
 if [ -z "$OPENCODE_BIN" ]; then
@@ -14,6 +20,11 @@ fi
 
 if [ -z "$OPENCODE_BIN" ] || { [ ! -x "$OPENCODE_BIN" ] && ! command -v "$OPENCODE_BIN" >/dev/null 2>&1; }; then
     echo "[${COMPONENT}] ${AGENT}: opencode CLI not found" >&2
+    exit 2
+fi
+if ! PLUGIN_SOURCE="$(tokenless_absolute_path "$RAW_PLUGIN_SOURCE")"; then
+    echo "[${COMPONENT}] ERROR: cannot verify plugin source from relative ANOLISA_ADAPTER_DIR: $RAW_PLUGIN_SOURCE" >&2
+    echo "[${COMPONENT}] Use the original working directory or an absolute ANOLISA_ADAPTER_DIR." >&2
     exit 2
 fi
 if [ ! -f "$PLUGIN_SOURCE" ]; then
@@ -38,7 +49,7 @@ if [ -z "$CONFIG_HOME" ]; then
     exit 1
 fi
 PLUGIN_LINK="$CONFIG_HOME/plugins/tokenless.js"
-if [ -L "$PLUGIN_LINK" ] && [ "$PLUGIN_LINK" -ef "$PLUGIN_SOURCE" ]; then
+if tokenless_link_points_to "$PLUGIN_LINK" "$PLUGIN_SOURCE"; then
     echo "[${COMPONENT}] ${AGENT}: ready (${VERSION})"
     exit 0
 fi

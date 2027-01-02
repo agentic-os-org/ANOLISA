@@ -146,6 +146,7 @@ printf '{"name":"tokenless","version":"%s"}\n' "$VERSION" \
     > "$ADAPTERS/common/cosh-extension.json"
 printf '{}\n' > "$ADAPTERS/common/tool-ready-spec.json"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$ADAPTERS/common/tokenless-env-fix.sh"
+cp "$ROOT/adapters/tokenless/common/lifecycle-paths.sh" "$ADAPTERS/common/"
 printf '#!/usr/bin/env bash\nprintf "shared hook\\n"\n' \
     > "$ADAPTERS/common/hooks/run-hook.sh"
 printf 'description = "fixture"\n' \
@@ -348,7 +349,8 @@ for relative in \
     adapters/opencode/plugin.js \
     adapters/opencode/scripts/detect.sh \
     adapters/opencode/scripts/install.sh \
-    adapters/opencode/scripts/uninstall.sh; do
+    adapters/opencode/scripts/uninstall.sh \
+    adapters/common/lifecycle-paths.sh; do
     test -f "$EXTRACTED/$relative"
 done
 test -f "$EXTRACTED/adapters/dsh/package.json"

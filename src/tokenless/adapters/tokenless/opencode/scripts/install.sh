@@ -4,8 +4,14 @@ set -euo pipefail
 
 AGENT="${ANOLISA_TARGET:-opencode}"
 COMPONENT="${ANOLISA_COMPONENT:-tokenless}"
-ADAPTER_DIR="${ANOLISA_ADAPTER_DIR:-$(cd "$(dirname "$0")/../.." && pwd)}"
-PLUGIN_SOURCE="$ADAPTER_DIR/opencode/plugin.js"
+SCRIPT_ROOT="$(CDPATH='' cd -L -- "$(dirname -- "$0")/../.." && pwd -L)"
+if [ ! -f "$SCRIPT_ROOT/common/lifecycle-paths.sh" ]; then
+    echo "[${COMPONENT}] ERROR: missing shared path helper: $SCRIPT_ROOT/common/lifecycle-paths.sh" >&2
+    exit 1
+fi
+# shellcheck disable=SC1091
+source "$SCRIPT_ROOT/common/lifecycle-paths.sh"
+RAW_PLUGIN_SOURCE="${ANOLISA_ADAPTER_DIR:-$SCRIPT_ROOT}/opencode/plugin.js"
 
 OPENCODE_BIN="${OPENCODE_BIN:-}"
 if [ -z "$OPENCODE_BIN" ]; then
@@ -14,6 +20,11 @@ fi
 if [ -z "$OPENCODE_BIN" ] || { [ ! -x "$OPENCODE_BIN" ] && ! command -v "$OPENCODE_BIN" >/dev/null 2>&1; }; then
     echo "[${COMPONENT}] opencode CLI not found — skipping ${AGENT} plugin installation."
     exit 0
+fi
+if ! PLUGIN_SOURCE="$(tokenless_absolute_path "$RAW_PLUGIN_SOURCE")"; then
+    echo "[${COMPONENT}] ERROR: cannot verify plugin source from relative ANOLISA_ADAPTER_DIR: $RAW_PLUGIN_SOURCE" >&2
+    echo "[${COMPONENT}] Use the original working directory or an absolute ANOLISA_ADAPTER_DIR." >&2
+    exit 1
 fi
 if [ ! -f "$PLUGIN_SOURCE" ]; then
     echo "[${COMPONENT}] ERROR: OpenCode plugin source not found: ${PLUGIN_SOURCE}" >&2
@@ -24,19 +35,15 @@ CONFIG_HOME="${TOKENLESS_OPENCODE_CONFIG_DIR:-${OPENCODE_CONFIG_DIR:-${XDG_CONFI
 PLUGIN_DIR="$CONFIG_HOME/plugins"
 PLUGIN_LINK="$PLUGIN_DIR/tokenless.js"
 
-is_managed_link() {
-    [ -L "$PLUGIN_LINK" ] && {
-        [ "$PLUGIN_LINK" -ef "$PLUGIN_SOURCE" ] ||
-            [ "$(readlink "$PLUGIN_LINK")" = "$PLUGIN_SOURCE" ]
-    }
-}
-
 if [ -e "$PLUGIN_LINK" ] || [ -L "$PLUGIN_LINK" ]; then
-    if is_managed_link; then
+    if tokenless_link_points_to "$PLUGIN_LINK" "$PLUGIN_SOURCE"; then
         echo "[${COMPONENT}] ${AGENT} plugin already installed at ${PLUGIN_LINK}."
         exit 0
     fi
     echo "[${COMPONENT}] ERROR: refusing to replace unmanaged path: ${PLUGIN_LINK}" >&2
+    if [ -L "$PLUGIN_LINK" ]; then
+        echo "[${COMPONENT}] Check the target with readlink. For a stale Tokenless link, run scripts/uninstall.sh with the original ANOLISA_ADAPTER_DIR spelling." >&2
+    fi
     exit 1
 fi
 
@@ -53,7 +60,7 @@ fi
 
 mkdir -p "$PLUGIN_DIR"
 ln -s "$PLUGIN_SOURCE" "$PLUGIN_LINK"
-if ! is_managed_link; then
+if ! tokenless_link_points_to "$PLUGIN_LINK" "$PLUGIN_SOURCE"; then
     echo "[${COMPONENT}] ERROR: failed to verify OpenCode plugin link: ${PLUGIN_LINK}" >&2
     exit 1
 fi

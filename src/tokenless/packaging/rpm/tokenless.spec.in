@@ -163,7 +163,8 @@ for host in claude-code qoder qwenwork opencode cosh-ng copilot-shell codex qwen
     install -m 0644 "adapters/tokenless/$host/hook_adapter.py" "$adapters/$host/"
 done
 install -m 0644 adapters/tokenless/common/tool-ready-spec.json \
-    adapters/tokenless/common/cosh-extension.json "$adapters/common/"
+    adapters/tokenless/common/cosh-extension.json \
+    adapters/tokenless/common/lifecycle-paths.sh "$adapters/common/"
 install -m 0755 adapters/tokenless/common/tokenless-env-fix.sh "$adapters/common/"
 install -m 0755 adapters/tokenless/common/hooks/*.py adapters/tokenless/common/hooks/*.sh \
     "$adapters/common/hooks/"

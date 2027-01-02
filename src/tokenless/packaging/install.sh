@@ -281,7 +281,7 @@ if $install_extension; then
         hook_dispatch.py cosh-ng/hook_adapter.py copilot-shell/hook_adapter.py unknown/hook_adapter.py
     )
     if $install_adapters; then
-        required_files+=(manifest.json openclaw/dist/index.js dsh/dist/index.js)
+        required_files+=(manifest.json common/lifecycle-paths.sh openclaw/dist/index.js dsh/dist/index.js)
     fi
     for relative in "${required_files[@]}"; do
         [ -f "$adapters/$relative" ] || { printf 'ERROR: missing prebuilt plugin input: %s\n' "$adapters/$relative" >&2; exit 1; }
