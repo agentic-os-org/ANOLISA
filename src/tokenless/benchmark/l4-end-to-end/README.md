@@ -566,25 +566,29 @@ if any resolved task is absent from the predictions matching the marker.
 
 Shards with only `run/run_metadata.json` stay in the pool before an evaluation
 arrives. Its `ended_at` records completion when there is no selection manifest.
-When both files exist, the selection manifest describes the current attempt;
-if it is unreadable or not a JSON object, the collector warns on stderr and
-falls back to the run metadata. A completed attempt with no predictions
-contributes zero resolved tasks; an
-unfinished attempt or patches lacking a current evaluation remain `unscored`
-and suppress the pooled rate. Within a current evaluation report, submitted
-patches listed in `error_ids` or omitted from `resolved_ids`, `unresolved_ids`,
-and `empty_patch_ids` also remain `unscored` (marking the cell
-`evaluation_status` as `incomplete`, excluding them from `unresolved_ids` and
-`instances_failing_most_often`, and suppressing the affected repeat and pooled
-solve rates) until a clean re-grading supplies verdicts. Rerun `evaluate_all.sh` with the same
-predictions after the harness recovers. The script checks the report named by
-the completion marker and re-evaluates arms with missing or incomplete reports.
-A valid unresolved or empty-patch verdict does not trigger a retry.
-
-Every sweep retry archives
-the old run tree before
-creating new predictions, results and profiles. A newly started but unfinished
-sweep invalidates its prior clean verdict, report and scoring marker.
+When both files exist, the selection manifest describes the current attempt.
+Unreadable JSON or a non-object selection document is warned about and skipped
+by the collector, which can then fall back to `run/run_metadata.json`. The
+report generator treats unreadable input as an error and also reads run metadata
+for duration and run identity. `--allow-legacy` does not waive these checks.
+Any readable object used as a task manifest must list unique, non-empty string
+IDs in a non-empty `instance_ids` array, including on metadata-only runs; a
+readable manifest with a missing or malformed list is rejected by both readers.
+A completed attempt with
+no predictions contributes zero resolved tasks; an unfinished attempt or patches
+lacking a current evaluation remain `unscored` and suppress the pooled rate.
+Within a current evaluation report, submitted patches listed in `error_ids` or
+omitted from `resolved_ids`, `unresolved_ids`, and `empty_patch_ids` also remain
+`unscored` (marking the cell `evaluation_status` as `incomplete`, excluding
+them from `unresolved_ids` and `instances_failing_most_often`, and suppressing
+the affected repeat and pooled solve rates) until a clean re-grading supplies
+verdicts. Rerun `evaluate_all.sh` with the same predictions after the harness
+recovers. The script checks the report named by the completion marker and
+re-evaluates arms with missing or incomplete reports. A valid unresolved or
+empty-patch verdict does not trigger a retry. Every sweep retry archives the old
+run tree before creating new predictions, results and profiles. A newly started
+but unfinished sweep invalidates its prior clean verdict, report and scoring
+marker.
 
 Without a selection manifest, the collector uses `run/run_metadata.json`
 to check completion. The runner records `ended_at` as an extended timestamp

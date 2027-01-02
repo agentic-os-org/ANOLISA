@@ -23,6 +23,81 @@ from reportgen.semantic import attach
 from reportgen.statistics import summary
 
 
+@pytest.mark.parametrize("source", ["selection.json", "run/run_metadata.json"])
+def test_l4_rejects_array_manifest(tmp_path: Path, source: str) -> None:
+    from reportgen.l4 import selected_ids
+
+    save(tmp_path / source, ["case"])
+    with pytest.raises(ReportError) as exc:
+        selected_ids(tmp_path)
+    assert str(exc.value) == f"L4 {Path(source).name} 必须是 JSON 对象"
+
+
+@pytest.mark.parametrize("source", ["selection.json", "run/run_metadata.json"])
+@pytest.mark.parametrize("ids", [[], [""], [1], ["a", "a"], "abc", None])
+def test_l4_rejects_malformed_selection_ids(tmp_path: Path, source: str, ids) -> None:
+    from reportgen.l4 import selected_ids
+
+    save(tmp_path / source, {"instance_ids": ids})
+    if source == "selection.json":
+        save(tmp_path / "run/run_metadata.json", {"instance_ids": ["stale"]})
+    with pytest.raises(ReportError, match="选定任务集"):
+        selected_ids(tmp_path)
+
+
+@pytest.mark.parametrize("corrupt", ["directory", "truncated"])
+def test_l4_unreadable_selection_blocks_stale_metadata(tmp_path: Path, corrupt: str) -> None:
+    from reportgen.l4 import selected_ids
+
+    path = tmp_path / "selection.json"
+    if corrupt == "directory":
+        path.mkdir()
+    else:
+        path.write_text('{"instance_ids": ["a",', encoding="utf-8")
+    save(tmp_path / "run/run_metadata.json", {"instance_ids": ["stale"]})
+    with pytest.raises(ReportError) as exc:
+        selected_ids(tmp_path)
+    assert str(exc.value).startswith("输入文件不可读取：")
+    assert str(tmp_path) not in str(exc.value)
+
+
+@pytest.mark.parametrize("source", ["run/run_metadata.json", "report.json", "tool-results.json"])
+def test_l4_rejects_arrays_after_valid_selection(tmp_path, source):
+    from reportgen.l4 import load
+
+    arm = tmp_path / "out/repeat-1/arm-a"
+    save(arm / "selection.json", {"instance_ids": ["a"]})
+    save(arm / source, ["case"])
+    with pytest.raises(ReportError, match=Path(source).name + " 必须是 JSON 对象"):
+        load(tmp_path)
+
+
+def test_l4_rejects_array_score(tmp_path):
+    from reportgen.l4 import verified_score
+
+    arm = tmp_path / "out/repeat-1/arm-a"
+    predictions = save(arm / "run/preds.json", {})
+    predictions_hash = hashlib.sha256(predictions.read_bytes()).hexdigest()
+    evaluation = tmp_path / "eval/repeat-1-arm-a"
+    save(evaluation / "evaluate/results.case.json", ["case"])
+    (evaluation / ".eval-complete").write_text(f"{predictions_hash} case")
+    with pytest.raises(ReportError, match="L4 评分报告 必须是 JSON 对象"):
+        verified_score(tmp_path, "1", arm, {"a"}, set(), predictions_hash)
+
+
+@pytest.mark.parametrize("ended_at", [None, "2026-12-01"])
+def test_l4_metadata_completion_requires_end_time(tmp_path, ended_at):
+    from reportgen.l4 import selected_ids
+
+    doc = {"instance_ids": ["a"], "attempt_complete": True}
+    if ended_at is not None:
+        doc["ended_at"] = ended_at
+    save(tmp_path / "run/run_metadata.json", doc)
+    assert selected_ids(tmp_path) == ({"a"}, False)
+    save(tmp_path / "run/run_metadata.json", dict(doc, ended_at="2026-12-01T00:00:00Z"))
+    assert selected_ids(tmp_path) == ({"a"}, True)
+
+
 def test_source_aggregate_contracts_do_not_invent_row_measurements(tmp_path):
     l1_file = save(
         tmp_path / "legacy-l1.json",
@@ -1513,6 +1588,44 @@ def test_l4_completion_rules_agree_with_the_standalone_collector():
         ("2026-12-01T24:00:00.500Z", False),
     ]:
         assert valid_end_time(value) is collector(value) is expected, value
+
+
+def test_l4_manifest_rejection_rules_agree_with_the_standalone_collector(tmp_path):
+    import runpy
+
+    from reportgen.l4 import selected_ids
+
+    benchmark = Path(__file__).resolve().parents[2]
+    script = benchmark / "l4-end-to-end/assets/scripts/analyze_solve_rate.py"
+    collector = runpy.run_path(str(script))["selected_tasks"]
+    arm = tmp_path / "out/repeat-1/arm-a"
+    run_dir = arm / "run"
+    run_dir.mkdir(parents=True)
+    selection = arm / "selection.json"
+
+    for document in (
+        '{"instance_ids":["a",null]}',
+        '{"instance_ids":["a","a"]}',
+    ):
+        selection.write_text(document, encoding="utf-8")
+        with pytest.raises(SystemExit, match="invalid selected tasks"):
+            collector(str(run_dir))
+        with pytest.raises(ReportError, match="选定任务集缺失、重复或格式错误"):
+            selected_ids(arm)
+
+    selection.write_text('{"instance_ids":["a","b"]}', encoding="utf-8")
+    assert collector(str(run_dir)) == selected_ids(arm) == ({"a", "b"}, False)
+
+    # The reporting reader is intentionally strict about unreadable source
+    # evidence, while the collector warns and falls back to valid metadata.
+    selection.write_text('{"instance_ids":[', encoding="utf-8")
+    (run_dir / "run_metadata.json").write_text(
+        '{"instance_ids":["fallback"],"ended_at":"2026-12-01T00:00:00Z"}',
+        encoding="utf-8",
+    )
+    assert collector(str(run_dir)) == ({"fallback"}, True)
+    with pytest.raises(ReportError, match="输入文件不可读取"):
+        selected_ids(arm)
 
 
 @pytest.mark.parametrize("ended_at", [True, "bad", "2026-12-01T01:45:00+00:60"])

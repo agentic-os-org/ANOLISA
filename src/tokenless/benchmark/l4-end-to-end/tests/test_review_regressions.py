@@ -557,6 +557,21 @@ def test_setup_replaces_an_rtk_checkout_only_when_the_recipe_asks(
         assert calls == ["setup-rtk"]
 
 
+def test_duplicate_ids_stop_sweep_before_evaluation(tmp_path: Path) -> None:
+    source = (SCRIPTS / "remote_run.sh").read_text()
+    guard = source[source.index("INSTANCE_IDS=$("):source.index("# A missing prompt")]
+    ids = tmp_path / "ids"
+    ids.write_bytes(b"one\r\ntwo\none\n")
+    result = subprocess.run(
+        ["bash", "-c", 'die() { echo "$*" >&2; exit 1; }\n' + guard],
+        env=dict(os.environ, L4_INSTANCE_LIST=str(ids)),
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 1
+    assert result.stderr.strip() == "duplicate instance IDs: one"
+
+
 def test_evaluation_completion_tracks_predictions(tmp_path: Path) -> None:
     work = tmp_path / "work"
     preds = work / "out" / "repeat-1" / "arm-a" / "run" / "preds.json"
@@ -619,6 +634,49 @@ exit "${STUB_EVAL_RC:-0}"
     assert evaluate().returncode == 0
     assert len(solve.load_reports(str(work / "eval"))) == 1
     assert len((work / "evaluation-calls").read_text().splitlines()) == 4
+
+
+def test_invalid_selection_does_not_replace_evaluation_marker(tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    arm = work / "out/repeat-1/arm-a"
+    run = arm / "run"
+    run.mkdir(parents=True)
+    predictions = run / "preds.json"
+    predictions.write_text('[{"instance_id":"fixture"}]', encoding="utf-8")
+    (arm / "selection.json").write_text(
+        '{"instance_ids":["fixture","fixture"]}', encoding="utf-8"
+    )
+    cell = work / "eval/repeat-1-arm-a"
+    (cell / "evaluate").mkdir(parents=True)
+    marker = cell / ".eval-complete"
+    marker.write_text(
+        f"{hashlib.sha256(predictions.read_bytes()).hexdigest()} existing-run\n",
+        encoding="utf-8",
+    )
+    (cell / "evaluate/existing.existing-run.json").write_text(
+        '{"resolved_ids":["fixture"]}', encoding="utf-8"
+    )
+
+    result = subprocess.run(
+        ["bash", str(SCRIPTS / "evaluate_all.sh")],
+        env=dict(
+            os.environ,
+            L4_REMOTE_WORK=str(work),
+            L4_EVAL_REPEATS="1",
+            L4_EVAL_ARMS="a",
+        ),
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 1
+    assert "duplicate instance IDs" in result.stderr
+    assert "invalid selection manifest" in result.stdout
+    assert marker.read_text(encoding="utf-8").endswith("existing-run\n")
+    assert list((cell / "evaluate").iterdir()) == [
+        cell / "evaluate/existing.existing-run.json"
+    ]
 
 
 @pytest.mark.parametrize(
