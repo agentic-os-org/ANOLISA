@@ -16,6 +16,7 @@ import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -130,6 +131,39 @@ def test_cli_retains_substantive_content_parts_without_writing_database(
     assert "'parts'" not in result.stdout
     assert "'short'" in result.stdout
     assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("limit", [0, 1])
+def test_sample_limit_bounds_previews_without_stopping_scan(
+    limit: int,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    first, second = MagicMock(), MagicMock()
+    first.__getitem__.return_value = "first"
+    second.__getitem__.return_value = "second"
+    connection = MagicMock()
+    connection.execute.return_value = [
+        ("a", first, '{"steps": []}'),
+        ("b", second, '{"steps": []}'),
+        ("c", "work", tool_only_document()),
+    ]
+    monkeypatch.setattr(
+        calibrate.sqlite3, "connect", MagicMock(return_value=connection)
+    )
+    monkeypatch.setattr(
+        sys, "argv", [str(SCRIPT), str(tmp_path / "test.db"), "--samples", str(limit)]
+    )
+
+    assert calibrate.main() == 0
+    report = capsys.readouterr().out
+    assert "total=3 unparsable=0" in report
+    assert "substantive      1" in report
+    assert report.count("[empty") == limit
+    assert ("'first'" in report) == bool(limit)
+    assert first.__getitem__.call_count == limit
+    second.__getitem__.assert_not_called()
 
 
 def test_injected_user_steps_do_not_bypass_useless_gate() -> None:

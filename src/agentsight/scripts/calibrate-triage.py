@@ -193,7 +193,10 @@ def main():
 
                 bucket = classify(m, args.max_agent_len)
                 buckets[bucket] += 1
-                if bucket != "substantive":
+                # Negative slice endpoints depend on the final number of exclusions.
+                if bucket != "substantive" and (
+                    args.samples < 0 or len(excluded) < args.samples
+                ):
                     excluded.append((bucket, m, (first_msg or "")[:70]))
 
                 n = m["n_tool_calls"]
