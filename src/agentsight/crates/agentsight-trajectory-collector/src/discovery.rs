@@ -383,13 +383,15 @@ fn standard_claude_projects_root(dir: &Path) -> Option<PathBuf> {
         return Some(dir.to_path_buf());
     }
     let projects = dir.join("projects");
-    (dir.file_name().is_some_and(|name| name == ".claude") && projects.is_dir()).then_some(projects)
+    (dir.file_name().is_some_and(|name| name == ".claude")
+        && is_safe_dir_for_owner(&projects, None))
+    .then_some(projects)
 }
 
 /// Resolves the SDK's explicit config contract without guessing from its name.
 fn claude_config_scan_root(config_dir: &Path) -> Option<ScanRoot> {
     let projects = config_dir.join("projects");
-    projects.is_dir().then(|| claude_scan_root(projects))
+    is_safe_dir_for_owner(&projects, None).then(|| claude_scan_root(projects))
 }
 
 fn find_nested_claude_projects(
@@ -1500,6 +1502,32 @@ mod tests {
         let mut remaining = MAX_CLAUDE_ROOT_DIRECTORIES;
         find_nested_claude_projects(&workspace, 0, &mut remaining, &mut roots);
         assert!(roots.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_does_not_follow_symlinked_claude_projects_dir() {
+        let base = tmp_projects_dir("symlink-claude-projects");
+        let workspace = base.join("workspace");
+        let claude_dir = workspace.join("tenant/.claude");
+        let external_projects = base.join("external/projects");
+        let external_proj = external_projects.join("-srv-external");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        std::fs::create_dir_all(&external_proj).unwrap();
+        std::fs::write(external_proj.join(format!("{UUID_A}.jsonl")), "{}\n").unwrap();
+        std::os::unix::fs::symlink(&external_projects, claude_dir.join("projects")).unwrap();
+
+        assert!(standard_claude_projects_root(&claude_dir).is_none());
+        assert!(claude_config_scan_root(&claude_dir).is_none());
+
+        let mut roots = Vec::new();
+        let mut remaining = MAX_CLAUDE_ROOT_DIRECTORIES;
+        find_nested_claude_projects(&workspace, 0, &mut remaining, &mut roots);
+        assert!(roots.is_empty());
+        assert!(discover_sessions(Some(std::slice::from_ref(&workspace))).is_empty());
+        assert!(discover_sessions(Some(std::slice::from_ref(&claude_dir))).is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
