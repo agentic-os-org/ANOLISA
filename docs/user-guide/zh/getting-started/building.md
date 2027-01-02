@@ -108,8 +108,9 @@ make install COMPONENTS="cosh-ng tokenless"
 `providers/<规范后端名>/` 下同时存在 `Makefile` 和 `Cargo.toml`，且后者的
 `[package].name` 以 `aw-provider-` 开头。Provider 名称取自 manifest，而非根据
 后端名称拼接：`agent-sec-core` 会带上 `aw-provider-sec-core`，`tokenless` 会带上
-`aw-provider-tokenless`。当前源码目录的默认选集共有九个目标。以后增加匹配的
-Provider 时会随对应后端自动加入；未选中的后端及其 Provider 不会被额外加入。
+`aw-provider-tokenless`，`ws-ckpt` 会带上 `aw-provider-ws-ckpt`。当前源码目录的
+默认选集共有十个目标。以后增加匹配的 Provider 时会随对应后端自动加入；
+未选中的后端及其 Provider 不会被额外加入。
 
 选中 `aw` 时（包括 `--all`），脚本构建并暂存所选组件的核心文件、随附技能和匹配的 AW Provider，
 跳过 Tokenless、sec-core、ws-ckpt、AgentSight 和 agent-memory 的独立 `-plugins` 产物。
