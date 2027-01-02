@@ -19,9 +19,8 @@ framework = "openclaw"
 name = "os-skills-openclaw"
 display_name = "OS Skills for OpenClaw"
 adapter_type = "skill_bundle"
-source = "share/anolisa/adapters/os-skills/openclaw"
 trust = "first-party"
-dest = "{datadir}/adapters/os-skills/openclaw"
+dest = "{datadir}/skills"
 detect = { binary = "openclaw" }
 
 [[adapters.openclaw.skills]]
@@ -65,12 +64,12 @@ name = "kernel-dev"
 source = "{datadir}/skills/kernel-dev/"
 
 [[adapters.openclaw.skills]]
-name = "mysql-admin"
-source = "{datadir}/skills/mysql-admin/"
-
-[[adapters.openclaw.skills]]
 name = "redis-admin"
 source = "{datadir}/skills/redis-admin/"
+
+[[adapters.openclaw.skills]]
+name = "mysql-admin"
+source = "{datadir}/skills/mysql-admin/"
 
 [[adapters.openclaw.skills]]
 name = "sysom-agentsight"
@@ -125,9 +124,8 @@ framework = "hermes"
 name = "os-skills-hermes"
 display_name = "OS Skills for Hermes"
 adapter_type = "skill_bundle"
-source = "share/anolisa/adapters/os-skills/hermes"
 trust = "first-party"
-dest = "{datadir}/adapters/os-skills/hermes"
+dest = "{datadir}/skills"
 detect = { binary = "hermes" }
 
 [[adapters.hermes.skills]]
@@ -171,12 +169,12 @@ name = "kernel-dev"
 source = "{datadir}/skills/kernel-dev/"
 
 [[adapters.hermes.skills]]
-name = "mysql-admin"
-source = "{datadir}/skills/mysql-admin/"
-
-[[adapters.hermes.skills]]
 name = "redis-admin"
 source = "{datadir}/skills/redis-admin/"
+
+[[adapters.hermes.skills]]
+name = "mysql-admin"
+source = "{datadir}/skills/mysql-admin/"
 
 [[adapters.hermes.skills]]
 name = "sysom-agentsight"
@@ -241,8 +239,3 @@ mode = "0644"
 [[component.layout.files]]
 source = "share/anolisa/skills/"
 target = "{datadir}/skills"
-
-[[component.layout.files]]
-source = "share/anolisa/adapters/os-skills/manifest.json"
-target = "{datadir}/adapters/os-skills/manifest.json"
-mode = "0644"
