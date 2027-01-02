@@ -536,7 +536,13 @@ impl LegacyHttpConnection {
         .await?;
         loop {
             let (event, data) = self.next_event().await?;
-            if event.as_deref() != Some("message") {
+            // WHATWG SSE §9.2.6 defaults omitted or empty `event:` fields to "message".
+            if event
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .unwrap_or("message")
+                != "message"
+            {
                 continue;
             }
             let message: Value = serde_json::from_str(&data)
@@ -683,6 +689,9 @@ impl LegacyHttpConnection {
                 }
                 if line.is_empty() {
                     let event = self.event_name.take();
+                    if self.event_data.is_empty() {
+                        continue;
+                    }
                     let data = self.event_data.join("\n");
                     self.event_data.clear();
                     return Ok((event, data));
@@ -1381,6 +1390,87 @@ mod tests {
         assert_eq!(tools.len(), 1);
         let result = client.call_tool("echo", json!({})).await.unwrap();
         assert_eq!(result["content"][0]["text"], "receipt-042");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_sse_accepts_default_message_events_without_event_field() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+            let (method, _, message) = read_request(&mut reader).await;
+            assert_eq!(method, "POST");
+            assert_eq!(message.unwrap()["method"], "initialize");
+            write_response(&mut write_half, "405 Method Not Allowed", None, None, "").await;
+
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read_half, mut sse_writer) = stream.into_split();
+            let mut sse_reader = BufReader::new(read_half);
+            let (method, _, body) = read_request(&mut sse_reader).await;
+            assert_eq!(method, "GET");
+            assert!(body.is_none());
+            sse_writer
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            write_sse_chunk(
+                &mut sse_writer,
+                ": keepalive\n\nevent: endpoint\ndata: /messages\n\n",
+            )
+            .await;
+
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read_half, mut post_writer) = stream.into_split();
+            let mut post_reader = BufReader::new(read_half);
+
+            let (_, _, message) = read_request(&mut post_reader).await;
+            assert_eq!(message.unwrap()["method"], "initialize");
+            write_response(&mut post_writer, "202 Accepted", None, None, "").await;
+            // Empty-data event must clear event_name; omitted `event:` defaults to "message".
+            write_sse_chunk(
+                &mut sse_writer,
+                "event: stale\n\n: heartbeat\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}}}}\n\n",
+            )
+            .await;
+
+            let (_, _, message) = read_request(&mut post_reader).await;
+            assert_eq!(message.unwrap()["method"], "notifications/initialized");
+            write_response(&mut post_writer, "202 Accepted", None, None, "").await;
+
+            let (_, _, message) = read_request(&mut post_reader).await;
+            assert_eq!(message.unwrap()["method"], "tools/list");
+            write_response(&mut post_writer, "202 Accepted", None, None, "").await;
+            // Empty `event:` also defaults to "message" per WHATWG SSE §9.2.6.
+            write_sse_chunk(
+                &mut sse_writer,
+                "event:\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"echo\",\"inputSchema\":{\"type\":\"object\"}}]}}\n\n",
+            )
+            .await;
+            sse_writer.write_all(b"0\r\n\r\n").await.unwrap();
+        });
+
+        let config = McpServerConfig {
+            command: String::new(),
+            url: Some(format!("http://{address}/mcp")),
+            args: Vec::new(),
+            env: HashMap::new(),
+            bearer_token: Some("test-token".to_string()),
+            oauth: Default::default(),
+            timeout_ms: 1_000,
+            startup_timeout_ms: 1_000,
+            allowed_tools: None,
+        };
+        let workspace = std::path::PathBuf::from("/tmp/test-workspace");
+        let (_, tools) = McpClient::connect("test", &config, &workspace)
+            .await
+            .unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "echo");
         server.await.unwrap();
     }
 }
