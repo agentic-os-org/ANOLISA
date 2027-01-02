@@ -455,6 +455,87 @@ class MiddlewareTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(observed[0].attribution.tool_use_id, "call-2")
         self.assertIsNone(observed[0].command)
 
+    async def test_deeply_nested_tool_input_fails_open(self) -> None:
+        """Deeply nested JSON raising RecursionError must fail open in on_acting."""
+        deep_payload = "[" * 50_000 + "]" * 50_000
+        chunk = _ToolChunk([_TextBlock("stream")])
+        response = _ToolResponse([_TextBlock("long " * 100)])
+        observed = []
+
+        async def pre_tool(_request):
+            raise AssertionError("pre_tool must not run for deeply nested JSON")
+
+        async def post_tool(request):
+            observed.append(request)
+            return _post_response("short")
+
+        self.middleware.sdk.pre_tool = pre_tool
+        self.middleware.sdk.post_tool = post_tool
+        forwarded = {}
+
+        async def next_handler(**kwargs):
+            forwarded.update(kwargs)
+            yield chunk
+            yield response
+
+        output = await _collect(
+            self.middleware.on_acting(
+                self.agent,
+                {"tool_call": _Call("call-deep", "bash", deep_payload)},
+                next_handler,
+            )
+        )
+        self.assertIs(output[0], chunk)
+        self.assertEqual(output[1].content[0].text, "short")
+        self.assertEqual(forwarded["tool_call"].input, deep_payload)
+        self.assertEqual(observed[0].output_optimization, core.OutputOptimization.NONE)
+        self.assertIsNone(observed[0].command)
+        self.assertEqual(observed[0].capabilities.recovery, core.RecoveryMethod())
+
+    async def test_model_call_handles_cyclic_and_deeply_nested_messages(self) -> None:
+        """Cyclic or deeply nested messages fall back to best-effort string visible_context."""
+        cyclic: list = []
+        cyclic.append(cyclic)
+
+        deep: list = []
+        cursor = deep
+        for _ in range(5_000):
+            nxt: list = []
+            cursor.append(nxt)
+            cursor = nxt
+        cursor.append("leaf-token")
+
+        for label, messages, expected_substr in [
+            ("cyclic", [{"role": "user", "content": "keep-marker-abc"}, cyclic], "keep-marker-abc"),
+            ("deep", [{"role": "user", "content": "keep-marker-xyz"}, deep], "keep-marker-xyz"),
+        ]:
+            seen_context: list[str] = []
+
+            async def before_model(request):
+                seen_context.append(request.visible_context)
+                return core.BeforeModelResponse(
+                    tools=request.tools,
+                    visible_markers=frozenset(),
+                )
+
+            self.middleware.sdk.before_model = before_model
+
+            async def next_handler(**kwargs):
+                return f"ok:{label}:{len(kwargs['tools'])}"
+
+            result = await self.middleware.on_model_call(
+                self.agent,
+                {
+                    "messages": messages,
+                    "tools": [{"type": "function", "function": {"name": "api", "parameters": {}}}],
+                },
+                next_handler,
+            )
+            self.assertEqual(result, f"ok:{label}:2")
+            self.assertEqual(len(seen_context), 1)
+            self.assertIsInstance(seen_context[0], str)
+            self.assertIn(expected_substr, seen_context[0])
+
     async def test_model_call_keeps_tools_static_while_markers_change(self) -> None:
         marker = "0123456789abcdef01234567"
         marker_sets = iter((frozenset(), frozenset({marker})))

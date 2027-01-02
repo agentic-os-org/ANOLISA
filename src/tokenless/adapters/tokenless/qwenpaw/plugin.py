@@ -23,7 +23,7 @@ import json
 import logging
 import os
 import re
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -270,6 +270,48 @@ def _sdk_for(data_dir: str) -> Any:
     return sdk
 
 
+def _serialize_visible_context(messages: Any) -> str:
+    """Serialize model messages to text without failing on deep or cyclic structures."""
+    try:
+        return json.dumps(messages, ensure_ascii=False, default=str)
+    except (RecursionError, ValueError, TypeError):
+        pass
+    try:
+        return str(messages)
+    except RecursionError:
+        pass
+    parts: list[str] = []
+    seen: set[int] = set()
+    stack: list[Any] = [messages]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            parts.append(current)
+        elif isinstance(current, (int, float, bool)) or current is None:
+            parts.append(str(current))
+        elif isinstance(current, Mapping):
+            obj_id = id(current)
+            if obj_id in seen:
+                continue
+            seen.add(obj_id)
+            for key, value in reversed(list(current.items())):
+                stack.append(value)
+                stack.append(key)
+        elif isinstance(current, (list, tuple, set, frozenset)):
+            obj_id = id(current)
+            if obj_id in seen:
+                continue
+            seen.add(obj_id)
+            for item in reversed(list(current)):
+                stack.append(item)
+        else:
+            try:
+                parts.append(str(current))
+            except RecursionError:
+                continue
+    return " ".join(parts)
+
+
 class TokenlessMiddleware(MiddlewareBase):
     """Apply the Tokenless lifecycle to one QwenPaw agent request."""
 
@@ -299,9 +341,7 @@ class TokenlessMiddleware(MiddlewareBase):
         transformed = await self.sdk.before_model(
             BeforeModelRequest(
                 tools=tuple(tools),
-                visible_context=json.dumps(
-                    input_kwargs["messages"], ensure_ascii=False, default=str
-                ),
+                visible_context=_serialize_visible_context(input_kwargs["messages"]),
                 capabilities=BeforeModelCapabilities(
                     replace_tools=True, recovery=RecoveryMethod.tool(RETRIEVE_TOOL)
                 ),
@@ -351,7 +391,7 @@ class TokenlessMiddleware(MiddlewareBase):
                 arguments = json.loads(source.input)
                 if not isinstance(arguments, dict):
                     raise TypeError(f"{source.name} arguments must be a JSON object")
-            except (json.JSONDecodeError, TypeError):
+            except (json.JSONDecodeError, TypeError, RecursionError):
                 # The host (agentscope 2.x) repairs malformed tool
                 # arguments upstream, but the raw string still reaches the
                 # middleware; raising here kills the whole agent reply.
