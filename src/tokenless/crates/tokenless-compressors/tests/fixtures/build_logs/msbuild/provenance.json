@@ -1,0 +1,68 @@
+[
+  {
+    "file": "classic-warnings-normal.txt",
+    "sha256": "ed562228399be8f35df20e50334b215761854338d6d9db5d718811b37758f1d9",
+    "capture": {
+      "msbuild": "4.8.9037.0 (.NET Framework, x64)",
+      "platform": "Windows x64",
+      "arguments": [
+        "/nologo",
+        "/nr:false",
+        "/v:normal",
+        "Fixture.proj"
+      ],
+      "exit_code": 0,
+      "normalization": "UTF-8, workspace and compiler paths sanitized, CRLF converted to LF"
+    }
+  },
+  {
+    "file": "classic-warnings-summary.txt",
+    "sha256": "85461ae8715ddbe22592c2941ed7122dd095c4d96c0f193eb7089d935fc5fafd",
+    "capture": {
+      "msbuild": "4.8.9037.0 (.NET Framework, x64)",
+      "platform": "Windows x64",
+      "arguments": [
+        "/nologo",
+        "/nr:false",
+        "/v:minimal",
+        "/clp:Summary",
+        "Fixture.proj"
+      ],
+      "exit_code": 0,
+      "normalization": "UTF-8, workspace and compiler paths sanitized, CRLF converted to LF"
+    }
+  },
+  {
+    "file": "classic-failure-normal.txt",
+    "sha256": "b48176b1fd34afff672d824fdf92b27a8520b12bdac2e9d597773f2cf8c97f5a",
+    "capture": {
+      "msbuild": "4.8.9037.0 (.NET Framework, x64)",
+      "platform": "Windows x64",
+      "arguments": [
+        "/nologo",
+        "/nr:false",
+        "/v:normal",
+        "Fixture.proj"
+      ],
+      "exit_code": 1,
+      "normalization": "UTF-8, workspace and compiler paths sanitized, CRLF converted to LF"
+    }
+  },
+  {
+    "file": "classic-failure-summary.txt",
+    "sha256": "1a19910172e1f9147204e52fb0a6f88ed909c47f48cc704365300b8946942a47",
+    "capture": {
+      "msbuild": "4.8.9037.0 (.NET Framework, x64)",
+      "platform": "Windows x64",
+      "arguments": [
+        "/nologo",
+        "/nr:false",
+        "/v:minimal",
+        "/clp:Summary",
+        "Fixture.proj"
+      ],
+      "exit_code": 1,
+      "normalization": "UTF-8, workspace and compiler paths sanitized, CRLF converted to LF"
+    }
+  }
+]
