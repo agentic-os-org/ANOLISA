@@ -25,6 +25,7 @@ import pytest
 
 from swe_runner.agents import AgentAdapter, PreparedAgentRun
 from swe_runner.common.models import AgentResult, InstanceResult, Settings, SWEInstance
+from swe_runner.run.execution.complete import complete_instance_run
 from swe_runner.run.execution.instance_lifecycle import InstanceRunLifecycle
 from swe_runner.run.execution.instance_runner import run_instance
 from swe_runner.run.io.input_manifest import write_input_manifest
@@ -178,6 +179,25 @@ def test_completed_run_saves_results_and_predictions_in_injected_store(tmp_path:
     assert store.load_attempted_instance_ids() == {"inst-1"}
     assert not (tmp_path / "preds.json").exists()
     assert not (tmp_path / "results").exists()
+
+
+def test_completion_ignores_unused_output_dir_with_injected_store(tmp_path: Path) -> None:
+    cleanup = Mock()
+    store = RunOutputStore(tmp_path / "custom")
+
+    with patch("swe_runner.run.workspace.patches.extract_patch", return_value="my-patch"):
+        result = complete_instance_run(
+            agent_name="fake",
+            prepared=_prepared(_instance(), cleanup=cleanup),
+            agent_result=AgentResult(raw_output="ok", patch=None, success=True, duration_seconds=1.0),
+            output_dir="",
+            output_store=store,
+        )
+
+    assert result.success
+    cleanup.assert_called_once_with()
+    assert json.loads(store.predictions_path.read_bytes())["inst-1"]["model_patch"] == "my-patch"
+    assert store.load_attempted_instance_ids() == {"inst-1"}
 
 
 def test_agent_failure_is_passed_to_finalizer_with_prepared_metadata(tmp_path: Path) -> None:
