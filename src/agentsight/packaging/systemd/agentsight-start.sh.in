@@ -20,6 +20,12 @@ if [[ ${1:-} == --enforcer ]]; then
 fi
 
 start_workers() {
+    # A stop or reload may already be pending before the first fork.
+    # Starting workers just to signal them can race their exec and hang wait.
+    if [ "$TERMINATE" -eq 1 ] || [ "$RELOAD" -eq 1 ]; then
+        return 1
+    fi
+
     @AGENTSIGHT_COMMAND@ trace@CONFIG_ARGUMENT@ &
     TRACE_PID=$!
 
@@ -37,9 +43,9 @@ TERMINATE=0
 trap 'RELOAD=1' SIGHUP
 trap 'TERMINATE=1' SIGTERM SIGINT
 
-while true; do
+while [ "$TERMINATE" -eq 0 ]; do
     RELOAD=0
-    start_workers
+    start_workers || continue
 
     # A signal delivered while the workers were starting has already run its
     # trap but cannot wake the not-yet-entered wait -n; consume the pending
